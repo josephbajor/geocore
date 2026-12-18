@@ -29,6 +29,9 @@ WORKSPACE_PACKAGES = (
     ("ktopo", Path("crates/ktopo")),
     ("kops", Path("crates/kops")),
     ("kxt", Path("crates/kxt")),
+    ("kmodel", Path("crates/kmodel")),
+    ("ksketch", Path("crates/ksketch")),
+    ("kfeature", Path("crates/kfeature")),
     ("kernel-lifecycle", Path("examples/kernel-lifecycle")),
 )
 

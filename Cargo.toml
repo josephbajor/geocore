@@ -9,6 +9,9 @@ members = [
     "crates/ktopo",
     "crates/kops",
     "crates/kxt",
+    "crates/kmodel",
+    "crates/ksketch",
+    "crates/kfeature",
     "examples/kernel-lifecycle",
 ]
 

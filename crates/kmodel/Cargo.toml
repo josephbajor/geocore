@@ -1,0 +1,17 @@
+[package]
+name = "kmodel"
+description = "Kernel layer 3 general modeling: neutral B-rep form, general Booleans, sweeps, and local operations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kcore = { path = "../kcore" }
+kgeom = { path = "../kgeom" }
+kgraph = { path = "../kgraph" }
+ktopo = { path = "../ktopo" }
+
+[lints]
+workspace = true

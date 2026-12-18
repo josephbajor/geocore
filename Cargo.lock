@@ -26,6 +26,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kfeature"
+version = "0.1.0"
+dependencies = [
+ "kernel",
+ "ksketch",
+]
+
+[[package]]
 name = "kgeom"
 version = "0.1.0"
 dependencies = [
@@ -41,12 +49,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "kmodel"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+ "kgeom",
+ "kgraph",
+ "ktopo",
+]
+
+[[package]]
 name = "kops"
 version = "0.1.0"
 dependencies = [
  "kcore",
  "kgeom",
  "kgraph",
+]
+
+[[package]]
+name = "ksketch"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+ "kgeom",
 ]
 
 [[package]]

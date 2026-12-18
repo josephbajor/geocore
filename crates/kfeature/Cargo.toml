@@ -1,0 +1,15 @@
+[package]
+name = "kfeature"
+description = "Parametric feature history, expressions, persistent naming, and deterministic regeneration above the kernel facade"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kernel = { path = "../kernel" }
+ksketch = { path = "../ksketch" }
+
+[lints]
+workspace = true

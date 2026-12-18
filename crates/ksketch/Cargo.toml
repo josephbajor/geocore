@@ -1,0 +1,15 @@
+[package]
+name = "ksketch"
+description = "2D parametric sketch model and deterministic geometric constraint solver above the kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kcore = { path = "../kcore" }
+kgeom = { path = "../kgeom" }
+
+[lints]
+workspace = true
