@@ -73,11 +73,13 @@ fn output_is_byte_identical_and_matches_golden_hashes() {
         hashes.push((name, fnv1a(a.as_bytes())));
     }
     // Golden values: a change here means writer bytes changed (R5: mark
-    // external STEP evidence stale and re-run check_step.py).
+    // external STEP evidence stale and re-run check_step.py). The cylinder
+    // hashes changed when the writer began emitting seam edges on periodic
+    // faces (OCCT-checked: see docs/projects/step-interchange.md).
     let golden = [
         ("block", 0xf62ab8caa84fafc6),
-        ("cylinder", 0xd97a2ee0f5e66cfa),
-        ("tilted_tube", 0x17e023c199888cd7),
+        ("cylinder", 0x77ab_cefc_e518_a3f2),
+        ("tilted_tube", 0xacf5_efd2_e62e_670a),
         ("cavity", 0xc46e06a118989b13),
     ];
     for ((name, h), (gname, g)) in hashes.iter().zip(golden) {
@@ -178,4 +180,136 @@ fn writer_refusals_are_typed() {
         write_step(&b, &WriteOptions::default()),
         Err(StepWriteError::RingOnLine { edge: 0 })
     );
+}
+
+/// Hand-built solids on cones, spheres and tori (neutral form: no seams,
+/// whole sphere and torus faces without loops).
+fn curved_samples() -> Vec<(&'static str, Brep)> {
+    use kgeom::curve::Circle;
+    use kgeom::frame::Frame;
+    use kgeom::surface::{Cone, Plane, Sphere, Torus};
+    use kmodel::brep::{
+        BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, CurveIx,
+        EdgeSpan, EdgeUse, FaceIx, SurfaceIx,
+    };
+    use ktopo::entity::Sense;
+    let frame = Frame::from_z(Point3::new(0.01, -0.02, 0.03), Vec3::new(1.0, 1.0, 2.0)).expect("f");
+    let face = |s: usize, forward: bool, loops: Vec<Vec<(usize, bool)>>| BrepFace {
+        surface: SurfaceIx(s),
+        sense: if forward {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        },
+        loops: loops
+            .into_iter()
+            .map(|l| BrepLoop {
+                uses: l
+                    .into_iter()
+                    .map(|(e, f)| EdgeUse {
+                        edge: EdgeIx(e),
+                        sense: if f { Sense::Forward } else { Sense::Reversed },
+                    })
+                    .collect(),
+            })
+            .collect(),
+        sources: Vec::new(),
+    };
+    let solid = |outer: Vec<usize>, cavities: Vec<Vec<usize>>| BrepSolid {
+        outer: BrepShell {
+            faces: outer.into_iter().map(FaceIx).collect(),
+        },
+        cavities: cavities
+            .into_iter()
+            .map(|c| BrepShell {
+                faces: c.into_iter().map(FaceIx).collect(),
+            })
+            .collect(),
+    };
+    let ring = |c: usize| BrepEdge {
+        curve: CurveIx(c),
+        span: EdgeSpan::Ring,
+        sources: Vec::new(),
+    };
+    let sphere = |r: f64| BrepSurface::Sphere(Sphere::new(frame, r).expect("sphere"));
+    let hollow = Brep {
+        surfaces: vec![sphere(0.05), sphere(0.02)],
+        faces: vec![face(0, true, vec![]), face(1, false, vec![])],
+        solids: vec![solid(vec![0], vec![vec![1]])],
+        ..Brep::default()
+    };
+    let torus = Brep {
+        surfaces: vec![BrepSurface::Torus(
+            Torus::new(frame, 0.06, 0.015).expect("torus"),
+        )],
+        faces: vec![face(0, true, vec![])],
+        solids: vec![solid(vec![0], vec![])],
+        ..Brep::default()
+    };
+    // Frustum: radius 0.04 at the bottom, narrowing by 0.02 over 0.05.
+    let half = kcore::math::atan(0.02 / 0.05);
+    let top = frame.with_origin(frame.point_at(0.0, 0.0, 0.05));
+    let frustum = Brep {
+        surfaces: vec![
+            BrepSurface::Cone(Cone::new(frame, 0.02, half).expect("cone")),
+            BrepSurface::Plane(Plane::new(frame)),
+            BrepSurface::Plane(Plane::new(top)),
+        ],
+        curves: vec![
+            BrepCurve::Circle(Circle::new(frame, 0.02).expect("c")),
+            BrepCurve::Circle(Circle::new(top, 0.04).expect("c")),
+        ],
+        edges: vec![ring(0), ring(1)],
+        faces: vec![
+            face(0, true, vec![vec![(0, true)], vec![(1, false)]]),
+            face(1, false, vec![vec![(0, false)]]),
+            face(2, true, vec![vec![(1, true)]]),
+        ],
+        solids: vec![solid(vec![0, 1, 2], vec![])],
+        ..Brep::default()
+    };
+    vec![
+        ("hollow_sphere", hollow),
+        ("torus", torus),
+        ("frustum", frustum),
+    ]
+}
+
+#[test]
+fn curved_hand_built_solids_round_trip_with_golden_hashes() {
+    use kcore::tolerance::Tolerances;
+    let tol = Tolerances::default();
+    let mut hashes = Vec::new();
+    for (name, b) in curved_samples() {
+        kmodel::check::check_brep(&b, tol).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for unit in [LengthUnit::Metre, LengthUnit::Millimetre] {
+            let options = WriteOptions {
+                length_unit: unit,
+                ..WriteOptions::default()
+            };
+            let text = write_step(&b, &options).expect("write");
+            if let Some(dir) = std::env::var_os("KSTEP_REEXPORT_DIR") {
+                let file = format!("hand_{name}_{unit:?}.step").to_lowercase();
+                std::fs::write(std::path::Path::new(&dir).join(file), &text).expect("write file");
+            }
+            if unit == LengthUnit::Metre {
+                hashes.push((name, fnv1a(text.as_bytes())));
+            }
+            let back = read_step(&text, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{name} {unit:?}: {e}"));
+            assert_eq!(back.solids.len(), 1);
+            super::compare::tables_match(&b, &back.solids[0].brep, 1e-12)
+                .unwrap_or_else(|e| panic!("{name} {unit:?}: {e}"));
+        }
+    }
+    // Golden values: a change here means writer bytes changed (R5).
+    let golden = [
+        ("hollow_sphere", 0x3cd4_e94f_d113_eb95),
+        ("torus", 0x9478_259b_d9c0_2255),
+        ("frustum", 0x2162_a548_7eec_6a2e),
+    ];
+    for ((name, h), (gname, g)) in hashes.iter().zip(golden) {
+        assert_eq!(*name, gname);
+        assert_eq!(*h, g, "{name}: {h:#x}");
+    }
 }

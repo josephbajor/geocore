@@ -1,10 +1,13 @@
 //! Representation-context units: the length unit (SI metre with prefix, or a
 //! `CONVERSION_BASED_UNIT` such as inch, chained through
-//! `*_MEASURE_WITH_UNIT`) and the length uncertainty, both in metres.
+//! `*_MEASURE_WITH_UNIT`) and the length uncertainty, both in metres, and the
+//! plane-angle unit (SI radian with prefix, or a conversion-based unit such as
+//! the degree) in radians.
 //!
-//! Plane-angle units are not needed: no entity of the supported subset
-//! carries an angle (trim parameters of `TRIMMED_CURVE` are not used; edge
-//! extents come from vertices).
+//! The only angle-valued parameter of the supported subset is the
+//! `semi_angle` of `CONICAL_SURFACE` (trim parameters of `TRIMMED_CURVE` are
+//! not used; edge extents come from vertices). A context that assigns no
+//! plane-angle unit is read in radians.
 
 use super::model::{Model, Rec, number};
 use crate::error::{At, StepReadError};
@@ -20,12 +23,17 @@ pub(crate) struct Units {
     pub length: f64,
     /// Stated length uncertainty in metres.
     pub uncertainty: Option<f64>,
+    /// Radians per file plane-angle unit; `None` when the context's
+    /// plane-angle unit cannot be interpreted (refused only where an angle is
+    /// read).
+    pub angle: Option<f64>,
 }
 
 impl Units {
     pub const METRE: Units = Units {
         length: 1.0,
         uncertainty: None,
+        angle: Some(1.0),
     };
 }
 
@@ -65,12 +73,25 @@ pub(crate) fn context_units(m: &Model<'_>, ctx: u64, from: At) -> Result<Units, 
     let assigned = Rec { at, rec: assigned };
     assigned.arity(1)?;
     let mut length = None;
+    let mut angle = None;
     for u in assigned.refs(0)? {
         if let Some(scale) = length_scale(m, u, at, 0)? {
             if length.is_some_and(|l| l != scale) {
                 return Err(units_error(at, "context assigns several length units"));
             }
             length = Some(scale);
+        } else {
+            match angle_scale(m, u, at, 0) {
+                Ok(None) => {}
+                Ok(Some(scale)) => {
+                    angle = Some(match angle {
+                        Some(Some(a)) if a != scale => None,
+                        Some(None) => None,
+                        _ => Some(scale),
+                    });
+                }
+                Err(_) => angle = Some(None),
+            }
         }
     }
     let length = length.ok_or(units_error(at, "context has no length unit"))?;
@@ -98,6 +119,53 @@ pub(crate) fn context_units(m: &Model<'_>, ctx: u64, from: At) -> Result<Units, 
     Ok(Units {
         length,
         uncertainty,
+        angle: angle.unwrap_or(Some(1.0)),
+    })
+}
+
+/// Radians per unit for a plane-angle unit instance; `None` for other units.
+fn angle_scale(
+    m: &Model<'_>,
+    id: u64,
+    from: At,
+    depth: usize,
+) -> Result<Option<f64>, StepReadError> {
+    let at = m.at(id);
+    if depth > MAX_CONVERSIONS {
+        return Err(StepReadError::CyclicReference { at });
+    }
+    let inst = m.inst(id, from)?;
+    if inst.part("PLANE_ANGLE_UNIT").is_none() {
+        return Ok(None);
+    }
+    if let Some(si) = inst.part("SI_UNIT") {
+        let si = Rec { at, rec: si };
+        si.arity(2)?;
+        if si.enumeration(1)? != Some("RADIAN") {
+            return Err(units_error(at, "SI plane-angle unit is not the radian"));
+        }
+        return match si.enumeration(0)? {
+            None => Ok(Some(1.0)),
+            p => si_prefix(p)
+                .map(Some)
+                .ok_or(units_error(at, "unknown SI prefix")),
+        };
+    }
+    if let Some(cb) = inst.part("CONVERSION_BASED_UNIT") {
+        let cb = Rec { at, rec: cb };
+        cb.arity(2)?;
+        let (value, unit) = measure_with_unit(m, cb.reference(1)?, at)?;
+        let inner = angle_scale(m, unit, at, depth + 1)?
+            .ok_or(units_error(at, "conversion factor is not a plane angle"))?;
+        let scale = value * inner;
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(units_error(at, "conversion factor is not positive"));
+        }
+        return Ok(Some(scale));
+    }
+    Err(StepReadError::Unsupported {
+        at,
+        entity: inst.type_name(),
     })
 }
 

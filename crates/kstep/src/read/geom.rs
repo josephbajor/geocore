@@ -1,11 +1,22 @@
 //! Geometry entities of the supported subset: points, directions,
-//! placements, `LINE`/`CIRCLE` (through `SURFACE_CURVE`, `SEAM_CURVE`,
-//! `INTERSECTION_CURVE`, and `TRIMMED_CURVE` wrappers), `PLANE`, and
-//! `CYLINDRICAL_SURFACE`. Lengths are scaled to metres on the way in.
+//! placements, `LINE`/`CIRCLE`/`ELLIPSE` (through `SURFACE_CURVE`,
+//! `SEAM_CURVE`, `INTERSECTION_CURVE`, and `TRIMMED_CURVE` wrappers), `PLANE`,
+//! `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, and
+//! `TOROIDAL_SURFACE`. Lengths are scaled to metres and plane angles to
+//! radians on the way in.
+//!
+//! Parameter conventions (ISO 10303-42 → `kgeom`): `CONICAL_SURFACE(position,
+//! radius, semi_angle)` has `radius` in the placement's xy plane and widens
+//! along `+z` by `semi_angle`, exactly `kgeom::surface::Cone`'s `radius` and
+//! `half_angle` (a zero radius, the apex at the placement origin, moves the
+//! frame origin one file length unit along the axis); `ELLIPSE(position,
+//! semi_axis_1, semi_axis_2)` with `semi_axis_1 < semi_axis_2` turns the
+//! placement a quarter turn so the major axis is the frame's `x`.
 
-use kgeom::curve::{Circle, Line};
+use kcore::math;
+use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
-use kgeom::surface::{Cylinder, Plane};
+use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{BrepCurve, BrepSurface};
 
@@ -191,20 +202,85 @@ pub(crate) fn curve(
                     reversed,
                 });
             }
+            "ELLIPSE" => {
+                rec.arity(4)?;
+                let frame = placement(m, rec.reference(1)?, scale, rec.at)?;
+                let (a, b) = (rec.real(2)? * scale, rec.real(3)? * scale);
+                let positive = |r: f64| r.is_finite() && r > 0.0;
+                if !positive(a) || !positive(b) {
+                    return Err(invalid(rec.at, "ellipse semi-axis is not positive"));
+                }
+                // The major axis is the kgeom frame's x.
+                let (frame, a, b) = if a >= b {
+                    (frame, a, b)
+                } else {
+                    let turned = Frame::new(frame.origin(), frame.z(), frame.y())
+                        .map_err(|_| invalid(rec.at, "ellipse placement is degenerate"))?;
+                    (turned, b, a)
+                };
+                let ellipse = Ellipse::new(frame, a, b)
+                    .map_err(|_| invalid(rec.at, "ellipse semi-axis is not positive"))?;
+                return Ok(ResolvedCurve {
+                    base: current,
+                    curve: BrepCurve::Ellipse(ellipse),
+                    reversed,
+                });
+            }
             _ => return Err(unsupported(&rec)),
         }
     }
 }
 
-/// Resolve a face geometry reference to a `PLANE` or `CYLINDRICAL_SURFACE`.
+/// Resolve a face geometry reference to a supported elementary surface.
+/// `angle` is the file's plane-angle unit in radians (`None`: not
+/// interpretable).
 pub(crate) fn surface(
     m: &Model<'_>,
     id: u64,
     scale: f64,
+    angle: Option<f64>,
     from: At,
 ) -> Result<BrepSurface, StepReadError> {
     let rec = m.simple(id, from)?;
+    let length = |i: usize| -> Result<f64, StepReadError> {
+        let r = rec.real(i)? * scale;
+        if r.is_finite() && r > 0.0 {
+            Ok(r)
+        } else {
+            Err(invalid(rec.at, "surface radius is not positive"))
+        }
+    };
     match rec.name() {
+        "CONICAL_SURFACE" => {
+            rec.arity(4)?;
+            let frame = placement(m, rec.reference(1)?, scale, rec.at)?;
+            let radius = rec.real(2)? * scale;
+            let angle = angle.ok_or(StepReadError::Units {
+                at: rec.at,
+                reason: "plane-angle unit of the context cannot be interpreted",
+            })?;
+            let half_angle = rec.real(3)? * angle;
+            cone(rec.at, frame, radius, half_angle, scale).map(BrepSurface::Cone)
+        }
+        "SPHERICAL_SURFACE" => {
+            rec.arity(3)?;
+            let frame = placement(m, rec.reference(1)?, scale, rec.at)?;
+            Sphere::new(frame, length(2)?)
+                .map(BrepSurface::Sphere)
+                .map_err(|_| invalid(rec.at, "sphere radius is not positive"))
+        }
+        "TOROIDAL_SURFACE" => {
+            rec.arity(4)?;
+            let frame = placement(m, rec.reference(1)?, scale, rec.at)?;
+            let (major, minor) = (length(2)?, length(3)?);
+            if major <= minor {
+                // A spindle or horn torus: outside the neutral carrier class.
+                return Err(unsupported(&rec));
+            }
+            Torus::new(frame, major, minor)
+                .map(BrepSurface::Torus)
+                .map_err(|_| invalid(rec.at, "torus radii"))
+        }
         "PLANE" => {
             rec.arity(2)?;
             Ok(BrepSurface::Plane(Plane::new(placement(
@@ -226,6 +302,59 @@ pub(crate) fn surface(
     }
 }
 
+/// A `kgeom` cone from STEP's `(position, radius, semi_angle)`.
+fn cone(
+    at: At,
+    frame: Frame,
+    radius: f64,
+    half_angle: f64,
+    unit: f64,
+) -> Result<Cone, StepReadError> {
+    if !(half_angle.is_finite() && half_angle > 0.0 && half_angle < core::f64::consts::FRAC_PI_2) {
+        return Err(invalid(
+            at,
+            "cone semi-angle is not between 0 and a right angle",
+        ));
+    }
+    if !(radius.is_finite() && radius >= 0.0) {
+        return Err(invalid(at, "cone radius is negative"));
+    }
+    let (frame, radius) = if radius > 0.0 {
+        (frame, radius)
+    } else {
+        let (s, c) = math::sincos(half_angle);
+        (
+            frame.with_origin(frame.point_at(0.0, 0.0, unit)),
+            unit * s / c,
+        )
+    };
+    Cone::new(frame, radius, half_angle).map_err(|_| invalid(at, "cone parameters"))
+}
+
+/// Parametric angle of the point of `e` nearest to `p` (eccentric-angle
+/// estimate refined by Newton steps), unwrapped.
+pub(crate) fn ellipse_param(e: &Ellipse, p: Point3) -> f64 {
+    let l = e.frame().to_local(p);
+    let (a, b) = (e.major_radius(), e.minor_radius());
+    let mut t = math::atan2(l.y * a, l.x * b);
+    for _ in 0..8 {
+        let (s, c) = math::sincos(t);
+        let (dx, dy) = (a * c - l.x, b * s - l.y);
+        let (tx, ty) = (-a * s, b * c);
+        let g = dx * tx + dy * ty;
+        let dg = tx * tx + ty * ty - dx * a * c - dy * b * s;
+        if dg.is_nan() || dg <= 0.0 {
+            break;
+        }
+        let step = (g / dg).clamp(-0.5, 0.5);
+        t -= step;
+        if step.abs() < 1e-15 {
+            break;
+        }
+    }
+    t
+}
+
 /// Distance from `p` to a carrier curve.
 pub(crate) fn curve_distance(c: &BrepCurve, p: Point3) -> f64 {
     match c {
@@ -238,6 +367,10 @@ pub(crate) fn curve_distance(c: &BrepCurve, p: Point3) -> f64 {
             let dr = (l.x * l.x + l.y * l.y).sqrt() - c.radius();
             (dr * dr + l.z * l.z).sqrt()
         }
+        BrepCurve::Ellipse(e) => {
+            use kgeom::curve::Curve;
+            e.eval(ellipse_param(e, p)).dist(p)
+        }
         _ => f64::INFINITY,
     }
 }
@@ -249,6 +382,19 @@ pub(crate) fn surface_distance(s: &BrepSurface, p: Point3) -> f64 {
         BrepSurface::Cylinder(c) => {
             let l = c.frame().to_local(p);
             ((l.x * l.x + l.y * l.y).sqrt() - c.radius()).abs()
+        }
+        BrepSurface::Cone(c) => {
+            // Distance to the ruling in the meridian half-plane through `p`.
+            let l = c.frame().to_local(p);
+            let rho = (l.x * l.x + l.y * l.y).sqrt();
+            let (s, co) = math::sincos(c.half_angle());
+            ((rho - c.radius()) * co - l.z * s).abs()
+        }
+        BrepSurface::Sphere(s) => (p.dist(s.frame().origin()) - s.radius()).abs(),
+        BrepSurface::Torus(t) => {
+            let l = t.frame().to_local(p);
+            let rho = (l.x * l.x + l.y * l.y).sqrt() - t.major_radius();
+            ((rho * rho + l.z * l.z).sqrt() - t.minor_radius()).abs()
         }
         _ => f64::INFINITY,
     }

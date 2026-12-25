@@ -19,7 +19,7 @@ mod units;
 
 use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
 use kmodel::brep::Brep;
-use kmodel::normalize::normalize;
+use kmodel::normalize::normalize_traced;
 
 use crate::error::StepReadError;
 use crate::part21::{self, Param};
@@ -149,22 +149,49 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
             .unwrap_or(0.0)
             .max(options.min_tolerance)
             .max(LINEAR_RESOLUTION);
-        let mut builder = SolidBuilder::new(&m, units.length, tolerance);
+        let mut builder = SolidBuilder::new(&m, units.length, units.angle, tolerance);
         builder.solid(solid, at)?;
         let tols = Tolerances::with_linear(tolerance).map_err(|_| StepReadError::Units {
             at,
             reason: "tolerance is not finite",
         })?;
-        let local = normalize(&builder.brep, tols)
+        let normalized = normalize_traced(&builder.brep, tols)
             .map_err(|error| StepReadError::Normalize { solid: at, error })?;
-        // `normalize` keeps faces in order.
-        for (f, &id) in local.faces.iter().zip(&builder.face_ids) {
-            let area = orient::face_area(&local, f).unwrap_or(f64::NAN);
+        let local = normalized.brep;
+        let face_id = |f: usize| {
+            let origin = normalized.face_origin.get(f).map_or(0, |o| o.0);
+            m.at(builder.face_ids.get(origin).copied().unwrap_or(solid))
+        };
+        for (fx, f) in local.faces.iter().enumerate() {
+            let Some(area) = orient::face_area(&local, f) else {
+                continue;
+            };
             if area.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
                 return Err(StepReadError::InconsistentOrientation {
-                    face: m.at(id),
+                    face: face_id(fx),
                     area,
                 });
+            }
+        }
+        // A face covering a whole sphere or torus bounds material inside it
+        // in an outer shell and outside it in a cavity shell.
+        for s in &local.solids {
+            let shells =
+                core::iter::once((&s.outer, 1.0)).chain(s.cavities.iter().map(|c| (c, -1.0)));
+            for (shell, sign) in shells {
+                for f in &shell.faces {
+                    let Some(face) = local.faces.get(f.0) else {
+                        continue;
+                    };
+                    if let Some(area) = orient::closed_face_sign(&local, face)
+                        && area * sign <= 0.0
+                    {
+                        return Err(StepReadError::InconsistentOrientation {
+                            face: face_id(f.0),
+                            area: area * sign,
+                        });
+                    }
+                }
             }
         }
         let placements = match rep {

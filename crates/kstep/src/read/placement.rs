@@ -13,9 +13,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use kgeom::curve::{Circle, Line};
+use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
-use kgeom::surface::{Cylinder, Plane};
+use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{Brep, BrepCurve, BrepSurface};
 
@@ -113,6 +113,10 @@ impl Rigid {
                 BrepCurve::Circle(k) => BrepCurve::Circle(
                     Circle::new(self.frame(k.frame())?, k.radius()).map_err(|_| "placed circle")?,
                 ),
+                BrepCurve::Ellipse(k) => BrepCurve::Ellipse(
+                    Ellipse::new(self.frame(k.frame())?, k.major_radius(), k.minor_radius())
+                        .map_err(|_| "placed ellipse")?,
+                ),
                 _ => return Err("unsupported carrier curve"),
             };
         }
@@ -122,6 +126,17 @@ impl Rigid {
                 BrepSurface::Cylinder(c) => BrepSurface::Cylinder(
                     Cylinder::new(self.frame(c.frame())?, c.radius())
                         .map_err(|_| "placed cylinder")?,
+                ),
+                BrepSurface::Cone(c) => BrepSurface::Cone(
+                    Cone::new(self.frame(c.frame())?, c.radius(), c.half_angle())
+                        .map_err(|_| "placed cone")?,
+                ),
+                BrepSurface::Sphere(c) => BrepSurface::Sphere(
+                    Sphere::new(self.frame(c.frame())?, c.radius()).map_err(|_| "placed sphere")?,
+                ),
+                BrepSurface::Torus(c) => BrepSurface::Torus(
+                    Torus::new(self.frame(c.frame())?, c.major_radius(), c.minor_radius())
+                        .map_err(|_| "placed torus")?,
                 ),
                 _ => return Err("unsupported carrier surface"),
             };

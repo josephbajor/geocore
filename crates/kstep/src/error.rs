@@ -281,10 +281,19 @@ pub enum StepWriteError {
         /// The face index.
         face: usize,
     },
-    /// A face with no loop.
+    /// A face with no loop on a carrier other than a sphere or torus.
     EmptyFace {
         /// The face index.
         face: usize,
+    },
+    /// The seams a face on a periodic carrier needs could not be placed
+    /// (its loops do not form a band, cap, or disc the writer recognizes, or
+    /// every seam position crosses another loop).
+    PeriodicFace {
+        /// The face index.
+        face: usize,
+        /// What failed.
+        reason: &'static str,
     },
 }
 
@@ -302,6 +311,9 @@ impl fmt::Display for StepWriteError {
             Self::RingOnLine { edge } => write!(f, "ring edge {edge} is not on a circle"),
             Self::EmptyLoop { face } => write!(f, "face {face} has an empty loop"),
             Self::EmptyFace { face } => write!(f, "face {face} has no loop"),
+            Self::PeriodicFace { face, reason } => {
+                write!(f, "face {face} on a periodic carrier: {reason}")
+            }
         }
     }
 }

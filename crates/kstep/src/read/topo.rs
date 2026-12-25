@@ -38,6 +38,7 @@ const TAU: f64 = core::f64::consts::TAU;
 pub(crate) struct SolidBuilder<'m, 'a> {
     m: &'m Model<'a>,
     scale: f64,
+    angle: Option<f64>,
     tol: f64,
     pub brep: Brep,
     surfaces: BTreeMap<u64, SurfaceIx>,
@@ -81,10 +82,11 @@ fn sense(forward: bool) -> Sense {
 }
 
 impl<'m, 'a> SolidBuilder<'m, 'a> {
-    pub fn new(m: &'m Model<'a>, scale: f64, tol: f64) -> Self {
+    pub fn new(m: &'m Model<'a>, scale: f64, angle: Option<f64>, tol: f64) -> Self {
         SolidBuilder {
             m,
             scale,
+            angle,
             tol,
             brep: Brep::default(),
             surfaces: BTreeMap::new(),
@@ -207,6 +209,9 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         rec.arity(3)?;
         let reverse = rec.boolean(2)? == flip;
         let lp = self.m.simple(rec.reference(1)?, rec.at)?;
+        if lp.name() == "VERTEX_LOOP" {
+            return self.vertex_loop(lp);
+        }
         if lp.name() != "EDGE_LOOP" {
             return Err(unsupported(&lp));
         }
@@ -223,6 +228,38 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             }
         }
         Ok(BrepLoop { uses })
+    }
+
+    /// A `VERTEX_LOOP` as a loop of one point edge (a zero-length straight
+    /// edge on its vertex), which [`kmodel::normalize`] removes after the
+    /// apex check.
+    fn vertex_loop(&mut self, lp: Rec<'a>) -> Result<BrepLoop, StepReadError> {
+        lp.arity(2)?;
+        let v = self.vertex(lp.reference(1)?, lp.at)?;
+        let p = self.brep.vertices[v.0].point;
+        let line =
+            kgeom::curve::Line::new(p, kgeom::vec::Vec3::new(1.0, 0.0, 0.0)).map_err(|_| {
+                StepReadError::InvalidGeometry {
+                    at: lp.at,
+                    reason: "vertex loop point overflows",
+                }
+            })?;
+        self.brep.curves.push(BrepCurve::Line(line));
+        self.brep.edges.push(BrepEdge {
+            curve: CurveIx(self.brep.curves.len() - 1),
+            span: EdgeSpan::Bounded {
+                range: (0.0, 0.0),
+                vertices: [v, v],
+            },
+            sources: Vec::new(),
+        });
+        self.edge_ids.push(lp.at.id);
+        Ok(BrepLoop {
+            uses: vec![EdgeUse {
+                edge: EdgeIx(self.brep.edges.len() - 1),
+                sense: Sense::Forward,
+            }],
+        })
     }
 
     fn oriented_edge(&mut self, id: u64, from: At) -> Result<EdgeUse, StepReadError> {
@@ -305,12 +342,13 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
                     (p1 - l.origin()).dot(l.dir()),
                 );
                 if first == second {
-                    return Err(inconsistent("straight edge starts and ends at one vertex"));
-                }
-                if t1 - t0 <= self.tol {
+                    // A degenerate (point) edge, e.g. at a sphere pole.
+                    (t0, t0)
+                } else if t1 - t0 <= self.tol {
                     return Err(inconsistent("vertex order disagrees with same_sense"));
+                } else {
+                    (t0, t1)
                 }
-                (t0, t1)
             }
             BrepCurve::Circle(c) => {
                 let angle = |p: Point3| {
@@ -322,6 +360,15 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
                     TAU
                 } else {
                     wrap_angle(angle(p1) - t0)
+                };
+                (t0, t0 + sweep)
+            }
+            BrepCurve::Ellipse(e) => {
+                let t0 = wrap_angle(geom::ellipse_param(e, p0));
+                let sweep = if first == second {
+                    TAU
+                } else {
+                    wrap_angle(geom::ellipse_param(e, p1) - t0)
                 };
                 (t0, t0 + sweep)
             }
@@ -378,7 +425,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         if let Some(&s) = self.surfaces.get(&id) {
             return Ok(s);
         }
-        let s = geom::surface(self.m, id, self.scale, from)?;
+        let s = geom::surface(self.m, id, self.scale, self.angle, from)?;
         self.brep.surfaces.push(s);
         let ix = SurfaceIx(self.brep.surfaces.len() - 1);
         self.surfaces.insert(id, ix);
@@ -409,6 +456,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             let p = match carrier {
                 BrepCurve::Line(l) => l.eval(t),
                 BrepCurve::Circle(c) => c.eval(t),
+                BrepCurve::Ellipse(e) => e.eval(t),
                 _ => return Ok(()),
             };
             let d = geom::surface_distance(surface, p);

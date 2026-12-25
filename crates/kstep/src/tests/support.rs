@@ -522,8 +522,21 @@ pub struct ManifestRow {
     pub seam_vertices: usize,
 }
 
+/// Rows of `manifest.tsv` (planes and cylinders only); [`manifest`] lists
+/// them first, then the rows of `curved_manifest.tsv`.
+pub const PLANE_CYLINDER_FIXTURES: usize = 13;
+
+/// Both OCCT manifests: `manifest.tsv` rows, then `curved_manifest.tsv` rows.
 pub fn manifest() -> Vec<ManifestRow> {
-    let text = include_str!("../../tests/fixtures/occt/manifest.tsv");
+    let mut rows = parse_manifest(include_str!("../../tests/fixtures/occt/manifest.tsv"));
+    assert_eq!(rows.len(), PLANE_CYLINDER_FIXTURES);
+    rows.extend(parse_manifest(include_str!(
+        "../../tests/fixtures/occt/curved_manifest.tsv"
+    )));
+    rows
+}
+
+fn parse_manifest(text: &str) -> Vec<ManifestRow> {
     text.lines()
         .skip(1)
         .filter(|l| !l.is_empty())
@@ -561,6 +574,23 @@ pub fn fixture(name: &str) -> &'static str {
         "l_prism_inch" => include_str!("../../tests/fixtures/occt/l_prism_inch.step"),
         "two_solids" => include_str!("../../tests/fixtures/occt/two_solids.step"),
         "assembly_moved" => include_str!("../../tests/fixtures/occt/assembly_moved.step"),
+        "sphere" => include_str!("../../tests/fixtures/occt/sphere.step"),
+        "torus" => include_str!("../../tests/fixtures/occt/torus.step"),
+        "cone_frustum" => include_str!("../../tests/fixtures/occt/cone_frustum.step"),
+        "cone_full" => include_str!("../../tests/fixtures/occt/cone_full.step"),
+        "sphere_cap" => include_str!("../../tests/fixtures/occt/sphere_cap.step"),
+        "sphere_zone" => include_str!("../../tests/fixtures/occt/sphere_zone.step"),
+        "sphere_hole" => include_str!("../../tests/fixtures/occt/sphere_hole.step"),
+        "capsule" => include_str!("../../tests/fixtures/occt/capsule.step"),
+        "cylinder_oblique" => include_str!("../../tests/fixtures/occt/cylinder_oblique.step"),
+        "plate_oblique_hole" => include_str!("../../tests/fixtures/occt/plate_oblique_hole.step"),
+        "torus_half_axial" => include_str!("../../tests/fixtures/occt/torus_half_axial.step"),
+        "torus_half_equator" => include_str!("../../tests/fixtures/occt/torus_half_equator.step"),
+        "revolve_profile" => include_str!("../../tests/fixtures/occt/revolve_profile.step"),
+        "fillet_block" => include_str!("../../tests/fixtures/occt/fillet_block.step"),
+        "revolve_profile_mm_deg" => {
+            include_str!("../../tests/fixtures/occt/revolve_profile_mm_deg.step")
+        }
         _ => panic!("unknown fixture {name}"),
     }
 }

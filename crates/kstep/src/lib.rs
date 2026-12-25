@@ -7,10 +7,12 @@
 //!
 //! * [`write_step`] writes an AP214 (`AUTOMOTIVE_DESIGN`) file with product
 //!   structure, SI (or millimetre) units, and one `MANIFOLD_SOLID_BREP` /
-//!   `BREP_WITH_VOIDS` per solid; output is byte-deterministic.
+//!   `BREP_WITH_VOIDS` per solid, adding the seam edges and vertex loops
+//!   STEP consumers expect on periodic faces; output is byte-deterministic.
 //! * [`read_step`] parses any Part 21 file, resolves the solids of the
-//!   supported analytic subset (plane and cylinder faces, line and circle
-//!   edges), scales them to metres, places them through assembly transforms,
+//!   supported analytic subset (plane, cylinder, cone, sphere and ring-torus
+//!   faces; line, circle and ellipse edges), scales lengths to metres and
+//!   plane angles to radians, places them through assembly transforms,
 //!   verifies the geometry against the file's uncertainty, and normalizes
 //!   them with [`kmodel::normalize`]. Anything else inside a solid is a typed
 //!   [`StepReadError`].

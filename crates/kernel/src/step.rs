@@ -717,7 +717,8 @@ mod tests {
             .text()
             .to_owned();
         let truncated = &text.as_bytes()[..text.len() / 2];
-        let torus = text.replacen("CYLINDRICAL_SURFACE(", "TOROIDAL_SURFACE(", 1);
+        // An entity the reader names but does not model.
+        let outside = text.replacen("CYLINDRICAL_SURFACE(", "DEGENERATE_TOROIDAL_SURFACE(", 1);
         let header_only = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
                            FILE_NAME('','',(''),(''),'','','');\n\
                            FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\nENDSEC;\n\
@@ -730,7 +731,7 @@ mod tests {
             (truncated, |refusal| {
                 matches!(refusal, StepImportRefusal::MalformedFile { .. })
             }),
-            (torus.as_bytes(), |refusal| {
+            (outside.as_bytes(), |refusal| {
                 matches!(refusal, StepImportRefusal::OutsideDomain { .. })
             }),
             (header_only.as_bytes(), |refusal| {

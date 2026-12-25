@@ -16,31 +16,42 @@
 //!   requires; the effective orientation is the neutral form's.
 //! * `ADVANCED_FACE.same_sense` is `.T.` exactly for `Sense::Forward`
 //!   (natural normals agree: plane `z`, cylinder radially outward).
+//!   (natural normals agree: plane `z`; cylinder, cone and torus away from
+//!   the axis or spine; sphere away from the centre).
 //! * Loops are written in the neutral order (interior on the left seen from
 //!   outside), which is STEP's bound convention. On a plane the loop with
 //!   positive signed area is the `FACE_OUTER_BOUND` (when exactly one has);
-//!   cylinder loops are all `FACE_BOUND`: a full band has no outer loop and
-//!   OpenCascade accepts the two ring bounds without a seam.
-//! * `EDGE_CURVE.same_sense` is always `.T.`: neutral edges run along their
-//!   carrier from `vertices[0]` to `vertices[1]`. `ORIENTED_EDGE.orientation`
-//!   is `.T.` exactly for a `Forward` use. A ring edge is a closed
-//!   `EDGE_CURVE` on one synthesized vertex at the circle's parameter origin.
+//!   loops on other carriers are all `FACE_BOUND`.
+//! * Faces on periodic carriers get the seams, pole vertices and vertex loops
+//!   STEP consumers expect ([`seam`]): a band between two winding loops is
+//!   one loop through a seam, a spherical cap one loop through a seam to the
+//!   pole, a whole sphere a `VERTEX_LOOP` at a pole, a whole torus two seam
+//!   circles through one vertex. Carriers are re-framed per face so seams lie
+//!   on their parameter seams.
+//! * `EDGE_CURVE.same_sense` is always `.T.`: edges run along their curve
+//!   from start to end. `ORIENTED_EDGE.orientation` is `.T.` exactly for a
+//!   `Forward` use. A ring edge is a closed `EDGE_CURVE` on one vertex: where
+//!   a seam meets it, else at the curve's parameter origin.
+//! * `CONICAL_SURFACE` is written from `kgeom::surface::Cone` directly
+//!   (`radius` at the placement origin, `semi_angle` = half angle, radians);
+//!   `ELLIPSE` from `kgeom::curve::Ellipse` (`semi_axis_1` major along x).
 //! * One `EDGE_CURVE` per edge, one `VERTEX_POINT` per vertex, one surface
-//!   per `SurfaceIx`, one curve per `CurveIx`; entity names are assigned in a
-//!   fixed traversal order and reals use shortest round-trip formatting, so
-//!   output is byte-identical for identical input.
+//!   per `SurfaceIx` (plus one per re-framed face), one curve per `CurveIx`
+//!   (plus one per seam); entity names are assigned in a fixed traversal
+//!   order and reals use shortest round-trip formatting, so output is
+//!   byte-identical for identical input.
+
+mod plan;
+mod seam;
 
 use kcore::math;
-use kgeom::curve::{Circle, Curve, Line};
 use kgeom::frame::Frame;
-use kgeom::surface::{Cylinder, Plane};
 use kgeom::vec::{Point3, Vec3};
-use kmodel::brep::{
-    Brep, BrepCurve, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, EdgeSpan,
-};
+use kmodel::brep::{Brep, BrepCurve, BrepShell, BrepSolid, BrepSurface, EdgeSpan};
 use ktopo::entity::Sense;
 
 use crate::error::StepWriteError;
+use plan::{CurveRef, PBound, PFace, PUse, Plan, SurfaceRef};
 
 /// Length unit declared in a written file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -160,18 +171,21 @@ fn finite3(p: Vec3) -> bool {
 
 /// Write `brep` as a complete Part 21 file.
 pub fn write_step(brep: &Brep, options: &WriteOptions) -> Result<String, StepWriteError> {
-    let (surfaces, curves) = validate(brep)?;
+    validate(brep)?;
+    let mut plan = Plan::new(brep);
+    for fx in 0..brep.faces.len() {
+        seam::plan_face(&mut plan, fx)?;
+    }
+    plan.pin_remaining_rings();
     let mut w = Writer {
-        brep,
-        support: surfaces,
-        carrier: curves,
+        surfaces: vec![None; brep.surfaces.len()],
+        curves: std::collections::BTreeMap::new(),
+        vertices: vec![None; plan.vertices.len()],
+        edges: vec![None; plan.edges.len()],
+        plan,
         scale: options.length_unit.per_metre(),
         lines: Vec::new(),
         next: 1,
-        surfaces: vec![None; brep.surfaces.len()],
-        curves: vec![None; brep.curves.len()],
-        vertices: vec![None; brep.vertices.len()],
-        edges: vec![None; brep.edges.len()],
     };
     let pds = w.product(options);
     let ctx = w.context(options.length_unit);
@@ -213,49 +227,54 @@ fn refs(ids: &[u64]) -> String {
         .join(",")
 }
 
-/// Carrier curve classes the writer supports.
-#[derive(Clone, Copy)]
-enum Carrier {
-    Line(Line),
-    Circle(Circle),
+fn finite_frame(f: &Frame) -> bool {
+    finite3(f.origin()) && finite3(f.x()) && finite3(f.z())
 }
 
-/// Carrier surface classes the writer supports.
-#[derive(Clone, Copy)]
-enum Support {
-    Plane(Plane),
-    Cylinder(Cylinder),
+/// Frame and characteristic lengths of a carrier, for finiteness checks;
+/// `None` for classes the writer does not support.
+fn surface_data(s: &BrepSurface) -> Option<(Frame, [f64; 2])> {
+    Some(match s {
+        BrepSurface::Plane(p) => (*p.frame(), [1.0, 1.0]),
+        BrepSurface::Cylinder(c) => (*c.frame(), [c.radius(), 1.0]),
+        BrepSurface::Cone(c) => (*c.frame(), [c.radius(), c.half_angle()]),
+        BrepSurface::Sphere(c) => (*c.frame(), [c.radius(), 1.0]),
+        BrepSurface::Torus(c) => (*c.frame(), [c.major_radius(), c.minor_radius()]),
+        _ => return None,
+    })
 }
 
-type Carriers = (Vec<Support>, Vec<Carrier>);
+fn curve_data(c: &BrepCurve) -> Option<(Frame, [f64; 2])> {
+    Some(match c {
+        BrepCurve::Line(l) => (Frame::world().with_origin(l.origin()), [1.0, 1.0]),
+        BrepCurve::Circle(c) => (*c.frame(), [c.radius(), 1.0]),
+        BrepCurve::Ellipse(e) => (*e.frame(), [e.major_radius(), e.minor_radius()]),
+        _ => return None,
+    })
+}
 
-fn validate(brep: &Brep) -> Result<Carriers, StepWriteError> {
+fn validate(brep: &Brep) -> Result<(), StepWriteError> {
     let oob = |table, index| StepWriteError::IndexOutOfRange { table, index };
-    let mut curves = Vec::new();
+    let non_finite = || StepWriteError::NonFinite {
+        what: "carrier geometry",
+    };
     for (index, c) in brep.curves.iter().enumerate() {
-        curves.push(match c {
-            BrepCurve::Line(l) => Carrier::Line(*l),
-            BrepCurve::Circle(c) => Carrier::Circle(*c),
-            _ => {
-                return Err(StepWriteError::UnsupportedCarrier {
-                    table: "curves",
-                    index,
-                });
-            }
-        });
+        let (frame, sizes) = curve_data(c).ok_or(StepWriteError::UnsupportedCarrier {
+            table: "curves",
+            index,
+        })?;
+        if !finite_frame(&frame) || !sizes.iter().all(|x| x.is_finite()) {
+            return Err(non_finite());
+        }
     }
-    let mut surfaces = Vec::new();
     for (index, s) in brep.surfaces.iter().enumerate() {
-        surfaces.push(match s {
-            BrepSurface::Plane(p) => Support::Plane(*p),
-            BrepSurface::Cylinder(c) => Support::Cylinder(*c),
-            _ => {
-                return Err(StepWriteError::UnsupportedCarrier {
-                    table: "surfaces",
-                    index,
-                });
-            }
-        });
+        let (frame, sizes) = surface_data(s).ok_or(StepWriteError::UnsupportedCarrier {
+            table: "surfaces",
+            index,
+        })?;
+        if !finite_frame(&frame) || !sizes.iter().all(|x| x.is_finite()) {
+            return Err(non_finite());
+        }
     }
     if brep.solids.is_empty() {
         return Err(StepWriteError::NoSolids);
@@ -268,26 +287,31 @@ fn validate(brep: &Brep) -> Result<Carriers, StepWriteError> {
         }
     }
     for (ix, e) in brep.edges.iter().enumerate() {
-        let curve = curves.get(e.curve.0).ok_or(oob("curves", e.curve.0))?;
+        let curve = brep.curves.get(e.curve.0).ok_or(oob("curves", e.curve.0))?;
         match e.span {
-            EdgeSpan::Bounded { vertices, .. } => {
+            EdgeSpan::Bounded { vertices, range } => {
+                if !(range.0.is_finite() && range.1.is_finite()) {
+                    return Err(StepWriteError::NonFinite { what: "edge range" });
+                }
                 for v in vertices {
                     if v.0 >= brep.vertices.len() {
                         return Err(oob("vertices", v.0));
                     }
                 }
             }
-            EdgeSpan::Ring if matches!(curve, Carrier::Line(_)) => {
+            EdgeSpan::Ring if matches!(curve, BrepCurve::Line(_)) => {
                 return Err(StepWriteError::RingOnLine { edge: ix });
             }
             EdgeSpan::Ring => {}
         }
     }
     for (ix, f) in brep.faces.iter().enumerate() {
-        if f.surface.0 >= brep.surfaces.len() {
-            return Err(oob("surfaces", f.surface.0));
-        }
-        if f.loops.is_empty() {
+        let surface = brep
+            .surfaces
+            .get(f.surface.0)
+            .ok_or(oob("surfaces", f.surface.0))?;
+        if f.loops.is_empty() && !matches!(surface, BrepSurface::Sphere(_) | BrepSurface::Torus(_))
+        {
             return Err(StepWriteError::EmptyFace { face: ix });
         }
         for l in &f.loops {
@@ -310,35 +334,16 @@ fn validate(brep: &Brep) -> Result<Carriers, StepWriteError> {
             }
         }
     }
-    let frames = surfaces
-        .iter()
-        .map(|s| match s {
-            Support::Plane(p) => (*p.frame(), 1.0),
-            Support::Cylinder(c) => (*c.frame(), c.radius()),
-        })
-        .chain(curves.iter().map(|c| match c {
-            Carrier::Line(l) => (Frame::world().with_origin(l.origin()), 1.0),
-            Carrier::Circle(c) => (*c.frame(), c.radius()),
-        }));
-    for (frame, radius) in frames {
-        if !finite3(frame.origin()) || !radius.is_finite() {
-            return Err(StepWriteError::NonFinite {
-                what: "carrier geometry",
-            });
-        }
-    }
-    Ok((surfaces, curves))
+    Ok(())
 }
 
 struct Writer<'a> {
-    brep: &'a Brep,
-    support: Vec<Support>,
-    carrier: Vec<Carrier>,
+    plan: Plan<'a>,
     scale: f64,
     lines: Vec<String>,
     next: u64,
     surfaces: Vec<Option<u64>>,
-    curves: Vec<Option<u64>>,
+    curves: std::collections::BTreeMap<CurveRef, u64>,
     vertices: Vec<Option<u64>>,
     edges: Vec<Option<u64>>,
 }
@@ -418,56 +423,88 @@ impl Writer<'_> {
         self.add(format!("AXIS2_PLACEMENT_3D('',#{p},#{z},#{x})"))
     }
 
-    fn surface(&mut self, ix: usize) -> u64 {
-        if let Some(id) = self.surfaces[ix] {
-            return id;
-        }
-        let id = match self.support[ix] {
-            Support::Plane(p) => {
+    fn surface_entity(&mut self, s: &BrepSurface) -> u64 {
+        match s {
+            BrepSurface::Plane(p) => {
                 let a = self.placement(p.frame());
                 self.add(format!("PLANE('',#{a})"))
             }
-            Support::Cylinder(c) => {
+            BrepSurface::Cylinder(c) => {
                 let a = self.placement(c.frame());
                 let r = self.length(c.radius());
                 self.add(format!("CYLINDRICAL_SURFACE('',#{a},{r})"))
             }
-        };
-        self.surfaces[ix] = Some(id);
-        id
+            BrepSurface::Cone(c) => {
+                let a = self.placement(c.frame());
+                let r = self.length(c.radius());
+                let angle = format_real(c.half_angle());
+                self.add(format!("CONICAL_SURFACE('',#{a},{r},{angle})"))
+            }
+            BrepSurface::Sphere(c) => {
+                let a = self.placement(c.frame());
+                let r = self.length(c.radius());
+                self.add(format!("SPHERICAL_SURFACE('',#{a},{r})"))
+            }
+            BrepSurface::Torus(c) => {
+                let a = self.placement(c.frame());
+                let big = self.length(c.major_radius());
+                let small = self.length(c.minor_radius());
+                self.add(format!("TOROIDAL_SURFACE('',#{a},{big},{small})"))
+            }
+            // Refused by `validate`.
+            _ => self.add("PLANE('',$)".into()),
+        }
     }
 
-    fn curve(&mut self, ix: usize) -> u64 {
-        if let Some(id) = self.curves[ix] {
+    fn surface(&mut self, s: SurfaceRef) -> u64 {
+        match s {
+            SurfaceRef::Carrier(ix) => {
+                if let Some(id) = self.surfaces[ix] {
+                    return id;
+                }
+                let id = self.surface_entity(&self.plan.brep.surfaces[ix]);
+                self.surfaces[ix] = Some(id);
+                id
+            }
+            SurfaceRef::Own(s) => self.surface_entity(&s),
+        }
+    }
+
+    fn curve(&mut self, c: CurveRef) -> u64 {
+        if let Some(&id) = self.curves.get(&c) {
             return id;
         }
-        let id = match self.carrier[ix] {
-            Carrier::Line(l) => {
+        let id = match *self.plan.curve(c) {
+            BrepCurve::Line(l) => {
                 let p = self.point(l.origin());
                 let d = self.direction(l.dir());
                 let v = self.add(format!("VECTOR('',#{d},1.)"));
                 self.add(format!("LINE('',#{p},#{v})"))
             }
-            Carrier::Circle(c) => {
+            BrepCurve::Circle(c) => {
                 let a = self.placement(c.frame());
                 let r = self.length(c.radius());
                 self.add(format!("CIRCLE('',#{a},{r})"))
             }
+            BrepCurve::Ellipse(e) => {
+                let a = self.placement(e.frame());
+                let r1 = self.length(e.major_radius());
+                let r2 = self.length(e.minor_radius());
+                self.add(format!("ELLIPSE('',#{a},{r1},{r2})"))
+            }
+            // Refused by `validate`.
+            _ => self.add("LINE('',$,$)".into()),
         };
-        self.curves[ix] = Some(id);
+        self.curves.insert(c, id);
         id
-    }
-
-    fn vertex_at(&mut self, p: Point3) -> u64 {
-        let pt = self.point(p);
-        self.add(format!("VERTEX_POINT('',#{pt})"))
     }
 
     fn vertex(&mut self, ix: usize) -> u64 {
         if let Some(id) = self.vertices[ix] {
             return id;
         }
-        let id = self.vertex_at(self.brep.vertices[ix].point);
+        let pt = self.point(self.plan.vertices[ix]);
+        let id = self.add(format!("VERTEX_POINT('',#{pt})"));
         self.vertices[ix] = Some(id);
         id
     }
@@ -476,41 +513,38 @@ impl Writer<'_> {
         if let Some(id) = self.edges[ix] {
             return id;
         }
-        let e = &self.brep.edges[ix];
-        let (start, end) = match e.span {
-            EdgeSpan::Bounded { vertices, .. } => {
-                (self.vertex(vertices[0].0), self.vertex(vertices[1].0))
-            }
-            EdgeSpan::Ring => {
-                let origin = match &self.carrier[e.curve.0] {
-                    Carrier::Circle(c) => c.eval(0.0),
-                    Carrier::Line(l) => l.origin(),
-                };
-                let v = self.vertex_at(origin);
-                (v, v)
-            }
-        };
-        let c = self.curve(e.curve.0);
+        let e = self.plan.edges[ix].clone();
+        // Every ring is pinned before emission.
+        let [s, t] = e.ends.unwrap_or([0, 0]);
+        let (start, end) = (self.vertex(s), self.vertex(t));
+        let c = self.curve(e.curve);
         let id = self.add(format!("EDGE_CURVE('',#{start},#{end},#{c},.T.)"));
         self.edges[ix] = Some(id);
         id
     }
 
     fn face(&mut self, ix: usize, cavity: bool) -> u64 {
-        let face = &self.brep.faces[ix];
-        let outer = outer_loop(self.brep, &self.support, &self.carrier, face);
+        let face: PFace = self.plan.faces[ix].clone();
+        let outer = outer_loop(&self.plan, &face);
         let mut bounds = Vec::new();
-        for (li, l) in face.loops.iter().enumerate() {
-            let uses: Vec<u64> = l
-                .uses
-                .iter()
-                .map(|u| {
-                    let e = self.edge(u.edge.0);
-                    let o = bool_enum(u.sense == Sense::Forward);
-                    self.add(format!("ORIENTED_EDGE('',*,*,#{e},{o})"))
-                })
-                .collect();
-            let lp = self.add(format!("EDGE_LOOP('',({}))", refs(&uses)));
+        for (li, b) in face.bounds.iter().enumerate() {
+            let lp = match b {
+                PBound::Edges(uses) => {
+                    let uses: Vec<u64> = uses
+                        .iter()
+                        .map(|u| {
+                            let e = self.edge(u.edge);
+                            let o = bool_enum(u.forward);
+                            self.add(format!("ORIENTED_EDGE('',*,*,#{e},{o})"))
+                        })
+                        .collect();
+                    self.add(format!("EDGE_LOOP('',({}))", refs(&uses)))
+                }
+                PBound::Vertex(v) => {
+                    let v = self.vertex(*v);
+                    self.add(format!("VERTEX_LOOP('',#{v})"))
+                }
+            };
             let kind = if outer == Some(li) {
                 "FACE_OUTER_BOUND"
             } else {
@@ -518,7 +552,7 @@ impl Writer<'_> {
             };
             bounds.push(self.add(format!("{kind}('',#{lp},{})", bool_enum(!cavity))));
         }
-        let s = self.surface(face.surface.0);
+        let s = self.surface(face.surface);
         let same_sense = (face.sense == Sense::Forward) != cavity;
         self.add(format!(
             "ADVANCED_FACE('',({}),#{s},{})",
@@ -549,70 +583,50 @@ impl Writer<'_> {
     }
 }
 
-/// Index of the unique loop of a planar face with positive signed area seen
-/// from the face's outward side; `None` for cylinders or ambiguous faces.
-fn outer_loop(
-    brep: &Brep,
-    support: &[Support],
-    carrier: &[Carrier],
-    face: &BrepFace,
-) -> Option<usize> {
-    let Support::Plane(plane) = support[face.surface.0] else {
+/// Index of the unique bound of a planar face with positive signed area
+/// seen from the face's outward side; `None` for other carriers or
+/// ambiguous faces.
+fn outer_loop(plan: &Plan<'_>, face: &PFace) -> Option<usize> {
+    let BrepSurface::Plane(plane) = plan.surface(face.surface) else {
         return None;
     };
     let normal = match face.sense {
         Sense::Forward => plane.frame().z(),
         Sense::Reversed => -plane.frame().z(),
     };
-    let mut positive = face
-        .loops
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| loop_area_vector(brep, carrier, l).dot(normal) > 0.0);
+    let mut positive = face.bounds.iter().enumerate().filter(|(_, b)| match b {
+        PBound::Edges(uses) => loop_area_vector(plan, uses).dot(normal) > 0.0,
+        PBound::Vertex(_) => false,
+    });
     match (positive.next(), positive.next()) {
         (Some((ix, _)), None) => Some(ix),
         _ => None,
     }
 }
 
-/// `½ ∮ p × dp` over a loop: line uses contribute `½ a × b`, arc uses
-/// `½ (r c × (ρ(θb) − ρ(θa)) + r² Δθ z)` on the circle's own frame.
-fn loop_area_vector(brep: &Brep, carrier: &[Carrier], l: &BrepLoop) -> Vec3 {
+/// `½ ∮ p × dp` over a loop: line uses contribute `½ a × b`, conic arcs
+/// `½ (c × (a Δcos t X + b Δsin t Y) + a b Δt Z)` on the curve's own frame.
+fn loop_area_vector(plan: &Plan<'_>, uses: &[PUse]) -> Vec3 {
     let mut sum = Vec3::new(0.0, 0.0, 0.0);
-    for u in &l.uses {
-        let e = &brep.edges[u.edge.0];
-        let forward = u.sense == Sense::Forward;
-        match (&carrier[e.curve.0], e.span) {
-            (Carrier::Line(_), EdgeSpan::Bounded { vertices, .. }) => {
-                let (a, b) = (
-                    brep.vertices[vertices[0].0].point,
-                    brep.vertices[vertices[1].0].point,
-                );
-                let (a, b) = if forward { (a, b) } else { (b, a) };
-                sum += a.cross(b) * 0.5;
+    for &u in uses {
+        let (ta, tb) = plan.window(u);
+        sum += match plan.curve(plan.edges[u.edge].curve) {
+            BrepCurve::Line(_) => plan.eval(u.edge, ta).cross(plan.eval(u.edge, tb)) * 0.5,
+            BrepCurve::Circle(c) => conic_area_vector(c.frame(), c.radius(), c.radius(), ta, tb),
+            BrepCurve::Ellipse(e) => {
+                conic_area_vector(e.frame(), e.major_radius(), e.minor_radius(), ta, tb)
             }
-            (Carrier::Circle(c), span) => {
-                let (t0, t1) = match span {
-                    EdgeSpan::Bounded { range, .. } => range,
-                    EdgeSpan::Ring => (0.0, core::f64::consts::TAU),
-                };
-                let (ta, tb) = if forward { (t0, t1) } else { (t1, t0) };
-                sum += arc_area_vector(c, ta, tb);
-            }
-            (Carrier::Line(_), EdgeSpan::Ring) => {}
-        }
+            _ => Vec3::new(0.0, 0.0, 0.0),
+        };
     }
     sum
 }
 
-fn arc_area_vector(c: &Circle, ta: f64, tb: f64) -> Vec3 {
-    let f = c.frame();
-    let r = c.radius();
-    let rho = |t: f64| {
-        let (s, co) = math::sincos(t);
-        f.x() * co + f.y() * s
-    };
-    (f.origin().cross(rho(tb) - rho(ta)) * r + f.z() * (r * r * (tb - ta))) * 0.5
+fn conic_area_vector(f: &Frame, a: f64, b: f64, ta: f64, tb: f64) -> Vec3 {
+    let (sa, ca) = math::sincos(ta);
+    let (sb, cb) = math::sincos(tb);
+    let chord = f.x() * (a * (cb - ca)) + f.y() * (b * (sb - sa));
+    (f.origin().cross(chord) + f.z() * (a * b * (tb - ta))) * 0.5
 }
 
 #[cfg(test)]

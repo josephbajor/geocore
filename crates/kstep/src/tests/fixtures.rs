@@ -1,8 +1,10 @@
-//! OpenCascade reference fixtures: every file reads into convention-checked
-//! solids whose independently integrated volume and area match the OCCT
-//! manifest, with counts related to OCCT's by the seam rule
+//! OpenCascade reference fixtures on planes and cylinders (`manifest.tsv`): every file reads into
+//! convention-checked solids whose independently integrated volume and area
+//! match the OCCT manifest, with counts related to OCCT's by the seam rule
 //! (`edges = occt_edges - seams`, `vertices = occt_vertices - seam_vertices`,
-//! `faces = occt_faces`), and survives `write_step` → `read_step`.
+//! `faces = occt_faces`), and survives `write_step` → `read_step`. The
+//! fixtures with cones, spheres, tori and ellipses (`curved_manifest.tsv`)
+//! are covered by [`super::curved`].
 
 use kgeom::vec::Point3;
 
@@ -28,8 +30,8 @@ fn totals(parts: &[kmodel::brep::Brep]) -> (Measure, (usize, usize, usize)) {
 #[test]
 fn every_occt_fixture_matches_its_manifest() {
     let rows = support::manifest();
-    assert_eq!(rows.len(), 13);
-    for row in rows {
+    assert_eq!(rows.len(), 28);
+    for row in rows.into_iter().take(support::PLANE_CYLINDER_FIXTURES) {
         let import = read_step(support::fixture(&row.name), &ReadOptions::default())
             .unwrap_or_else(|e| panic!("{}: {e}", row.name));
         assert_eq!(import.solids.len(), row.solids, "{}", row.name);
@@ -122,7 +124,10 @@ fn assembly_placements_are_applied_per_instance() {
 #[test]
 fn fixtures_survive_reexport() {
     let dir = std::env::var_os("KSTEP_REEXPORT_DIR");
-    for row in support::manifest() {
+    for row in support::manifest()
+        .into_iter()
+        .take(support::PLANE_CYLINDER_FIXTURES)
+    {
         let first = read_step(support::fixture(&row.name), &ReadOptions::default()).expect("read");
         let all = concat(
             &first
