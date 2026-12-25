@@ -232,6 +232,13 @@ Pin: `crates/kernel/src/step.rs` owner tests. Missing: STEP entity classes beyon
 - [open] <!-- frontier-key: variant::StepImportRefusal::LoweringRejected --> `variant::StepImportRefusal::LoweringRejected` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::MalformedFile --> `variant::StepImportRefusal::MalformedFile` @ `crates/kernel/src/step.rs`
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::NoSolids --> `variant::StepImportRefusal::NoSolids` @ `crates/kernel/src/step.rs`; [open] <!-- frontier-key: variant::StepImportRefusal::OutsideDomain --> `variant::StepImportRefusal::OutsideDomain` @ `crates/kernel/src/step.rs`
 
+### TRANSFORM
+
+Pin: `crates/kernel/src/transform.rs` and `crates/kmodel/src/transform/*` owner tests. Missing: neutral-form reading of bodies outside it (mirror/scale), lowering of every valid neutral solid. Dependencies: `crates/kmodel` extraction and materialization breadth.
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::TransformRefusal::CandidateTopologyInvalid --> `variant::TransformRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/transform.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::TransformRefusal::FullValidationRejected --> `variant::TransformRefusal::FullValidationRejected` @ `crates/kernel/src/transform.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::TransformRefusal::ImageNotRepresentable --> `variant::TransformRefusal::ImageNotRepresentable` @ `crates/kernel/src/transform.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::TransformRefusal::InvalidPattern --> `variant::TransformRefusal::InvalidPattern` @ `crates/kernel/src/transform.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::TransformRefusal::InvalidTransform --> `variant::TransformRefusal::InvalidTransform` @ `crates/kernel/src/transform.rs`; [open] <!-- frontier-key: variant::TransformRefusal::LoweringRejected --> `variant::TransformRefusal::LoweringRejected` @ `crates/kernel/src/transform.rs`
+- [open] <!-- frontier-key: variant::TransformRefusal::OutsideDomain --> `variant::TransformRefusal::OutsideDomain` @ `crates/kernel/src/transform.rs`
+
 ## Audited exclusions
 
 These are generic status/cause/error wrappers whose concrete producers are entries above, or ledger rows outside the implemented-path campaign. They are inventoried so a concrete boundary cannot hide behind them.

@@ -281,6 +281,7 @@ mod session;
 mod solid;
 mod step;
 mod tessellation;
+mod transform;
 mod view;
 
 pub use blend::{
@@ -381,6 +382,11 @@ pub use step::{
     StepExportRefusal, StepIgnoredEntity, StepImportOutcome, StepImportRefusal, StepLengthUnit,
 };
 pub use tessellation::{BodyMesh, EdgePolyline, FaceTriangleRange, TessellateBodyRequest};
+pub use transform::{
+    CircularPatternRequest, LinearPatternRequest, MAX_PATTERN_INSTANCES, MirrorBodyRequest,
+    PatternFault, ScaleBodyRequest, Transform, TransformBodyRequest, TransformCreated,
+    TransformError, TransformOutcome, TransformRefusal,
+};
 pub use view::{
     AnalyticCurve, AnalyticSurface, BodyView, CurveView, EdgeView, FaceDomain, FaceView, FinView,
     LoopView, PcurveView, RegionView, ShellView, SurfaceView, VertexView,

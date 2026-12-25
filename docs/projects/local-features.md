@@ -86,3 +86,26 @@ the facade's lowering path, like the general Boolean.
   third faces at an edge's end, variable radius, setbacks: not supported.
 - The interference test does not detect a blend that stays inside the
   solid but swallows a whole neighbouring face of equal extent.
+
+## Body transforms and patterns
+
+- Contract: `kmodel::transform::{Transform, transform}` maps any
+  `check_brep`-valid form through a similarity (rigid motion, reflection,
+  uniform scale and their compositions), re-framing every carrier
+  right-handed; reflections reverse edges and loop order and keep face
+  senses and lineage; typed `TransformError`. Facade
+  `PartEdit::{mirror_body, scale_body, transform_body}` go through the
+  neutral form and return the Full report; `pattern_body_linear` (one or two
+  directions) and `pattern_body_circular` use the certified rigid copy in
+  one transaction and return bodies in instance order; typed
+  `TransformRefusal`/`PatternFault`. Sources stay live.
+- Evidence: kmodel `transform::tests::*` and `transform::tests_mirror::*`
+  (seven shapes, world and tilted: scaled measures, independently computed
+  images, mirror-and-unite against closed forms, mirror twice); kernel
+  `transform::tests::*` (measures of images, pattern placements, a circular
+  pattern of sectors united into a ring, mirrored curved bodies through
+  STEP).
+- Open: pattern instances are Fast-checked only; bodies outside the neutral
+  form refuse `OutsideDomain`; non-uniform scale is not a similarity and is
+  not offered; the engine refuses partial-turn revolves whose end faces
+  carry arcs, so their mirrors are checked by measures only.

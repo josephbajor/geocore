@@ -101,6 +101,7 @@ KERNEL_PACKAGE_FILES = {
     "src/solid.rs",
     "src/step.rs",
     "src/tessellation.rs",
+    "src/transform.rs",
     "src/view/body.rs",
     "src/view/boundary.rs",
     "src/view/edge.rs",
