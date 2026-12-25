@@ -12,8 +12,8 @@
 //! module it implicates; one that no longer fails must move to
 //! `recipes.txt`. Regenerate as the fixture README says.
 //!
-//! Wall time: budget 60 s in debug on four threads; measured 32 s
-//! (127 s of processor time) when nothing else runs.
+//! Wall time: budget 60 s in debug; measured 15 s on 16 threads (86 s of
+//! processor time) with the machine's 16 processors loaded 2.5 times over.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -35,6 +35,10 @@ const WRONG_REFERENCE: &str = include_str!("../fixtures/chain/wrong.tsv");
 /// engine takes two features for one (see `chain_campaign.py`).
 const TOLERANCE: f64 = 1.0e-7;
 const CONTACT: f64 = 1.0e-8;
+
+/// Mesh, STEP and embedding checks run on bodies up to this many faces: their
+/// cost grows with the square, and the campaign checks every body.
+const CROSS_CHECKED_FACES: usize = 40;
 
 /// Class of a right body whose STEP file the kernel refuses to read.
 const UNREADABLE: &str = "agree, own STEP file unreadable";
@@ -96,7 +100,7 @@ fn fault(engine: &mut Engine, reference: &Reference, cross_check: bool) -> Optio
         return Some(format!("fast:{}", own.fast));
     }
     let mut unreadable = None;
-    if cross_check {
+    if cross_check && own.counts[1] <= CROSS_CHECKED_FACES {
         let checks = engine.cross_check(&own);
         for verdict in [&checks.mesh, &checks.step] {
             if let Some(what) = verdict.strip_prefix("WRONG:") {
@@ -179,7 +183,12 @@ fn run(
     classes
 }
 
-/// Run every recipe on four threads; classes in recipe order.
+/// Threads of the ratchet: what the machine offers, within bounds.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16))
+}
+
+/// Run every recipe, in parallel; classes in recipe order.
 fn run_all(
     recipes: &[Recipe],
     table: &BTreeMap<(&str, usize), Reference>,
@@ -188,7 +197,7 @@ fn run_all(
     let next = Mutex::new(0..recipes.len());
     let results = Mutex::new(BTreeMap::new());
     std::thread::scope(|scope| {
-        for _ in 0..4 {
+        for _ in 0..threads() {
             scope.spawn(|| {
                 loop {
                     let Some(index) = next.lock().unwrap().next() else {
@@ -207,7 +216,7 @@ fn run_all(
 fn occt_chain_differential_ratchet() {
     let recipes = parse(RECIPES);
     let table = references(REFERENCE);
-    // Mesh and STEP round trips are the slow part: one recipe in sixteen,
+    // Mesh and STEP round trips are the slow part: one recipe in eight,
     // and every recipe pinned with a file the kernel does not read back.
     let unreadable: BTreeSet<&str> = REFERENCE
         .lines()
@@ -215,7 +224,7 @@ fn occt_chain_differential_ratchet() {
         .filter_map(|line| line.split('\t').next())
         .collect();
     let results = run_all(&recipes, &table, |index| {
-        index % 16 == 0 || unreadable.contains(recipes[index].name.as_str())
+        index % 8 == 0 || unreadable.contains(recipes[index].name.as_str())
     });
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let (mut bad, mut learned) = (Vec::new(), Vec::new());
@@ -264,52 +273,61 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-1764 agree
+1036 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
 8 chamfer EngineRefused:NonRepresentableIntersection
 1 chamfer2 Interference
 1 chamfer2 ToolRejected
-1 circular General:LoweringRejected:FastCheck
-10 circular General:NonRepresentableIntersection
-18 fillet EngineRefused:NonRepresentableIntersection
-2 fillet ToolRejected
-13 intersect General:NonRepresentableIntersection
+8 circular General:NonRepresentableIntersection
+2 delete GapNotClosed
+1 draft ApexInFace
+1 fillet BodyOutsideDomain
+1 fillet EdgeOutsideDomain:End
+12 fillet EngineRefused:NonRepresentableIntersection
+5 fillet ToolRejected
+9 intersect General:NonRepresentableIntersection
 1 linear General:NonManifoldResult
-21 linear General:NonRepresentableIntersection
-7 mirror General:NonRepresentableIntersection
-1 mirror General:OperandInvalid
-7 move BoundaryCrosses
-13 no reference
+11 linear General:NonRepresentableIntersection
+1 mirror General:AmbiguousGeometry
+5 mirror General:NonRepresentableIntersection
+6 move BoundaryCrosses
+10 no reference
+1 offset AmbiguousGeometry
 1 offset EdgeCollapses
+1 offset EdgeReverses
 2 offset Inverted
 2 pending chamfer EngineRefused:NonRepresentableIntersection
 1 pending chamferangle EngineRefused:NonRepresentableIntersection
 4 pending circular General:NonRepresentableIntersection
+1 pending draft AmbiguousGeometry
 1 pending draft TangencyLost
+1 pending draft VertexUnresolved
+1 pending fillet EngineRefused:AmbiguousGeometry
 3 pending fillet EngineRefused:NonRepresentableIntersection
 2 pending intersect General:NonRepresentableIntersection
 2 pending linear General:NonRepresentableIntersection
 1 pending move BoundaryCrosses
+1 pending shell BoundaryCrosses
 47 pending subtract General:NonRepresentableIntersection
 32 pending tools General:NonRepresentableIntersection
 4 pending unite General:NonRepresentableIntersection
-14 refused as expected
-23 refused by both
-2 shell BooleanRefused
-1 shell BoundaryCrosses
-1 shell FacesNoLongerMeet
-1 shell UnequalTangentOffsets
+12 refused as expected
+21 refused by both
+1 shell BooleanRefused
+2 shell BoundaryCrosses
+3 shell FacesNoLongerMeet
+7 shell Inverted
+2 shell SurfaceCollapses
+2 shell UnequalTangentOffsets
 2 subtract FullValidationRejected:LoopSelfIntersection
-8 subtract General:AmbiguousGeometry
-1 subtract General:LoweringRejected:FastCheck
+7 subtract General:AmbiguousGeometry
 1 subtract General:LoweringRejected:InvalidBoundary
-6 subtract General:NonManifoldResult
-149 subtract General:NonRepresentableIntersection
-1 subtract General:OperandInvalid
-13 tools General:NonRepresentableIntersection
+5 subtract General:NonManifoldResult
+121 subtract General:NonRepresentableIntersection
+11 tools General:NonRepresentableIntersection
 1 unite FullValidationRejected:LoopSelfIntersection
-2 unite General:AmbiguousGeometry
+1 unite General:AmbiguousGeometry
 2 unite General:NonManifoldResult
-33 unite General:NonRepresentableIntersection
-46 unselected
+24 unite General:NonRepresentableIntersection
+64 unselected
 ";

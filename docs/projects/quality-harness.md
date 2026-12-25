@@ -183,25 +183,32 @@ diagnostic, not a correctness threshold.
 
 - Contract: random chains of facade operations (primitives and extrusions,
   Booleans, patterns, mirror, scale, chamfer, fillet, shell, offset, draft,
-  move, many-tool Booleans) are run by
+  move, face deletion, STEP re-import, many-tool Booleans) are run by
   `examples/kernel-lifecycle/examples/chain_runner` and by OpenCascade
-  (`scripts/oracle/occt/chain_{recipes,recipes_extended,reference,campaign}.py`);
-  each step is compared on validity, volume, area and centroid, a sample
-  also through mesh, STEP re-read and the embedding check. A step is
-  agree, refused, expected refusal, or WRONG; every WRONG candidate is
-  classified by hand before it counts.
+  (`scripts/oracle/occt/chain_{recipes,recipes_extended,recipes_local,reference,campaign}.py`);
+  each step is compared on validity, volume, area and centroid, and every
+  committed body also through mesh, STEP re-read and the embedding check. A
+  step is agree, refused, expected refusal, or WRONG; every WRONG candidate
+  is classified by hand before it counts.
 - Ratchet: `kernel-lifecycle` test `chain` replays
-  `tests/fixtures/chain/{recipes,wrong}.txt` (grammar in the README
-  beside them): agreeing steps stay agreeing, `refuse` steps stay refused,
-  `pending` steps (valid, refused today) fail the test when they start to
-  build so they are re-pinned, and `wrong.txt` holds the open defects.
-- Status on `968e4b7`: 13,706 steps, 10,949 agree, 2,215 refused, 5 wrong
-  (a body touching itself along a circle or in a point, committed by the
-  Boolean; two vertices closer than the tolerance). Extended kinds: 3,272
-  steps, 1 wrong (a chamfer past the corner of an end wall). The STEP
-  reader refuses some files the kernel writes (a closed edge sharing its
-  vertex). Largest refusal group: `NonRepresentableIntersection` in
-  subtract (908) and unite (212).
+  `tests/fixtures/chain/{recipes,wrong}.txt` (grammar and thinning rule in the
+  README beside them): agreeing steps stay agreeing, `refuse` steps stay
+  refused, `pending` steps (valid, refused today) fail the test when they
+  start to build so they are re-pinned, and `wrong.txt` holds the open
+  defects. `slow.txt` holds shells that take minutes; no test runs it.
+- Status on `e705b2d`: 13,706 steps, 10,975 agree, 2,185 refused; extended
+  kinds 3,272 steps, 2,549 agree, 140 refused; deletion, re-import and edits
+  of filleted features 3,952 steps, 3,241 agree, 576 refused. Of 52 WRONG
+  candidates 8 are kernel defects, of four kinds: a union touching itself
+  along a circle; two vertices closer than the tolerance (4 steps, the only
+  STEP files of the kernel it does not read back); a draft that moves a wall
+  further than a fillet ending on it is large, on both ends, and drops the
+  fillet; two shells that take minutes. Known besides, not met by the
+  campaign: a blind hole touching a wall in one point. One step that agreed
+  on `968e4b7` is refused now (two fillets at a corner of a scaled block).
+- Largest refusal groups: `NonRepresentableIntersection` in subtract and
+  unite, and for edits of features shells whose walls cross
+  (`BoundaryCrosses`, `Inverted`).
 
 ## Open items
 

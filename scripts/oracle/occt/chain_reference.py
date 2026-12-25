@@ -32,7 +32,10 @@ The reference for each operation:
   bands between planes normal to their axis, the same solid is also built
   with a Boolean, and a disagreement makes the row `suspect`;
 * draft: `BRepOffsetAPI_DraftAngle`;
-* move: whole cylindrical bands (holes and bosses) by filling and cutting
+* delete: `BRepAlgoAPI_Defeaturing`; reimport: the solid itself;
+* shell of a base solid less tools, inward: from sets (`chain_local.py`);
+* move: whole holes and bosses along planes, from sets (`chain_local.py`),
+  whole cylindrical bands (holes and bosses) by filling and cutting
   again, planar faces along their normal as an offset; else `noref`;
   A face with fillets along it is moved by `chain_rolling.py`;
 * mirror, scale and copy: `BRepBuilderAPI_Transform`.
@@ -653,7 +656,10 @@ def as_solids(shape):
     return compound([positive(s) for s in solids])
 
 
-def shell(solid, outward, thickness, faces, scale):
+def shell(solid, outward, thickness, faces, scale, sets=None):
+    result = sets and chain_local.shell_of_sets(solid, sets, thickness, faces, scale)
+    if result:
+        return result
     distance_ = thickness if outward else -thickness
     kept = [f for f in subshapes(solid, TopAbs_FACE) if not any(f.IsSame(g) for g in faces)]
     if any(radius_after(face, distance_) < 0.0 for face in kept):
@@ -819,6 +825,13 @@ def draft(solid, angle, pull, origin, faces):
     return maker.Shape()
 
 
+def tilted(plane, angle, pull, origin):
+    """The (point, normal) of a plane drafted about its line at `origin`."""
+    pull = unit(pull)
+    point = add(plane[0], pull, -dot(add(plane[0], origin, -1.0), pull))
+    return point, unit(add(plane[1], pull, math.tan(angle)))
+
+
 def move_faces(solid, offset, faces, scale):
     if len(faces) == 1:
         result = rebuilt_band(solid, faces[0], offset, 0.0)
@@ -830,11 +843,13 @@ def move_faces(solid, offset, faces, scale):
     raise Verdict("noref", "move")
 
 
-def rolling(solid, faces, scale, move):
-    """`move(solid, faces)`, the fillets along a face rolling with it."""
-    import chain_rolling  # it needs this module
-
-    result = chain_rolling.rolled(solid, faces, scale, move)
+def rolling(solid, faces, scale, move, image):
+    """`move(solid, faces)`, the fillets along a face rolling with it;
+    `image` maps the (point, normal) of a plane to that of its image."""
+    if len(faces) == 1:
+        result = chain_rolling.rolled(solid, faces, scale, move)
+    else:
+        result = chain_local.rolled_planes(solid, faces, scale, move, image)
     return move(solid, faces) if result is None else result
 
 
@@ -852,6 +867,8 @@ class Evaluator:
 
     def __init__(self, magnify=True):
         self.states, self.selected, self.last, self.accepted = [], 0, None, False
+        # Per state (base, tools) with the state their difference, or None.
+        self.sets, self.now = [], None
         self.magnify, self.w, self.line = magnify, 1.0, ""
 
     @property
@@ -869,18 +886,21 @@ class Evaluator:
     def combine(self, kind, tools):
         shape = self.current
         self.last = (kind, shape, tools)
+        before = self.sets[-1]
+        self.now = (before[0], [*before[1], *tools]) if before and kind == "subtract" else None
         for tool in tools:
             shape = boolean(kind, shape, tool)
         return shape
 
     def build(self, line):
-        self.selected, self.last = 0, None
+        self.selected, self.last, self.now = 0, None, None
         if line.startswith("base"):
             self.w = 1.0
             shape = build_solid(Words(line[4:]))
             if self.magnify and math.dist(*size_of(shape)) < 1.0:
                 self.w = 1000.0
                 shape = build_solid(Words(line[4:], self.w))
+            self.now = (shape, [])
             return shape
         words = Words(line, self.w)
         kind = words.word()
@@ -928,22 +948,37 @@ class Evaluator:
             choice = (
                 select_faces(shape, selectors) if selectors else (subshapes(shape, TopAbs_SOLID), 0, [])
             )
-            return self.local(choice, lambda s, f: shell(s, outward, thickness, f, scale))
+            sets = None if outward or count_solids(shape) > 1 else self.sets[-1]
+            return self.local(choice, lambda s, f: shell(s, outward, thickness, f, scale, sets))
+        if kind == "delete":
+            return self.local(select_faces(shape, words.selectors()), chain_local.delete)
+        if kind == "reimport":
+            self.now = self.sets[-1]
+            return shape
         if kind == "offset":
             size = words.length()
             return self.local(
-                select_faces(shape, words.selectors()), lambda s, f: rolling(s, f, scale, lambda t, g: offset_faces(t, size, g, scale))
+                select_faces(shape, words.selectors()), lambda s, f: rolling(
+                    s, f, scale, lambda t, g: offset_faces(t, size, g, scale), lambda q: (add(q[0], q[1], size), q[1])
+                ),
             )
         if kind == "draft":
             angle, pull, origin = words.num(), words.nums(3), words.lengths(3)
             return self.local(
-                select_faces(shape, words.selectors()), lambda s, f: rolling(s, f, scale, lambda t, g: draft(t, angle, pull, origin, g))
+                select_faces(shape, words.selectors()), lambda s, f: rolling(
+                    s, f, scale, lambda t, g: draft(t, angle, pull, origin, g), lambda q: tilted(q, angle, pull, origin)
+                ),
             )
         if kind == "move":
             offset = words.lengths(3)
-            return self.local(
-                select_faces(shape, words.selectors()), lambda s, f: rolling(s, f, scale, lambda t, g: move_faces(t, offset, g, scale))
-            )
+
+            def moved(solid, faces):
+                whole = chain_local.moved_feature(solid, offset, faces) if len(faces) > 1 else None
+                return whole or rolling(
+                    solid, faces, scale, lambda t, g: move_faces(t, offset, g, scale), lambda q: (add(q[0], offset), q[1])
+                )
+
+            return self.local(select_faces(shape, words.selectors()), moved)
         motion = gp_Trsf()
         if kind == "mirror":
             point, normal = words.lengths(3), words.nums(3)
@@ -976,12 +1011,14 @@ class Evaluator:
         except Exception as error:  # noqa: BLE001 - any OpenCascade failure is a result
             return "failed", type(error).__name__, None
         self.states.append(shape)
+        self.sets.append(self.now)
         self.accepted = True
         w = self.w
         return "ok", "-", (volume / w**3, area / w**2, tuple(c / w for c in centre))
 
     def undo(self):
         self.states.pop()
+        self.sets.pop()
 
     def refuzz(self):
         """The last committed step again, its Booleans treating gaps up to
@@ -1115,7 +1152,10 @@ def main(argv):
     return 0
 
 
+# The two need this module, and must not load a second copy of it.
+sys.modules.setdefault("chain_reference", sys.modules[__name__])
+import chain_local  # noqa: E402
+import chain_rolling  # noqa: E402
+
 if __name__ == "__main__":
-    # `chain_rolling` must find this module, not a second copy of it.
-    sys.modules["chain_reference"] = sys.modules["__main__"]
     raise SystemExit(main(sys.argv))

@@ -7,13 +7,13 @@ use kernel::{
     BodyEmbeddingRequest, BodyId, BodyInquiry, BodyInquiryRequest, BooleanBodiesRequest,
     BooleanOperation, BooleanOutcome, BooleanResult, BooleanStrategy, BooleanToolsOutcome,
     BooleanToolsRequest, BoundaryEntity, CheckBodyRequest, CheckLevel, CheckOutcome,
-    CircularPatternRequest, ConeRequest, CylinderRequest, DraftFacesRequest, EdgeBlendShape,
-    EdgeId, EvalBudgetProfile, ExportStepRequest, ExtrudeExtent, ExtrudeRegionRequest, FaceId,
-    Frame, ImportStepRequest, Kernel, LinearPatternRequest, MeasureBodyRequest, MeshBodyRequest,
-    MeshOptions, MirrorBodyRequest, MoveFacesRequest, OffsetFacesRequest, OperationSettings, Part,
-    PartEdit, PartId, PlanarRegion, Point3, RevolveRegionRequest, ScaleBodyRequest, Sense, Session,
-    ShellBodyRequest, ShellSide, SphereRequest, SweepRegionRequest, TorusRequest, Transform,
-    TransformBodyRequest, Vec3,
+    CircularPatternRequest, ConeRequest, CylinderRequest, DeleteFacesRequest, DraftFacesRequest,
+    EdgeBlendShape, EdgeId, EvalBudgetProfile, ExportStepRequest, ExtrudeExtent,
+    ExtrudeRegionRequest, FaceId, Frame, ImportStepRequest, Kernel, LinearPatternRequest,
+    MeasureBodyRequest, MeshBodyRequest, MeshOptions, MirrorBodyRequest, MoveFacesRequest,
+    OffsetFacesRequest, OperationSettings, Part, PartEdit, PartId, PlanarRegion, Point3,
+    RevolveRegionRequest, ScaleBodyRequest, Sense, Session, ShellBodyRequest, ShellSide,
+    SphereRequest, SweepRegionRequest, TorusRequest, Transform, TransformBodyRequest, Vec3,
 };
 
 use super::recipe::{Operation, Selector, Solid};
@@ -148,6 +148,18 @@ impl Engine {
         }
     }
 
+    /// An engine that goes on from the bodies of another client's part.
+    #[allow(dead_code)] // used by the feature-layer runner outside the tree
+    pub fn adopt(session: Session, part: PartId, bodies: Vec<BodyId>) -> Self {
+        Self {
+            session,
+            part,
+            states: vec![bodies],
+            selected: 0,
+            at_once: String::new(),
+        }
+    }
+
     fn current(&self) -> Vec<BodyId> {
         self.states.last().cloned().unwrap_or_default()
     }
@@ -180,7 +192,8 @@ impl Engine {
             .map_err(|error| failed("part", error))
     }
 
-    fn view(&self) -> Result<Part<'_>, Verdict> {
+    /// The part the engine works on.
+    pub fn view(&self) -> Result<Part<'_>, Verdict> {
         self.session
             .part(self.part.clone())
             .map_err(|error| failed("part", error))
@@ -515,6 +528,28 @@ impl Engine {
                     None => return Err(refused(&outcome.refusal())),
                 }
             }
+            Operation::Delete(faces) => {
+                let (at, faces) = self.select_faces(&current, faces)?;
+                let request = DeleteFacesRequest::new(current[at].clone(), faces);
+                let outcome = outcome!("delete", self.edit()?.delete_faces(request));
+                match outcome.created() {
+                    Some(created) => replaced(current, at, created.bodies()),
+                    None => return Err(refused(&outcome.refusal())),
+                }
+            }
+            Operation::Reimport => {
+                let text = match self.step_text() {
+                    Ok(Ok(text)) => text,
+                    Ok(Err(why)) => return Err(Verdict::Refused(why.clone(), why)),
+                    Err(error) => return Err(failed("export", error)),
+                };
+                let request = ImportStepRequest::new(text.as_bytes());
+                let outcome = outcome!("import", self.edit()?.import_step(request));
+                match outcome.imported() {
+                    Some(imported) => imported.bodies().to_vec(),
+                    None => return Err(refused(&outcome.refusal())),
+                }
+            }
             Operation::Mirror(point, normal, unite) => {
                 let mut images = Vec::new();
                 for body in &current {
@@ -606,7 +641,8 @@ impl Engine {
 
     // Selection ------------------------------------------------------------
 
-    fn select_edges(
+    /// The edges the selectors choose, and the index of their body.
+    pub fn select_edges(
         &mut self,
         bodies: &[BodyId],
         selectors: &[Selector],
@@ -641,7 +677,8 @@ impl Engine {
         Ok(chosen)
     }
 
-    fn select_faces(
+    /// The faces the selectors choose, and the index of their body.
+    pub fn select_faces(
         &mut self,
         bodies: &[BodyId],
         selectors: &[Selector],
@@ -824,17 +861,19 @@ impl Engine {
         Ok(())
     }
 
+    /// The current solid as a STEP file, or how that was refused.
+    fn step_text(&self) -> Result<Result<String, String>, AnyError> {
+        let part = self.session.part(self.part.clone())?;
+        let request = ExportStepRequest::new(self.current()).with_product_name("chain");
+        let outcome = part.export_step(request)?.into_result()?;
+        Ok(match outcome.written() {
+            Some(written) => Ok(written.text().to_owned()),
+            None => Err(format!("refused:export:{}", label(&outcome.refusal()))),
+        })
+    }
+
     fn check_step(&mut self, own: &Measures) -> (String, Option<String>) {
-        let written = (|| -> Result<Result<String, String>, AnyError> {
-            let part = self.session.part(self.part.clone())?;
-            let request = ExportStepRequest::new(self.current()).with_product_name("chain");
-            let outcome = part.export_step(request)?.into_result()?;
-            Ok(match outcome.written() {
-                Some(written) => Ok(written.text().to_owned()),
-                None => Err(format!("refused:export:{}", label(&outcome.refusal()))),
-            })
-        })();
-        let text = match written {
+        let text = match self.step_text() {
             Ok(Ok(text)) => text,
             Ok(Err(verdict)) => return (verdict, None),
             Err(error) => return (format!("refused:Error:{}", short(&error.to_string())), None),

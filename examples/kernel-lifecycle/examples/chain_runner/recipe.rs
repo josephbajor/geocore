@@ -17,6 +17,8 @@
 //! offset D FACES                  move faces outward by D
 //! draft A px py pz ox oy oz FACES pull p, neutral plane through o
 //! move tx ty tz FACES             translate faces
+//! delete FACES                    remove faces and heal the gap
+//! reimport                        write STEP, read it back, go on with that
 //! mirror px py pz nx ny nz keep|unite
 //! scale cx cy cz F
 //! copy tx ty tz px py pz ax ay az ANGLE   rotate about a line, then move
@@ -124,6 +126,10 @@ pub enum Operation {
     Draft(f64, Vec3, Point3, Vec<Selector>),
     /// Translate faces.
     Move(Vec3, Vec<Selector>),
+    /// Remove faces, the ones around them closing the gap.
+    Delete(Vec<Selector>),
+    /// Export to STEP and continue with what is read back.
+    Reimport,
     /// Reflect; `true` unites the image with the original.
     Mirror(Point3, Vec3, bool),
     /// Uniform scale about a centre.
@@ -361,6 +367,8 @@ impl<'a> Words<'a> {
                 self.selectors()?,
             ),
             "move" => Operation::Move(self.vector()?, self.selectors()?),
+            "delete" => Operation::Delete(self.selectors()?),
+            "reimport" => Operation::Reimport,
             "mirror" => {
                 let (point, normal) = (self.vector()?, self.vector()?);
                 let unite = match self.word()? {

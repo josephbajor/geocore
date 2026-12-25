@@ -6,7 +6,9 @@ Recipes of several modelling steps, run at the facade by `tests/chain/mod.rs`
 
 - `recipes.txt`: hand-made constructions, then generated recipes (from
   `chain_recipes.py`, then from `chain_recipes_extended.py`: unequal
-  chamfers, drafted and two-sided extrusions, walls, many-tool Booleans).
+  chamfers, drafted and two-sided extrusions, walls, many-tool Booleans, and
+  from `chain_recipes_local.py`: deleted faces, moved and drafted features
+  with their fillets, shells whose walls meet, STEP re-import as a step).
   `reference.tsv` holds what OpenCascade 8 measured at each step. The test
   asserts the exact number of steps in every class; none may be wrong.
   Rows ending in `WRONG unreadable` are right bodies whose STEP file the
@@ -19,17 +21,23 @@ Recipes of several modelling steps, run at the facade by `tests/chain/mod.rs`
   carry the prefix `refuse`. When one is fixed the test fails: move the recipe
   to `recipes.txt` and pin again.
 
-Values come from OpenCascade, except the last rows of these three:
+- `slow.txt`: shells that take minutes, and a refusal that takes 0.7 s. No test
+  runs them.
 
-- `shell-open-pocket-floor`, which OpenCascade returns unchanged:
-  `V = 32000 - 3200 - (36² 16 - 24² 6) = 11520`, `A = 6640 + 5072`,
-  `z = -1920 / 11520`.
-- `shell-pocket-near-wall`, whose cavity OpenCascade lets cross itself:
-  the hole's wall stands on the bottom, a ring `(32² - 81π) 12` is left,
-  `V = 32000 - 350π - 12288 + 972π`, `z = -1050π / V`.
-- `chamfer-past-corner-of-end-wall`, which OpenCascade fails:
-  `V = 56680 - 45 - 1/6`; the row is its Boolean with the chamfer's prism cut
-  from the boss first.
+The generated recipes are thinned (`chain_campaign.py --thin 8`): recipes named
+by hand or with a `pending` step stay; of the others, taken cheapest first
+by processor time, one stays if it takes under 0.06 s in release and a step of
+it has an outcome (step kind, class, refusal) that fewer than eight recipes kept
+so far have. The last step of `s5016_rational_m`, a refused shell of 1.5 s, is cut. The full
+campaign, not this test, is where every generated recipe runs.
+
+Values come from OpenCascade; shells of a body made of a base less tools from
+its inset base less its grown tools (`chain_local.py`), which gives the closed
+forms of `shell-open-pocket-floor` (`V = 11520`, `A = 11712`) and
+`shell-pocket-near-wall` (`V = 32000 - 350π - 12288 + 972π`), where its own
+shell operation does not. The last row of `chamfer-past-corner-of-end-wall`,
+which OpenCascade fails, is `V = 56680 - 45 - 1/6`: its Boolean with the
+chamfer's prism cut from the boss first.
 
 ## Regenerating
 
@@ -41,9 +49,16 @@ Values come from OpenCascade, except the last rows of these three:
     python3 $D/chain_campaign.py $T/r.txt $T/r.tsv \
         --runner target/release/examples/chain_runner --occt $P --work $T/w
     # the same for $P $D/chain_recipes_extended.py 5000 300
+    # and for      $P $D/chain_recipes_local.py 7000 160
     python3 $D/chain_campaign.py --summary $T/r.tsv
     python3 $D/chain_campaign.py $T/r.txt $T/r.tsv --choose COUNT --max-faces N
+    # recipes.txt with the chosen ones appended, run again to T/all.tsv, then
+    python3 $D/chain_campaign.py $T/all.txt $T/all.tsv --thin 8 \
+        --runner target/release/examples/chain_runner > recipes.txt
     python3 $D/chain_campaign.py recipes.txt reference.tsv --pin \
         --runner target/release/examples/chain_runner --occt $P --work $T/w
 
-After pinning, restore those three rows (all in `reference.tsv`) by hand.
+`--cache DIRECTORY` keeps OpenCascade's answers between runs; delete it when
+`chain_reference.py`, `chain_rolling.py` or `chain_local.py` changes.
+
+After pinning, restore that row of `reference.tsv` by hand.

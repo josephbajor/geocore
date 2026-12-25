@@ -41,8 +41,10 @@ label `suspect:membership`. Rows labelled `measure?` could not be settled
 
     ulimit -v 12000000; python3 chain_campaign.py RECIPES ROWS
         --runner target/release/examples/chain_runner --occt OCCT_PYTHON
-        --work DIRECTORY [--timeout SECONDS]
+        --work DIRECTORY [--timeout SECONDS] [--cache DIRECTORY]
     python3 chain_campaign.py --summary ROWS...
+
+`--cache` keeps OpenCascade's answers for the next run (`chain_cache.py`).
 
 With `--minimize CLASS`, ROWS is read instead, and for each of its rows of
 that class the shortest recipe that still ends in it is printed. For the
@@ -57,10 +59,13 @@ import argparse
 import collections
 import math
 import os
+import re
 import select
 import subprocess
 import sys
 import time
+
+import chain_cache
 
 TOLERANCE = 1.0e-7
 CONTACT = 1.0e-8
@@ -68,6 +73,8 @@ CONTACT = 1.0e-8
 # by up to 1e-6 relative on solids both kernels agree on to 1e-10.
 REREAD = 1.0e-5
 CURVED = ("ELLIPSE", "CONICAL_SURFACE", "SPHERICAL_SURFACE", "TOROIDAL_SURFACE")
+# Release seconds above which `--thin` leaves a generated recipe out.
+SLOW = 0.06
 BOOLEANS = ("unite", "subtract", "intersect", "linear", "circular", "mirror", "tools")
 HEADER = (
     "recipe\tstep\tkind\tclass\tlabel\tkeep\tk_solids\tk_volume\tk_area\to_solids"
@@ -129,6 +136,13 @@ class Child:
         self.send(f"recipe {self.name}")
         for line in self.kept:
             self.ask(line)
+
+    def settle(self, line, advanced, keep):
+        """The last step is accepted, or taken back."""
+        if keep:
+            self.kept.append(line)
+        elif advanced:
+            self.send("undo")
 
     def close(self):
         self.process.stdin.close()
@@ -267,11 +281,7 @@ def classify(kernel, occt, name, index, line, work):
 
 def settle(child, line, row, advanced_word, keep):
     """Bring a child to the agreed state after a step."""
-    advanced = row is not None and row[3] == advanced_word and not line.startswith("refuse")
-    if keep:
-        child.kept.append(line)
-    elif advanced:
-        child.send("undo")
+    child.settle(line, row is not None and row[3] == advanced_word and not line.startswith("refuse"), keep)
 
 
 def recipes(path):
@@ -292,6 +302,8 @@ def children(arguments):
     kernel = Child([arguments.runner, "-", f"--step-dir={arguments.work}"], arguments.timeout)
     here = os.path.dirname(os.path.abspath(__file__))
     occt = Child([arguments.occt, os.path.join(here, "chain_reference.py"), "-"], 2.0 * arguments.timeout)
+    if arguments.cache:
+        occt = chain_cache.Cached(occt, arguments.cache, os.path.basename(arguments.rows))
     return kernel, occt
 
 
@@ -386,6 +398,45 @@ def choose(arguments):
             left -= 1
 
 
+def thin(arguments):
+    """Print the recipes a short test needs; ROWS is their campaign table.
+
+    Recipes named by hand and those with a `pending` step stay. Of the others,
+    taken cheapest first (processor time of `--runner`), one stays if it takes
+    less than `SLOW` seconds and a step of it has an outcome (step kind,
+    class, label) that fewer than `--thin` recipes kept so far have. Order in the file does not change."""
+    outcomes = collections.defaultdict(set)
+    with open(arguments.rows, encoding="utf-8") as handle:
+        for raw in list(handle)[1:]:
+            fields = raw.rstrip("\n").split("\t")
+            outcomes[fields[0]].add((fields[2], fields[3], fields[4]))
+    programs = dict(recipes(arguments.recipes))
+    cost = {}
+    for name, lines in programs.items():
+        before = os.times().children_user
+        text = "\n".join([f"recipe {name}", *lines, "end", ""])
+        command = [arguments.runner, "-", "--no-cross-checks"]
+        subprocess.run(command, input=text, stdout=subprocess.DEVNULL, text=True, check=True)
+        cost[name] = os.times().children_user - before
+    fixed = {
+        name
+        for name, lines in programs.items()
+        if not re.fullmatch(r"s\d+_.*", name) or any(line.startswith("pending ") for line in lines)
+    }
+    seen, kept = collections.Counter(), set()
+    for name in sorted(programs, key=lambda n: (n not in fixed, cost[n], n)):
+        new = cost[name] < SLOW and any(seen[outcome] < arguments.thin for outcome in outcomes[name])
+        if name in fixed or new:
+            kept.add(name)
+            seen.update(outcomes[name])
+    with open(arguments.recipes, encoding="utf-8") as handle:
+        text = handle.read()
+    for block in re.split(r"(?<=^end\n)", text, flags=re.MULTILINE):
+        name = re.search(r"^recipe (\S+)", block, re.MULTILINE)
+        if not name or name[1] in kept:
+            print(block, end="")
+
+
 def minimize(arguments):
     """Drop the steps before each row of a class that it does not need."""
     kernel, occt = children(arguments)
@@ -445,10 +496,12 @@ def main(argv):
     parser.add_argument("--runner")
     parser.add_argument("--occt")
     parser.add_argument("--work")
+    parser.add_argument("--cache", metavar="DIRECTORY")
     parser.add_argument("--timeout", type=float, default=60.0)
     parser.add_argument("--minimize", metavar="CLASS")
     parser.add_argument("--pin", action="store_true")
     parser.add_argument("--choose", type=int, metavar="COUNT")
+    parser.add_argument("--thin", type=int, metavar="COUNT")
     parser.add_argument("--max-faces", type=int, default=30)
     arguments = parser.parse_args(argv[1:])
     if arguments.minimize:
@@ -457,6 +510,8 @@ def main(argv):
         pin(arguments)
     elif arguments.choose:
         choose(arguments)
+    elif arguments.thin:
+        thin(arguments)
     else:
         run(arguments)
     return 0
