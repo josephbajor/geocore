@@ -531,7 +531,7 @@ impl PartEdit<'_> {
     ) -> Result<OperationOutcome<TransformOutcome>> {
         self.as_part().body(body.clone())?;
         let tolerances = settings.tolerances();
-        let defaults = EvalBudgetProfile::v1_defaults().overlaid(
+        let defaults = crate::lower::general_budget_defaults(
             &ktopo::check::CheckBudgetProfile::v1_defaults(ktopo::check::CheckLevel::Full),
         );
         let context = settings
@@ -592,9 +592,9 @@ impl PartEdit<'_> {
         settings: OperationSettings,
     ) -> Result<OperationOutcome<TransformOutcome>> {
         self.as_part().body(body.clone())?;
-        let context = settings
-            .context(self.policy)?
-            .with_family_budget_defaults(EvalBudgetProfile::v1_defaults());
+        let context = settings.context(self.policy)?.with_family_budget_defaults(
+            crate::lower::general_budget_defaults(&EvalBudgetProfile::v1_defaults()),
+        );
         EvalLimits::from_budget_plan(&context.effective_budget())?;
         let mut scope = OperationScope::new(&context);
         let part = self.id.clone();

@@ -7,7 +7,7 @@
 //! and circle edges. Model coordinates are metres.
 
 use kcore::operation::OperationScope;
-use kgraph::{EvalBudgetProfile, EvalLimits};
+use kgraph::EvalLimits;
 use kstep::{LengthUnit, ReadOptions, StepNote, StepReadError, WriteOptions};
 
 use crate::BodyId;
@@ -427,7 +427,7 @@ impl PartEdit<'_> {
     ) -> Result<OperationOutcome<StepImportOutcome>> {
         let ImportStepRequest { bytes, settings } = request;
         let tolerances = settings.tolerances();
-        let defaults = EvalBudgetProfile::v1_defaults().overlaid(
+        let defaults = crate::lower::general_budget_defaults(
             &ktopo::check::CheckBudgetProfile::v1_defaults(ktopo::check::CheckLevel::Full),
         );
         let context = settings

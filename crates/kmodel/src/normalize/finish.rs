@@ -2,6 +2,7 @@
 
 use std::f64::consts::TAU;
 
+use super::curves::conic_radius;
 use super::{NormalizeError, Normalized, Work};
 use crate::brep::{
     Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex, CurveIx,
@@ -43,7 +44,9 @@ impl Work<'_> {
             }
         }
         for (ix, e) in self.edges.iter().enumerate() {
+            // Only an angular range can wrap; a line's parameter is a length.
             if let (true, EdgeSpan::Bounded { range, .. }) = (self.alive[ix], e.span)
+                && conic_radius(self.curve(e.curve)).is_some()
                 && range.1 - range.0 >= TAU
             {
                 return Err(NormalizeError::ArcTooLong { edge: EdgeIx(ix) });

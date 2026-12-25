@@ -1238,8 +1238,12 @@ mod tests {
     }
 
     fn accepted_evidence(store: &Store, shell: ShellId) -> ShellSurgeryEvidence {
-        cylindrical_host::discover(store, shell)
-            .unwrap()
+        let proposals = cylindrical_host::discover(store, shell).unwrap();
+        // One assignment, not one per combination of roles: the theorem can
+        // accept a single role per feature, and listing every combination
+        // grew as three to the power of the feature count.
+        assert_eq!(proposals.len(), 1);
+        proposals
             .into_iter()
             .find(|evidence| {
                 certify_evidence(store, shell, evidence)

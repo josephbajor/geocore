@@ -1,8 +1,9 @@
 //! Discovery-only adapter for convex planar hosts with circular product sweeps.
 //!
-//! This module inspects live geometry and topology and proposes possible role
-//! assignments. It does not call proof predicates and cannot construct a shell
-//! verdict; the parent theorem independently re-verifies every proposed field.
+//! This module inspects live geometry and topology and proposes one role
+//! assignment: the only one the parent theorem can accept. It does not call
+//! proof predicates and cannot construct a shell verdict; the parent theorem
+//! independently re-verifies every proposed field.
 
 use super::*;
 use crate::entity::FinId;
@@ -108,7 +109,7 @@ pub(super) fn discover(store: &Store, shell_id: ShellId) -> Result<Vec<ShellSurg
             translation,
             interval,
             supports,
-            role: FeatureRole::Through,
+            role: proposed_role(store, &profiles),
         });
     }
 
@@ -162,51 +163,43 @@ pub(super) fn discover(store: &Store, shell_id: ShellId) -> Result<Vec<ShellSurg
         }
     }
 
-    let mut proposals = Vec::new();
-    expand_feature_roles(
-        shell_id,
-        &base,
-        &features,
-        &relations,
-        0,
-        &mut Vec::new(),
-        &mut proposals,
-    );
-    Ok(proposals)
+    Ok(vec![ShellSurgeryEvidence {
+        shell: shell_id,
+        base,
+        features,
+        relations,
+    }])
 }
 
-fn expand_feature_roles(
-    shell: ShellId,
-    base: &PlanarBaseEvidence,
-    features: &[ProductSweepEvidence],
-    relations: &[PairwiseRelationEvidence],
-    index: usize,
-    selected: &mut Vec<ProductSweepEvidence>,
-    proposals: &mut Vec<ShellSurgeryEvidence>,
-) {
-    if index == features.len() {
-        proposals.push(ShellSurgeryEvidence {
-            shell,
-            base: base.clone(),
-            features: selected.clone(),
-            relations: relations.to_vec(),
-        });
-        return;
-    }
-    for role in [FeatureRole::Through, FeatureRole::Boss, FeatureRole::Pocket] {
-        let mut feature = features[index].clone();
-        feature.role = role;
-        selected.push(feature);
-        expand_feature_roles(
-            shell,
-            base,
-            features,
-            relations,
-            index + 1,
-            selected,
-            proposals,
-        );
-        selected.pop();
+/// The one role the parent theorem can accept for a feature with these
+/// endpoints.
+///
+/// The theorem derives each role itself and rejects any other, so listing
+/// every assignment (three to the power of the feature count) only repeats
+/// rejections. Two ports make a through sweep. One port and one cap make a
+/// boss when the cap's centre is on the outward side of the port's plane and
+/// a pocket when it is on the inward side; the theorem decides that side
+/// with a certified sign and a resolution band and accepts neither role
+/// inside the band, so the rounded sign proposes the accepted role whenever
+/// there is one. Every other endpoint pair has no accepted role and keeps
+/// `Through` for the theorem to reject.
+fn proposed_role(store: &Store, profiles: &[AttachmentLoopEvidence; 2]) -> FeatureRole {
+    let (port, cap) = match profiles.map(|profile| profile.role) {
+        [EndpointRole::Port, EndpointRole::Cap] => (&profiles[0], &profiles[1]),
+        [EndpointRole::Cap, EndpointRole::Port] => (&profiles[1], &profiles[0]),
+        _ => return FeatureRole::Through,
+    };
+    let Ok(face) = store.get(port.planar_face) else {
+        return FeatureRole::Through;
+    };
+    let Ok(SurfaceGeom::Plane(plane)) = store.get(face.surface) else {
+        return FeatureRole::Through;
+    };
+    let outward = plane.frame().z() * sense_factor(face.sense);
+    if outward.dot(cap.profile.frame().origin() - plane.frame().origin()) > 0.0 {
+        FeatureRole::Boss
+    } else {
+        FeatureRole::Pocket
     }
 }
 

@@ -235,6 +235,35 @@ fn plain_block_is_unchanged() {
     assert_eq!(out, block);
 }
 
+/// A line's parameter is a length, so an edge may be longer than 2π model
+/// units: a 10 by 20 by 30 block is unchanged, and its split form merges to
+/// edges of those lengths.
+#[test]
+fn straight_edges_longer_than_a_full_turn_are_kept() {
+    let points: Vec<Point3> = unit_block_points()
+        .into_iter()
+        .map(|q| p(10.0 * q.x, 20.0 * q.y, 30.0 * q.z))
+        .collect();
+    let block = polyhedron(&points, &BLOCK, false);
+    assert_eq!(normalize(&block, tol()).expect("normalize"), block);
+    let out = normalize(&polyhedron(&points, &BLOCK, true), tol()).expect("normalize split");
+    assert_eq!((out.edges.len(), out.vertices.len()), (12, 8));
+    let mut lengths: Vec<f64> = out
+        .edges
+        .iter()
+        .map(|e| match e.span {
+            EdgeSpan::Bounded { range, .. } => range.1 - range.0,
+            EdgeSpan::Ring => panic!("bounded"),
+        })
+        .collect();
+    lengths.sort_by(f64::total_cmp);
+    for (i, expected) in [10.0, 20.0, 30.0].into_iter().enumerate() {
+        for length in &lengths[4 * i..4 * i + 4] {
+            assert!((length - expected).abs() < 1e-12, "{length} vs {expected}");
+        }
+    }
+}
+
 #[test]
 fn split_block_merges_to_twelve_edges_and_eight_vertices() {
     let block = polyhedron(&unit_block_points(), &BLOCK, true);

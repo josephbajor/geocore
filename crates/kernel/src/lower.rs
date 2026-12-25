@@ -6,7 +6,7 @@
 //! when a Full proof exhausts it. A proven fault always rolls back.
 
 use kcore::error::ErrorClass;
-use kcore::operation::OperationScope;
+use kcore::operation::{BudgetPlan, OperationScope};
 use kcore::tolerance::Tolerances;
 use kmodel::brep::Brep;
 use ktopo::entity::BodyId as RawBodyId;
@@ -14,6 +14,25 @@ use ktopo::transaction::{FullBodyCheck, FullCommitRequirement, Journal};
 
 use crate::error::Result;
 use crate::session::PartEdit;
+
+/// Graph node visits an operation on general solids may spend by default.
+///
+/// The built-in graph budget of 4,096 visits was sized for one query on a
+/// small body, and an operation charges it cumulatively: the Fast check of a
+/// solid with a few hundred faces needs more, and a Full attempt that runs
+/// out leaves the Fast retry nothing. The checks are linear in the size of
+/// the solid, so the ceiling here only has to stay out of the way of real
+/// models; a session policy can still set a lower limit.
+const GENERAL_NODE_VISITS: usize = 1 << 30;
+
+/// `family` with the graph ceiling for operations that commit or read
+/// general solids.
+pub(crate) fn general_budget_defaults(family: &BudgetPlan) -> BudgetPlan {
+    family.overlaid(&kgraph::EvalBudgetProfile::for_limits(
+        kgraph::EvalLimits::default().max_dependency_depth,
+        GENERAL_NODE_VISITS,
+    ))
+}
 
 /// What became of a set of neutral solids.
 pub(crate) enum Lowered {

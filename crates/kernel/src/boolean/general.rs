@@ -129,9 +129,9 @@ pub(crate) fn execute_general(
     validate_operand(edit, &right)?;
 
     let tolerances = settings.tolerances();
-    let context = settings
-        .context(edit.policy)?
-        .with_family_budget_defaults(super::BooleanBudgetProfile::v1_defaults());
+    let context = settings.context(edit.policy)?.with_family_budget_defaults(
+        crate::lower::general_budget_defaults(&super::BooleanBudgetProfile::v1_defaults()),
+    );
     let mut scope = OperationScope::new(&context);
     let part = edit.id.clone();
     let result = (|| -> Result<BooleanOutcome> {
@@ -210,7 +210,8 @@ mod tests {
     use super::*;
     use crate::{
         BlockRequest, BooleanBodiesRequest, CheckOutcome, CylinderRequest, DeleteBodyRequest,
-        Error, Frame, Kernel, MeasureBodyRequest, PartId, Session, Vec3,
+        Error, ExtrudeRegionRequest, Frame, Kernel, MeasureBodyRequest, PartId, PlanarRegion,
+        Point2, Session, Vec3,
     };
 
     const PI: f64 = core::f64::consts::PI;
@@ -762,5 +763,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A solid with many faces takes holes one at a time.
+    ///
+    /// Two limits used to stop this. The Full check listed three to the
+    /// power of the hole count role assignments before testing any (twelve
+    /// holes needed more than 27 GB). And the fixed graph budget of 4,096
+    /// node visits ran out on solids past about a hundred faces, where the
+    /// Full attempt consumed it and left the Fast retry nothing.
+    ///
+    /// The solid is a prism over a regular 120-gon of circumradius `R`,
+    /// area `(N / 2) R^2 sin(2 pi / N)`, drilled through by three holes on a
+    /// circle of radius `R / 2`: `V = T (area - 3 pi r^2)`.
+    #[test]
+    fn a_solid_with_many_faces_takes_holes_one_at_a_time() {
+        let (sides, holes) = (120_u32, 3_u32);
+        let (big, thickness, radius) = (0.05, 0.006, 0.003);
+        let step = 2.0 * PI / f64::from(sides);
+        let points: Vec<Point2> = (0..sides)
+            .map(|i| {
+                let (sin, cos) = kcore::math::sincos(step * f64::from(i));
+                Point2::new(big * cos, big * sin)
+            })
+            .collect();
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let mut solid = session
+            .edit_part(part.clone())
+            .unwrap()
+            .extrude_region(ExtrudeRegionRequest::new(
+                Frame::world(),
+                PlanarRegion::polygon(&points),
+                thickness,
+            ))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body()
+            .expect("prism");
+        for i in 0..holes {
+            let (sin, cos) = kcore::math::sincos(2.0 * PI * f64::from(i) / f64::from(holes));
+            let tool = cylinder(
+                &mut session,
+                &part,
+                at([0.5 * big * cos, 0.5 * big * sin, -0.001]),
+                radius,
+                thickness + 0.002,
+            );
+            let made = created(run(
+                &mut session,
+                &part,
+                BooleanStrategy::General,
+                BooleanOperation::Subtract,
+                &solid,
+                &tool,
+            ));
+            let [next] = made.bodies() else {
+                panic!("one body after hole {i}");
+            };
+            let next = next.clone();
+            for spent in [solid, tool] {
+                session
+                    .edit_part(part.clone())
+                    .unwrap()
+                    .delete_body(DeleteBodyRequest::new(spent))
+                    .unwrap();
+            }
+            solid = next;
+        }
+        let area = 0.5 * f64::from(sides) * big * big * kcore::math::sin(step);
+        let expected = thickness * (area - f64::from(holes) * PI * radius * radius);
+        assert!(close(volume(&session, &part, &solid), expected));
+        let view = session.part(part.clone()).unwrap();
+        assert_eq!(
+            view.body(solid).unwrap().faces().unwrap().len(),
+            (sides + 2 + holes) as usize
+        );
     }
 }

@@ -329,9 +329,9 @@ impl PartEdit<'_> {
             settings,
         } = request;
         let tolerances = settings.tolerances();
-        let context = settings
-            .context(self.policy)?
-            .with_family_budget_defaults(EvalBudgetProfile::v1_defaults());
+        let context = settings.context(self.policy)?.with_family_budget_defaults(
+            crate::lower::general_budget_defaults(&EvalBudgetProfile::v1_defaults()),
+        );
         EvalLimits::from_budget_plan(&context.effective_budget())?;
         let mut scope = OperationScope::new(&context);
         let part = self.id.clone();

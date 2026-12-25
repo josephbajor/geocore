@@ -256,9 +256,9 @@ impl PartEdit<'_> {
             }
         }
         let tolerances = settings.tolerances();
-        let context = settings
-            .context(self.policy)?
-            .with_family_budget_defaults(BooleanBudgetProfile::v1_defaults());
+        let context = settings.context(self.policy)?.with_family_budget_defaults(
+            crate::lower::general_budget_defaults(&BooleanBudgetProfile::v1_defaults()),
+        );
         let mut scope = OperationScope::new(&context);
         let part = self.id.clone();
         let result = (|| -> Result<BlendOutcome> {
