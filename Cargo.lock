@@ -29,6 +29,7 @@ dependencies = [
 name = "kfeature"
 version = "0.1.0"
 dependencies = [
+ "kcore",
  "kernel",
  "ksketch",
 ]

@@ -1,0 +1,125 @@
+//! Typed per-feature regeneration failures.
+
+use std::fmt;
+
+use kernel::BooleanRefusal;
+
+use crate::document::IssueKind;
+use crate::expr::EvalError;
+use crate::feature::{BodyRef, BooleanOp, FaceRef};
+use crate::geom::GeomError;
+use crate::naming::NameError;
+use crate::naming::classify::ClassifyError;
+
+/// Invalid evaluated feature input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputError {
+    /// A length, radius, or count that must be positive was not.
+    NonPositive {
+        /// Input description.
+        input: &'static str,
+        /// Evaluated value.
+        value: f64,
+    },
+    /// A count that must be an integer in `1..=MAX_PATTERN_COUNT` was not.
+    InvalidCount(f64),
+    /// A frame could not be formed (zero or parallel directions).
+    DegenerateFrame,
+    /// A direction input had zero length.
+    DegenerateDirection(&'static str),
+    /// A profile loop had fewer than three points.
+    TooFewProfilePoints,
+    /// The extrusion distance was zero.
+    ZeroDistance,
+    /// A pattern seed is not a hole or a combining extrude.
+    NotAToolFeature,
+}
+
+/// Why one feature could not be built.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FeatureFailure {
+    /// An input expression failed to evaluate.
+    Expression {
+        /// Expression source.
+        source: String,
+        /// Evaluation error.
+        error: EvalError,
+    },
+    /// An evaluated input is invalid.
+    InvalidInput(InputError),
+    /// A structural reference problem (unknown, forward, consumed twice).
+    Reference(IssueKind),
+    /// A referenced feature exists but has no such output.
+    DanglingBody(BodyRef),
+    /// A persistent face reference did not resolve.
+    DanglingFace {
+        /// The reference.
+        face: FaceRef,
+        /// Resolution failure.
+        error: NameError,
+    },
+    /// The placement face exists but its frame could not be determined
+    /// through the facade (e.g. it is not planar).
+    PlacementFace(GeomError),
+    /// A facade operation returned an error.
+    Kernel {
+        /// Facade operation name.
+        operation: &'static str,
+        /// Facade error with its lower-layer source.
+        error: kernel::Error,
+    },
+    /// The facade Boolean refused, with its typed refusal evidence.
+    BooleanRefused {
+        /// Requested operation.
+        op: BooleanOp,
+        /// Pattern instance (0 outside patterns).
+        instance: u32,
+        /// Kernel refusal.
+        refusal: BooleanRefusal,
+    },
+    /// The facade returned an outcome variant this crate does not know;
+    /// treated as a failure rather than guessed.
+    UnrecognizedOutcome(&'static str),
+    /// A pattern instance did not leave exactly one body to continue with.
+    PatternBodyCount {
+        /// Instance whose combination split or emptied the target.
+        instance: u32,
+        /// Number of result bodies.
+        count: usize,
+    },
+    /// Faces of a constructed body could not be named.
+    Naming(ClassifyError),
+    /// A geometric query needed by the feature failed.
+    Geometry(GeomError),
+}
+
+impl fmt::Display for FeatureFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for FeatureFailure {}
+
+impl From<ClassifyError> for FeatureFailure {
+    fn from(error: ClassifyError) -> Self {
+        FeatureFailure::Naming(error)
+    }
+}
+
+impl From<GeomError> for FeatureFailure {
+    fn from(error: GeomError) -> Self {
+        FeatureFailure::Geometry(error)
+    }
+}
+
+impl From<InputError> for FeatureFailure {
+    fn from(error: InputError) -> Self {
+        FeatureFailure::InvalidInput(error)
+    }
+}
+
+/// Wrap a facade error with the operation name.
+pub(crate) fn kernel(operation: &'static str) -> impl Fn(kernel::Error) -> FeatureFailure {
+    move |error| FeatureFailure::Kernel { operation, error }
+}

@@ -1,0 +1,255 @@
+//! Document to canonical s-expression text.
+
+use super::sexpr::{SExpr, list, print, string, sym};
+use super::{MAGIC, VERSION};
+use crate::document::Document;
+use crate::expr::Expr;
+use crate::feature::{
+    BodyRef, BooleanOp, CombineMode, Feature, FeatureKind, HoleDepth, PatternLayout, Placement,
+    PlacementBase, Profile, RigidMotion,
+};
+use crate::naming::{FaceName, FaceRole, NameStep};
+
+pub(super) fn write(document: &Document) -> String {
+    let parameters = std::iter::once(sym("parameters"))
+        .chain(
+            document
+                .parameters()
+                .iter()
+                .map(|param| list(vec![sym("param"), string(param.name()), expr(param.expr())])),
+        )
+        .collect();
+    let features = std::iter::once(sym("features"))
+        .chain(document.features().iter().map(feature))
+        .collect();
+    let mut out = format!("{MAGIC} {VERSION}\n");
+    for node in [
+        list(parameters),
+        list(features),
+        list(vec![sym("next-id"), number(document.next_id())]),
+    ] {
+        print(&node, 0, &mut out);
+        out.push('\n');
+    }
+    out
+}
+
+fn number(value: u64) -> SExpr {
+    sym(&value.to_string())
+}
+
+fn small(value: u32) -> SExpr {
+    sym(&value.to_string())
+}
+
+fn expr(e: &Expr) -> SExpr {
+    string(e.source())
+}
+
+fn exprs(items: &[Expr]) -> SExpr {
+    list(items.iter().map(expr).collect())
+}
+
+pub(super) fn body(r: BodyRef) -> SExpr {
+    list(vec![sym("body"), number(r.feature.get()), small(r.output)])
+}
+
+pub(super) fn face_name(name: &FaceName) -> SExpr {
+    let role = match name.role {
+        FaceRole::CapStart => list(vec![sym("cap-start")]),
+        FaceRole::CapEnd => list(vec![sym("cap-end")]),
+        FaceRole::Side(i) => list(vec![sym("side"), small(i)]),
+        FaceRole::HoleSide { hole, edge } => list(vec![sym("hole-side"), small(hole), small(edge)]),
+        FaceRole::CylinderSide => list(vec![sym("cylinder-side")]),
+        FaceRole::BlockFace(side) => list(vec![sym("block-face"), sym(side.name())]),
+    };
+    let mut items = vec![
+        sym("face"),
+        number(name.feature.get()),
+        small(name.instance),
+        role,
+    ];
+    for step in &name.path {
+        items.push(match step {
+            NameStep::Split(i) => list(vec![sym("split"), small(*i)]),
+            NameStep::Copy(id) => list(vec![sym("copy"), number(id.get())]),
+        });
+    }
+    list(items)
+}
+
+fn placement(p: &Placement) -> SExpr {
+    let base = match &p.base {
+        PlacementBase::WorldXY => list(vec![sym("world-xy")]),
+        PlacementBase::WorldYZ => list(vec![sym("world-yz")]),
+        PlacementBase::WorldZX => list(vec![sym("world-zx")]),
+        PlacementBase::Explicit {
+            origin,
+            normal,
+            x_dir,
+        } => list(vec![
+            sym("explicit"),
+            exprs(origin),
+            exprs(normal),
+            exprs(x_dir),
+        ]),
+        PlacementBase::OnFace(face) => {
+            list(vec![sym("on-face"), body(face.body), face_name(&face.face)])
+        }
+    };
+    list(vec![
+        sym("placement"),
+        base,
+        exprs(&p.offset),
+        expr(&p.rotation),
+    ])
+}
+
+fn profile(p: &Profile) -> SExpr {
+    let Profile::Polygon(polygon) = p;
+    let outer = std::iter::once(sym("outer"))
+        .chain(polygon.outer.iter().map(|point| exprs(point)))
+        .collect();
+    let holes = std::iter::once(sym("holes"))
+        .chain(polygon.holes.iter().map(|ring| {
+            list(
+                std::iter::once(sym("ring"))
+                    .chain(ring.iter().map(|point| exprs(point)))
+                    .collect(),
+            )
+        }))
+        .collect();
+    list(vec![sym("polygon"), list(outer), list(holes)])
+}
+
+fn mode(m: CombineMode) -> SExpr {
+    match m {
+        CombineMode::NewBody => list(vec![sym("new-body")]),
+        CombineMode::Add(target) => list(vec![sym("add"), body(target)]),
+        CombineMode::Cut(target) => list(vec![sym("cut"), body(target)]),
+        CombineMode::Intersect(target) => list(vec![sym("intersect"), body(target)]),
+    }
+}
+
+pub(super) fn op_name(op: BooleanOp) -> &'static str {
+    match op {
+        BooleanOp::Unite => "unite",
+        BooleanOp::Subtract => "subtract",
+        BooleanOp::Intersect => "intersect",
+    }
+}
+
+fn motion(m: &RigidMotion) -> SExpr {
+    list(vec![
+        sym("motion"),
+        exprs(&m.translation),
+        exprs(&m.axis),
+        expr(&m.angle),
+    ])
+}
+
+fn kind(k: &FeatureKind) -> SExpr {
+    match k {
+        FeatureKind::Block { placement: p, size } => {
+            list(vec![sym("block"), placement(p), exprs(size)])
+        }
+        FeatureKind::Cylinder {
+            placement: p,
+            radius,
+            height,
+        } => list(vec![
+            sym("cylinder"),
+            placement(p),
+            expr(radius),
+            expr(height),
+        ]),
+        FeatureKind::Extrude {
+            placement: p,
+            profile: pr,
+            distance,
+            mode: m,
+        } => list(vec![
+            sym("extrude"),
+            placement(p),
+            profile(pr),
+            expr(distance),
+            mode(*m),
+        ]),
+        FeatureKind::Hole {
+            target,
+            placement: p,
+            position,
+            diameter,
+            depth,
+        } => list(vec![
+            sym("hole"),
+            body(*target),
+            placement(p),
+            exprs(position),
+            expr(diameter),
+            match depth {
+                HoleDepth::Blind(d) => list(vec![sym("blind"), expr(d)]),
+                HoleDepth::ThroughAll => list(vec![sym("through-all")]),
+            },
+        ]),
+        FeatureKind::Boolean { op, target, tool } => list(vec![
+            sym("boolean"),
+            sym(op_name(*op)),
+            body(*target),
+            body(*tool),
+        ]),
+        FeatureKind::Pattern {
+            seed,
+            target,
+            layout,
+        } => list(vec![
+            sym("pattern"),
+            number(seed.get()),
+            body(*target),
+            match layout {
+                PatternLayout::Linear {
+                    direction,
+                    spacing,
+                    count,
+                } => list(vec![
+                    sym("linear"),
+                    exprs(direction),
+                    expr(spacing),
+                    expr(count),
+                ]),
+                PatternLayout::Circular {
+                    axis_origin,
+                    axis_direction,
+                    angle_step,
+                    count,
+                } => list(vec![
+                    sym("circular"),
+                    exprs(axis_origin),
+                    exprs(axis_direction),
+                    expr(angle_step),
+                    expr(count),
+                ]),
+            },
+        ]),
+        FeatureKind::Transform {
+            source,
+            motion: m,
+            keep_original,
+        } => list(vec![
+            sym("transform"),
+            body(*source),
+            motion(m),
+            sym(if *keep_original { "true" } else { "false" }),
+        ]),
+    }
+}
+
+fn feature(f: &Feature) -> SExpr {
+    list(vec![
+        sym("feature"),
+        number(f.id().get()),
+        string(&f.name),
+        sym(if f.suppressed { "true" } else { "false" }),
+        kind(&f.kind),
+    ])
+}

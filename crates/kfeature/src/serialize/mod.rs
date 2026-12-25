@@ -1,0 +1,107 @@
+//! Canonical, versioned s-expression text format for whole documents.
+//!
+//! ```text
+//! kfeature-document 1
+//! (parameters (param "L" "40 mm") ...)
+//! (features (feature 1 "plate" false (extrude ...)) ...)
+//! (next-id 3)
+//! ```
+//!
+//! Expressions are stored as their verbatim source strings, so numbers keep
+//! exactly the text the user (or [`crate::Expr::number`], which uses Rust's
+//! shortest round-trip `{}` formatting) wrote. [`write_document`] is
+//! canonical: one fixed field order and a deterministic line layout.
+//! [`parse_document`] reports malformed input as a typed [`ParseError`]
+//! with line and column and never panics.
+
+mod decode;
+mod encode;
+pub mod sexpr;
+#[cfg(test)]
+mod tests;
+
+use std::fmt;
+
+use crate::document::{DocError, Document};
+use crate::expr::ExprError;
+use crate::params::ParamError;
+
+/// Format magic on the first line.
+pub const MAGIC: &str = "kfeature-document";
+/// Current format version.
+pub const VERSION: u32 = 1;
+
+/// What is wrong with a document text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParseErrorKind {
+    /// A character that starts no token.
+    UnexpectedChar(char),
+    /// A string without its closing quote.
+    UnterminatedString,
+    /// An invalid string escape.
+    BadEscape,
+    /// A list without its closing parenthesis.
+    UnclosedList,
+    /// A `)` without a matching `(`.
+    UnbalancedClose,
+    /// Lists nested deeper than [`sexpr::MAX_NESTING`].
+    TooDeep,
+    /// The text does not start with `kfeature-document <version>`.
+    BadHeader,
+    /// The version is not supported by this reader.
+    UnsupportedVersion(String),
+    /// A different construct was expected.
+    Expected {
+        /// What the grammar required.
+        expected: &'static str,
+        /// What was found.
+        found: String,
+    },
+    /// An expression string does not parse.
+    Expr(ExprError),
+    /// A parameter definition is invalid.
+    Param(ParamError),
+    /// The assembled document is inconsistent.
+    Document(DocError),
+}
+
+/// Typed parse failure with a 1-based position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseError {
+    /// Problem.
+    pub kind: ParseErrorKind,
+    /// Line.
+    pub line: usize,
+    /// Character column.
+    pub column: usize,
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: {:?}", self.line, self.column, self.kind)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Write a document in the canonical text format.
+pub fn write_document(document: &Document) -> String {
+    encode::write(document)
+}
+
+/// Parse a document from the text format.
+pub fn parse_document(text: &str) -> Result<Document, ParseError> {
+    decode::parse(text)
+}
+
+impl Document {
+    /// Canonical text form; see [`write_document`].
+    pub fn to_text(&self) -> String {
+        write_document(self)
+    }
+
+    /// Parse the text form; see [`parse_document`].
+    pub fn from_text(text: &str) -> Result<Document, ParseError> {
+        parse_document(text)
+    }
+}

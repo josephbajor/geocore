@@ -88,6 +88,11 @@ Pin: Boolean owner tests and `crates/kernel/tests/lifecycle/*`. Missing: exact s
 - [open] <!-- frontier-key: variant::SectionDiskArrangementError::UnsupportedCapBoundary --> `variant::SectionDiskArrangementError::UnsupportedCapBoundary` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`; [open] <!-- frontier-key: variant::SectionDiskArrangementError::UnsupportedCapFragment --> `variant::SectionDiskArrangementError::UnsupportedCapFragment` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`
 - [open] <!-- frontier-key: variant::SectionDiskArrangementError::UnsupportedCapSurface --> `variant::SectionDiskArrangementError::UnsupportedCapSurface` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`
 
+### KFEATURE
+
+Pin: `crates/kfeature/src/tests/*` and `crates/kfeature/src/serialize/tests.rs`. Missing: placement and extent support on faces beyond Plane/Cylinder. Dependencies: critical-path rung 6 carrier breadth; the document version boundary stays fail-closed.
+- [open] <!-- frontier-key: variant::GeomError::UnsupportedSurface --> `variant::GeomError::UnsupportedSurface` @ `crates/kfeature/src/geom.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::ParseErrorKind::UnsupportedVersion --> `variant::ParseErrorKind::UnsupportedVersion` @ `crates/kfeature/src/serialize/mod.rs`
+
 ### KGRAPH
 
 Pin: `crates/kgraph/tests/*` and owner tests. Missing: exact persisted analytic certificates. Dependencies: kcore exact arithmetic.

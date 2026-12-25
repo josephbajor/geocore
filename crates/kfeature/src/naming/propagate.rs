@@ -1,0 +1,261 @@
+//! Name propagation through facade operations that journal face lineage.
+//!
+//! Observed facade journals (probe in this crate's tests):
+//!
+//! - `create_block`, `create_cylinder`, `extrude_profile`: creations only, no
+//!   lineage; names come from [`super::classify`].
+//! - `copy_body_rigid`: one exact `DerivedFrom` per copied entity (faces,
+//!   edges, vertices, geometry).
+//! - `boolean_bodies`: one `DerivedFrom { derived: Face, source: Face }` per
+//!   result face (source in either operand); no edge or vertex lineage.
+//!
+//! `Split`, `Merge`, and `Replaced` face events are honored as well. When a
+//! result face has no face lineage at all, a documented geometric fallback
+//! matches it to the operand faces whose supporting surface coincides with
+//! its own (same plane up to orientation, or same cylinder axis line and
+//! radius); a unique match supplies the name, otherwise the face stays
+//! unnamed and resolving it reports a dangling name.
+
+use kernel::{BodyId, ChangeJournal, FaceId, JournalEntity, LineageView, Part};
+
+use super::{FaceName, FaceNames, NameStep};
+use crate::geom::{GeomError, Support, face_sort_key, face_support, lexicographic, tolerance};
+
+/// Outcome of naming one result body.
+#[derive(Debug, Clone)]
+pub struct Propagation {
+    /// Names of the result body's faces.
+    pub names: FaceNames,
+    /// Faces named from journal lineage.
+    pub from_lineage: usize,
+    /// Faces named by the geometric fallback.
+    pub from_geometry: usize,
+}
+
+struct Edge {
+    result: FaceId,
+    source: FaceId,
+    split_index: Option<u32>,
+}
+
+fn face_lineage(journal: &ChangeJournal) -> Vec<Edge> {
+    let mut out = Vec::new();
+    for event in journal.lineage() {
+        match event {
+            LineageView::DerivedFrom {
+                derived: JournalEntity::Face(result),
+                source: JournalEntity::Face(source),
+            }
+            | LineageView::Replaced {
+                old: JournalEntity::Face(source),
+                new: JournalEntity::Face(result),
+            } => out.push(Edge {
+                result,
+                source,
+                split_index: None,
+            }),
+            LineageView::Split {
+                source: JournalEntity::Face(source),
+                pieces,
+            } => {
+                for (index, piece) in pieces.enumerate() {
+                    if let JournalEntity::Face(result) = piece {
+                        out.push(Edge {
+                            result,
+                            source: source.clone(),
+                            split_index: u32::try_from(index).ok(),
+                        });
+                    }
+                }
+            }
+            LineageView::Merge {
+                sources,
+                result: JournalEntity::Face(result),
+            } => {
+                for source in sources {
+                    if let JournalEntity::Face(source) = source {
+                        out.push(Edge {
+                            result: result.clone(),
+                            source,
+                            split_index: None,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn lookup<'a>(operands: &[&'a FaceNames], face: &FaceId) -> Option<&'a FaceName> {
+    operands.iter().find_map(|names| names.name_of(face))
+}
+
+fn same_support(a: Support, b: Support, tol: f64) -> bool {
+    match (a, b) {
+        (
+            Support::Plane {
+                point: pa,
+                normal: na,
+            },
+            Support::Plane {
+                point: pb,
+                normal: nb,
+            },
+        ) => na.dot(nb).abs() > 1.0 - tol && (pb - pa).dot(na).abs() <= tol,
+        (
+            Support::Cylinder {
+                axis_point: pa,
+                axis: aa,
+                radius: ra,
+            },
+            Support::Cylinder {
+                axis_point: pb,
+                axis: ab,
+                radius: rb,
+            },
+        ) => {
+            let offset = pb - pa;
+            let off_axis = offset - aa * offset.dot(aa);
+            aa.dot(ab).abs() > 1.0 - tol && off_axis.norm() <= tol && (ra - rb).abs() <= tol
+        }
+        _ => false,
+    }
+}
+
+fn support_scale(support: Support) -> f64 {
+    let p = match support {
+        Support::Plane { point, .. } => point,
+        Support::Cylinder {
+            axis_point, radius, ..
+        } => axis_point + kernel::Vec3::new(radius, 0.0, 0.0),
+    };
+    p.x.abs().max(p.y.abs()).max(p.z.abs())
+}
+
+fn geometric_match(
+    part: &Part<'_>,
+    face: &FaceId,
+    operands: &[&FaceNames],
+) -> Result<Option<FaceName>, GeomError> {
+    let Ok(target) = face_support(part, face) else {
+        return Ok(None);
+    };
+    let tol = tolerance(support_scale(target));
+    let mut found: Option<FaceName> = None;
+    for names in operands {
+        for (source, name) in names.entries() {
+            let Some(name) = name else { continue };
+            let Ok(support) = face_support(part, source) else {
+                continue;
+            };
+            if same_support(target, support, tol) {
+                match &found {
+                    Some(existing) if existing != name => return Ok(None),
+                    _ => found = Some(name.clone()),
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Name the faces of `body`, produced by an operation whose journal is
+/// `journal`, from the names of its operand bodies. `step` is appended to
+/// every inherited name (used by copies that keep their original).
+pub fn propagate(
+    part: &Part<'_>,
+    body: &BodyId,
+    journal: &ChangeJournal,
+    operands: &[&FaceNames],
+    step: Option<NameStep>,
+) -> Result<Propagation, GeomError> {
+    let lineage = face_lineage(journal);
+    let faces: Vec<FaceId> = part.body(body.clone())?.faces()?.collect();
+    let mut base: Vec<(FaceId, Option<FaceName>, Option<u32>)> = Vec::with_capacity(faces.len());
+    let (mut from_lineage, mut from_geometry) = (0, 0);
+    for face in faces {
+        let edges: Vec<&Edge> = lineage.iter().filter(|e| e.result == face).collect();
+        let mut names: Vec<&FaceName> = edges
+            .iter()
+            .filter_map(|e| lookup(operands, &e.source))
+            .collect();
+        names.sort();
+        let split_index = edges.iter().find_map(|e| e.split_index);
+        let name = if let Some(first) = names.first() {
+            from_lineage += 1;
+            Some((*first).clone())
+        } else if edges.is_empty() {
+            let matched = geometric_match(part, &face, operands)?;
+            from_geometry += usize::from(matched.is_some());
+            matched
+        } else {
+            None
+        };
+        base.push((face, name, split_index));
+    }
+    let names = discriminate(part, base, step)?;
+    Ok(Propagation {
+        names,
+        from_lineage,
+        from_geometry,
+    })
+}
+
+/// Append [`NameStep::Split`] to names carried by several faces: the
+/// journal's split order when every piece has one, else the faces'
+/// geometric sort key order.
+fn discriminate(
+    part: &Part<'_>,
+    base: Vec<(FaceId, Option<FaceName>, Option<u32>)>,
+    step: Option<NameStep>,
+) -> Result<FaceNames, GeomError> {
+    let mut out: Vec<(FaceId, Option<FaceName>)> = Vec::with_capacity(base.len());
+    let mut assigned: Vec<Option<FaceName>> = vec![None; base.len()];
+    for (index, (_, name, _)) in base.iter().enumerate() {
+        let Some(name) = name else { continue };
+        if assigned.get(index).is_some_and(Option::is_some) {
+            continue;
+        }
+        let group: Vec<usize> = base
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, other, _))| other.as_ref() == Some(name))
+            .map(|(i, _)| i)
+            .collect();
+        let named = |name: FaceName| match step {
+            Some(step) => name.with_step(step),
+            None => name,
+        };
+        if group.len() == 1 {
+            if let Some(slot) = assigned.get_mut(index) {
+                *slot = Some(named(name.clone()));
+            }
+            continue;
+        }
+        let mut keyed = Vec::with_capacity(group.len());
+        for &i in &group {
+            let Some((face, _, split)) = base.get(i) else {
+                continue;
+            };
+            keyed.push((i, *split, face_sort_key(part, face)?));
+        }
+        let journal_order = keyed.iter().all(|(_, split, _)| split.is_some());
+        if journal_order {
+            keyed.sort_by_key(|(_, split, _)| *split);
+        } else {
+            keyed.sort_by(|a, b| lexicographic(&a.2, &b.2));
+        }
+        for (ordinal, (i, _, _)) in keyed.into_iter().enumerate() {
+            let piece = u32::try_from(ordinal).unwrap_or(u32::MAX);
+            if let Some(slot) = assigned.get_mut(i) {
+                *slot = Some(named(name.with_step(NameStep::Split(piece))));
+            }
+        }
+    }
+    for ((face, _, _), name) in base.into_iter().zip(assigned) {
+        out.push((face, name));
+    }
+    Ok(FaceNames::new(out))
+}

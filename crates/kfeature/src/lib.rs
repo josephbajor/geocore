@@ -1,6 +1,90 @@
 //! `kfeature` - parametric feature history above the `kernel` facade.
 //!
-//! This crate owns named parameters and expressions, the ordered feature
-//! history, persistent topological naming, deterministic regeneration, and
-//! document serialization. It reaches modeling operations only through the
-//! supported `kernel` facade.
+//! This crate owns named parameters and expressions ([`expr`], [`params`]),
+//! the ordered feature history ([`feature`], [`document`]), persistent
+//! topological naming ([`naming`]), deterministic from-scratch
+//! regeneration ([`regen`]), and a canonical text format ([`serialize`]).
+//! It reaches modeling operations only through the supported `kernel`
+//! facade, all from one execution seam (`exec`).
+//!
+//! A minimal parametric model: a plate with one through hole whose
+//! diameter is a parameter.
+//!
+//! ```
+//! use kfeature::{
+//!     BodyRef, CombineMode, Document, Expr, FaceName, FaceRole, FeatureKind, FeatureStatus,
+//!     HoleDepth, Placement, PolygonProfile, Profile,
+//! };
+//!
+//! let e = |s: &str| Expr::parse(s).unwrap();
+//! let mut doc = Document::new();
+//! doc.add_parameter("L", "40 mm").unwrap();
+//! doc.add_parameter("T", "5 mm").unwrap();
+//! doc.add_parameter("D", "8 mm").unwrap();
+//! let plate = doc.add_feature(
+//!     "plate",
+//!     FeatureKind::Extrude {
+//!         placement: Placement::world(),
+//!         profile: Profile::Polygon(PolygonProfile {
+//!             outer: vec![
+//!                 [e("0"), e("0")],
+//!                 [e("L"), e("0")],
+//!                 [e("L"), e("L")],
+//!                 [e("0"), e("L")],
+//!             ],
+//!             holes: vec![],
+//!         }),
+//!         distance: e("T"),
+//!         mode: CombineMode::NewBody,
+//!     },
+//! );
+//! let hole = doc.add_feature(
+//!     "hole",
+//!     FeatureKind::Hole {
+//!         target: BodyRef::first(plate),
+//!         placement: Placement::world().with_offset([e("0"), e("0"), e("T")]),
+//!         position: [e("L / 2"), e("L / 2")],
+//!         diameter: e("D"),
+//!         depth: HoleDepth::ThroughAll,
+//!     },
+//! );
+//! let model = doc.regenerate();
+//! assert_eq!(model.status(hole), Some(&FeatureStatus::Ok));
+//! let [result] = model.final_bodies() else { panic!("one body") };
+//! let volume = model.volume(*result).unwrap();
+//! let (l, t, r) = (0.04_f64, 0.005_f64, 0.004_f64);
+//! let expected = l * l * t - core::f64::consts::PI * r * r * t;
+//! assert!((volume.value() - expected).abs() <= 1e-9 * expected);
+//! // The top cap keeps its persistent name through the hole cut.
+//! let top = FaceName::new(plate, FaceRole::CapEnd);
+//! assert!(model.resolve_face(*result, &top).is_ok());
+//! ```
+
+pub mod document;
+mod exec;
+pub mod expr;
+pub mod failure;
+pub mod feature;
+pub mod geom;
+pub mod naming;
+pub mod params;
+pub mod regen;
+pub mod serialize;
+
+#[cfg(test)]
+mod tests;
+
+pub use document::{DocError, Document, IssueKind, ReferenceIssue};
+pub use exec::{BuiltBody, MAX_PATTERN_COUNT};
+pub use expr::{EvalError, Expr, ExprError, ExprErrorKind, Scope};
+pub use failure::{FeatureFailure, InputError};
+pub use feature::{
+    BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
+    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RigidMotion,
+};
+pub use naming::{
+    BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, VertexName,
+};
+pub use params::{ParamError, Parameter, ParameterTable};
+pub use regen::{FeatureRecord, FeatureStatus, QueryError, RegenResult};
+pub use serialize::{ParseError, ParseErrorKind, parse_document, write_document};

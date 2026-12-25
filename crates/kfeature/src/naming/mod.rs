@@ -1,0 +1,299 @@
+//! Persistent topological naming.
+//!
+//! Names are semantic and independent of kernel entity identities and of
+//! regeneration order:
+//!
+//! - A face created by a feature is named by the creating feature, the
+//!   pattern instance, and a geometric [`FaceRole`] assigned by
+//!   [`classify`] from the feature's own construction geometry (the facade's
+//!   primitive constructors journal creations but no lineage).
+//! - Through a Boolean, each result face inherits the name of the operand
+//!   face it derives from, using the facade journal's `DerivedFrom`,
+//!   `Split`, `Merge`, and `Replaced` face lineage. Several result faces
+//!   deriving from one source face get [`NameStep::Split`] discriminators in
+//!   a deterministic geometric order. A face without face lineage falls
+//!   back to geometric matching against the operand faces (same supporting
+//!   surface); see [`propagate`].
+//! - Through a rigid copy, faces follow the copy's exact `DerivedFrom`
+//!   lineage; a copy that keeps its original appends [`NameStep::Copy`].
+//! - Edges and vertices are named by the sorted names of their adjacent
+//!   faces plus a deterministic ordinal ([`topology`]).
+
+pub mod classify;
+pub mod propagate;
+pub mod topology;
+
+use std::fmt;
+
+use kernel::FaceId;
+
+use crate::feature::FeatureId;
+
+/// Side of a block, by outward normal in the block's frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BlockSide {
+    /// Outward normal `-x`.
+    NegX,
+    /// Outward normal `+x`.
+    PosX,
+    /// Outward normal `-y`.
+    NegY,
+    /// Outward normal `+y`.
+    PosY,
+    /// Outward normal `-z`.
+    NegZ,
+    /// Outward normal `+z`.
+    PosZ,
+}
+
+impl BlockSide {
+    /// All sides in a fixed order.
+    pub const ALL: [BlockSide; 6] = [
+        BlockSide::NegX,
+        BlockSide::PosX,
+        BlockSide::NegY,
+        BlockSide::PosY,
+        BlockSide::NegZ,
+        BlockSide::PosZ,
+    ];
+
+    /// Stable spelling.
+    pub const fn name(self) -> &'static str {
+        match self {
+            BlockSide::NegX => "-x",
+            BlockSide::PosX => "+x",
+            BlockSide::NegY => "-y",
+            BlockSide::PosY => "+y",
+            BlockSide::NegZ => "-z",
+            BlockSide::PosZ => "+z",
+        }
+    }
+
+    /// Parse the stable spelling.
+    pub fn from_name(name: &str) -> Option<BlockSide> {
+        BlockSide::ALL.into_iter().find(|side| side.name() == name)
+    }
+}
+
+/// Construction role of a face within its creating feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FaceRole {
+    /// Cap at the start of a sweep (profile plane, cylinder base, the end
+    /// of a hole tool at its placement plane).
+    CapStart,
+    /// Cap at the end of a sweep (extrusion end, cylinder top, hole floor).
+    CapEnd,
+    /// Side swept by outer profile edge `i` (from point `i` to `i + 1`).
+    Side(u32),
+    /// Side swept by edge `edge` of profile hole `hole`.
+    HoleSide {
+        /// Hole index in the profile.
+        hole: u32,
+        /// Edge index within the hole.
+        edge: u32,
+    },
+    /// Cylindrical side of a cylinder or hole.
+    CylinderSide,
+    /// Block face.
+    BlockFace(BlockSide),
+}
+
+/// One provenance step appended to a face name after its creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NameStep {
+    /// The face was one of several pieces of a split source face; pieces
+    /// are numbered in deterministic geometric order.
+    Split(u32),
+    /// The face belongs to a copy made by this feature while the original
+    /// was kept.
+    Copy(FeatureId),
+}
+
+/// Persistent face name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FaceName {
+    /// Feature that created the face.
+    pub feature: FeatureId,
+    /// Pattern instance (0 for non-pattern features).
+    pub instance: u32,
+    /// Construction role.
+    pub role: FaceRole,
+    /// Later provenance steps, oldest first.
+    pub path: Vec<NameStep>,
+}
+
+impl FaceName {
+    /// Name of a face created directly by `feature` with `role`.
+    pub const fn new(feature: FeatureId, role: FaceRole) -> FaceName {
+        FaceName {
+            feature,
+            instance: 0,
+            role,
+            path: Vec::new(),
+        }
+    }
+
+    /// Copy with one more provenance step.
+    pub fn with_step(&self, step: NameStep) -> FaceName {
+        let mut name = self.clone();
+        name.path.push(step);
+        name
+    }
+}
+
+impl fmt::Display for FaceName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "f{}", self.feature.get())?;
+        if self.instance != 0 {
+            write!(f, "#{}", self.instance)?;
+        }
+        match self.role {
+            FaceRole::CapStart => f.write_str(":cap-start")?,
+            FaceRole::CapEnd => f.write_str(":cap-end")?,
+            FaceRole::Side(i) => write!(f, ":side{i}")?,
+            FaceRole::HoleSide { hole, edge } => write!(f, ":hole{hole}-side{edge}")?,
+            FaceRole::CylinderSide => f.write_str(":cylinder")?,
+            FaceRole::BlockFace(side) => write!(f, ":block{}", side.name())?,
+        }
+        for step in &self.path {
+            match step {
+                NameStep::Split(i) => write!(f, "/split{i}")?,
+                NameStep::Copy(id) => write!(f, "/copy{}", id.get())?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Persistent edge name: sorted adjacent face names plus an ordinal among
+/// edges sharing exactly that face set.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EdgeName {
+    /// Sorted, deduplicated adjacent face names.
+    pub faces: Vec<FaceName>,
+    /// Ordinal among edges with the same face set.
+    pub ordinal: u32,
+}
+
+/// Persistent vertex name: sorted incident face names plus an ordinal.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VertexName {
+    /// Sorted, deduplicated incident face names.
+    pub faces: Vec<FaceName>,
+    /// Ordinal among vertices with the same face set.
+    pub ordinal: u32,
+}
+
+/// Typed name-resolution failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NameError {
+    /// No entity currently carries the name.
+    Dangling(String),
+    /// Several entities carry the name.
+    Ambiguous {
+        /// Displayed name.
+        name: String,
+        /// Number of carriers.
+        count: usize,
+    },
+}
+
+impl fmt::Display for NameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for NameError {}
+
+/// Face names of one body: every face of the body, named or not, in the
+/// body's face order.
+#[derive(Debug, Clone, Default)]
+pub struct FaceNames {
+    entries: Vec<(FaceId, Option<FaceName>)>,
+}
+
+impl FaceNames {
+    /// Build from entries in body face order.
+    pub fn new(entries: Vec<(FaceId, Option<FaceName>)>) -> FaceNames {
+        FaceNames { entries }
+    }
+
+    /// Entries in body face order.
+    pub fn entries(&self) -> &[(FaceId, Option<FaceName>)] {
+        &self.entries
+    }
+
+    /// Name of one face.
+    pub fn name_of(&self, face: &FaceId) -> Option<&FaceName> {
+        self.entries
+            .iter()
+            .find(|(id, _)| id == face)
+            .and_then(|(_, name)| name.as_ref())
+    }
+
+    /// Number of faces without a name.
+    pub fn unnamed_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|(_, name)| name.is_none())
+            .count()
+    }
+
+    /// Resolve a name to the unique face carrying it.
+    pub fn resolve(&self, name: &FaceName) -> Result<FaceId, NameError> {
+        let mut found = self
+            .entries
+            .iter()
+            .filter(|(_, carried)| carried.as_ref() == Some(name));
+        match (found.next(), found.count()) {
+            (Some((id, _)), 0) => Ok(id.clone()),
+            (None, _) => Err(NameError::Dangling(name.to_string())),
+            (Some(_), extra) => Err(NameError::Ambiguous {
+                name: name.to_string(),
+                count: extra + 1,
+            }),
+        }
+    }
+
+    /// Every face carrying `name` itself or `name` followed only by
+    /// [`NameStep::Split`] steps, in body face order: the pieces a face was
+    /// split into.
+    pub fn resolve_pieces(&self, name: &FaceName) -> Vec<FaceId> {
+        self.entries
+            .iter()
+            .filter(|(_, carried)| {
+                carried.as_ref().is_some_and(|carried| {
+                    carried.feature == name.feature
+                        && carried.instance == name.instance
+                        && carried.role == name.role
+                        && carried.path.starts_with(&name.path)
+                        && carried
+                            .path
+                            .get(name.path.len()..)
+                            .unwrap_or_default()
+                            .iter()
+                            .all(|step| matches!(step, NameStep::Split(_)))
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Sorted names carried by more than one face.
+    pub fn duplicated(&self) -> Vec<FaceName> {
+        let mut names: Vec<&FaceName> = self
+            .entries
+            .iter()
+            .filter_map(|(_, n)| n.as_ref())
+            .collect();
+        names.sort();
+        let mut out: Vec<FaceName> = names
+            .windows(2)
+            .filter(|pair| pair.first() == pair.get(1))
+            .filter_map(|pair| pair.first().map(|name| (*name).clone()))
+            .collect();
+        out.dedup();
+        out
+    }
+}
