@@ -1,0 +1,608 @@
+//! Local inquiry by entity: what a dimensioning or mating tool reads off
+//! one edge, face or vertex.
+
+use super::index::{EdgeData, Inquiry, Place};
+use super::nearest::admit;
+use super::{QueryError, onface};
+use crate::brep::{EdgeIx, FaceIx, VertexIx};
+use crate::geom::{Curve, Surface, TAU, norm_angle, torus_eval, torus_uv};
+use crate::measure::{MeasureError, face_terms, quad};
+use crate::numeric::{EPS_ON, Mag, iabs, mag};
+use kcore::math::{atan2, sincos};
+use kgeom::vec::{Point3, Vec3};
+
+const PI: f64 = core::f64::consts::PI;
+/// Samples per edge when following an angle along it.
+const STEPS: usize = 64;
+/// Angles closer than this are the same.
+const ANGLE: f64 = 1e-9;
+
+/// Class and defining values of an edge's carrier.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum CurveKind {
+    /// Straight line, parameter in length.
+    Line {
+        /// Point at parameter zero.
+        origin: Point3,
+        /// Unit direction.
+        direction: Vec3,
+    },
+    /// Circle, parameter in radians counter-clockwise about the axis.
+    Circle {
+        /// Center.
+        center: Point3,
+        /// Unit axis.
+        axis: Vec3,
+        /// Radius.
+        radius: f64,
+    },
+    /// Ellipse, parameter in radians: `center + a cos t·m + b sin t·m⊥`.
+    Ellipse {
+        /// Center.
+        center: Point3,
+        /// Unit axis.
+        axis: Vec3,
+        /// Unit direction `m` of the major radius.
+        major_axis: Vec3,
+        /// Major radius.
+        major_radius: f64,
+        /// Minor radius.
+        minor_radius: f64,
+    },
+}
+
+/// Values of one edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeInfo {
+    /// Carrier class and values.
+    pub curve: CurveKind,
+    /// Carrier parameters of the start and the end.
+    pub range: (f64, f64),
+    /// End vertices in the direction of increasing parameter; absent for a
+    /// complete circle or ellipse.
+    pub vertices: Option<[VertexIx; 2]>,
+    /// Points at the ends of the range (equal on a closed edge).
+    pub ends: [Point3; 2],
+    /// Arc length: exact on lines and circles, by quadrature to rounding on
+    /// ellipses.
+    pub length: f64,
+}
+
+/// A point of an edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgePoint {
+    /// Carrier parameter.
+    pub parameter: f64,
+    /// Position.
+    pub point: Point3,
+    /// Unit tangent in the direction of increasing parameter.
+    pub tangent: Vec3,
+    /// Curvature.
+    pub curvature: f64,
+}
+
+/// Class and defining values of a face's carrier.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum SurfaceKind {
+    /// Plane.
+    Plane {
+        /// Chart origin.
+        origin: Point3,
+        /// Unit normal, outward from the solid.
+        normal: Vec3,
+    },
+    /// Cylinder.
+    Cylinder {
+        /// Point of the axis at height zero.
+        origin: Point3,
+        /// Unit axis.
+        axis: Vec3,
+        /// Radius.
+        radius: f64,
+    },
+    /// Cone.
+    Cone {
+        /// Apex.
+        apex: Point3,
+        /// Unit axis, pointing from the apex into the face's nappe.
+        axis: Vec3,
+        /// Angle between the axis and a ruling.
+        half_angle: f64,
+    },
+    /// Sphere.
+    Sphere {
+        /// Center.
+        center: Point3,
+        /// Radius.
+        radius: f64,
+    },
+    /// Torus.
+    Torus {
+        /// Center.
+        center: Point3,
+        /// Unit axis.
+        axis: Vec3,
+        /// Radius of the spine circle.
+        major_radius: f64,
+        /// Radius of the tube.
+        minor_radius: f64,
+    },
+}
+
+/// Values of one face.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FaceInfo {
+    /// Carrier class and values.
+    pub surface: SurfaceKind,
+    /// The outward normal is the carrier's natural normal: away from the
+    /// axis, center or spine. False for a hole or fillet of that shape.
+    pub convex: bool,
+    /// Area.
+    pub area: f64,
+    /// Length of all boundary loops.
+    pub perimeter: f64,
+    /// Extent of the face in the first parameter of its carrier's chart:
+    /// `x` on a plane, else the angle about the axis, starting in
+    /// `[0, 2π)` and at most a full turn long.
+    pub u: (f64, f64),
+    /// Extent in the second parameter: `y` on a plane, height on a
+    /// cylinder, signed distance along the ruling on a cone, latitude on a
+    /// sphere, tube angle on a torus.
+    pub v: (f64, f64),
+}
+
+/// The geometry of a face at one of its points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FacePoint {
+    /// The point, projected onto the carrier.
+    pub point: Point3,
+    /// Chart parameters (see [`FaceInfo::u`]).
+    pub uv: [f64; 2],
+    /// Outward unit normal.
+    pub normal: Vec3,
+    /// Principal curvatures, positive where the face bulges outward (`1/r`
+    /// on a ball, `-1/r` in a hole), largest magnitude first.
+    pub curvatures: [f64; 2],
+    /// Unit principal directions of `curvatures`.
+    pub directions: [Vec3; 2],
+}
+
+fn invalid(what: &'static str) -> QueryError {
+    QueryError::InvalidInput { what }
+}
+
+/// Arc length of a carrier over `[a, b]`.
+fn length(c: &Curve, a: f64, b: f64) -> Result<f64, QueryError> {
+    match *c {
+        Curve::Line { .. } => Ok(b - a),
+        Curve::Circle(_, r) => Ok(r * (b - a)),
+        Curve::Ellipse(_, p, q) => {
+            let panels = ((b - a).abs() / 0.4) as usize + 1;
+            let speed = |t: f64| {
+                let (s, c) = sincos(t);
+                (p * p * s * s + q * q * c * c).sqrt()
+            };
+            quad::adaptive(&mut |t| Some([speed(t)]), a, b, panels, [1e-12 * p])
+                .map(|v| v[0])
+                .ok_or(QueryError::Measure(MeasureError::InvalidIndex))
+        }
+    }
+}
+
+impl Inquiry {
+    fn edge_data(&self, edge: EdgeIx) -> Result<&EdgeData, QueryError> {
+        self.edges
+            .get(edge.0)
+            .ok_or(invalid("edge index out of range"))
+    }
+
+    /// Position of a vertex.
+    pub fn vertex_point(&self, vertex: VertexIx) -> Result<Point3, QueryError> {
+        self.vertices
+            .get(vertex.0)
+            .copied()
+            .ok_or(invalid("vertex index out of range"))
+    }
+
+    /// Class, values, ends and length of an edge.
+    pub fn edge_info(&self, edge: EdgeIx) -> Result<EdgeInfo, QueryError> {
+        let e = self.edge_data(edge)?;
+        let (t0, t1) = e.range;
+        Ok(EdgeInfo {
+            curve: match e.curve {
+                Curve::Line { o, d } => CurveKind::Line {
+                    origin: o,
+                    direction: d,
+                },
+                Curve::Circle(f, radius) => CurveKind::Circle {
+                    center: f.o,
+                    axis: f.z,
+                    radius,
+                },
+                Curve::Ellipse(f, a, b) => CurveKind::Ellipse {
+                    center: f.o,
+                    axis: f.z,
+                    major_axis: f.x,
+                    major_radius: a,
+                    minor_radius: b,
+                },
+            },
+            range: e.range,
+            vertices: e.ends.map(|v| v.map(VertexIx)),
+            ends: match e.ends {
+                Some([a, b]) => [self.vertices[a], self.vertices[b]],
+                None => [e.curve.eval(t0); 2],
+            },
+            length: length(&e.curve, t0, t1)?,
+        })
+    }
+
+    /// Point, tangent and curvature of an edge at a carrier parameter in
+    /// its range.
+    pub fn edge_at(&self, edge: EdgeIx, parameter: f64) -> Result<EdgePoint, QueryError> {
+        let e = self.edge_data(edge)?;
+        if !(parameter >= e.range.0 && parameter <= e.range.1) {
+            return Err(invalid("edge parameter outside the edge"));
+        }
+        let speed = e.piece.piece.deriv(parameter);
+        let curvature = match e.curve {
+            Curve::Line { .. } => 0.0,
+            Curve::Circle(_, r) => 1.0 / r,
+            Curve::Ellipse(_, a, b) => {
+                let v = speed.norm();
+                a * b / (v * v * v)
+            }
+        };
+        Ok(EdgePoint {
+            parameter,
+            point: e.curve.eval(parameter),
+            tangent: speed.normalized().ok_or(invalid("edge has no tangent"))?,
+            curvature,
+        })
+    }
+
+    /// Point, tangent and curvature of an edge at a fraction of its arc
+    /// length, from zero at its start to one at its end.
+    pub fn edge_at_fraction(&self, edge: EdgeIx, fraction: f64) -> Result<EdgePoint, QueryError> {
+        let e = self.edge_data(edge)?;
+        if !(0.0..=1.0).contains(&fraction) {
+            return Err(invalid("edge fraction outside [0, 1]"));
+        }
+        let (t0, t1) = e.range;
+        let mut t = t0 + (t1 - t0) * fraction;
+        if let Curve::Ellipse(..) = e.curve
+            && fraction > 0.0
+            && fraction < 1.0
+        {
+            let target = fraction * length(&e.curve, t0, t1)?;
+            let (mut lo, mut hi) = (t0, t1);
+            for _ in 0..60 {
+                let miss = length(&e.curve, t0, t)? - target;
+                if miss > 0.0 {
+                    hi = t;
+                } else {
+                    lo = t;
+                }
+                let next = t - miss / e.piece.piece.deriv(t).norm();
+                let next = if next > lo && next < hi {
+                    next
+                } else {
+                    0.5 * (lo + hi)
+                };
+                if (next - t).abs() <= 1e-15 * (1.0 + t.abs()) {
+                    break;
+                }
+                t = next;
+            }
+        }
+        self.edge_at(edge, t.clamp(t0, t1))
+    }
+
+    /// Class, values, area, perimeter and chart extent of a face.
+    pub fn face_info(&self, face: FaceIx) -> Result<FaceInfo, QueryError> {
+        let f = self
+            .faces
+            .get(face.0)
+            .ok_or(invalid("face index out of range"))?;
+        let surface = match f.surf {
+            Surface::Plane(fr) => SurfaceKind::Plane {
+                origin: fr.o,
+                normal: fr.z * f.sign,
+            },
+            Surface::Cyl(fr, radius) => SurfaceKind::Cylinder {
+                origin: fr.o,
+                axis: fr.z,
+                radius,
+            },
+            Surface::Cone(c) => SurfaceKind::Cone {
+                apex: c.apex(),
+                axis: c.f.z * f.nappe,
+                half_angle: atan2(c.sa, c.ca),
+            },
+            Surface::Sphere(fr, radius) => SurfaceKind::Sphere {
+                center: fr.o,
+                radius,
+            },
+            Surface::Torus(fr, major_radius, minor_radius) => SurfaceKind::Torus {
+                center: fr.o,
+                axis: fr.z,
+                major_radius,
+                minor_radius,
+            },
+        };
+        let mut perimeter = 0.0;
+        for &e in &f.edges {
+            let e = &self.edges[e];
+            perimeter += length(&e.curve, e.range.0, e.range.1)?;
+        }
+        let area = face_terms(&self.brep, face.0)
+            .map_err(QueryError::Measure)?
+            .area;
+        let (u, v) = self.chart_extent(face.0)?;
+        Ok(FaceInfo {
+            surface,
+            convex: f.sign > 0.0,
+            area,
+            perimeter,
+            u,
+            v,
+        })
+    }
+
+    /// Normal, chart parameters and principal curvatures of a face at a
+    /// point on it.
+    pub fn face_at(&self, face: FaceIx, p: Point3) -> Result<FacePoint, QueryError> {
+        admit(p)?;
+        let f = self
+            .faces
+            .get(face.0)
+            .ok_or(invalid("face index out of range"))?;
+        let point = f.surf.project(p);
+        let place = match mag(iabs(super::contact::offset(
+            &f.surf,
+            f.nappe,
+            crate::numeric::IVec3::of(p),
+        ))) {
+            Mag::On => self.place(face.0, point),
+            Mag::Off => Place::Outside,
+            Mag::Ambiguous => Place::Unsure,
+        };
+        match place {
+            Place::Outside => return Err(invalid("point is not on the face")),
+            Place::Unsure => {
+                return Err(QueryError::Ambiguous {
+                    what: "point in the guard band of the face",
+                    at: p.to_array(),
+                });
+            }
+            _ => {}
+        }
+        let normal = self.normal(face.0, point);
+        let about = |fr: &crate::geom::Fr| {
+            let l = fr.local(point);
+            let m = (fr.x * l.x + fr.y * l.y).normalized().unwrap_or(fr.x);
+            (l, m, (l.x * l.x + l.y * l.y).sqrt())
+        };
+        let (uv, curvatures, directions) = match f.surf {
+            Surface::Plane(fr) => {
+                let l = fr.local(point);
+                ([l.x, l.y], [0.0, 0.0], [fr.x, fr.y])
+            }
+            Surface::Cyl(fr, r) => {
+                let (l, m, _) = about(&fr);
+                (
+                    [norm_angle(atan2(l.y, l.x)), l.z],
+                    [1.0 / r, 0.0],
+                    [fr.z.cross(m), fr.z],
+                )
+            }
+            Surface::Cone(c) => {
+                let (u, v) = c.uv(point);
+                let (_, m, rho) = about(&c.f);
+                let ruling = m * c.sa + c.f.z * (c.ca * f.nappe);
+                (
+                    [u, v],
+                    [c.ca / rho.max(f64::MIN_POSITIVE), 0.0],
+                    [c.f.z.cross(m), ruling],
+                )
+            }
+            Surface::Sphere(fr, r) => {
+                let (l, m, rho) = about(&fr);
+                let east = fr.z.cross(m);
+                let out = (point - fr.o) * (1.0 / r);
+                (
+                    [norm_angle(atan2(l.y, l.x)), atan2(l.z, rho)],
+                    [1.0 / r; 2],
+                    [east, out.cross(east)],
+                )
+            }
+            Surface::Torus(fr, big, small) => {
+                let (u, v) = torus_uv(&fr, big, point);
+                let (_, m, rho) = about(&fr);
+                let (sv, cv) = sincos(v);
+                (
+                    [u, v],
+                    [1.0 / small, cv / rho],
+                    [fr.z * cv - m * sv, fr.z.cross(m)],
+                )
+            }
+        };
+        let mut out = FacePoint {
+            point,
+            uv,
+            normal,
+            curvatures: curvatures.map(|k| if k == 0.0 { 0.0 } else { k * f.sign }),
+            directions,
+        };
+        if out.curvatures[1].abs() > out.curvatures[0].abs() {
+            out.curvatures.swap(0, 1);
+            out.directions.swap(0, 1);
+        }
+        Ok(out)
+    }
+
+    /// Extent of a face in the chart of its carrier.
+    #[allow(clippy::type_complexity)]
+    fn chart_extent(&self, face: usize) -> Result<((f64, f64), (f64, f64)), QueryError> {
+        let f = &self.faces[face];
+        let fr = *f.surf.frame();
+        // Exact extent of the edges along an axis of the frame.
+        let along = |d: Vec3| {
+            f.edges
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |x, &e| {
+                    let (lo, hi) = super::bounds::edge_extremes(&self.edges[e].piece, d);
+                    (x.0.min(lo - fr.o.dot(d)), x.1.max(hi - fr.o.dot(d)))
+                })
+        };
+        let on_face = |p: Vec3| {
+            onface::locate(&f.surf, f.sign, &f.loops, p, EPS_ON) == onface::Membership::In
+        };
+        let longitude = |p: Vec3| {
+            let l = fr.local(p);
+            let flip = matches!(f.surf, Surface::Cone(_)) && f.nappe < 0.0;
+            (
+                atan2(l.y, l.x) + if flip { PI } else { 0.0 },
+                (l.x * l.x + l.y * l.y).sqrt(),
+            )
+        };
+        Ok(match f.surf {
+            Surface::Plane(_) => (along(fr.x), along(fr.y)),
+            // A ruling that no edge touches lies outside a bounded face.
+            Surface::Cyl(..) => (self.turn(face, &longitude, &|_| false), along(fr.z)),
+            Surface::Cone(c) => {
+                let (lo, hi) = along(fr.z);
+                (
+                    self.turn(face, &longitude, &|_| false),
+                    (lo / c.ca, hi / c.ca),
+                )
+            }
+            Surface::Sphere(_, r) => {
+                let (lo, hi) = along(fr.z);
+                let latitude = |h: f64| {
+                    let h = h.clamp(-r, r);
+                    atan2(h, (r * r - h * h).max(0.0).sqrt())
+                };
+                let v = |h: f64, pole: f64| {
+                    let p = fr.o + fr.z * (pole * r);
+                    if f.edges.is_empty() || on_face(p) {
+                        pole * 0.5 * PI
+                    } else {
+                        latitude(h)
+                    }
+                };
+                let u = self.turn(face, &longitude, &|u| on_face(fr.o + fr.radial(u) * r));
+                (u, (v(lo, -1.0), v(hi, 1.0)))
+            }
+            Surface::Torus(_, big, small) => {
+                let tube = |p: Vec3| {
+                    let l = fr.local(p);
+                    (atan2(l.z, (l.x * l.x + l.y * l.y).sqrt() - big), small)
+                };
+                (
+                    self.turn(face, &longitude, &|u| {
+                        on_face(torus_eval(&fr, big, small, u, 0.7))
+                    }),
+                    self.turn(face, &tube, &|v| {
+                        on_face(torus_eval(&fr, big, small, 0.7, v))
+                    }),
+                )
+            }
+        })
+    }
+
+    /// Range of an angle over a face: the arcs its edges cover, joined with
+    /// the gaps between them that `inside` places on the face. `angle` gives
+    /// the angle of a point and its distance from the angle's axis.
+    fn turn(
+        &self,
+        face: usize,
+        angle: &dyn Fn(Vec3) -> (f64, f64),
+        inside: &dyn Fn(f64) -> bool,
+    ) -> (f64, f64) {
+        let full = (0.0, TAU);
+        let mut arcs: Vec<(f64, f64)> = Vec::new();
+        for &e in &self.faces[face].edges {
+            let edge = &self.edges[e];
+            let (t0, t1) = edge.range;
+            let at = |t: f64| angle(edge.curve.eval(t)).0;
+            // Follow the angle; start a new arc where the edge passes the
+            // axis and the angle jumps by half a turn.
+            let mut lift = at(t0);
+            let (mut lo, mut hi) = (lift, lift);
+            let mut knots: Vec<f64> = (1..=STEPS)
+                .map(|k| t0 + (t1 - t0) * (k as f64) / (STEPS as f64))
+                .collect();
+            knots.extend(self.turning_points(face, e));
+            knots.sort_by(f64::total_cmp);
+            for t in knots {
+                let step = norm_angle(at(t) - lift + PI) - PI;
+                lift += step;
+                if step.abs() > 3.0 {
+                    arcs.push((lo, hi));
+                    (lo, hi) = (lift, lift);
+                } else {
+                    (lo, hi) = (lo.min(lift), hi.max(lift));
+                }
+            }
+            arcs.push((lo, hi));
+        }
+        if arcs.is_empty() || arcs.iter().any(|a| a.1 - a.0 >= TAU - ANGLE) {
+            return full;
+        }
+        for a in &mut arcs {
+            let start = norm_angle(a.0);
+            *a = (start, start + a.1 - a.0);
+        }
+        arcs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // The widest gap off the face bounds the range.
+        let mut widest: Option<(f64, f64)> = None;
+        let mut end = arcs.iter().fold(0.0_f64, |m, a| m.max(a.1)) - TAU;
+        for &(lo, hi) in &arcs {
+            if lo > end + ANGLE
+                && !inside(0.5 * (lo + end))
+                && widest.is_none_or(|w| lo - end > w.1 - w.0)
+            {
+                widest = Some((end, lo));
+            }
+            end = end.max(hi);
+        }
+        match widest {
+            None => full,
+            Some((from, to)) => {
+                let start = norm_angle(to);
+                (start, start + TAU - (to - from))
+            }
+        }
+    }
+
+    /// Parameters where the angle about the axis of a face's carrier turns
+    /// back along an edge: `(Q × Q')·z = 0`.
+    fn turning_points(&self, face: usize, e: usize) -> Vec<f64> {
+        let fr = self.faces[face].surf.frame();
+        let edge = &self.edges[e];
+        let super::pieces::Piece3::Conic { o, a, b } = edge.piece.piece else {
+            return Vec::new();
+        };
+        let w = o - fr.o;
+        let (p, q, c) = (
+            w.cross(b).dot(fr.z),
+            -w.cross(a).dot(fr.z),
+            a.cross(b).dot(fr.z),
+        );
+        let amplitude = (p * p + q * q).sqrt();
+        if amplitude <= c.abs() || amplitude == 0.0 {
+            return Vec::new();
+        }
+        let ratio = -c / amplitude;
+        let half = atan2((1.0 - ratio * ratio).sqrt(), ratio);
+        let phase = atan2(q, p);
+        [phase - half, phase + half]
+            .into_iter()
+            .map(|t| edge.range.0 + norm_angle(t - edge.range.0))
+            .filter(|t| *t < edge.range.1)
+            .collect()
+    }
+}

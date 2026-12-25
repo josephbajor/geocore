@@ -1,5 +1,7 @@
-//! Read-only inquiries on [`Brep`] solids: tight bounding boxes and plane
-//! sections.
+//! Read-only inquiries on [`Brep`](crate::brep::Brep) solids: tight bounding
+//! boxes, plane sections, rays and picking, nearest points, point
+//! classification, distances between solids, and the values of single
+//! entities.
 //!
 //! * [`bounds`] / [`bounds_in`] — the tight axis-aligned box of the solid in
 //!   the world frame or in a caller's frame, from the exact extents of every
@@ -8,26 +10,76 @@
 //!   outlines of line, circle-arc and ellipse-arc pieces in the plane's
 //!   coordinates, with exact area, perimeter and centroid (see
 //!   [`section`](mod@section)).
+//! * [`ray_cast`] — every contact of a ray with the boundary: entity, point,
+//!   normal, entering, leaving or grazing (see [`ray`]); [`pick`] — the
+//!   vertex, edge or face a selection ray means (see [`mod@pick`]).
+//! * [`closest_point`], [`signed_distance`], [`classify`] — the nearest
+//!   boundary point and the side a point lies on, with "on the boundary" as
+//!   an answer rather than an error (see [`nearest`]).
+//! * [`distance`] — the minimum distance of two solids with its witness
+//!   points, contact, or interference (see [`clearance`]).
+//! * [`Inquiry`] — a solid prepared once for many of these, and the values
+//!   of its edges, faces and vertices (see [`entity`]).
 //!
 //! Every decision is either certified with an explicit margin or refused
 //! with a typed [`QueryError`]; nothing is guessed.
 
 pub mod bounds;
+pub mod clearance;
+mod contact;
+mod cover;
+mod critical;
+pub mod entity;
+mod expansion;
+mod index;
+pub mod nearest;
 mod onface;
+pub mod pick;
 mod pieces;
+pub mod ray;
 pub mod section;
 
 #[cfg(test)]
 mod tests_bounds;
 #[cfg(test)]
+mod tests_distance;
+#[cfg(test)]
+mod tests_entity;
+#[cfg(test)]
+mod tests_nearest;
+#[cfg(test)]
+mod tests_occt;
+#[cfg(test)]
+mod tests_ray;
+#[cfg(test)]
 mod tests_section;
+#[cfg(test)]
+mod tests_zoo;
 
 use crate::boolean::BooleanError;
+use crate::brep::{EdgeIx, FaceIx, VertexIx};
 use crate::measure::MeasureError;
 use core::fmt;
 
 pub use bounds::{Bounds, bounds, bounds_in};
+pub use clearance::{Clearance, Witness, distance};
+pub use entity::{CurveKind, EdgeInfo, EdgePoint, FaceInfo, FacePoint, SurfaceKind};
+pub use index::Inquiry;
+pub use nearest::{Nearest, PointClass, SignedDistance, classify, closest_point, signed_distance};
+pub use pick::{Aperture, Pick, pick};
+pub use ray::{Crossing, Hit, ray_cast};
 pub use section::{Outline, OutlinePiece, Section, SectionRegion, section};
+
+/// A boundary entity of a solid, by its index in the form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Entity {
+    /// A face, away from its boundary.
+    Face(FaceIx),
+    /// An edge, away from its ends.
+    Edge(EdgeIx),
+    /// A vertex.
+    Vertex(VertexIx),
+}
 
 /// Why an inquiry could not be answered.
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +87,12 @@ pub use section::{Outline, OutlinePiece, Section, SectionRegion, section};
 pub enum QueryError {
     /// The form has no face, so there is nothing to bound or cut.
     Empty,
+    /// A point, direction, index or parameter given by the caller is out of
+    /// range.
+    InvalidInput {
+        /// What is wrong with it.
+        what: &'static str,
+    },
     /// The caller's frame has a non-finite origin or axis.
     InvalidFrame,
     /// An index in the form is out of range or a carrier is not finite.

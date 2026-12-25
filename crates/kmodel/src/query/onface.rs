@@ -1,11 +1,11 @@
-//! Certified location of a point of a sphere or torus carrier relative to
-//! one face on it.
+//! Certified location of a carrier point relative to one face on it.
 //!
-//! A *path* of circular legs on the carrier is walked from the point; each
-//! leg is the section of the carrier by a plane (a great circle of a sphere,
-//! a meridian or parallel circle of a torus), so its crossings with a conic
-//! boundary edge are the roots of `A₀ + A₁ cos t + A₂ sin t = 0`, in closed
-//! form. At the first crossing the face lies to the left of the boundary
+//! A *path* of legs on the carrier is walked from the point; each leg is a
+//! straight or circular section of the carrier by a plane (a line of a
+//! plane, a ruling or coaxial circle of a cylinder or cone, a great circle
+//! of a sphere, a meridian or parallel circle of a torus), so its crossings
+//! with a boundary edge are the roots of `A₀ + A₁ t = 0` or
+//! `A₀ + A₁ cos t + A₂ sin t = 0`, in closed form. At the first crossing the face lies to the left of the boundary
 //! seen from outside (the loop convention of [`crate::brep`]): if the path
 //! leaves the face there the point is on the face, otherwise not.
 //!
@@ -18,7 +18,7 @@
 //! [`Membership::Unknown`], as is a point no path decides.
 
 use super::pieces::{Piece3, Use};
-use crate::geom::{Fr, Surface, norm_angle};
+use crate::geom::{ConeG, Fr, Surface, finite3, norm_angle};
 use kcore::math::{atan2, sincos};
 use kgeom::vec::Vec3;
 
@@ -45,21 +45,80 @@ pub(crate) enum Membership {
     Unknown,
 }
 
-/// One circular leg `c + ρ (cos s·e1 + sin s·e2)`, `s ∈ [s0, s0 + sweep]`.
+/// One leg of a path.
 #[derive(Debug, Clone, Copy)]
-struct Leg {
-    c: Vec3,
-    e1: Vec3,
-    e2: Vec3,
-    rho: f64,
-    s0: f64,
-    sweep: f64,
+enum Leg {
+    /// `c + ρ (cos s·e1 + sin s·e2)`, `s ∈ [s0, s0 + sweep]`.
+    Arc {
+        c: Vec3,
+        e1: Vec3,
+        e2: Vec3,
+        rho: f64,
+        s0: f64,
+        sweep: f64,
+    },
+    /// `o + s·d`, `s ∈ [0, len]`, in the plane through it with normal `n`;
+    /// `size` is the carrier's scale.
+    Straight {
+        o: Vec3,
+        d: Vec3,
+        n: Vec3,
+        len: f64,
+        size: f64,
+    },
 }
 
 impl Leg {
-    fn direction(&self, s: f64) -> Vec3 {
-        let (sn, cs) = sincos(s);
-        self.e2 * cs - self.e1 * sn
+    /// Plane of the leg: a point and the unit normal.
+    fn plane(&self) -> (Vec3, Vec3) {
+        match *self {
+            Leg::Arc { c, e1, e2, .. } => (c, e1.cross(e2)),
+            Leg::Straight { o, n, .. } => (o, n),
+        }
+    }
+
+    /// Length along the path.
+    fn length(&self) -> f64 {
+        match *self {
+            Leg::Arc { rho, sweep, .. } => rho * sweep,
+            Leg::Straight { len, .. } => len,
+        }
+    }
+
+    /// Path length from the leg's start to the point `x` of its plane, and
+    /// that length measured the other way round for a circle (infinite for
+    /// a line); `None` off the leg's line or circle.
+    fn offset(&self, x: Vec3, guard: f64) -> Option<(f64, f64)> {
+        match *self {
+            Leg::Arc {
+                c, e1, e2, rho, s0, ..
+            } => {
+                let r = x - c;
+                if (r.norm() - rho).abs() > 1e-6 * (rho + guard) {
+                    return None;
+                }
+                let turn = norm_angle(atan2(r.dot(e2), r.dot(e1)) - s0);
+                Some((turn * rho, (TAU - turn) * rho))
+            }
+            Leg::Straight { o, d, size, .. } => {
+                let r = x - o;
+                let s = r.dot(d);
+                ((r - d * s).norm() <= 1e-6 * size + guard).then_some((s, f64::INFINITY))
+            }
+        }
+    }
+
+    /// Unit direction at path length `at` from the leg's start.
+    fn direction(&self, at: f64) -> Vec3 {
+        match *self {
+            Leg::Arc {
+                e1, e2, rho, s0, ..
+            } => {
+                let (sn, cs) = sincos(s0 + at / rho);
+                e2 * cs - e1 * sn
+            }
+            Leg::Straight { d, .. } => d,
+        }
     }
 }
 
@@ -81,6 +140,9 @@ pub(crate) fn locate(
     if loops.is_empty() {
         // Only a whole sphere or torus has no boundary.
         return Membership::In;
+    }
+    if !finite3(p) {
+        return Membership::Unknown;
     }
     let mut tried = 0;
     // Whole circles through the point first, then paths through boundary
@@ -110,38 +172,140 @@ pub(crate) fn locate(
     Membership::Unknown
 }
 
-/// The meridian and (when transversal) the parallel of a torus through `p`.
-fn circles(surface: &Surface, p: Vec3) -> [Option<Vec<Leg>>; 2] {
+/// The coaxial circle of radius `rho` at height `h` of a surface of
+/// revolution, from angle `u` through `sweep`.
+fn parallel(fr: &Fr, rho: f64, h: f64, u: f64, sweep: f64) -> Leg {
+    Leg::Arc {
+        c: fr.o + fr.z * h,
+        e1: fr.x,
+        e2: fr.y,
+        rho,
+        s0: u,
+        sweep,
+    }
+}
+
+/// The meridian circle at longitude `u` of a torus.
+fn meridian(fr: &Fr, major: f64, minor: f64, u: f64, s0: f64, sweep: f64) -> Leg {
+    Leg::Arc {
+        c: fr.o + fr.radial(u) * major,
+        e1: fr.radial(u),
+        e2: fr.z,
+        rho: minor,
+        s0,
+        sweep,
+    }
+}
+
+/// A cylinder or cone as rulings: the point at angle `u` and height `h` is
+/// `o + z·h + radial(u)·(r + k·h)`.
+#[derive(Clone, Copy)]
+struct Ruled {
+    fr: Fr,
+    r: f64,
+    k: f64,
+}
+
+impl Ruled {
+    fn of(surface: &Surface) -> Option<Ruled> {
+        match *surface {
+            Surface::Cyl(fr, r) => Some(Ruled { fr, r, k: 0.0 }),
+            Surface::Cone(c) => Some(Ruled {
+                fr: c.f,
+                r: c.r,
+                k: ConeG::tan(&c),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Angle and height of a carrier point.
+    fn uh(&self, p: Vec3) -> (f64, f64) {
+        let l = self.fr.local(p);
+        let flip = self.r + self.k * l.z < 0.0;
+        let (y, x) = if flip { (-l.y, -l.x) } else { (l.y, l.x) };
+        (atan2(y, x), l.z)
+    }
+
+    fn circle(&self, h: f64, u: f64, sweep: f64) -> Leg {
+        let rho = self.r + self.k * h;
+        let u = if rho < 0.0 { u + 0.5 * TAU } else { u };
+        parallel(&self.fr, rho.abs(), h, u, sweep)
+    }
+
+    /// The ruling at `u` from height `h` towards `up`, for the height `dh`.
+    fn ruling(&self, u: f64, h: f64, up: bool, dh: f64) -> Leg {
+        let radial = self.fr.radial(u);
+        let slope = (1.0 + self.k * self.k).sqrt();
+        let along = (self.fr.z + radial * self.k) * (1.0 / slope);
+        Leg::Straight {
+            o: self.fr.o + self.fr.z * h + radial * (self.r + self.k * h),
+            d: if up { along } else { -along },
+            n: self.fr.z.cross(radial),
+            len: dh * slope,
+            size: self.r.min((self.r + self.k * h).abs()),
+        }
+    }
+}
+
+/// Paths through `p` that need no target: whole coaxial circles and
+/// meridians, and complete rulings.
+fn circles(surface: &Surface, p: Vec3) -> [Option<Vec<Leg>>; 3] {
+    if let Some(ruled) = Ruled::of(surface) {
+        let (u, h) = ruled.uh(p);
+        return [
+            Some(vec![ruled.ruling(u, h, true, f64::INFINITY)]),
+            Some(vec![ruled.ruling(u, h, false, f64::INFINITY)]),
+            Some(vec![ruled.circle(h, u, TAU)]),
+        ];
+    }
     let Surface::Torus(fr, major, minor) = *surface else {
-        return [None, None];
+        return [None, None, None];
     };
     let (u, v) = torus_angles(&fr, major, p);
     let (sv, cv) = sincos(v);
     [
-        Some(vec![Leg {
-            c: fr.o + fr.radial(u) * major,
-            e1: fr.radial(u),
-            e2: fr.z,
-            rho: minor,
-            s0: v,
-            sweep: TAU,
-        }]),
-        (cv.abs() >= 1e-3).then(|| {
-            vec![Leg {
-                c: fr.o + fr.z * (minor * sv),
-                e1: fr.x,
-                e2: fr.y,
-                rho: major + minor * cv,
-                s0: u,
-                sweep: TAU,
-            }]
-        }),
+        Some(vec![meridian(&fr, major, minor, u, v, TAU)]),
+        // A parallel's plane is tangent to the torus where `cos v = 0`.
+        (cv.abs() >= 1e-3).then(|| vec![parallel(&fr, major + minor * cv, minor * sv, u, TAU)]),
+        None,
     ]
 }
 
 /// Candidate paths from `p` that pass through `target`.
 fn paths(surface: &Surface, p: Vec3, target: Vec3) -> [Option<Vec<Leg>>; 2] {
     match *surface {
+        Surface::Plane(fr) => {
+            let line = (|| {
+                let d = target - p;
+                let d = (d - fr.z * d.dot(fr.z)).normalized()?;
+                Some(vec![Leg::Straight {
+                    o: p,
+                    d,
+                    n: d.cross(fr.z),
+                    len: f64::INFINITY,
+                    size: 1.0,
+                }])
+            })();
+            [line, None]
+        }
+        Surface::Cyl(..) | Surface::Cone(_) => {
+            let Some(ruled) = Ruled::of(surface) else {
+                return [None, None];
+            };
+            let (up, hp) = ruled.uh(p);
+            let (ub, hb) = ruled.uh(target);
+            [
+                Some(vec![
+                    ruled.circle(hp, up, norm_angle(ub - up)),
+                    ruled.ruling(ub, hp, hb >= hp, f64::INFINITY),
+                ]),
+                Some(vec![
+                    ruled.ruling(up, hp, hb >= hp, (hb - hp).abs()),
+                    ruled.circle(hb, up, TAU),
+                ]),
+            ]
+        }
         Surface::Sphere(fr, radius) => {
             let (a, b) = (p - fr.o, target - fr.o);
             let great = (|| {
@@ -151,7 +315,7 @@ fn paths(surface: &Surface, p: Vec3, target: Vec3) -> [Option<Vec<Leg>>; 2] {
                     return None;
                 }
                 let n = n.normalized()?;
-                Some(vec![Leg {
+                Some(vec![Leg::Arc {
                     c: fr.o,
                     e1,
                     e2: n.cross(e1),
@@ -165,35 +329,17 @@ fn paths(surface: &Surface, p: Vec3, target: Vec3) -> [Option<Vec<Leg>>; 2] {
         Surface::Torus(fr, major, minor) => {
             let (up, vp) = torus_angles(&fr, major, p);
             let (ub, vb) = torus_angles(&fr, major, target);
-            let meridian = |u: f64, s0: f64, sweep: f64| Leg {
-                c: fr.o + fr.radial(u) * major,
-                e1: fr.radial(u),
-                e2: fr.z,
-                rho: minor,
-                s0,
-                sweep,
-            };
-            let parallel = |v: f64, s0: f64, sweep: f64| {
+            let around = |v: f64, sweep: f64| {
                 let (sv, cv) = sincos(v);
-                Leg {
-                    c: fr.o + fr.z * (minor * sv),
-                    e1: fr.x,
-                    e2: fr.y,
-                    rho: major + minor * cv,
-                    s0,
-                    sweep,
-                }
+                parallel(&fr, major + minor * cv, minor * sv, up, sweep)
             };
-            // A parallel's plane is tangent to the torus where `cos v = 0`.
+            let tube = |u: f64, sweep: f64| meridian(&fr, major, minor, u, vp, sweep);
             let transversal = |v: f64| sincos(v).1.abs() >= 1e-3;
             [
-                transversal(vb)
-                    .then(|| vec![meridian(up, vp, norm_angle(vb - vp)), parallel(vb, up, TAU)]),
-                transversal(vp)
-                    .then(|| vec![parallel(vp, up, norm_angle(ub - up)), meridian(ub, vp, TAU)]),
+                transversal(vb).then(|| vec![tube(up, norm_angle(vb - vp)), around(vb, TAU)]),
+                transversal(vp).then(|| vec![around(vp, norm_angle(ub - up)), tube(ub, TAU)]),
             ]
         }
-        _ => [None, None],
     }
 }
 
@@ -255,10 +401,11 @@ fn walk(
     let mut crossings = Vec::new();
     let mut start = 0.0;
     for (index, leg) in legs.iter().enumerate() {
-        let normal = leg.e1.cross(leg.e2);
+        let (origin, normal) = leg.plane();
+        let length = leg.length();
         let last = index + 1 == legs.len();
         for u in loops.iter().flatten() {
-            let Some(roots) = plane_roots(&u.piece, leg.c, normal, guard) else {
+            let Some(roots) = plane_roots(&u.piece, origin, normal, guard) else {
                 return Walk::Invalid;
             };
             for root in roots {
@@ -271,11 +418,10 @@ fn walk(
                 if x.dist(p) <= guard {
                     return Walk::Decided(Membership::Unknown);
                 }
-                // The other component of a torus section, or off the leg.
-                let r = x - leg.c;
-                if (r.norm() - leg.rho).abs() > 1e-6 * (leg.rho + guard) {
+                // Another component of the plane section, or off the leg.
+                let Some((offset, back)) = leg.offset(x, guard) else {
                     continue;
-                }
+                };
                 let inside = t >= u.range.0 && t <= u.range.1;
                 let near_end = !u.ring
                     && (x.dist(u.piece.eval(u.range.0)) <= guard
@@ -283,22 +429,21 @@ fn walk(
                 if !inside && !near_end {
                     continue;
                 }
-                let s = atan2(r.dot(leg.e2), r.dot(leg.e1));
-                let offset = norm_angle(s - leg.s0);
-                let length = leg.rho;
-                let from_start = (offset * length).min((TAU - offset) * length);
-                if from_start <= guard {
+                if offset.abs().min(back) <= guard {
                     // At a junction (the start is `p` itself only on the
                     // first leg, which the distance test above covers).
                     return Walk::Invalid;
                 }
-                if offset > leg.sweep {
-                    if (offset - leg.sweep) * length <= guard && !last {
+                if offset < 0.0 {
+                    continue;
+                }
+                if offset > length {
+                    if offset - length <= guard && !last {
                         return Walk::Invalid;
                     }
                     continue;
                 }
-                if (leg.sweep - offset) * length <= guard && !last {
+                if length - offset <= guard && !last {
                     return Walk::Invalid;
                 }
                 if near_end {
@@ -311,17 +456,17 @@ fn walk(
                 if scale == 0.0 || !scale.is_finite() {
                     return Walk::Invalid;
                 }
-                let side = leg.direction(leg.s0 + offset).dot(left) / scale;
+                let side = leg.direction(offset).dot(left) / scale;
                 if side.abs() < TRANSVERSAL {
                     return Walk::Invalid;
                 }
                 crossings.push(Crossing {
-                    at: start + offset * length,
+                    at: start + offset,
                     side,
                 });
             }
         }
-        start += leg.sweep * leg.rho;
+        start += length;
     }
     crossings.sort_by(|a, b| a.at.total_cmp(&b.at));
     match crossings.as_slice() {

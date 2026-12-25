@@ -269,6 +269,7 @@ mod edit;
 mod embedding;
 mod error;
 mod id;
+mod inquiry;
 mod interchange;
 mod intersection;
 mod iter;
@@ -336,6 +337,12 @@ pub use error::{
 pub use id::{
     BodyId, CurveId, EdgeId, FaceId, FinId, JournalPointId, LoopId, PartId, PcurveId, RegionId,
     ShellId, SurfaceId, VertexId,
+};
+pub use inquiry::{
+    BodyClearance, BodyInquiry, BodyInquiryOutcome, BodyInquiryRequest, BoundaryEntity, CurveKind,
+    EdgeInquiry, EdgePoint, FaceInquiry, FacePoint, InquiryRefusal, InquiryResult,
+    NearestBoundaryPoint, PickAperture, PickedEntity, PointLocation, RayCrossing, RayHit,
+    SurfaceKind,
 };
 pub use interchange::{
     ExportXtRequest, ExportXtResult, ImportXtRequest, ImportXtResult, XtSkippedNode,
