@@ -4,8 +4,10 @@
 //! result before it is returned (violations are `InternalInconsistency`).
 
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
-use crate::geom::{Curve, Surface, TAU};
+use crate::geom::Surface;
+use crate::geom_track::{Path, Track};
 use crate::measure;
+use crate::ssi::Domain;
 use kcore::tolerance::SIZE_BOX_HALF;
 use ktopo::entity::Sense;
 
@@ -31,14 +33,14 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
             _ => Surface::of(s).ok_or(("non-finite surface", i)),
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let ext = super::supports::extent(&[b]);
     let curves = b
         .curves
         .iter()
         .enumerate()
         .map(|(i, c)| match c {
-            BrepCurve::Intersection(_) => Err(("edge on a general intersection curve", i)),
             BrepCurve::Spline(_) => Err(("edge on a spline curve", i)),
-            _ => Curve::of(c).ok_or(("non-finite curve", i)),
+            _ => Track::of(c, &ext).ok_or(("unusable curve", i)),
         })
         .collect::<Result<Vec<_>, _>>()?;
     for (i, v) in b.vertices.iter().enumerate() {
@@ -74,17 +76,14 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
     Ok(())
 }
 
-fn check_edges(b: &Brep, curves: &[Curve]) -> Result<(), Violation> {
+fn check_edges(b: &Brep, curves: &[Track]) -> Result<(), Violation> {
     for (i, e) in b.edges.iter().enumerate() {
         let c = curves
             .get(e.curve.0)
             .ok_or(("edge curve index out of range", i))?;
         match e.span {
             EdgeSpan::Ring => {
-                if !matches!(
-                    b.curves[e.curve.0],
-                    BrepCurve::Circle(_) | BrepCurve::Ellipse(_)
-                ) {
+                if !c.closed() {
                     return Err(("ring edge on a non-closed curve", i));
                 }
             }
@@ -93,8 +92,14 @@ fn check_edges(b: &Brep, curves: &[Curve]) -> Result<(), Violation> {
                 if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
                     return Err(("edge range not increasing", i));
                 }
-                if c.is_closed() && t1 - t0 >= TAU {
+                if c.period().is_some_and(|p| t1 - t0 >= p) {
                     return Err(("arc not shorter than a full turn", i));
+                }
+                if let BrepCurve::Intersection(s) = &b.curves[e.curve.0]
+                    && let Domain::Open { lo, hi } = s.domain()
+                    && !(lo < t0 && t1 < hi)
+                {
+                    return Err(("edge range outside its curve's domain", i));
                 }
                 if vertices[0] == vertices[1] {
                     return Err(("bounded edge with equal end vertices", i));
@@ -126,7 +131,7 @@ fn edge_ends(b: &Brep, e: usize, fwd: bool) -> Option<(usize, usize)> {
     }
 }
 
-fn check_faces(b: &Brep, surfs: &[Surface], curves: &[Curve]) -> Result<Uses, Violation> {
+fn check_faces(b: &Brep, surfs: &[Surface], curves: &[Track]) -> Result<Uses, Violation> {
     let mut uses: Uses = vec![Vec::new(); b.edges.len()];
     for (fi, f) in b.faces.iter().enumerate() {
         let s = surfs
@@ -151,7 +156,7 @@ fn check_faces(b: &Brep, surfs: &[Surface], curves: &[Curve]) -> Result<Uses, Vi
                 uses[e].push((fi, u.sense == Sense::Forward));
                 let c = &curves[b.edges[e].curve.0];
                 let (t0, t1) = match b.edges[e].span {
-                    EdgeSpan::Ring => (0.0, TAU),
+                    EdgeSpan::Ring => (0.0, c.period().unwrap_or(0.0)),
                     EdgeSpan::Bounded { range, .. } => range,
                 };
                 for t in [t0, 0.5 * (t0 + t1), t1] {

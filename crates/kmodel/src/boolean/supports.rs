@@ -13,11 +13,11 @@ use super::model::{
 };
 use super::{BooleanError, Operand, ambiguous, internal};
 use crate::brep::{Brep, BrepCurve, EdgeSpan};
-use crate::geom::{Curve, Surface, TAU};
-use crate::geom_meet::{
-    Extent, Rel, SurfMeet, Tangency, curve_in_surface, same_curve, same_surface, surface_meet,
-};
+use crate::geom::{Curve, Surface};
+use crate::geom_meet::{Extent, Rel, SurfMeet, Tangency, same_surface, surface_meet};
+use crate::geom_track::{Path, Track};
 use crate::numeric::EPS_OFF;
+use crate::ssi::{self, Branch, Component, Singular, SsiCurve, SsiError};
 use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
 use kgeom::vec::Vec3;
@@ -32,7 +32,7 @@ fn invalid(op: usize, reason: &'static str, index: usize) -> BooleanError {
     }
 }
 
-fn extent(ops: &[&Brep]) -> Extent {
+pub(super) fn extent(ops: &[&Brep]) -> Extent {
     let mut bx: Option<(Vec3, Vec3)> = None;
     let mut grow = |b: (Vec3, Vec3)| {
         bx = Some(match bx {
@@ -45,8 +45,20 @@ fn extent(ops: &[&Brep]) -> Extent {
             grow((v.point, v.point));
         }
         for c in &b.curves {
-            if let Some(cv) = Curve::of(c).filter(Curve::is_closed) {
+            if let BrepCurve::Intersection(c) = c {
+                if let Some(period) = c.period() {
+                    grow(c.reach_box((0.0, period)));
+                }
+            } else if let Some(cv) = Curve::of(c).filter(Curve::is_closed) {
                 grow(curve_box(&cv, 0.0, 0.0, true));
+            }
+        }
+        for e in &b.edges {
+            // Arcs of open curves may bulge beyond their ends.
+            if let (Some(BrepCurve::Intersection(c)), EdgeSpan::Bounded { range, .. }) =
+                (b.curves.get(e.curve.0), &e.span)
+            {
+                grow(c.reach_box(*range));
             }
         }
         for s in &b.surfaces {
@@ -69,6 +81,13 @@ fn extent(ops: &[&Brep]) -> Extent {
 
 /// Build supports and carriers for the given operands.
 pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
+    build_with(ops, false)
+}
+
+/// [`build`]; an `exact` run intersects the supports of faces whose
+/// separation could only be proven by side checks owed until
+/// [`super::apart::verify`].
+pub fn build_with(ops: &[&Brep], exact: bool) -> Result<Model, BooleanError> {
     let ext = extent(ops);
     let mut m = Model {
         ext,
@@ -91,7 +110,7 @@ pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
     for (op, b) in ops.iter().enumerate() {
         ingest(&mut m, op, b)?;
     }
-    intersection_carriers(&mut m)?;
+    intersection_carriers(&mut m, exact)?;
     containment(&mut m)?;
     Ok(m)
 }
@@ -125,34 +144,25 @@ fn add_support(
 /// Carriers that may coincide with `c`. Where an ellipse is involved the
 /// coincidence test compares sample points: carriers whose first sample is
 /// farther than `EPS_OFF` from the box of `c` are certainly distinct.
-fn curves_like(m: &Model, c: &Curve) -> Vec<usize> {
+fn curves_like(m: &Model, c: &Track) -> Vec<usize> {
     let mut out = m.known_curves.curves_like(c, &m.ext);
-    if c.is_closed() && out.len() > 4 {
-        let bx = curve_box(c, 0.0, TAU, true);
+    if c.closed() && out.len() > 4 {
+        let bx = c.rough_box(&m.ext);
         out.retain(|&i| {
             let k = &m.carriers[i].curv;
-            k.is_closed() && in_box(k.eval(0.0), bx, 10.0 * EPS_OFF)
+            k.closed() && in_box(k.any_point(), bx, 10.0 * EPS_OFF)
         });
     }
     out
 }
 
 /// Cluster a curve into a carrier; returns `(carrier, reversed)`.
-fn add_carrier(m: &mut Model, c: Curve, out: BrepCurve) -> Result<(usize, bool), BooleanError> {
+fn add_carrier(m: &mut Model, c: Track, out: BrepCurve) -> Result<(usize, bool), BooleanError> {
     for i in curves_like(m, &c) {
-        let cr = &m.carriers[i];
-        match same_curve(&cr.curv, &c, &m.ext) {
-            Rel::Yes => {
-                let rev = match (&cr.curv, &c) {
-                    (Curve::Line { d, .. }, Curve::Line { d: d2, .. }) => d.dot(*d2) < 0.0,
-                    (Curve::Circle(f, _), Curve::Circle(g, _))
-                    | (Curve::Ellipse(f, ..), Curve::Ellipse(g, ..)) => f.z.dot(g.z) < 0.0,
-                    _ => return Err(internal("carrier class mismatch")),
-                };
-                return Ok((i, rev));
-            }
-            Rel::No => {}
-            Rel::Ambiguous(what) => return Err(ambiguous(what, c.eval(0.0))),
+        match m.carriers[i].curv.same(&c, &m.ext) {
+            (Rel::Yes, rev) => return Ok((i, rev)),
+            (Rel::No, _) => {}
+            (Rel::Ambiguous(what), _) => return Err(ambiguous(what, c.any_point())),
         }
     }
     m.known_curves.add_curve(&c, &m.ext);
@@ -166,6 +176,28 @@ fn add_carrier(m: &mut Model, c: Curve, out: BrepCurve) -> Result<(usize, bool),
     Ok((m.carriers.len() - 1, false))
 }
 
+/// The curve of an operand edge, ready for the arrangement.
+fn track(m: &Model, op: usize, c: &BrepCurve, index: usize) -> Result<Track, BooleanError> {
+    if let BrepCurve::Intersection(s) = c
+        && has_nodes(s)
+    {
+        return Err(BooleanError::NonRepresentableIntersection {
+            what: "edge on an intersection curve through a tangency of its surfaces",
+            at: s.eval(0.5).to_array(),
+        });
+    }
+    Track::of(c, &m.ext).ok_or(invalid(op, "unusable curve", index))
+}
+
+/// Whether an intersection curve passes a point where its surfaces touch:
+/// it may cross itself there, so points no longer name parameters.
+fn has_nodes(c: &SsiCurve) -> bool {
+    match c.branch() {
+        Branch::Root { nodes, .. } | Branch::Loop { nodes, .. } => !nodes.list().is_empty(),
+        Branch::Graph { .. } => false,
+    }
+}
+
 fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
     let vbase = m.raw.len();
     for v in &b.vertices {
@@ -174,34 +206,37 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             source: v.source,
         });
     }
-    let mut curve_memo: BTreeMap<usize, (usize, bool)> = BTreeMap::new();
+    // One prepared curve serves its carrier and all its edges.
+    let mut curve_memo: BTreeMap<usize, (usize, bool, Track)> = BTreeMap::new();
     let ebase = m.edges.len();
     for (i, e) in b.edges.iter().enumerate() {
         let ci = e.curve.0;
-        let (carrier, crev) = match curve_memo.get(&ci) {
-            Some(x) => *x,
+        let (carrier, crev, own) = match curve_memo.get(&ci) {
+            Some(x) => x.clone(),
             None => {
                 let bc = b.curves.get(ci).ok_or(invalid(op, "edge curve index", i))?;
-                let c = Curve::of(bc).ok_or(invalid(op, "non-finite curve", ci))?;
-                let x = add_carrier(m, c, *bc)?;
-                curve_memo.insert(ci, x);
-                x
+                let c = track(m, op, bc, ci)?;
+                let (carrier, crev) = add_carrier(m, c.clone(), *bc)?;
+                curve_memo.insert(ci, (carrier, crev, c.clone()));
+                (carrier, crev, c)
             }
         };
-        let own = Curve::of(&b.curves[ci]).ok_or(invalid(op, "non-finite curve", ci))?;
         let (ring, raw_v, sweep, bbox, span) = match e.span {
-            EdgeSpan::Ring => (
-                true,
-                [usize::MAX; 2],
-                TAU,
-                curve_box(&own, 0.0, TAU, true),
-                (0.0, TAU),
-            ),
+            EdgeSpan::Ring => {
+                let (t0, t1) = own.window(&m.ext);
+                (
+                    true,
+                    [usize::MAX; 2],
+                    t1 - t0,
+                    own.bounds(t0, t1, true),
+                    (t0, t1),
+                )
+            }
             EdgeSpan::Bounded { range, vertices } => (
                 false,
                 [vbase + vertices[0].0, vbase + vertices[1].0],
                 range.1 - range.0,
-                curve_box(&own, range.0, range.1, false),
+                own.bounds(range.0, range.1, false),
                 range,
             ),
         };
@@ -278,7 +313,7 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
     Ok(())
 }
 
-fn neutral_curve(c: &Curve) -> Result<(Curve, BrepCurve), BooleanError> {
+fn neutral_curve(c: &Curve) -> Result<(Track, BrepCurve), BooleanError> {
     let frame = |f: &crate::geom::Fr| {
         Frame::new(f.o, f.z, f.x).map_err(|_| internal("degenerate curve frame"))
     };
@@ -294,7 +329,7 @@ fn neutral_curve(c: &Curve) -> Result<(Curve, BrepCurve), BooleanError> {
         ),
     };
     let cv = Curve::of(&out).ok_or(internal("non-finite intersection curve"))?;
-    Ok((cv, out))
+    Ok((cv.into(), out))
 }
 
 /// Face pairs of different operands on different supports whose boxes
@@ -333,41 +368,62 @@ fn meeting_pairs(m: &Model) -> MeetingPairs {
     out
 }
 
-fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
+fn intersection_carriers(m: &mut Model, exact: bool) -> Result<(), BooleanError> {
     if m.nops < 2 {
         return Ok(());
     }
-    for ((s, t), pairs) in meeting_pairs(m) {
+    for ((s, t), mut pairs) in meeting_pairs(m) {
         let (f0, g0) = pairs[0];
         let at = (m.faces[f0].bbox.0.max(m.faces[g0].bbox.0)
             + m.faces[f0].bbox.1.min(m.faces[g0].bbox.1))
             * 0.5;
-        let (curves, tangents, crossings) =
-            match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
-                SurfMeet::Meet {
-                    curves,
-                    tangents,
-                    crossings,
-                } => (curves, tangents, crossings),
-                SurfMeet::NonRepresentable(what) => {
-                    // Alternative proofs per pair; the side checks they
-                    // owe for sphere and torus faces are discharged once
-                    // faces can locate points.
-                    let proofs: Vec<_> = pairs
-                        .iter()
-                        .map(|&(f, g)| super::apart::faces_apart(m, f, g))
-                        .collect();
-                    if proofs.iter().all(|p| !p.is_empty()) {
-                        m.pending.extend(proofs.into_iter().map(|p| (p, what, at)));
-                        continue;
-                    }
-                    return Err(BooleanError::NonRepresentableIntersection {
-                        what,
-                        at: at.to_array(),
-                    });
+        let mut meet = surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext);
+        if !matches!(meet, SurfMeet::Meet { .. }) {
+            // No closed form, or none that is certain: neither matters where
+            // the supports do not meet inside the faces at all.
+            pairs.retain(|&(f, g)| !super::separate::apart(m, f, g));
+            if pairs.is_empty() {
+                continue;
+            }
+        }
+        if let SurfMeet::NonRepresentable(what) = meet {
+            // Alternative proofs per pair; the side checks they owe for
+            // sphere and torus faces are discharged once faces can locate
+            // points. In an `exact` run one of those failed.
+            let proofs: Vec<_> = pairs
+                .iter()
+                .map(|&(f, g)| super::apart::faces_apart(m, f, g))
+                .collect();
+            let settled = |p: &Vec<Vec<super::model::SideCheck>>| {
+                if exact {
+                    p.iter().any(Vec::is_empty)
+                } else {
+                    !p.is_empty()
                 }
-                SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
             };
+            if proofs.iter().all(settled) {
+                m.pending.extend(proofs.into_iter().map(|p| (p, what, at)));
+                continue;
+            }
+            match general_meet(m, (s, t), &pairs, what, at)? {
+                Some(conics) => meet = conics,
+                None => continue,
+            }
+        }
+        let (curves, tangents, crossings) = match meet {
+            SurfMeet::Meet {
+                curves,
+                tangents,
+                crossings,
+            } => (curves, tangents, crossings),
+            SurfMeet::NonRepresentable(what) => {
+                return Err(BooleanError::NonRepresentableIntersection {
+                    what,
+                    at: at.to_array(),
+                });
+            }
+            SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
+        };
         for c in curves {
             let (cv, out) = neutral_curve(&c)?;
             add_carrier(m, cv, out)?;
@@ -378,6 +434,102 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
         m.crossings.extend(crossings.into_iter().map(|p| (p, s, t)));
     }
     Ok(())
+}
+
+/// Where faces `f` and `g` can have common points: their boxes in model
+/// axes and in the frames of both supports.
+fn common_cell(m: &Model, f: usize, g: usize) -> crate::geom_roots::Cell {
+    let mut cell = vec![(None, m.faces[f].bbox), (None, m.faces[g].bbox)];
+    for s in [m.faces[f].support, m.faces[g].support] {
+        let fr = Some(*m.supports[s].surf.frame());
+        cell.push((fr, m.local_box(s, f)));
+        cell.push((fr, m.local_box(s, g)));
+    }
+    cell
+}
+
+/// Carriers of the certified components of the meeting of two supports that
+/// has no closed form ([`crate::ssi`]). Components and tangencies that stay
+/// away from every face pair are dropped; isolated contact points are
+/// returned as tangencies. A tangency on a component that does come near,
+/// and every position `ssi` does not certify, is a typed refusal.
+fn general_meet(
+    m: &mut Model,
+    (s, t): (usize, usize),
+    pairs: &[(usize, usize)],
+    what: &'static str,
+    at: Vec3,
+) -> Result<Option<SurfMeet>, BooleanError> {
+    let section = match ssi::components(&m.supports[s].out, &m.supports[t].out) {
+        Ok(section) => section,
+        Err(SsiError::Ambiguous { what, near }) => {
+            return Err(ambiguous(what, near.unwrap_or(at)));
+        }
+        Err(SsiError::NotSupported { .. }) => {
+            return Err(BooleanError::NonRepresentableIntersection {
+                what,
+                at: at.to_array(),
+            });
+        }
+        Err(_) => return Err(ambiguous("general surface intersection", at)),
+    };
+    let cells: Vec<_> = pairs.iter().map(|&(f, g)| common_cell(m, f, g)).collect();
+    let holds = |p: Vec3| {
+        cells.iter().any(|cell| {
+            cell.iter()
+                .all(|(fr, b)| in_box(fr.map_or(p, |f: crate::geom::Fr| f.local(p)), *b, EPS_OFF))
+        })
+    };
+    let mut touching = Vec::new();
+    let mut tangents = Vec::new();
+    for x in &section.singular {
+        match x {
+            Singular::Node { point, .. } if holds(*point) => {
+                return Err(BooleanError::TangentContact {
+                    what: "surfaces tangent at a point of their intersection curve",
+                    at: point.to_array(),
+                });
+            }
+            Singular::Isolated { point } if holds(*point) => {
+                tangents.push(Tangency::Point(*point));
+            }
+            Singular::Touch { component } => touching.push(*component),
+            Singular::Node { .. } | Singular::Isolated { .. } => {}
+        }
+    }
+    let ext = m.ext;
+    for (i, c) in section.components.iter().enumerate() {
+        let out = match c {
+            Component::Line(l) => BrepCurve::Line(*l),
+            Component::Circle(k) => BrepCurve::Circle(*k),
+            Component::Ellipse(e) => BrepCurve::Ellipse(*e),
+            Component::Curve(k) => BrepCurve::Intersection(*k),
+        };
+        let cv = Track::of(&out, &ext).ok_or(ambiguous("unbounded intersection curve", at))?;
+        if crate::geom_roots::avoids(&cv, cv.window(&ext), &cells) {
+            continue;
+        }
+        if touching.contains(&i) {
+            return Err(BooleanError::TangentContact {
+                what: "surfaces tangent along an intersection curve",
+                at: cv.any_point().to_array(),
+            });
+        }
+        if let Component::Curve(k) = c
+            && has_nodes(k)
+        {
+            return Err(BooleanError::TangentContact {
+                what: "intersection curve through a tangency of its surfaces",
+                at: cv.any_point().to_array(),
+            });
+        }
+        add_carrier(m, cv, out)?;
+    }
+    Ok((!tangents.is_empty()).then_some(SurfMeet::Meet {
+        curves: Vec::new(),
+        tangents,
+        crossings: Vec::new(),
+    }))
 }
 
 /// Exact box of face `f` in the local coordinates of frame `g`: its edges'
@@ -405,8 +557,8 @@ pub(super) fn edge_box_in(m: &Model, f: usize, g: &crate::geom::Fr) -> Option<(V
     let mut bx: Option<(Vec3, Vec3)> = None;
     for &(e, _) in face.loops.iter().flatten() {
         let oe = &m.edges[e];
-        let (c, t0, t1) = oe.own;
-        let eb = curve_box(&c.in_frame(g), t0, t1, oe.ring);
+        let (c, t0, t1) = &oe.own;
+        let eb = c.bounds_in(g, *t0, *t1, oe.ring);
         bx = Some(bx.map_or(eb, |x| box_union(x, eb)));
     }
     bx
@@ -463,7 +615,7 @@ fn tangency(m: &mut Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(),
                         }
                     }
                     _ => {
-                        let cb = curve_box(&c, 0.0, TAU, true);
+                        let cb = curve_box(&c, 0.0, crate::geom::TAU, true);
                         (boxes_overlap(cb, m.faces[f].bbox, EPS_OFF)
                             && boxes_overlap(cb, m.faces[g].bbox, EPS_OFF))
                         .then(|| c.eval(0.0))
@@ -492,14 +644,17 @@ fn containment(m: &mut Model) -> Result<(), BooleanError> {
     let filter = OffSurface::new(m.supports.iter().map(|s| &s.surf), scale);
     for c in 0..m.carriers.len() {
         for s in filter.candidates(&m.carriers[c].curv, &m.ext, scale) {
-            match curve_in_surface(&m.carriers[c].curv, &m.supports[s].surf, &m.ext) {
+            match m.carriers[c]
+                .curv
+                .in_surface(&m.supports[s].surf, &m.supports[s].out, &m.ext)
+            {
                 Rel::Yes => {
                     m.carriers[c].supports.push(s);
                     m.supports[s].carriers.push(c);
                 }
                 Rel::No => {}
                 Rel::Ambiguous(what) => {
-                    return Err(ambiguous(what, m.carriers[c].curv.eval(0.0)));
+                    return Err(ambiguous(what, m.carriers[c].curv.any_point()));
                 }
             }
         }

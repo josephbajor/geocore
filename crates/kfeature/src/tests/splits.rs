@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     BodyRef, CombineMode, Document, DrillDef, ExtrudeOptions, FaceName, FaceRef, FaceRole,
-    FeatureFailure, FeatureId, FeatureKind, FeatureStatus, GeneralBooleanReason, HoleDepth,
-    HoleEntry, HolePositions, InputError, Placement, PlacementBase, SplitKeep,
+    FeatureId, FeatureKind, HoleDepth, HoleEntry, HolePositions, InputError, Placement,
+    PlacementBase, SplitKeep,
 };
 
 const PI: f64 = core::f64::consts::PI;
@@ -209,11 +209,10 @@ fn the_plane_of_a_face_cuts_off_what_stands_on_it() {
     }
 }
 
-/// A plane beside the axis of a countersink cuts its cone in a hyperbola,
-/// which the kernel has no curve for. When this fails with "builds now",
-/// the two halves must add up to the whole, and that is the test to keep.
+/// A plane beside the axis of a countersink cuts its cone in a hyperbola;
+/// the two halves add up to the whole.
 #[test]
-fn a_cut_along_a_cone_waits_for_hyperbolas() {
+fn a_cut_along_a_cone_loses_nothing() {
     for placement in [Placement::world(), tilted()] {
         let mut doc = Document::new();
         params(
@@ -233,7 +232,7 @@ fn a_cut_along_a_cone_waits_for_hyperbolas() {
             angle: e("90 deg"),
         };
         let hole = doc.add_feature("hole", FeatureKind::Drill(Box::new(def)));
-        let split = doc.add_feature(
+        doc.add_feature(
             "split",
             FeatureKind::Split {
                 target: BodyRef::first(hole),
@@ -244,34 +243,11 @@ fn a_cut_along_a_cone_waits_for_hyperbolas() {
         // Through the axis the cut is two lines, past the cone there is none.
         let cone = PI * 0.003 * (0.036 + 0.018 + 0.009) * 1e-3 / 3.0;
         let whole = 0.1 * 0.04 * 0.01 - PI * 9e-6 * 0.007 - cone;
-        for x in [0.05, 0.03, 0.0565] {
+        for x in [0.05, 0.03, 0.0565, 0.052, 0.0545] {
             params(&mut doc, &[("x", x)]);
             let model = doc.regenerate();
             assert_sound(&model);
             assert!((model.total_volume().expect("measured") - whole).abs() < 1e-10 * whole);
-        }
-        for x in [0.052, 0.0545] {
-            params(&mut doc, &[("x", x)]);
-            let model = doc.regenerate();
-            if model.is_clean() {
-                assert_sound(&model);
-                let total = model.total_volume().expect("measured");
-                assert!((total - whole).abs() < 1e-10 * whole);
-                panic!("builds now, and nothing is lost");
-            }
-            let status = model.status(split);
-            assert!(
-                matches!(
-                    status,
-                    Some(FeatureStatus::Failed(
-                        FeatureFailure::GeneralBooleanRefused {
-                            reason: GeneralBooleanReason::NonRepresentableIntersection,
-                            ..
-                        }
-                    ))
-                ),
-                "{status:?}"
-            );
         }
     }
 }

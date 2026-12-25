@@ -5,6 +5,7 @@ use super::cull::{Anchors, Bx};
 use crate::brep::{BrepCurve, BrepSurface};
 use crate::geom::{Curve, Surface};
 use crate::geom_meet::Extent;
+use crate::geom_track::{Path, Track};
 use kgeom::vec::Vec3;
 use ktopo::entity::{EdgeId, FaceId, VertexId};
 use std::cell::{OnceCell, RefCell};
@@ -43,7 +44,7 @@ pub struct Support {
 #[derive(Debug, Clone)]
 pub struct Carrier {
     /// Geometry.
-    pub curv: Curve,
+    pub curv: Track,
     /// Neutral-form copy for output.
     pub out: BrepCurve,
     /// Supports containing the carrier.
@@ -97,7 +98,7 @@ pub struct OpEdge {
     pub bbox: (Vec3, Vec3),
     /// The edge's own curve and parameter range (for boxes in other
     /// frames).
-    pub own: (Curve, f64, f64),
+    pub own: (Track, f64, f64),
     /// Lineage.
     pub sources: Vec<EdgeId>,
     /// Elementary segments in carrier order.

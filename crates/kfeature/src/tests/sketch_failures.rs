@@ -254,7 +254,7 @@ fn bad_bindings_and_selections_are_typed() {
 }
 
 #[test]
-fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate() {
+fn a_ring_across_a_cylinder_is_a_typed_general_refusal_and_later_features_regenerate() {
     let mut doc = Document::new();
     let along_z = doc.add_feature(
         "along z",
@@ -264,13 +264,12 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
             height: e("6"),
         },
     );
-    // World YZ: local z is world +X.
-    let along_x = doc.add_feature(
-        "along x",
-        FeatureKind::Cylinder {
-            placement: Placement::on(PlacementBase::WorldYZ).with_offset(e3("0", "0", "-3")),
-            radius: e("0.5"),
-            height: e("6"),
+    let ring = doc.add_feature(
+        "ring",
+        FeatureKind::Torus {
+            placement: Placement::world().with_offset(e3("1.5", "0", "0")),
+            major_radius: e("1"),
+            minor_radius: e("0.25"),
         },
     );
     let cross = doc.add_feature(
@@ -278,7 +277,7 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
         FeatureKind::Boolean {
             op: BooleanOp::Unite,
             target: BodyRef::first(along_z),
-            tool: BodyRef::first(along_x),
+            tool: BodyRef::first(ring),
         },
     );
     let drill = doc.add_feature(
@@ -293,8 +292,8 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
     );
     let other = unit_block(&mut doc, "10");
     let model = doc.regenerate();
-    // Pinned expected refusal: cylinders of unequal radii meet in a quartic
-    // curve the engine does not represent.
+    // Pinned expected refusal: a torus and a cylinder off its axis meet in a
+    // curve of degree eight that no certified intersection covers.
     let Some(FeatureStatus::Failed(FeatureFailure::GeneralBooleanRefused {
         op,
         instance,
@@ -318,17 +317,18 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
         Some(&FeatureStatus::Skipped { input: cross })
     );
     assert_eq!(model.status(other), Some(&FeatureStatus::Ok));
-    // The refused union consumed nothing: both cylinders stay live.
+    // The refused union consumed nothing: both operands stay live.
     assert_eq!(
         model.final_bodies(),
         [
             BodyRef::first(along_z),
-            BodyRef::first(along_x),
+            BodyRef::first(ring),
             BodyRef::first(other)
         ]
     );
     let pi = core::f64::consts::PI;
-    assert_volume(&model, BodyRef::first(along_x), 1.5 * pi);
+    // 2 pi^2 R r^2.
+    assert_volume(&model, BodyRef::first(ring), 0.125 * pi * pi);
     let part = model.session().part(model.part_id()).expect("part");
     assert_eq!(part.bodies().count(), 3);
 }

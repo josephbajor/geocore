@@ -11,14 +11,15 @@
 //! that classification asks for ([`Cell::sample`]).
 
 use super::chart::{
-    CCurve, Chart, P2, area_enclosure, area_term, ccurve, chart_len, crossings, dart, mid_tangent,
-    pick_chart, ray_hit,
+    CCurve, Chart, P2, area_enclosure, area_term, ccurve, chart_len, crossings, dart, pick_chart,
+    ray_hit, tangent,
 };
 use super::cull::Tree;
 use super::locate::{Loc, Locs};
 use super::model::{Contact, He, Model, in_box};
 use super::parity::Rays;
 use super::{BooleanError, ambiguous, internal};
+use crate::geom_track::Path;
 use crate::numeric::{ANGLE_DISTINCT, ANGLE_TIE, SLIVER_FLOOR};
 use kgeom::vec::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -231,7 +232,7 @@ pub fn area_sign(m: &Model, ch: &Chart, loops: &[&[He]]) -> Result<Option<bool>,
         }
     }
     let generic = curves.iter().any(|(c, _)| matches!(c, CCurve::Gen { .. }));
-    for n in [8usize, 32, 128, 512, 2048] {
+    for n in [8usize, 32, 128, 512] {
         let mut total = crate::numeric::ipt(0.0);
         let mut enclosed = true;
         for (c, fwd) in &curves {
@@ -243,7 +244,7 @@ pub fn area_sign(m: &Model, ch: &Chart, loops: &[&[He]]) -> Result<Option<bool>,
         }
         if !enclosed {
             if !generic {
-                break;
+                return Ok(None);
             }
             continue;
         }
@@ -254,10 +255,21 @@ pub fn area_sign(m: &Model, ch: &Chart, loops: &[&[He]]) -> Result<Option<bool>,
             return Ok(Some(false));
         }
         if !generic {
-            break;
+            return Ok(None);
         }
     }
-    Ok(None)
+    let mut rest = crate::numeric::ipt(0.0);
+    let mut open = Vec::new();
+    for (c, fwd) in &curves {
+        if matches!(c, CCurve::Gen { .. }) {
+            open.push((c, *fwd));
+        } else if let Some(a) = area_enclosure(c, *fwd, 1) {
+            rest = rest + a;
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(super::chart_gen::area_sign_adaptive(&open, rest))
 }
 
 /// Parity of a chart point against a set of loops.
@@ -540,11 +552,23 @@ pub fn sample_point(
         .collect();
     let clearance = 1e-3 * m.ext.len;
     let mut last = m.seg_mid(lps[0][0].0);
-    for &(_, (g, fwd)) in cand.iter().take(24) {
+    // From the middle of every curve; where that fails, from other points of
+    // the general ones, whose middle may be the tip of a crescent.
+    let middles = cand.iter().take(24).map(|c| (c.1, 0.5));
+    let others = [0.25, 0.75, 0.125, 0.375, 0.625, 0.875]
+        .into_iter()
+        .flat_map(|at| cand.iter().take(24).map(move |c| (c.1, at)));
+    for ((g, fwd), at) in middles.chain(others) {
         let cc = ccurve(m, ch, g)?;
-        let mid = m.seg_mid(g);
+        if at != 0.5 && !matches!(cc, CCurve::Gen { .. }) {
+            continue;
+        }
+        let sg = &m.segs[g];
+        let mid = m.carriers[sg.carrier]
+            .curv
+            .eval(super::chart_gen::share(sg.t0, sg.t1, at));
         let m0 = ch.pt(m, mid, Some(m.segs[g].carrier));
-        let t = mid_tangent(&cc, fwd);
+        let t = tangent(&cc, at, fwd);
         let n = [-t[1], t[0]];
         let tmin = 1e-9 * (1.0 + m0[0].abs().max(m0[1].abs()));
         let mut best = f64::INFINITY;
@@ -552,7 +576,7 @@ pub fn sample_point(
             if *gg == g && matches!(c, CCurve::Seg { .. }) {
                 continue;
             }
-            if let Some(th) = ray_hit(c, m0, n, tmin, *gg == g) {
+            if let Some(th) = ray_hit(c, m0, n, tmin, (*gg == g).then_some(at)) {
                 best = best.min(th);
             }
         }

@@ -106,6 +106,7 @@ mod thread;
 mod track;
 mod walk;
 mod weave;
+pub(crate) use scene::solid_alone;
 
 #[cfg(test)]
 mod tests;

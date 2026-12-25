@@ -176,25 +176,6 @@ fn differential() -> Tally {
 /// Refused cases with their classes. Improvements must shrink this list; a
 /// new refusal or any disagreement fails the test.
 const REFUSED: &[(&str, &str)] = &[
-    ("across_fillet_3p0_fillet_1p0", "boolean:non-representable"),
-    (
-        "across_fillet_3p0_fillet_1p0_tilted",
-        "boolean:non-representable",
-    ),
-    (
-        "across_fillet_5p0_fillet_2p0_tilted",
-        "boolean:non-representable",
-    ),
-    ("around_fillet_3p0_fillet_1p0", "boolean:non-representable"),
-    (
-        "around_fillet_3p0_fillet_1p0_tilted",
-        "boolean:non-representable",
-    ),
-    (
-        "around_fillet_5p0_fillet_2p0_tilted",
-        "boolean:non-representable",
-    ),
-    ("boss_foot_loop_fillet_tilted", "boolean:ambiguous"),
     ("bracket_hole_8_chamfer", "interference"),
     ("bracket_hole_8_chamfer_tilted", "interference"),
     ("bracket_hole_8_fillet", "interference"),
@@ -210,47 +191,12 @@ const REFUSED: &[(&str, &str)] = &[
     ("cylinder_rim_bottom_10", "tool:SpindleTorus"),
     ("cylinder_rim_top_03_tilted", "tool:SpindleTorus"),
     ("cylinder_rim_top_15_tilted", "tool:SpindleTorus"),
-    ("eccentric_tube_chamfer", "boolean:non-representable"),
-    ("eccentric_tube_chamfer_tilted", "boolean:non-representable"),
-    ("eccentric_tube_fillet", "boolean:non-representable"),
-    ("eccentric_tube_fillet_tilted", "boolean:non-representable"),
-    ("edge_on_scallop_fillet", "boolean:non-representable"),
-    ("edge_on_scallop_fillet_tilted", "boolean:non-representable"),
-    ("flat_top_loop_chamfer", "boolean:non-representable"),
-    ("flat_top_loop_chamfer_tilted", "boolean:non-representable"),
     ("flat_top_loop_fillet", "boolean:non-representable"),
     ("flat_top_loop_fillet_tilted", "boolean:non-representable"),
     ("rounded_top_loop_fillet_0p8_0p5", "tool:SpindleTorus"),
     (
         "rounded_top_loop_fillet_0p8_0p5_tilted",
         "tool:SpindleTorus",
-    ),
-    ("shaft_flat_arc_chamfer", "boolean:non-representable"),
-    ("shaft_flat_arc_fillet", "boolean:non-representable"),
-    ("shaft_flat_top_line_fillet", "boolean:non-representable"),
-    ("slotted_bore_chamfer", "boolean:non-representable"),
-    ("slotted_bore_chamfer_tilted", "boolean:non-representable"),
-    ("slotted_bore_fillet", "boolean:non-representable"),
-    ("slotted_bore_fillet_tilted", "boolean:non-representable"),
-    ("slotted_end_blind_chamfer", "boolean:non-representable"),
-    (
-        "slotted_end_blind_chamfer_tilted",
-        "boolean:non-representable",
-    ),
-    ("slotted_end_blind_fillet", "boolean:non-representable"),
-    (
-        "slotted_end_blind_fillet_tilted",
-        "boolean:non-representable",
-    ),
-    ("slotted_end_through_chamfer", "boolean:non-representable"),
-    (
-        "slotted_end_through_chamfer_tilted",
-        "boolean:non-representable",
-    ),
-    ("slotted_end_through_fillet", "boolean:non-representable"),
-    (
-        "slotted_end_through_fillet_tilted",
-        "boolean:non-representable",
     ),
     ("stepped_shaft_end_10", "tool:SpindleTorus"),
     ("wall_step_3p0_chamfer", "interference"),
@@ -353,7 +299,7 @@ fn occt_blend_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), c.to_string()))
         .collect();
     assert_eq!(t.excluded, excluded, "excluded outcomes changed");
-    assert_eq!(t.agree.len(), 569);
+    assert_eq!(t.agree.len(), 599);
 }
 
 /// Mesh every solid of the ratchet: the volume between the triangles may
@@ -380,17 +326,17 @@ fn meshes_enclose_the_volume(part: usize, count: usize) {
 
 #[test]
 fn meshes_of_blended_solids_first_third() {
-    meshes_enclose_the_volume(0, 201);
+    meshes_enclose_the_volume(0, 212);
 }
 
 #[test]
 fn meshes_of_blended_solids_second_third() {
-    meshes_enclose_the_volume(1, 190);
+    meshes_enclose_the_volume(1, 203);
 }
 
 #[test]
 fn meshes_of_blended_solids_last_third() {
-    meshes_enclose_the_volume(2, 208);
+    meshes_enclose_the_volume(2, 214);
 }
 
 /// Development aid: the differential on case files named by

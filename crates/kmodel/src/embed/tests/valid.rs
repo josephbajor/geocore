@@ -40,7 +40,7 @@ fn csg(text: &str) -> Vec<(String, Brep)> {
 #[test]
 fn boolean_corpora_are_certified() {
     let solids = csg(include_str!("../../../tests/fixtures/csg/cases.txt"));
-    assert_eq!(solids.len(), 266);
+    assert_eq!(solids.len(), 269);
     all_certified(&solids);
 }
 
@@ -49,18 +49,18 @@ fn revolved_boolean_corpora_are_certified() {
     let solids = csg(include_str!(
         "../../../tests/fixtures/csg/cases_revolved.txt"
     ));
-    assert_eq!(solids.len(), 372);
+    assert_eq!(solids.len(), 379);
     all_certified(&solids);
 }
 
 #[test]
 fn even_blend_corpora_are_certified() {
-    blends_are_certified(0, 299);
+    blends_are_certified(0, 314);
 }
 
 #[test]
 fn odd_blend_corpora_are_certified() {
-    blends_are_certified(1, 300);
+    blends_are_certified(1, 315);
 }
 
 /// Every second blend case from `first`, `count` of which give a solid.

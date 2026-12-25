@@ -16,8 +16,9 @@
 //! root is then refined by bisection. No root can be missed, and every
 //! reported root is isolated.
 
-use crate::geom::{Curve, Fr, Surface, TAU};
-use crate::numeric::{ipt, ispan};
+use crate::geom::{Fr, Surface};
+use crate::geom_track::{Path, wrap};
+use crate::numeric::{EPS_OFF, EPS_ON, IVec3, Mag, iabs, ipt, ispan, same_point};
 use kgeom::vec::Vec3;
 
 /// One cell of a region of interest: the points inside every one of its
@@ -46,7 +47,7 @@ enum Piece {
 }
 
 /// Certified sign of `f` at one parameter, `None` within the enclosure.
-fn sign_at(c: &Curve, s: &Surface, t: f64) -> Option<i8> {
+fn sign_at(c: &impl Path, s: &Surface, t: f64) -> Option<i8> {
     let f = s.implicit(c.ieval(ipt(t))).0;
     if f.lo() > 0.0 {
         Some(1)
@@ -59,24 +60,29 @@ fn sign_at(c: &Curve, s: &Surface, t: f64) -> Option<i8> {
 
 /// Parameters in `[t0, t1]` where `c` crosses `s`, or `None` when a root
 /// cannot be isolated (a tangency or a near-double root). For closed curves
-/// pass the full period; roots are then reported in `[0, 2π)`.
-pub fn curve_surface_roots(c: &Curve, s: &Surface, t0: f64, t1: f64) -> Option<Vec<f64>> {
+/// pass the full period; roots are then reported in `[0, period)`.
+pub fn curve_surface_roots(c: &impl Path, s: &Surface, t0: f64, t1: f64) -> Option<Vec<f64>> {
     if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
         return None;
     }
-    let closed = c.is_closed() && (t1 - t0 - TAU).abs() <= 1e-12;
-    isolate(c, s, t0, t1, closed, MAX_PIECES)
+    isolate(c, s, t0, t1, whole(c, t0, t1), MAX_PIECES)
 }
 
-/// Root isolation over `[t0, t1]`; `closed` joins the ends periodically.
+/// The period when `[t0, t1]` is exactly one of a closed curve.
+fn whole(c: &impl Path, t0: f64, t1: f64) -> Option<f64> {
+    c.period().filter(|p| (t1 - t0 - p).abs() <= 1e-12)
+}
+
+/// Root isolation over `[t0, t1]`; a `period` joins the ends periodically.
 fn isolate(
-    c: &Curve,
+    c: &impl Path,
     s: &Surface,
     t0: f64,
     t1: f64,
-    closed: bool,
+    period: Option<f64>,
     budget: usize,
 ) -> Option<Vec<f64>> {
+    let closed = period.is_some();
     let min_w = MIN_REL_WIDTH * (t1 - t0);
     let mut stack: Vec<(f64, f64)> = (0..START)
         .rev()
@@ -97,15 +103,15 @@ fn isolate(
         if seen > budget {
             return None;
         }
-        let t = ispan(a, b);
-        let (f, g) = s.implicit(c.ieval(t));
-        let d = g.dot(c.ideriv(t));
+        let j = c.jet(a, b);
+        let (f, g) = s.implicit(j.span);
+        let d = g.dot(j.rate);
         // The centred form `F(c(m)) + F'·[−w/2, w/2]` is far tighter than
         // the direct enclosure where `F` is small and flat (high-order
         // contacts); both enclose `F` over the piece.
         let m = 0.5 * (a + b);
         let half = 0.5 * (b - a);
-        let centred = s.implicit(c.ieval(ipt(m))).0 + d * ispan(-half, half);
+        let centred = s.implicit(j.mid).0 + d * ispan(-half, half);
         let (lo, hi) = (f.lo().max(centred.lo()), f.hi().min(centred.hi()));
         if lo > 0.0 {
             pieces.push((a, b, Piece::Excluded(1)));
@@ -167,7 +173,7 @@ fn isolate(
     }
     if wrap_join {
         let last = runs.pop()?;
-        runs[0].0 = last.0 - TAU;
+        runs[0].0 = last.0 - period?;
         runs[0].2 = last.2;
     }
     // Sign at a run end: certified directly, or from the excluded piece on
@@ -223,13 +229,25 @@ fn isolate(
             }
         }
         let t = 0.5 * (lo + hi);
-        roots.push(if closed {
-            crate::geom::norm_angle(t)
-        } else {
-            t
-        });
+        roots.push(period.map_or(t, |p| wrap(t, p)));
     }
     roots.sort_by(f64::total_cmp);
+    // Two crossings neither the same point nor apart, or between which the
+    // curve stays on the surface within the resolution, are a contact that
+    // rounding or a depth below resolution split: as undecided as a double
+    // root that isolation could not split.
+    let pair = |a: f64, b: f64| {
+        let m = c.eval(0.5 * (a + b));
+        same_point(c.eval(a), c.eval(b)) == Mag::Ambiguous
+            || iabs(s.signed_dist(m)).hi() <= 0.5 * EPS_ON
+    };
+    let around = || match (closed, roots.first(), roots.last()) {
+        (true, Some(&a), Some(&b)) if roots.len() > 1 => pair(b, a + (t1 - t0)),
+        _ => false,
+    };
+    if roots.windows(2).any(|w| pair(w[0], w[1])) || around() {
+        return None;
+    }
     Some(roots)
 }
 
@@ -263,7 +281,7 @@ pub enum Root {
 /// returns `None`. `reach` is the largest core half-length tried, in model
 /// units; `budget` caps the pieces of each isolated range.
 pub fn curve_surface_roots_at(
-    c: &Curve,
+    c: &impl Path,
     s: &Surface,
     (t0, t1): (f64, f64),
     known: &[f64],
@@ -274,16 +292,12 @@ pub fn curve_surface_roots_at(
     if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
         return None;
     }
-    let closed = c.is_closed() && (t1 - t0 - TAU).abs() <= 1e-12;
+    let period = whole(c, t0, t1);
     // Cuts `(lo, hi, known indices)` in increasing order, merged where they
     // overlap or touch.
     let mut raw: Vec<(f64, f64, Option<usize>)> = Vec::new();
     for (i, &t) in known.iter().enumerate() {
-        let t = if closed {
-            t0 + crate::geom::norm_angle(t - t0)
-        } else {
-            t
-        };
+        let t = period.map_or(t, |p| t0 + wrap(t - t0, p));
         if !(t >= t0 && t <= t1) {
             continue;
         }
@@ -295,7 +309,7 @@ pub fn curve_surface_roots_at(
     }
     if raw.is_empty() {
         return Some(
-            isolate(c, s, t0, t1, closed, budget)?
+            isolate(c, s, t0, t1, period, budget)?
                 .into_iter()
                 .map(Root::Isolated)
                 .collect(),
@@ -312,23 +326,25 @@ pub fn curve_surface_roots_at(
             _ => cuts.push((lo, hi, i.into_iter().collect())),
         }
     }
-    if closed && cuts.len() >= 2 {
+    if let Some(p) = period
+        && cuts.len() >= 2
+    {
         let n = cuts.len();
-        if cuts[n - 1].1 - TAU >= cuts[0].0 {
+        if cuts[n - 1].1 - p >= cuts[0].0 {
             let last = cuts.pop()?;
-            cuts[0].0 = cuts[0].0.min(last.0 - TAU);
-            cuts[0].1 = cuts[0].1.max(last.1 - TAU);
+            cuts[0].0 = cuts[0].0.min(last.0 - p);
+            cuts[0].1 = cuts[0].1.max(last.1 - p);
             cuts[0].2.extend(last.2);
         }
     }
     let mut gaps: Vec<(f64, f64)> = Vec::new();
-    if closed {
-        if cuts[0].1 - cuts[0].0 < TAU {
+    if let Some(p) = period {
+        if cuts[0].1 - cuts[0].0 < p {
             for k in 0..cuts.len() {
                 let next = if k + 1 < cuts.len() {
                     cuts[k + 1].0
                 } else {
-                    cuts[0].0 + TAU
+                    cuts[0].0 + p
                 };
                 gaps.push((cuts[k].1, next));
             }
@@ -346,12 +362,8 @@ pub fn curve_surface_roots_at(
         if b <= a {
             continue;
         }
-        for t in isolate(c, s, a, b, false, budget)? {
-            out.push(Root::Isolated(if closed {
-                crate::geom::norm_angle(t)
-            } else {
-                t
-            }));
+        for t in isolate(c, s, a, b, None, budget)? {
+            out.push(Root::Isolated(period.map_or(t, |p| wrap(t, p))));
         }
     }
     for cut in cuts {
@@ -360,52 +372,139 @@ pub fn curve_surface_roots_at(
     Some(out)
 }
 
+/// A curve, the frame it is given in, and a box in that frame.
+type Framed<P> = (P, Option<Fr>, (Vec3, Vec3));
+
+/// The boxes of cells a curve is tested against.
+struct Boxes<P> {
+    /// Per cell and box: the curve in the coordinates of the box (kept for
+    /// lines and conics, whose enclosures are tightest there), the frame,
+    /// and the box.
+    cells: Vec<Vec<Framed<P>>>,
+    /// A general intersection curve is enclosed once, in model
+    /// coordinates, and its mean-value form carried into every frame.
+    general: Option<P>,
+}
+
+impl<P: Path> Boxes<P> {
+    fn new(c: &P, cells: &[Cell]) -> Boxes<P> {
+        let general = c.plain().is_none().then(|| c.clone());
+        let framed = |fr: &Option<Fr>| match (fr, &general) {
+            (Some(f), None) => c.in_frame(f),
+            _ => c.clone(),
+        };
+        let cells = cells
+            .iter()
+            .map(|cell| cell.iter().map(|(fr, b)| (framed(fr), *fr, *b)).collect())
+            .collect();
+        Boxes { cells, general }
+    }
+
+    /// Encloser of the piece `[a, b]` in the coordinates of a box.
+    fn local(&self, a: f64, b: f64) -> impl Fn(&P, &Option<Fr>) -> IVec3 {
+        let jet = self.general.as_ref().map(|c| c.jet(a, b));
+        let m = 0.5 * (a + b);
+        let h = (b - m).max(m - a).next_up();
+        move |c, fr| {
+            let Some(j) = &jet else {
+                return c.ieval(ispan(a, b));
+            };
+            let Some(f) = fr else {
+                return j.span;
+            };
+            let turn = |v: IVec3| IVec3 {
+                x: v.dot(IVec3::of(f.x)),
+                y: v.dot(IVec3::of(f.y)),
+                z: v.dot(IVec3::of(f.z)),
+            };
+            f.ilocal(j.mid).add(turn(j.rate).scale(ispan(-h, h)))
+        }
+    }
+
+    /// Whether the piece `[a, b]` certainly misses some box of every cell.
+    fn missed(&self, a: f64, b: f64) -> bool {
+        let at = self.local(a, b);
+        let miss = |b: &IVec3, (lo, hi): (Vec3, Vec3)| {
+            b.x.hi() < lo.x - EPS_OFF
+                || b.x.lo() > hi.x + EPS_OFF
+                || b.y.hi() < lo.y - EPS_OFF
+                || b.y.lo() > hi.y + EPS_OFF
+                || b.z.hi() < lo.z - EPS_OFF
+                || b.z.lo() > hi.z + EPS_OFF
+        };
+        self.cells
+            .iter()
+            .all(|cell| cell.iter().any(|(k, fr, bx)| miss(&at(k, fr), *bx)))
+    }
+
+    /// Whether the piece `[a, b]` lies in all boxes of some cell, so that
+    /// splitting it cannot help. For a general curve the ends and the
+    /// middle stand for the piece: boxes of planar faces are flat, and no
+    /// enclosure of a curve in the plane ever fits them.
+    fn inside(&self, a: f64, b: f64) -> bool {
+        let within = |b: &IVec3, (lo, hi): (Vec3, Vec3), slack: f64| {
+            b.x.lo() >= lo.x - slack
+                && b.x.hi() <= hi.x + slack
+                && b.y.lo() >= lo.y - slack
+                && b.y.hi() <= hi.y + slack
+                && b.z.lo() >= lo.z - slack
+                && b.z.hi() <= hi.z + slack
+        };
+        let holds = |a: f64, b: f64, slack: f64| {
+            let at = self.local(a, b);
+            self.cells.iter().any(|cell| {
+                cell.iter()
+                    .all(|(k, fr, bx)| within(&at(k, fr), *bx, slack))
+            })
+        };
+        if self.general.is_none() {
+            return holds(a, b, 0.0);
+        }
+        [a, 0.5 * (a + b), b].iter().all(|&t| holds(t, t, EPS_OFF))
+    }
+}
+
+/// Whether the curve over a range is certified to stay out of every cell of
+/// `relevant` (each inflated by `EPS_OFF`). Ends at the first piece no
+/// subdivision settles.
+pub fn avoids(c: &impl Path, (t0, t1): (f64, f64), relevant: &[Cell]) -> bool {
+    let boxes = Boxes::new(c, relevant);
+    let at = |k: usize| t0 + (t1 - t0) * (k as f64) / (START as f64);
+    // Points first: one inside ends the matter cheaply.
+    if (0..=START).any(|k| {
+        let t = at(k).min(t1);
+        !boxes.missed(t, t)
+    }) {
+        return false;
+    }
+    let mut stack: Vec<(f64, f64, u32)> = (0..START)
+        .map(|k| (at(k), if k + 1 == START { t1 } else { at(k + 1) }, 0))
+        .collect();
+    while let Some((a, b, depth)) = stack.pop() {
+        if boxes.missed(a, b) {
+            continue;
+        }
+        let m = 0.5 * (a + b);
+        if depth >= 10 || !boxes.missed(m, m) {
+            return false;
+        }
+        stack.push((a, m, depth + 1));
+        stack.push((m, b, depth + 1));
+    }
+    true
+}
+
 /// Append to `cuts` the parameter pieces of `[t0, t1]` whose certified
 /// curve enclosure misses every cell of `relevant` (misses some box of the
 /// cell inflated by `EPS_OFF`).
 fn irrelevant(
-    c: &Curve,
+    c: &impl Path,
     t0: f64,
     t1: f64,
     relevant: &[Cell],
     cuts: &mut Vec<(f64, f64, Option<usize>)>,
 ) {
-    use crate::numeric::{EPS_OFF, IVec3};
-    // The curve in the coordinates of every box.
-    let local: Vec<Vec<(Curve, (Vec3, Vec3))>> = relevant
-        .iter()
-        .map(|cell| {
-            cell.iter()
-                .map(|(fr, b)| (fr.map_or(*c, |f| c.in_frame(&f)), *b))
-                .collect()
-        })
-        .collect();
-    let miss = |b: &IVec3, (lo, hi): (Vec3, Vec3)| {
-        b.x.hi() < lo.x - EPS_OFF
-            || b.x.lo() > hi.x + EPS_OFF
-            || b.y.hi() < lo.y - EPS_OFF
-            || b.y.lo() > hi.y + EPS_OFF
-            || b.z.hi() < lo.z - EPS_OFF
-            || b.z.lo() > hi.z + EPS_OFF
-    };
-    let within = |b: &IVec3, (lo, hi): (Vec3, Vec3)| {
-        b.x.lo() >= lo.x
-            && b.x.hi() <= hi.x
-            && b.y.lo() >= lo.y
-            && b.y.hi() <= hi.y
-            && b.z.lo() >= lo.z
-            && b.z.hi() <= hi.z
-    };
-    let misses = |t: kcore::interval::Interval| {
-        local
-            .iter()
-            .all(|cell| cell.iter().any(|(k, bx)| miss(&k.ieval(t), *bx)))
-    };
-    let inside = |t: kcore::interval::Interval| {
-        local
-            .iter()
-            .any(|cell| cell.iter().all(|(k, bx)| within(&k.ieval(t), *bx)))
-    };
+    let boxes = Boxes::new(c, relevant);
     let mut stack: Vec<(f64, f64, u32)> = (0..START)
         .rev()
         .map(|k| {
@@ -419,10 +518,9 @@ fn irrelevant(
         })
         .collect();
     while let Some((a, b, depth)) = stack.pop() {
-        let t = ispan(a, b);
-        if misses(t) {
+        if boxes.missed(a, b) {
             cuts.push((a, b, None));
-        } else if depth < 8 && !inside(t) {
+        } else if depth < 8 && !boxes.inside(a, b) {
             let m = 0.5 * (a + b);
             stack.push((m, b, depth + 1));
             stack.push((a, m, depth + 1));
@@ -430,8 +528,11 @@ fn irrelevant(
     }
 }
 
-/// Work cap of one core certification, in pieces.
-const CORE_PIECES: usize = 64;
+/// Work cap of one core certification, in pieces. Where a line touches a
+/// torus in its flat circle the distance grows with the fourth power, and
+/// the pieces that prove the core are about `1e-4` long in a core of 0.1.
+/// A core cut short here leaves ends too near the surface to have a sign.
+const CORE_PIECES: usize = 1 << 13;
 
 /// Half-length of a certified contact core about parameter `t` (see
 /// [`curve_surface_roots_at`]), or `None` when no core down to a
@@ -440,8 +541,7 @@ const CORE_PIECES: usize = 64;
 /// with the centred mean-value form `|F(c(m))| + max|F'|·w/2`, so contacts
 /// of high order (a line tangent to a circle lying in the surface) get
 /// cores as long as the curve really stays on the surface.
-fn contact_core(c: &Curve, s: &Surface, t: f64, reach: f64) -> Option<f64> {
-    use crate::numeric::{EPS_ON, IVec3, iabs};
+fn contact_core(c: &impl Path, s: &Surface, t: f64, reach: f64) -> Option<f64> {
     let speed = c.ideriv(ipt(t)).norm().hi();
     if !(speed.is_finite() && speed > 0.0 && reach.is_finite() && reach > 0.0) {
         return None;
@@ -493,7 +593,7 @@ fn contact_core(c: &Curve, s: &Surface, t: f64, reach: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::{ConeG, Fr};
+    use crate::geom::{ConeG, Curve, Fr, TAU};
     use kgeom::vec::Vec3;
 
     fn world() -> Fr {

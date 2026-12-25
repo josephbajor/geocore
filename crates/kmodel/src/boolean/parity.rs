@@ -10,8 +10,9 @@
 
 use super::chart::{CCurve, Chart, P2, ccurve, crossings};
 use super::cull::{Bx, Tree};
-use super::model::{He, Model, curve_box, in_box};
+use super::model::{He, Model, in_box};
 use super::{BooleanError, ambiguous};
+use crate::geom_track::Path;
 use crate::numeric::{EPS_OFF, Mag, ispan, mag};
 use kgeom::vec::Vec3;
 
@@ -38,7 +39,7 @@ pub fn chart_box(cc: &CCurve) -> Bx {
             of(&[p0, p1, [c[0] - r, c[1] - r], [c[0] + r, c[1] + r]])
         }
         CCurve::Gen {
-            c,
+            ref c,
             kind,
             t0,
             t1,
@@ -111,7 +112,7 @@ impl Boundary {
         let segs: Vec<usize> = bnd.iter().flatten().map(|h| h.0).collect();
         let boxes = segs.iter().map(|&g| {
             let sg = &m.segs[g];
-            curve_box(&m.carriers[sg.carrier].curv, sg.t0, sg.t1, sg.ring)
+            m.carriers[sg.carrier].curv.bounds(sg.t0, sg.t1, sg.ring)
         });
         let space = Tree::new(boxes.enumerate().collect());
         let rays = Rays::new(m, ch, segs.iter().copied())?;

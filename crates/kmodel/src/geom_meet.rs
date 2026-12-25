@@ -13,6 +13,7 @@
 
 use crate::geom::{Curve, Fr, Surface, TAU};
 use crate::geom_roots::{Cell, MAX_PIECES, Root, curve_surface_roots_at};
+use crate::geom_track::Path;
 use crate::numeric::{EPS_OFF, EPS_ON, IVec3, iabs, ipt, isqrt};
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -467,7 +468,7 @@ pub enum CurveMeet {
 }
 
 /// Intersect a curve with a surface known not to contain it.
-pub fn curve_meet(c: &Curve, s: &Surface, ext: &Extent) -> CurveMeet {
+pub fn curve_meet(c: &impl Path, s: &Surface, ext: &Extent) -> CurveMeet {
     curve_meet_in(c, s, ext, &[], MAX_PIECES)
 }
 
@@ -476,7 +477,7 @@ pub fn curve_meet(c: &Curve, s: &Surface, ext: &Extent) -> CurveMeet {
 /// roots there do not refuse, and stops after `budget` pieces per range.
 /// Closed forms report every crossing.
 pub fn curve_meet_in(
-    c: &Curve,
+    c: &impl Path,
     s: &Surface,
     ext: &Extent,
     relevant: &[Cell],
@@ -494,8 +495,8 @@ pub fn curve_meet_in(
 /// [`curve_meet`] for the class pairs with a closed form, whose answer does
 /// not depend on a region of interest; `None` for the pairs that need root
 /// isolation.
-pub fn curve_meet_closed(c: &Curve, s: &Surface, ext: &Extent) -> Option<CurveMeet> {
-    Some(match (c, s) {
+pub fn curve_meet_closed(c: &impl Path, s: &Surface, ext: &Extent) -> Option<CurveMeet> {
+    Some(match (&c.plain()?, s) {
         (Curve::Line { o, d }, Surface::Plane(f)) => line_plane(*o, *d, f, ext),
         (Curve::Line { o, d }, Surface::Cyl(f, r)) => line_cyl(*o, *d, f, *r),
         (Curve::Line { o, d }, Surface::Sphere(f, r)) => line_sphere(*o, *d, f, *r),
@@ -524,7 +525,7 @@ pub fn curve_meet_closed(c: &Curve, s: &Surface, ext: &Extent) -> Option<CurveMe
 /// ([`crate::geom_roots::curve_surface_roots_at`]). Known contacts are
 /// reported at the known points, as tangential.
 pub fn curve_meet_at(
-    c: &Curve,
+    c: &impl Path,
     s: &Surface,
     ext: &Extent,
     known: &[Vec3],
@@ -534,19 +535,14 @@ pub fn curve_meet_at(
 }
 
 fn roots_meet(
-    c: &Curve,
+    c: &impl Path,
     s: &Surface,
     ext: &Extent,
     known: &[Vec3],
     relevant: &[Cell],
     budget: usize,
 ) -> CurveMeet {
-    let (t0, t1) = if c.is_closed() {
-        (0.0, TAU)
-    } else {
-        let tc = c.param(ext.center);
-        (tc - 2.0 * ext.len, tc + 2.0 * ext.len)
-    };
+    let (t0, t1) = c.window(ext);
     let ts: Vec<f64> = known.iter().map(|&p| c.param(p)).collect();
     match curve_surface_roots_at(c, s, (t0, t1), &ts, 1e-3 * ext.len, relevant, budget) {
         Some(rs) => CurveMeet::Points(

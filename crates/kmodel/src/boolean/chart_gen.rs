@@ -1,5 +1,6 @@
 //! Generic chart curves: `t ↦ map(c(t))` for carriers whose chart image is
-//! neither a segment nor a circular arc (ellipses, circles on a sphere).
+//! neither a segment nor a circular arc (ellipses, circles on a sphere,
+//! general intersection curves everywhere).
 //!
 //! The topological predicate — the parity of crossings of a horizontal ray
 //! — is certified by subdivision with interval enclosures of the chart image
@@ -21,6 +22,7 @@
 //! polygons); the area values themselves are only compared numerically.
 
 use super::chart::{CCurve, Kind, P2};
+use crate::geom_track::Path;
 use crate::numeric::{IVec3, ipt, ispan, isqrt};
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -31,9 +33,9 @@ const MAX_DEPTH: u32 = 64;
 const MAX_PIECES: usize = 20_000;
 
 fn point(cc: &CCurve, t: f64) -> P2 {
-    match *cc {
-        CCurve::Gen {
-            c,
+    match cc {
+        &CCurve::Gen {
+            ref c,
             kind,
             t0,
             t1,
@@ -53,7 +55,7 @@ fn point(cc: &CCurve, t: f64) -> P2 {
 }
 
 fn free_point(cc: &CCurve, t: f64) -> P2 {
-    match *cc {
+    match cc {
         CCurve::Gen { c, kind, .. } => kind.map(c.eval(t)),
         _ => [0.0, 0.0],
     }
@@ -160,8 +162,78 @@ pub fn ijet(kind: &Kind, x: IVec3, dx: IVec3) -> Option<(I2, I2)> {
             let (v, dv) = q(*e2, -1.0)?;
             Some(([u, v], [du, dv]))
         }
-        _ => None,
+        Kind::TorusU { f, big, .. } | Kind::TorusV { f, big, .. } => {
+            let (p, v) = torus_polar(kind, f, *big, x, Some(dx))?;
+            Some((p, v?))
+        }
     }
+}
+
+/// Enclosure of the angle `atan2(y, x)` over a box off the origin that lies
+/// in an open half plane, as a representative angle and the deviations from
+/// it.
+pub fn iangle(x: Interval, y: Interval) -> Option<(f64, Interval)> {
+    let at = kcore::math::atan2(mid(y), mid(x));
+    let (s, c) = kcore::math::sincos(at);
+    // The box turned by about `−at`; the turn is exact as a linear map.
+    let along = x * ipt(c) + y * ipt(s);
+    let across = y * ipt(c) - x * ipt(s);
+    if along.lo() <= 0.0 {
+        return None;
+    }
+    let tan = across.checked_div(along)?;
+    let (a, b) = (
+        kcore::math::atan2(tan.lo(), 1.0),
+        kcore::math::atan2(tan.hi(), 1.0),
+    );
+    // The vector `(c, s)` points along `at` within rounding.
+    let slack = 8.0 * f64::EPSILON;
+    (a.is_finite() && b.is_finite()).then(|| (at, ispan(a - slack, b + slack)))
+}
+
+/// Image of a box in a torus chart, and the velocity's when given: the chart
+/// is polar about one angle, its radius linear in the other counted from the
+/// cut. `None` for a box that crosses the cut or is too long to enclose.
+pub fn torus_polar(
+    kind: &Kind,
+    f: &crate::geom::Fr,
+    big: f64,
+    x: IVec3,
+    dx: Option<IVec3>,
+) -> Option<(I2, Option<I2>)> {
+    let (rho0, k, cut) = kind.torus_radius()?;
+    let l = f.ilocal(x);
+    let dl = dx.map(|d| rot(f, d));
+    // The distance from the axis and its rate.
+    let r = isqrt(l.x.square() + l.y.square());
+    let dr = match dl {
+        Some(d) => Some((l.x * d.x + l.y * d.y).checked_div(r)?),
+        None => None,
+    };
+    let flat = ipt(0.0);
+    let around = |v: IVec3| IVec3 { z: flat, ..v };
+    let tube = |x: Interval, y: Interval| IVec3 { x, y, z: flat };
+    let (axis, cross) = (around(l), tube(r - ipt(big), l.z));
+    let (daxis, dcross) = (dl.map(around), dl.zip(dr).map(|(d, dr)| tube(dr, d.z)));
+    // Chart angle and radial angle, each as a planar vector.
+    let ((p, dp), (q, dq)) = if matches!(kind, Kind::TorusU { .. }) {
+        ((axis, daxis), (cross, dcross))
+    } else {
+        ((cross, dcross), (axis, daxis))
+    };
+    let (at, dev) = iangle(q.x, q.y)?;
+    let w = ipt(crate::geom::norm_angle(at - cut)) + dev + ispan(-1e-15, 1e-15);
+    if w.lo() <= 0.0 || w.hi() >= crate::geom::TAU {
+        return None;
+    }
+    let rho = ipt(rho0) + ipt(k) * w;
+    let (Some(dp), Some(dq)) = (dp, dq) else {
+        let n = isqrt(p.x.square() + p.y.square());
+        return Some(([rho * p.x.checked_div(n)?, rho * p.y.checked_div(n)?], None));
+    };
+    let rate = (q.x * dq.y - q.y * dq.x).checked_div(q.x.square() + q.y.square())?;
+    let (image, velocity) = polar_jet(p, dp, rho, ipt(k) * rate)?;
+    Some((image, Some(velocity)))
 }
 
 fn mid(i: Interval) -> f64 {
@@ -178,8 +250,8 @@ pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64, f64) {
     let (_, d2) = derivs(cc, t);
     let mut radius = f64::INFINITY;
     let mut d1 = derivs(cc, t).0;
-    if let CCurve::Gen { c, kind, .. } = *cc
-        && let Some((_, v)) = ijet(&kind, c.ieval(ipt(t)), c.ideriv(ipt(t)))
+    if let CCurve::Gen { c, kind, .. } = cc
+        && let Some((_, v)) = ijet(kind, c.ieval(ipt(t)), c.ideriv(ipt(t)))
     {
         let (vm, wid) = (
             [mid(v[0]), mid(v[1])],
@@ -206,15 +278,24 @@ pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64, f64) {
     }
 }
 
-/// Unit tangent at the parameter midpoint, in curve direction.
-pub fn mid_tangent(cc: &CCurve) -> P2 {
+/// Unit tangent at share `at` of the parameters, in curve direction.
+pub fn tangent(cc: &CCurve, at: f64) -> P2 {
     let (t0, t1) = range(cc);
-    let (d, _) = derivs(cc, 0.5 * (t0 + t1));
+    let (d, _) = derivs(cc, share(t0, t1, at));
     let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
     if n > 0.0 {
         [d[0] / n, d[1] / n]
     } else {
         [1.0, 0.0]
+    }
+}
+
+/// Parameter at share `at` of `[t0, t1]`.
+pub fn share(t0: f64, t1: f64, at: f64) -> f64 {
+    if at == 0.5 {
+        0.5 * (t0 + t1)
+    } else {
+        t0 + (t1 - t0) * at
     }
 }
 
@@ -255,23 +336,8 @@ fn icross(a: I2, b: I2) -> Interval {
 /// closed up to its canonical end points (by straight connectors from and
 /// to them), over `n` parameter pieces; `None` when not enclosable.
 pub fn area_enclosure(cc: &CCurve, fwd: bool, n: usize) -> Option<Interval> {
-    let CCurve::Gen {
-        c,
-        kind,
-        t0,
-        t1,
-        p0,
-        p1,
-    } = *cc
-    else {
-        return None;
-    };
-    let at = |t: f64| kind.ibox(c.ieval(ipt(t)));
-    let half = ipt(0.5);
-    let pin = |p: P2| [ipt(p[0]), ipt(p[1])];
-    let sub = |a: I2, b: I2| [a[0] - b[0], a[1] - b[1]];
-    let mut total = half * icross(pin(p0), at(t0)?);
-    let mut pa = at(t0)?;
+    let (t0, t1) = range(cc);
+    let mut total = connectors(cc)?;
     let mut a = t0;
     for i in 1..=n.max(1) {
         let b = if i >= n {
@@ -279,19 +345,128 @@ pub fn area_enclosure(cc: &CCurve, fwd: bool, n: usize) -> Option<Interval> {
         } else {
             t0 + (t1 - t0) * (i as f64) / (n as f64)
         };
-        let pb = at(b)?;
-        let o = pin([mid(pa[0]), mid(pa[1])]);
-        total = total + half * icross(o, sub(pb, pa));
-        let tt = ispan(a, b);
-        let (bx, v) = ijet(&kind, c.ieval(tt), c.ideriv(tt))?;
-        total = total + half * icross(sub(bx, o), v) * (ipt(b) - ipt(a));
-        (a, pa) = (b, pb);
+        total = total + green(cc, a, b)?;
+        a = b;
     }
-    total = total + half * icross(pa, pin(p1));
     if !(total.lo().is_finite() && total.hi().is_finite()) {
         return None;
     }
     Some(if fwd { total } else { -total })
+}
+
+fn image(cc: &CCurve, t: f64) -> Option<I2> {
+    match cc {
+        CCurve::Gen { c, kind, .. } => kind.ibox(c.ieval(ipt(t))),
+        _ => None,
+    }
+}
+
+fn pin(p: P2) -> I2 {
+    [ipt(p[0]), ipt(p[1])]
+}
+
+/// Green terms of the connectors at both ends.
+fn connectors(cc: &CCurve) -> Option<Interval> {
+    let &CCurve::Gen { t0, t1, p0, p1, .. } = cc else {
+        return None;
+    };
+    let half = ipt(0.5);
+    Some(half * icross(pin(p0), image(cc, t0)?) + half * icross(image(cc, t1)?, pin(p1)))
+}
+
+/// Green term over the parameter piece `[a, b]`.
+fn green(cc: &CCurve, a: f64, b: f64) -> Option<Interval> {
+    let CCurve::Gen { c, kind, .. } = cc else {
+        return None;
+    };
+    let half = ipt(0.5);
+    let sub = |a: I2, b: I2| [a[0] - b[0], a[1] - b[1]];
+    let (pa, pb) = (image(cc, a)?, image(cc, b)?);
+    let o = pin([mid(pa[0]), mid(pa[1])]);
+    let tt = ispan(a, b);
+    let (bx, v) = ijet(kind, c.ieval(tt), c.ideriv(tt))?;
+    Some(half * icross(o, sub(pb, pa)) + half * icross(sub(bx, o), v) * (ipt(b) - ipt(a)))
+}
+
+/// Pieces of an adaptive area enclosure.
+const AREA_PIECES: usize = 12_000;
+
+/// Certified sign of the sum of the Green terms of directed generic curves
+/// and the term `rest` of the others, by splitting the pieces that
+/// contribute most to the uncertainty: a curve that turns sharply somewhere
+/// (surfaces nearly tangent near a point of it) needs short pieces only
+/// there.
+pub fn area_sign_adaptive(curves: &[(&CCurve, bool)], rest: Interval) -> Option<bool> {
+    struct Piece {
+        curve: usize,
+        a: f64,
+        b: f64,
+        term: Option<Interval>,
+    }
+    let weight = |p: &Piece| match p.term {
+        Some(x) if x.width().is_finite() => x.width(),
+        _ => f64::INFINITY,
+    };
+    let term = |k: usize, a: f64, b: f64| {
+        let (cc, fwd) = curves[k];
+        let x = green(cc, a, b)?;
+        Some(if fwd { x } else { -x })
+    };
+    let mut fixed = rest;
+    let mut pieces = Vec::new();
+    for (k, &(cc, fwd)) in curves.iter().enumerate() {
+        let x = connectors(cc)?;
+        fixed = fixed + if fwd { x } else { -x };
+        let (t0, t1) = range(cc);
+        for i in 0..32 {
+            let at = |i: u32| t0 + (t1 - t0) * f64::from(i) / 32.0;
+            let (a, b) = (at(i), if i == 31 { t1 } else { at(i + 1) });
+            pieces.push(Piece {
+                curve: k,
+                a,
+                b,
+                term: term(k, a, b),
+            });
+        }
+    }
+    while pieces.len() < AREA_PIECES {
+        let total = pieces.iter().try_fold(fixed, |sum, p| {
+            let x = p.term?;
+            x.width().is_finite().then(|| sum + x)
+        });
+        if let Some(sum) = total {
+            if sum.lo() > 0.0 {
+                return Some(true);
+            }
+            if sum.hi() < 0.0 {
+                return Some(false);
+            }
+        }
+        // Split every piece within a factor of the widest.
+        let widest = pieces.iter().map(weight).fold(0.0, f64::max);
+        let before = pieces.len();
+        let mut next = Vec::with_capacity(2 * before);
+        for p in pieces {
+            let m = 0.5 * (p.a + p.b);
+            if weight(&p) < 0.1 * widest || m <= p.a || m >= p.b {
+                next.push(p);
+                continue;
+            }
+            for (a, b) in [(p.a, m), (m, p.b)] {
+                next.push(Piece {
+                    curve: p.curve,
+                    a,
+                    b,
+                    term: term(p.curve, a, b),
+                });
+            }
+        }
+        if next.len() == before {
+            return None;
+        }
+        pieces = next;
+    }
+    None
 }
 
 /// Chart length.
@@ -305,14 +480,14 @@ pub fn chart_len(cc: &CCurve) -> f64 {
 /// Certified crossing parity of the horizontal ray from `q` (see the module
 /// documentation).
 pub fn crossings(cc: &CCurve, q: P2) -> Result<usize, ()> {
-    let CCurve::Gen {
-        c,
+    let &CCurve::Gen {
+        ref c,
         kind,
         t0,
         t1,
         p0,
         p1,
-    } = *cc
+    } = cc
     else {
         return Err(());
     };
@@ -366,15 +541,19 @@ pub fn crossings(cc: &CCurve, q: P2) -> Result<usize, ()> {
 
 /// Smallest `t > tmin` where the ray `m0 + t·n` meets the curve's polygon
 /// (a sampling heuristic; callers verify the result). For the curve the ray
-/// starts from, chords near its parameter midpoint are skipped.
-pub fn ray_hit(cc: &CCurve, m0: P2, n: P2, tmin: f64, own: bool) -> Option<f64> {
+/// starts from (at share `own` of its parameters), chords near the start
+/// are skipped.
+pub fn ray_hit(cc: &CCurve, m0: P2, n: P2, tmin: f64, own: Option<f64>) -> Option<f64> {
     let cross = |a: P2, b: P2| a[0] * b[1] - a[1] * b[0];
     let k = 64;
     let pts = polygon(cc, k);
     let mut best: Option<f64> = None;
     for (i, w) in pts.windows(2).enumerate() {
-        if own && (i + 6 >= k / 2 && i <= k / 2 + 5) {
-            continue;
+        if let Some(at) = own {
+            let start = (at * k as f64) as usize;
+            if i + 6 >= start && i <= start + 5 {
+                continue;
+            }
         }
         let (a, b) = (w[0], w[1]);
         let d = [b[0] - a[0], b[1] - a[1]];
@@ -385,7 +564,9 @@ pub fn ray_hit(cc: &CCurve, m0: P2, n: P2, tmin: f64, own: bool) -> Option<f64> 
         let am = [a[0] - m0[0], a[1] - m0[1]];
         let t = cross(am, d) / den;
         let u = cross(am, n) / den;
-        if t > tmin && (0.0..=1.0).contains(&u) {
+        // A ray through a vertex of the polygon must not slip between two
+        // chords by rounding.
+        if t > tmin && (-1e-9..=1.0 + 1e-9).contains(&u) {
             best = Some(best.map_or(t, |x: f64| x.min(t)));
         }
     }

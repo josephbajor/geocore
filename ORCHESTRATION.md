@@ -49,10 +49,10 @@ a parametric part. The queue head is the next unfinished rung:
    then ellipse edges and cone/sphere/torus faces in rung 1.
 7. **Non-conic intersection edges.** Faces whose carriers meet in a curve
    that is not a line, circle or ellipse (crossing cylinders of unequal
-   radii, plane/cone hyperbolas, oblique torus sections) are refused today;
-   a cross hole in a shaft needs them. One edge class for such curves,
-   carried through the neutral form, the engine, the store boundary,
-   measurement, tessellation and STEP.
+   radii, plane/cone hyperbolas, oblique torus sections), as a cross hole
+   in a shaft needs them. One edge class for such curves, carried through
+   the neutral form, the engine, the store boundary, measurement,
+   tessellation and STEP.
 8. **Free-form carriers.** Spline and ellipse segments in sketches and
    profiles and the surfaces they generate (extruded, revolved, lofted,
    swept), staged like rung 7: neutral form on certified enclosures,
@@ -67,12 +67,12 @@ vanishing faces, draft, face moves, replacement and deletion, mirror,
 scale and patterns, region generators with lineage, inquiry,
 chord-bounded meshes, sewing, and an embedding check that offsets,
 shells, moves, sweeps and blends call before returning a solid.
-Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form,
-the store boundary, meshes, STEP, queries, carrier substitution and the
-embedding check; the engine does not build such edges yet. The engine
-stage of rung 7 is the queue head. Rung 8 has its neutral form, certified
-primitives, generators, store boundary, facade entry points and feature
-wiring (`docs/projects/free-form.md`, which lists the remaining stages):
+Rung 7 has landed: its curve class (`kmodel::ssi`) is carried by the
+neutral form, the store boundary, meshes, STEP, queries, carrier
+substitution, the embedding check and the Boolean engine. The queue head
+is rung 8, which has its neutral form, certified primitives (including
+spline/spline intersection), generators, store boundary, facade entry
+points and feature wiring (`docs/projects/free-form.md` lists the stages):
 a sketch with an ellipse or spline becomes a committed, measurable solid
 that meshes, answers queries, passes the embedding check and goes through
 STEP; Booleans, offsets and blends refuse spline carriers by type.

@@ -16,6 +16,7 @@
 
 use crate::geom::{Curve, Surface, TAU};
 use crate::geom_meet::{Extent, foot};
+use crate::geom_track::{Path, Track};
 use kgeom::vec::Vec3;
 use std::collections::BTreeMap;
 
@@ -202,11 +203,14 @@ fn surface_anchor(s: &Surface, ext: &Extent) -> Anchor {
     }
 }
 
-fn curve_anchor(c: &Curve, ext: &Extent) -> Anchor {
+fn curve_anchor(c: &Track, ext: &Extent) -> Anchor {
     let r = reference(ext);
+    let Some(c) = c.plain() else {
+        return Anchor::Loose;
+    };
     match c {
         Curve::Line { o, d } => {
-            let p = foot(*o, *d, r);
+            let p = foot(o, d, r);
             if (p - r).norm() <= NEAR * ext.len {
                 Anchor::At(0, p)
             } else {
@@ -264,12 +268,12 @@ impl Anchors {
     }
 
     /// Register the next curve.
-    pub fn add_curve(&mut self, c: &Curve, ext: &Extent) {
+    pub fn add_curve(&mut self, c: &Track, ext: &Extent) {
         self.insert(curve_anchor(c, ext));
     }
 
     /// Registered curves that may coincide with `c`, ascending.
-    pub fn curves_like(&self, c: &Curve, ext: &Extent) -> Vec<usize> {
+    pub fn curves_like(&self, c: &Track, ext: &Extent) -> Vec<usize> {
         self.candidates(curve_anchor(c, ext))
     }
 }
@@ -406,8 +410,10 @@ impl OffSurface {
     /// Supports that may contain `c`, ascending: those within [`OFF_TOL`]
     /// of two of the points the containment test itself looks at (points of
     /// a line within one extent of the centre, and of a closed curve).
-    pub fn candidates(&self, c: &Curve, ext: &Extent, scale: f64) -> Vec<usize> {
-        let (p, q) = if c.is_closed() {
+    pub fn candidates(&self, c: &Track, ext: &Extent, scale: f64) -> Vec<usize> {
+        let (p, q) = if let Some(two) = c.witnesses() {
+            two
+        } else if c.closed() {
             (c.eval(0.0), c.eval(TAU * 11.0 / 32.0))
         } else {
             let tc = c.param(ext.center);
@@ -553,17 +559,17 @@ mod tests {
         assert!(kept * 10 < total, "{kept} of {total}");
         let mut known = Anchors::default();
         for (i, c) in curves.iter().enumerate() {
-            let near = known.curves_like(c, &ext);
+            let near = known.curves_like(&(*c).into(), &ext);
             for (j, d) in curves[..i].iter().enumerate() {
                 assert!(near.contains(&j) || same_curve(d, c, &ext) == Rel::No);
             }
-            known.add_curve(c, &ext);
+            known.add_curve(&(*c).into(), &ext);
         }
         let scale = 10.0;
         let filter = OffSurface::new(surfs.iter(), scale);
         let (mut kept, mut total) = (0, 0);
         for c in &curves {
-            let near = filter.candidates(c, &ext, scale);
+            let near = filter.candidates(&(*c).into(), &ext, scale);
             for (j, s) in surfs.iter().enumerate() {
                 assert!(near.contains(&j) || curve_in_surface(c, s, &ext) == Rel::No);
             }

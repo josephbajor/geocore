@@ -37,6 +37,7 @@ pub mod recover;
 mod revol;
 pub(crate) mod section;
 pub mod trig;
+mod window;
 
 #[cfg(test)]
 mod edge_tests;

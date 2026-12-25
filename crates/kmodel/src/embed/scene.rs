@@ -226,7 +226,7 @@ pub(super) fn excerpt(brep: &Brep, faces: &[usize]) -> Brep {
 }
 
 /// One solid of a form as a form of its own.
-pub(super) fn solid_alone(brep: &Brep, solid: usize) -> Brep {
+pub(crate) fn solid_alone(brep: &Brep, solid: usize) -> Brep {
     let s = &brep.solids[solid];
     let mut faces = Vec::new();
     let mut take = |shell: &BrepShell| {

@@ -1,7 +1,6 @@
-# The offset commits a right and valid body (OpenCascade finds it valid, with the
-# same volume) whose rims are general intersection curves; every Boolean refuses
-# it as an invalid operand, which takes 0.8 s in release. Not run by any test.
-# Right V 51739.91537197837, A 13337.111864415554 (OpenCascade).
+# Refused as NonRepresentableIntersection: the two halves meet in a common curve of
+# two tori with parallel axes, a pair kmodel::ssi does not intersect (1.7 s);
+# right V 51739.91537197837, A 13337.111864415554 (OpenCascade).
 recipe mirror-half-torus-with-end-moved-out
 base revolve 0 0 0 0 -1 0 1 0 0 0 0 0 1 3.141592653589793 C 40 0 8
 offset 3 at 40 0 0

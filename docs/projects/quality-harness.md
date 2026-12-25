@@ -196,19 +196,26 @@ diagnostic, not a correctness threshold.
   refused, `pending` steps (valid, refused today) fail the test when they
   start to build so they are re-pinned, and `wrong.txt` holds the open
   defects. `slow.txt` holds shells that take minutes; no test runs it.
-- Status on `e705b2d`: 13,706 steps, 10,975 agree, 2,185 refused; extended
-  kinds 3,272 steps, 2,549 agree, 140 refused; deletion, re-import and edits
-  of filleted features 3,952 steps, 3,241 agree, 576 refused. Of 52 WRONG
-  candidates 8 are kernel defects, of four kinds: a union touching itself
-  along a circle; two vertices closer than the tolerance (4 steps, the only
-  STEP files of the kernel it does not read back); a draft that moves a wall
-  further than a fillet ending on it is large, on both ends, and drops the
-  fillet; two shells that take minutes. Known besides, not met by the
-  campaign: a blind hole touching a wall in one point. One step that agreed
-  on `968e4b7` is refused now (two fillets at a corner of a scaled block).
-- Largest refusal groups: `NonRepresentableIntersection` in subtract and
-  unite, and for edits of features shells whose walls cross
-  (`BoundaryCrosses`, `Inverted`).
+- Status after the rung 7 engine stage (campaign run with the engine on
+  `f72d660`; later merges are covered by the ratchet and the suites only):
+  20,930 steps in the three campaigns, 19,047 agree (16,774 on `e705b2d`);
+  no step that agreed is refused on the same operands. All 74 WRONG
+  candidates are classified and none is a wrong Boolean result. Open
+  kernel defects: a STEP file with two vertices closer than the tolerance
+  (the writer's `SNAP`; 4 steps, two recipes in `wrong.txt`); four shells
+  that hit the 120 s limit (not timed again after the shell fix); two
+  fillets at a corner of a scaled block refused (`pending`). Fixed since
+  `e705b2d`: the draft that dropped a fillet, the slotted shells that took
+  minutes, and the plug touching a rim and the blind hole touching a wall
+  (now refused as `NonManifoldResult`).
+- Refusal groups: `NonRepresentableIntersection` 396 (2,580 before),
+  `AmbiguousGeometry` 185 (274), `NonManifoldResult` 116 (92), Full check
+  `LoopSelfIntersection` 44 (20, not investigated); for local edits, shells
+  refused `BoundaryCrosses` 36, `SurfaceCollapses` 20, `Inverted` 19.
+- Cost: chains now run to the end and the store re-proves each
+  intersection curve on every read, so 70 generated recipes were dropped
+  (246 recipes, 997 agreeing steps) and the ratchet still takes 82-112 s
+  in a debug build on a loaded machine, over its 60 s budget.
 
 ## Open items
 

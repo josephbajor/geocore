@@ -794,6 +794,39 @@ mod tests {
     }
 
     #[test]
+    fn coaxial_cones_with_different_apexes_meet_where_their_profiles_cross() {
+        // Profiles `ρ = |z|/2` against `|z − 1|`, `|z − 3|` (opening
+        // downwards) and `|z − 1|/4`.
+        let cone = |z: f64, up: f64, rise: f64| {
+            let n = (1.0 + rise * rise).sqrt();
+            let axis = Vec3::new(0.0, 0.0, up);
+            Surface::Cone(ConeG {
+                f: fr(Vec3::new(0.0, 0.0, z), axis, Vec3::new(1.0, 0.0, 0.0)),
+                r: 1.0,
+                sa: rise / n,
+                ca: 1.0 / n,
+            })
+        };
+        let a = cone(2.0, 1.0, 0.5);
+        for (b, expected) in [
+            (cone(2.0, 1.0, 1.0), [(1.0, 2.0), (1.0 / 3.0, 2.0 / 3.0)]),
+            (cone(2.0, -1.0, 1.0), [(1.0, 2.0), (3.0, 6.0)]),
+            (cone(5.0, 1.0, 0.25), [(1.0 / 6.0, 1.0 / 3.0), (0.5, -1.0)]),
+        ] {
+            for cs in [rev_meet(&a, &b, &ext()), rev_meet(&b, &a, &ext())].map(curves) {
+                assert_eq!(cs.len(), 2, "{cs:?}");
+                for (rho, z) in expected {
+                    let at = |c: &Curve| {
+                        matches!(c, Curve::Circle(f, r)
+                            if (r - rho).abs() < 1e-12 && (f.o.z - z).abs() < 1e-12)
+                    };
+                    assert!(cs.iter().any(at), "{rho} {z}: {cs:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn surfaces_about_one_sphere_meet_in_two_conics() {
         let at = |o: Vec3, z: Vec3| {
             let x = if z.x.abs() < 0.9 {

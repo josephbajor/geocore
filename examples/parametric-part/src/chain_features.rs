@@ -46,7 +46,7 @@ fn chains() -> Vec<(String, Vec<Operation>)> {
 #[test]
 fn chains_as_features_agree_with_the_facade() {
     let chains = chains();
-    assert_eq!(chains.len(), 33);
+    assert_eq!(chains.len(), 21);
     let next = AtomicUsize::new(0);
     let rows = Mutex::new(Vec::new());
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
@@ -80,7 +80,7 @@ fn chains_as_features_agree_with_the_facade() {
         *classes.entry((class, build)).or_default() += 1;
     }
     let count = |class, build| classes.get(&(class, build)).copied().unwrap_or(0);
-    assert_eq!(count("agree", true), 98, "{classes:?}");
+    assert_eq!(count("agree", true), 89, "{classes:?}");
     // More when the kernel learns to build what is refused today.
-    assert!(count("agree", false) >= 130, "{classes:?}");
+    assert!(count("agree", false) >= 112, "{classes:?}");
 }

@@ -24,10 +24,13 @@ Recipes of several modelling steps, run at the facade by `tests/chain/mod.rs`
 - `slow.txt`: a refusal that takes 0.8 s in release. No test runs it.
 
 The generated recipes are thinned (`chain_campaign.py --thin 8`): recipes named
-by hand or with a `pending` step stay; of the others, taken cheapest first
+by hand or with a `pending` step stay (four slow ones with such a step are
+out); of the others, taken cheapest first
 by processor time, one stays if it takes under 0.06 s in release and a step of
 it has an outcome (step kind, class, refusal) that fewer than eight recipes kept
-so far have. The last step of `s5016_rational_m`, a refused shell of 1.5 s, is cut. The full
+so far have. Chains that began to run through when the Boolean took
+intersection curves stay as well if they take under 0.5 s, because a step's
+class does not tell such edges from others; 70 slower ones are left out. The last step of `s5016_rational_m`, a refused shell of 1.5 s, is cut. The full
 campaign, not this test, is where every generated recipe runs.
 
 Values come from OpenCascade; shells of a body made of a base less tools from

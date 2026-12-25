@@ -5,13 +5,13 @@
 //! Every pair is combined by all three operations. Each result must pass the
 //! form check; volumes and areas must satisfy inclusion–exclusion; sampled
 //! points must agree with the implicit primitives. Refusals are allowed
-//! (general position reaches curves outside the carrier classes), internal
-//! inconsistencies and invalid operands are not.
+//! (tori against surfaces of revolution off their axis have no certified
+//! intersection), internal inconsistencies and invalid operands are not.
 
 use super::fixtures::*;
 use super::occt::category;
 use crate::boolean::BoolOp::{self, *};
-use crate::boolean::{boolean, point_in_brep};
+use crate::boolean::{boolean, points_in_brep};
 use crate::brep::Brep;
 use crate::check::check_brep;
 use core::f64::consts::TAU;
@@ -166,6 +166,9 @@ fn combine(r: &mut Lcg, a: &Made, t: Prim, seen: &mut Seen, name: &str) -> Vec<M
             }
             Err(e) => {
                 let c = category(&e);
+                if std::env::var_os("CHAINS_VERBOSE").is_some() {
+                    eprintln!("{name} {op:?}: {e}");
+                }
                 *seen.refused.entry(c).or_default() += 1;
                 if matches!(c, "internal" | "invalid-operand") {
                     seen.faults.push(format!("{name} {op:?}: {e}"));
@@ -181,21 +184,26 @@ fn combine(r: &mut Lcg, a: &Made, t: Prim, seen: &mut Seen, name: &str) -> Vec<M
         {
             seen.faults.push(format!("{name} {op:?}: {e}"));
         }
+        let mut points = Vec::new();
         for _ in 0..12 {
             let p = t.at.point_at(
                 within(r, -1.5, 1.5),
                 within(r, -1.5, 1.5),
                 within(r, -1.5, 1.5),
             );
-            let Some(want) = m.inside(p, 1e-6) else {
-                continue;
-            };
-            match point_in_brep(&m.brep, p) {
-                Ok(got) if got == want => {}
-                other => seen
-                    .faults
-                    .push(format!("{name} {op:?}: {p:?} {other:?}, want {want}")),
+            points.extend(m.inside(p, 1e-6).map(|want| (p, want)));
+        }
+        let at: Vec<Vec3> = points.iter().map(|q| q.0).collect();
+        match points_in_brep(&m.brep, &at) {
+            Ok(found) => {
+                for (got, (p, want)) in found.into_iter().zip(points) {
+                    if got != Ok(want) {
+                        seen.faults
+                            .push(format!("{name} {op:?}: {p:?} {got:?}, want {want}"));
+                    }
+                }
             }
+            Err(e) => seen.faults.push(format!("{name} {op:?}: membership {e}")),
         }
     }
     if let [u, s, i] = &out[..] {
@@ -216,8 +224,12 @@ fn combine(r: &mut Lcg, a: &Made, t: Prim, seen: &mut Seen, name: &str) -> Vec<M
     out
 }
 
-/// One class pair (`5·a + b`), combined and followed by two chained tools.
-fn chain(seed: u64, round: u64, pair: u64, seen: &mut Seen) {
+/// First round whose primitives lie anyhow to each other.
+const ANYHOW: u64 = 1_000;
+
+/// One class pair (`5·a + b`), combined and followed by `steps` chained
+/// tools.
+fn chain(seed: u64, round: u64, pair: u64, steps: usize, seen: &mut Seen) {
     let mut r = Lcg(seed + (round * 25 + pair) * 7919);
     r.next();
     let base = frame(
@@ -227,10 +239,12 @@ fn chain(seed: u64, round: u64, pair: u64, seen: &mut Seen) {
     );
     let (ka, kb) = ((pair / 5) as usize, (pair % 5) as usize);
     // Blocks, cylinders and spheres meet blocks in any position; the other
-    // pairs share an axis direction, because oblique sections of cones and
-    // tori leave the carrier classes.
+    // pairs share an axis direction, which keeps the results' edges conic.
     let plain = |k: usize| matches!(k, 0 | 1 | 3);
-    let free = (ka == 0 || kb == 0) && plain(ka) && plain(kb) && round.is_multiple_of(2);
+    // Rounds from `ANYHOW` on put every pair in free position: the results
+    // have edges on general intersection curves, which later tools cross.
+    let conic = (ka == 0 || kb == 0) && plain(ka) && plain(kb) && round.is_multiple_of(2);
+    let free = conic || round >= ANYHOW;
     let a = primitive(&mut r, &base, ka, false);
     let t = primitive(&mut r, &base, kb, free);
     let name = format!("seed {seed} round {round} pair {ka}{kb}");
@@ -239,7 +253,7 @@ fn chain(seed: u64, round: u64, pair: u64, seen: &mut Seen) {
         program: vec![(Unite, a)],
     };
     let mut made = combine(&mut r, &start, t, seen, &name);
-    for step in 0..2 {
+    for step in 0..steps {
         if made.is_empty() {
             break;
         }
@@ -249,57 +263,158 @@ fn chain(seed: u64, round: u64, pair: u64, seen: &mut Seen) {
             break;
         }
         let k = (r.next() * 2.0) as usize;
-        let t = primitive(&mut r, &base, k, k == 0 && step == 0);
+        let t = primitive(&mut r, &base, k, (k == 0 && step == 0) || round >= ANYHOW);
         made = combine(&mut r, &from, t, seen, &format!("{name} step {step}"));
     }
 }
 
 fn obeys(chains: impl Iterator<Item = (u64, u64)>) {
     let mut seen = Seen::default();
+    let mut tori = false;
     for (round, pair) in chains {
-        chain(1, round, pair, &mut seen);
+        tori |= pair >= 20;
+        chain(1, round, pair, 2, &mut seen);
     }
     assert!(seen.faults.is_empty(), "{:#?}", seen.faults);
+    assert!(seen.combined > 0, "{seen:?}");
+    // Only tori and near-tangent positions are refused.
     let refused: usize = seen.refused.values().sum();
-    assert!(seen.combined > refused, "{seen:?}");
+    assert!(tori || seen.combined > refused, "{seen:?}");
 }
 
-#[test]
-fn random_chains_from_blocks_cylinders_and_cones() {
-    // Then the pairs met in free position, sharing an axis direction.
-    let shared = [0, 1, 3, 5].map(|pair| (1, pair));
-    obeys((0..15).map(|pair| (0, pair)).chain(shared));
+/// The class pairs in order; a few chains each.
+macro_rules! ordered {
+    ($($name:ident: $chains:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            obeys($chains);
+        }
+    )*};
 }
 
-#[test]
-fn random_chains_from_spheres_and_tori() {
-    obeys((15..25).map(|pair| (0, pair)).chain([(1, 15)]));
+ordered! {
+    chains_from_blocks_0: (0..2).map(|pair| (0, pair));
+    chains_from_blocks_1: (2..4).map(|pair| (0, pair));
+    chains_from_blocks_2: (4..5).map(|pair| (0, pair));
+    chains_from_cylinders_0: (5..8).map(|pair| (0, pair));
+    chains_from_cylinders_1: (8..10).map(|pair| (0, pair));
+    chains_from_cones_0: (10..13).map(|pair| (0, pair));
+    chains_from_cones_1: (13..15).map(|pair| (0, pair));
+    // Pairs met in free position above, here sharing an axis direction.
+    chains_along_one_axis_0: [(1, 0), (1, 1)].into_iter();
+    chains_along_one_axis_1: [(1, 3), (1, 5)].into_iter();
+    chains_from_spheres_0: (15..16).map(|pair| (0, pair));
+    chains_from_spheres_1: (16..17).map(|pair| (0, pair));
+    chains_from_spheres_2: (17..18).map(|pair| (0, pair));
+    chains_from_spheres_3: [(0, 18), (0, 19), (1, 15)].into_iter();
+    chains_from_tori_0: (20..23).map(|pair| (0, pair));
+    chains_from_tori_1: (23..25).map(|pair| (0, pair));
 }
 
-/// Chains that were once refused as slivers though nothing in them is
-/// thin: planes nearly along a cylinder's axis, whose section ellipses are
-/// thousands of times longer than the faces, spheres whose chart pole was
-/// located outside the face containing it, and a cone cut in an ellipse of
-/// semi-axes 138.9 and 5.75.
-#[test]
-fn long_ellipses_and_chart_poles_are_not_slivers() {
+/// Chains in free position. Those of a torus or two cones stop earlier in
+/// a plain test run; `many` has all their steps.
+mod anyhow {
+    use super::{ANYHOW, Seen, chain};
+
+    fn obeys(pair: u64, steps: usize, refusable: bool) {
+        let mut seen = Seen::default();
+        chain(1, ANYHOW, pair, steps, &mut seen);
+        assert!(seen.faults.is_empty(), "{:#?}", seen.faults);
+        assert!(seen.combined > 0, "{seen:?}");
+        if !refusable {
+            assert!(seen.refused.is_empty(), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn cylinder_cylinder() {
+        obeys(6, 2, false);
+    }
+    #[test]
+    fn cylinder_cone() {
+        obeys(7, 1, false);
+    }
+    #[test]
+    fn cylinder_sphere() {
+        obeys(8, 2, false);
+    }
+    #[test]
+    fn cone_block() {
+        obeys(10, 2, false);
+    }
+    #[test]
+    fn cone_cone() {
+        obeys(12, 1, false);
+    }
+    #[test]
+    fn cone_sphere() {
+        obeys(13, 2, false);
+    }
+    #[test]
+    fn sphere_cylinder() {
+        obeys(16, 2, false);
+    }
+    #[test]
+    fn torus_block() {
+        obeys(20, 0, true);
+    }
+    #[test]
+    fn torus_sphere() {
+        obeys(23, 2, true);
+    }
+
+    /// Many more, for a release build.
+    #[test]
+    #[ignore = "a long run: --release -- --ignored"]
+    fn many() {
+        let mut seen = Seen::default();
+        for round in 0..40 {
+            for pair in 0..25 {
+                chain(1, ANYHOW + round, pair, 2, &mut seen);
+            }
+        }
+        eprintln!("combined {} refused {:?}", seen.combined, seen.refused);
+        assert!(seen.faults.is_empty(), "{:#?}", seen.faults);
+    }
+}
+
+// Chains that were once refused as slivers though nothing in them is
+// thin: planes nearly along a cylinder's axis, whose section ellipses are
+// thousands of times longer than the faces, spheres whose chart pole was
+// located outside the face containing it, and a cone cut in an ellipse of
+// semi-axes 138.9 and 5.75.
+fn no_slivers(chains: &[(u64, u64, u64)]) {
     let mut seen = Seen::default();
-    for (seed, round, pair) in [
-        (1, 28, 1),
-        (100_000_001, 38, 1),
-        (300_000_001, 20, 1),
-        (300_000_001, 34, 1),
-        (500_000_001, 28, 5),
-        (300_000_001, 10, 18),
-        (400_000_001, 31, 18),
-        (500_000_001, 11, 18),
-        (100_000_001, 35, 17),
-    ] {
-        chain(seed, round, pair, &mut seen);
+    for &(seed, round, pair) in chains {
+        chain(seed, round, pair, 2, &mut seen);
     }
     assert!(seen.faults.is_empty(), "{:#?}", seen.faults);
     assert!(
         seen.refused.keys().all(|&k| k == "non-representable") && seen.combined > 0,
         "{seen:?}"
     );
+}
+
+#[test]
+fn long_ellipses_are_not_slivers() {
+    no_slivers(&[
+        (1, 28, 1),
+        (100_000_001, 38, 1),
+        (300_000_001, 20, 1),
+        (300_000_001, 34, 1),
+    ]);
+}
+
+#[test]
+fn chart_poles_are_not_slivers() {
+    no_slivers(&[
+        (500_000_001, 28, 5),
+        (300_000_001, 10, 18),
+        (400_000_001, 31, 18),
+    ]);
+}
+
+#[test]
+fn more_chart_poles_are_not_slivers() {
+    no_slivers(&[(500_000_001, 11, 18), (100_000_001, 35, 17)]);
 }

@@ -4,13 +4,16 @@
 //! used in both directions inside a group separate two selected cells of
 //! one future face; they are cancelled, the cells are united, and the
 //! remaining half-edges are re-traced into one region per united class, so
-//! result faces are maximal. The manifold condition is then verified purely
+//! result faces are maximal. The manifold condition is verified purely
 //! combinatorially: every segment is used exactly once in each direction,
-//! and the faces around every vertex form a single fan.
+//! and the faces around every vertex form a single fan. Segments and
+//! vertices that vanish inside a united face are watched too: another face
+//! using one of them touches that face there ([`sew`]).
 
 use super::arrange::{Cell, trace_regions};
 use super::chart::pick_chart;
 use super::classify::Selected;
+use super::contact::Touch;
 use super::model::{He, Model};
 use super::{BooleanError, internal};
 use kgeom::vec::Vec3;
@@ -90,12 +93,23 @@ fn merged_region(m: &Model, sup: usize, hes: &BTreeSet<He>) -> Result<Vec<Vec<He
 }
 
 /// Merge selected cells into maximal faces and verify manifoldness.
-pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, BooleanError> {
+///
+/// Uniting cells removes the segments and vertices between them. Where
+/// another cell still uses one, it touches the united face from outside;
+/// these pairs are returned, for whether they are allowed depends on the
+/// solids the faces end up in.
+pub fn sew(
+    m: &Model,
+    cells: &[Cell],
+    sel: &[Selected],
+) -> Result<(Vec<RFace>, Vec<Touch>), BooleanError> {
     let mut groups: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
     for (i, s) in sel.iter().enumerate() {
         let sup = m.faces[cells[s.cell].face].support;
         groups.entry((sup, s.pos)).or_default().push(i);
     }
+    let users = Users::new(m, cells, sel);
+    let mut touches = Vec::new();
     let mut out = Vec::new();
     for ((sup, pos), members) in groups {
         let mut owner: BTreeMap<He, usize> = BTreeMap::new();
@@ -119,12 +133,35 @@ pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, Bo
         }
         for ks in classes.values() {
             let mut hes = BTreeSet::new();
+            let mut inner = BTreeSet::new();
+            let mut dropped = BTreeSet::new();
             for &k in ks {
                 for &h in cells[sel[members[k]].cell].loops.iter().flatten() {
                     if !owner.contains_key(&(h.0, !h.1)) {
                         hes.insert(h);
                     }
                 }
+            }
+            let ends = |h: &He| m.segs[h.0].v.into_iter();
+            let kept: BTreeSet<usize> = hes.iter().flat_map(ends).collect();
+            let all = ks
+                .iter()
+                .flat_map(|&k| cells[sel[members[k]].cell].loops.iter().flatten());
+            for h in all {
+                if owner.contains_key(&(h.0, !h.1)) {
+                    dropped.insert(h.0);
+                }
+                inner.extend(ends(h).filter(|v| *v != usize::MAX && !kept.contains(v)));
+            }
+            let own: BTreeSet<usize> = ks.iter().map(|&k| members[k]).collect();
+            let of_segs = dropped.iter().map(|g| (&users.segs[g], m.seg_mid(*g)));
+            let of_verts = inner.iter().map(|v| (&users.verts[v], m.verts[*v].p));
+            for (around, at) in of_segs.chain(of_verts) {
+                let others = around.difference(&own);
+                touches.extend(others.map(|&k| Touch {
+                    sel: [members[ks[0]], k],
+                    at,
+                }));
             }
             let region = match ks[..] {
                 // A cell that lost no segment is a traced region already.
@@ -161,13 +198,37 @@ pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, Bo
         }
     }
     manifold(m, &out)?;
-    Ok(out)
+    Ok((out, touches))
 }
 
 fn nonmanifold(what: &'static str, at: Vec3) -> BooleanError {
     BooleanError::NonManifoldResult {
         what,
         at: at.to_array(),
+    }
+}
+
+/// The selected cells bounded by each segment and vertex.
+struct Users {
+    segs: BTreeMap<usize, BTreeSet<usize>>,
+    verts: BTreeMap<usize, BTreeSet<usize>>,
+}
+
+impl Users {
+    fn new(m: &Model, cells: &[Cell], sel: &[Selected]) -> Self {
+        let mut out = Self {
+            segs: BTreeMap::new(),
+            verts: BTreeMap::new(),
+        };
+        for (i, s) in sel.iter().enumerate() {
+            for &(g, _) in cells[s.cell].loops.iter().flatten() {
+                out.segs.entry(g).or_default().insert(i);
+                for v in m.segs[g].v {
+                    out.verts.entry(v).or_default().insert(i);
+                }
+            }
+        }
+        out
     }
 }
 

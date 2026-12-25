@@ -5,8 +5,8 @@
 //! Every case states what the part must be when it builds: its volume, by
 //! quadrature over the crossing written here, all faces named, and the same
 //! names at every size and in both placements. [`Today`] says whether it
-//! builds yet; when the engine learns a crossing its case fails with
-//! "builds now", and `Refused(..)` becomes `Builds`. Nothing else changes.
+//! builds yet: all of these do. A crossing the engine still refuses is
+//! added as `Refused(..)` and fails with "builds now" once it is learned.
 
 use super::blends::{all_named, params};
 use super::{e, e3, tilted};
@@ -72,6 +72,7 @@ fn quadratures_match_closed_forms() {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Today {
     Builds,
+    #[expect(dead_code, reason = "every crossing here builds; a new one may not")]
     Refused(GeneralBooleanReason),
 }
 
@@ -160,8 +161,6 @@ fn hole(target: FeatureId, across: &Placement) -> FeatureKind {
     }
 }
 
-const QUARTIC: Today = Today::Refused(GeneralBooleanReason::NonRepresentableIntersection);
-
 /// Through the axis, beside it, breaking out of the side, and leaning.
 #[test]
 fn a_hole_across_a_shaft() {
@@ -186,12 +185,12 @@ fn a_hole_across_a_shaft() {
         }
     };
     for angle in [PI / 2.0, PI / 3.0] {
-        check(QUARTIC, sizes, through(angle), left(angle));
+        check(Today::Builds, sizes, through(angle), left(angle));
         let notch: &[&[(&str, f64)]] = &[
             &[("R", 1.0), ("b", 0.5), ("off", 0.875)],
             &[("R", 1.5), ("b", 0.5), ("off", 1.75)],
         ];
-        check(QUARTIC, notch, through(angle), left(angle));
+        check(Today::Builds, notch, through(angle), left(angle));
     }
 }
 
@@ -248,7 +247,7 @@ fn a_pipe_tee() {
         &[("R", 1.0), ("r", 0.75), ("B", 0.625), ("b", 0.5)],
         &[("R", 1.5), ("r", 1.0), ("B", 1.0), ("b", 0.75)],
     ];
-    check(QUARTIC, sizes, build, |v| {
+    check(Today::Builds, sizes, build, |v| {
         let solid = |run: f64, branch: f64| {
             PI * (run * run * LENGTH + branch * branch * 4.0) - crossing(run, branch, 0.0) / 2.0
         };
@@ -281,5 +280,5 @@ fn a_hole_in_a_ball() {
         &[("R", 1.0), ("b", 0.25), ("off", 0.5)],
         &[("R", 2.0), ("b", 0.75), ("off", -0.5)],
     ];
-    check(QUARTIC, beside, build, volume);
+    check(Today::Builds, beside, build, volume);
 }

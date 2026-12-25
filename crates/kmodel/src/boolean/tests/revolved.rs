@@ -16,7 +16,7 @@ use kcore::math::atan2;
 use kcore::tolerance::Tolerances;
 use kgeom::frame::Frame;
 use kgeom::vec::Vec3;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 /// The two frames every case runs in.
 pub(super) fn frames() -> [(&'static str, Frame); 2] {
@@ -709,22 +709,55 @@ fn corrupted_revolved_operands_are_typed_errors() {
     }
 }
 
+/// Pairs that cross in no conic: all three results, against the shared
+/// volume where it is a plain integral and inclusion–exclusion everywhere.
 #[test]
-fn outside_the_conic_domain_is_refused_with_a_type() {
+fn pairs_crossing_outside_the_conics() {
+    let mean = |f: &dyn Fn(f64) -> f64| {
+        let n = 2000;
+        (0..n)
+            .map(|k| f(TAU * f64::from(k) / f64::from(n)))
+            .sum::<f64>()
+            / f64::from(n)
+    };
+    // Cylinders with crossing axes, radii 0.6 and 0.5: chord lengths.
+    let cylinders = 2.0
+        * TAU
+        * 0.25
+        * mean(&|t| {
+            let (s, c) = kcore::math::sincos(t);
+            c * c * (0.36 - 0.25 * s * s).sqrt()
+        });
+    // A cylinder of radius 0.5 at distance 0.4 from the centre of a ball of
+    // radius 1.3: ∫ 2 √(R² − ρ²) over its disc, the radial integral by
+    // Simpson's rule.
+    let ball = TAU
+        * mean(&|t| {
+            let c = kcore::math::cos(t);
+            let f = |q: f64| q * 2.0 * (1.69 - (q * q + 0.16 + 0.8 * q * c)).sqrt();
+            let n = 200;
+            let h = 0.5 / f64::from(n);
+            (0..n)
+                .map(|k| {
+                    let a = h * f64::from(k);
+                    (f(a) + 4.0 * f(a + 0.5 * h) + f(a + h)) * h / 6.0
+                })
+                .sum::<f64>()
+        });
     for (fname, f) in frames() {
         let c = In(f);
-        let cases: [(&str, Brep, Brep, &str); 4] = [
+        let cases: [(&str, Brep, Brep, Option<f64>); 4] = [
             (
                 "crossing cylinders",
                 c.cyl([0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 0.6, 4.0),
                 c.cyl([-2.0, 0.0, 0.3], [1.0, 0.0, 0.0], 0.5, 4.0),
-                "non-representable",
+                Some(cylinders),
             ),
             (
                 "cylinder × sphere off centre",
                 c.sphere([0.0; 3], 1.3),
                 c.cyl([0.4, 0.0, -2.0], [0.0, 0.0, 1.0], 0.5, 4.0),
-                "non-representable",
+                Some(ball),
             ),
             (
                 "plane × torus oblique",
@@ -738,20 +771,49 @@ fn outside_the_conic_domain_is_refused_with_a_type() {
                         4.0,
                     )
                 },
-                "non-representable",
+                None,
             ),
             (
                 "plane × cone hyperbolic",
                 c.cone([0.0; 3], [0.0, 0.0, 1.0], 1.2, 0.6, 2.0),
                 c.block([0.5, -2.0, -1.0], [3.0, 2.0, 3.0]),
-                "non-representable",
+                None,
             ),
         ];
-        for (name, a, b, cat) in &cases {
+        for (name, a, b, shared) in &cases {
+            let [u, s, i] = [Unite, Subtract, Intersect].map(|op| {
+                let r = boolean(a, b, op).unwrap_or_else(|e| panic!("{fname}/{name}/{op:?}: {e}"));
+                validate(&r).unwrap();
+                vol(&r)
+            });
+            let (va, vb) = (vol(a), vol(b));
+            let tol = 1e-9 * (va + vb);
+            assert!((u + i - va - vb).abs() < tol, "{fname}/{name}: union");
+            assert!((s + i - va).abs() < tol, "{fname}/{name}: difference");
+            if let Some(shared) = shared {
+                assert!((i - shared).abs() < tol, "{fname}/{name}: {i} {shared}");
+            }
+        }
+    }
+}
+
+/// Tori against surfaces of revolution off their axis have no certified
+/// intersection.
+#[test]
+fn uncertified_pairs_are_refused_with_a_type() {
+    for (fname, f) in frames() {
+        let c = In(f);
+        let ring = c.torus([0.0; 3], [0.0, 0.0, 1.0], 2.0, 0.5);
+        let tools = [
+            c.cyl([2.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0.2, 2.0),
+            c.cone([2.0, 0.0, -1.0], [0.0, 0.0, 1.0], 0.3, 0.2, 2.0),
+            c.torus([2.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.6, 0.2),
+        ];
+        for tool in &tools {
             for op in [Unite, Subtract, Intersect] {
-                match boolean(a, b, op) {
-                    Err(e) => assert_eq!(category(&e), *cat, "{fname}/{name}/{op:?}: {e}"),
-                    Ok(_) => panic!("{fname}/{name}/{op:?}: expected a {cat} refusal"),
+                match boolean(&ring, tool, op) {
+                    Err(e) => assert_eq!(category(&e), "non-representable", "{fname}/{op:?}: {e}"),
+                    Ok(_) => panic!("{fname}/{op:?}: expected a refusal"),
                 }
             }
         }

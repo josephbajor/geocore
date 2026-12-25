@@ -314,11 +314,11 @@ mod tests {
     use crate::shell::tests::{PI, close, facing, measure};
     use crate::{
         AnalyticSurface, BlendEdgesRequest, BlendRefusal, BlockRequest, BooleanBodiesRequest,
-        BooleanOperation, BooleanOutcome, BooleanStrategy, CylinderRequest, DraftFacesRequest,
-        EdgeBlendShape, ExtrudeRegionRequest, Frame, Kernel, LocalOpRefusal, MoveFacesRequest,
-        OffsetFacesRequest, PlanarRegion, Point2, Session, ShellBodyRequest, ShellRefusal,
-        SphereRequest, SweepOutcome, SweepPathSegment, SweepRefusal, SweepRegionRequest,
-        TorusRequest, Transform, Vec3,
+        BooleanOperation, BooleanOutcome, BooleanRefusal, BooleanStrategy, CylinderRequest,
+        DraftFacesRequest, EdgeBlendShape, ExtrudeRegionRequest, Frame, GeneralBooleanRefusal,
+        Kernel, LocalOpRefusal, MoveFacesRequest, OffsetFacesRequest, PlanarRegion, Point2,
+        Session, ShellBodyRequest, ShellRefusal, SphereRequest, SweepOutcome, SweepPathSegment,
+        SweepRefusal, SweepRegionRequest, TorusRequest, Transform, Vec3,
     };
     use kcore::math::atan2;
 
@@ -638,21 +638,25 @@ mod tests {
             }
             let before = bodies(&session, &id);
             let outcome = bevel(&mut session, 2.0);
-            let Some(BlendRefusal::NotEmbedded(found)) = outcome.refusal() else {
+            // The engine refuses the cut before the check is asked.
+            let Some(BlendRefusal::EngineRefused {
+                reason: GeneralBooleanRefusal::NonManifoldResult { at },
+                ..
+            }) = outcome.refusal()
+            else {
                 panic!("{outcome:?}");
             };
-            assert!(!found.entities().is_empty());
-            let [x, y, z] = within(&frame, found.witness());
+            let [x, y, z] = within(&frame, *at);
             assert!((x + 1.0).abs() < 1e-6 && (y + 1.0).abs() < 1e-6, "{x} {y}");
             assert!((-1e-6..=1.0 + 1e-6).contains(&z), "{z}");
             assert_eq!(bodies(&session, &id), before);
         }
     }
 
-    /// The Boolean engine does not ask. A cut whose face runs through the
-    /// step's inner edge leaves two parts that hang together in a line.
+    /// A cut whose face runs through the step's inner edge would leave two
+    /// parts that hang together in a line: the engine refuses it.
     #[test]
-    fn a_committed_body_that_touches_itself_is_reported() {
+    fn a_cut_that_leaves_parts_joined_in_a_line_is_refused() {
         let step = [(0., 0.), (4., 0.), (4., 1.), (2., 1.), (2., 3.), (0., 3.)];
         let wedge = [(-1.0, 4.0), (-1.0, -1.0), (4.0, -1.0)];
         for frame in frames() {
@@ -667,11 +671,17 @@ mod tests {
                 made.unwrap().into_result().unwrap().body().unwrap()
             };
             let (step, wedge) = (extruded(&step, 0.0, 5.0), extruded(&wedge, -1.0, 7.0));
-            let body = subtract(&mut session, &id, step, wedge);
-            let outcome = ask(&session, &id, &body);
-            let found = outcome.violation().expect("violation");
-            assert!(!found.entities().is_empty());
-            let [x, y, z] = within(&frame, found.witness());
+            let mut edit = session.edit_part(id.clone()).unwrap();
+            let request = BooleanBodiesRequest::new(BooleanOperation::Subtract, step, wedge)
+                .with_strategy(BooleanStrategy::General);
+            let outcome = edit.boolean_bodies(request).unwrap().into_result().unwrap();
+            let BooleanOutcome::Refused(BooleanRefusal::General(
+                GeneralBooleanRefusal::NonManifoldResult { at },
+            )) = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            let [x, y, z] = within(&frame, at);
             assert!((x - 2.0).abs() < 1e-6 && (y - 1.0).abs() < 1e-6, "{x} {y}");
             assert!((-1e-6..=5.0 + 1e-6).contains(&z), "{z}");
         }

@@ -28,6 +28,7 @@
 use super::model::{Model, NOV};
 use super::{BooleanError, internal};
 use crate::geom::{ConeG, Curve, Fr, Surface, TAU, norm_angle, torus_eval, torus_uv};
+use crate::geom_track::{Path, Track};
 use crate::numeric::{IVec3, ipt, isincos, isqrt};
 use kcore::interval::Interval;
 use kcore::math::{atan2, sincos};
@@ -273,8 +274,15 @@ impl Kind {
     }
 
     /// Enclosure of the chart image of a box on or near the support, for
-    /// the charts that host generic curves; `None` when not enclosable.
+    /// the charts that host generic curves; `None` when not enclosable
+    /// (which includes bounds that are infinite or, from products of
+    /// infinities, not numbers: those vanish in minima and maxima).
     pub fn ibox(&self, b: IVec3) -> Option<[Interval; 2]> {
+        self.image(b)
+            .filter(|x| x.iter().all(|i| i.lo().is_finite() && i.hi().is_finite()))
+    }
+
+    fn image(&self, b: IVec3) -> Option<[Interval; 2]> {
         let unit = |l: &IVec3| {
             let n = isqrt(l.x.square() + l.y.square());
             Some((l.x.checked_div(n)?, l.y.checked_div(n)?))
@@ -320,6 +328,28 @@ impl Kind {
                     (r * w.dot(IVec3::of(*e1))).checked_div(den)?,
                     (-(r * w.dot(IVec3::of(*e2)))).checked_div(den)?,
                 ])
+            }
+            Kind::TorusU { f, big, .. } | Kind::TorusV { f, big, .. } => {
+                super::chart_gen::torus_polar(self, f, *big, b, None).map(|x| x.0)
+            }
+        }
+    }
+
+    /// The torus chart's radius `rho0 + k·w` at the angle `w ∈ [0, 2π)` past
+    /// the cut, as `(rho0, k, cut)`; `None` for the other charts.
+    pub fn torus_radius(&self) -> Option<(f64, f64, f64)> {
+        match *self {
+            Kind::TorusU {
+                big, small, cut, ..
+            } => {
+                let (rho0, k) = torus_scale(big, small, true);
+                Some((rho0, -k, cut))
+            }
+            Kind::TorusV {
+                big, small, cut, ..
+            } => {
+                let (rho0, k) = torus_scale(big, small, false);
+                Some((rho0, k, cut))
             }
             _ => None,
         }
@@ -372,7 +402,9 @@ impl Chart {
         let Some(c) = hint else {
             return self.kind.map(p);
         };
-        let curv = m.carriers[c].curv;
+        let Some(curv) = m.carriers[c].curv.plain() else {
+            return self.kind.map(p);
+        };
         match self.kind {
             Kind::Polar { f, cone, .. } => {
                 let (mut th, mut h) = self.kind.params(p);
@@ -447,7 +479,7 @@ impl Chart {
 }
 
 /// A segment's image in a support chart.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 // Chart curves are short-lived values built per query; boxing the generic
 // variant would only add allocations.
 #[allow(clippy::large_enum_variant)]
@@ -478,7 +510,7 @@ pub enum CCurve {
     /// points.
     Gen {
         /// Carrier.
-        c: Curve,
+        c: Track,
         /// Chart map.
         kind: Kind,
         /// Start parameter.
@@ -510,7 +542,7 @@ pub fn ccurve(m: &Model, ch: &Chart, g: usize) -> Result<CCurve, BooleanError> {
             ends()?
         };
         Ok(CCurve::Gen {
-            c: car.curv,
+            c: car.curv.clone(),
             kind: ch.kind,
             t0: sg.t0,
             t1: sg.t1,
@@ -545,7 +577,10 @@ pub fn ccurve(m: &Model, ch: &Chart, g: usize) -> Result<CCurve, BooleanError> {
         })
     };
     let sense = |a: Vec3, b: Vec3| if a.dot(b) > 0.0 { 1.0 } else { -1.0 };
-    match (car.curv, ch.kind) {
+    let Some(curv) = car.curv.plain() else {
+        return generic();
+    };
+    match (curv, ch.kind) {
         (Curve::Line { .. }, Kind::Plane(_) | Kind::Polar { .. }) => {
             let (a, b) = ends()?;
             Ok(CCurve::Seg { a, b })
@@ -710,8 +745,9 @@ pub fn chart_len(cc: &CCurve) -> f64 {
     }
 }
 
-/// Chart midpoint tangent (unit) of a directed curve.
-pub fn mid_tangent(cc: &CCurve, fwd: bool) -> P2 {
+/// Unit chart tangent of a directed curve at share `at` of a general one's
+/// parameters; at the midpoint of the others.
+pub fn tangent(cc: &CCurve, at: f64, fwd: bool) -> P2 {
     let t = match *cc {
         CCurve::Seg { a, b } => {
             let d = [b[0] - a[0], b[1] - a[1]];
@@ -728,7 +764,7 @@ pub fn mid_tangent(cc: &CCurve, fwd: bool) -> P2 {
             let (s, c) = sincos(am);
             [-s * sg, c * sg]
         }
-        CCurve::Gen { .. } => super::chart_gen::mid_tangent(cc),
+        CCurve::Gen { .. } => super::chart_gen::tangent(cc, at),
     };
     if fwd { t } else { [-t[0], -t[1]] }
 }
@@ -830,9 +866,9 @@ pub fn crossings(cc: &CCurve, q: P2) -> Result<usize, ()> {
 }
 
 /// Smallest ray parameter `t > tmin` where `m0 + t·n` meets the curve; for
-/// the curve the ray starts from (`own`), hits next to the start are
-/// ignored.
-pub fn ray_hit(cc: &CCurve, m0: P2, n: P2, tmin: f64, own: bool) -> Option<f64> {
+/// the curve the ray starts from (`own`: at which share of its parameters),
+/// hits next to the start are ignored.
+pub fn ray_hit(cc: &CCurve, m0: P2, n: P2, tmin: f64, own: Option<f64>) -> Option<f64> {
     let cross = |a: P2, b: P2| a[0] * b[1] - a[1] * b[0];
     match *cc {
         CCurve::Seg { a, b } => {

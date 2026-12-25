@@ -39,8 +39,9 @@ pub enum BooleanStrategy {
     /// configurations outside their coverage are refused.
     #[default]
     Certified,
-    /// The general cell-complex engine over planes, cylinders, lines, and
-    /// circles. Results are Fast valid; their Full reports are returned and
+    /// The general cell-complex engine over planes, cylinders, cones,
+    /// spheres and tori, with edges on their certified intersection curves.
+    /// Results are Fast valid; their Full reports are returned and
     /// may be indeterminate.
     General,
     /// The certified pipelines first, then the general engine when they
@@ -52,8 +53,8 @@ pub enum BooleanStrategy {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum GeneralBooleanRefusal {
-    /// An operand has a carrier or boundary form outside planes and
-    /// cylinders bounded by lines and circles.
+    /// An operand has a carrier or boundary form outside the analytic
+    /// surfaces and their intersection curves.
     OperandOutsideDomain {
         /// Operand that could not be read.
         operand: BooleanOperand,
@@ -74,7 +75,8 @@ pub enum GeneralBooleanRefusal {
         /// Point on the tangency.
         at: Point3,
     },
-    /// Two faces meet in a curve that is neither a line nor a circle.
+    /// Two faces meet in a curve no edge can lie on: their surfaces are a
+    /// pair whose intersection is not certified.
     NonRepresentableIntersection {
         /// Point near the meeting faces.
         at: Point3,
@@ -383,7 +385,7 @@ mod tests {
     use crate::{
         BlockRequest, BooleanBodiesRequest, CheckOutcome, CylinderRequest, DeleteBodyRequest,
         Error, ExtrudeRegionRequest, Frame, Kernel, MeasureBodyRequest, PartId, PlanarRegion,
-        Point2, Session, Vec3,
+        Point2, Session, TorusRequest, Vec3,
     };
 
     const PI: f64 = core::f64::consts::PI;
@@ -623,15 +625,105 @@ mod tests {
         }
     }
 
+    /// A shaft with a cross hole, its edges on the quartic the cylinders
+    /// meet in, goes through every facade operation; a second hole then
+    /// crosses the first.
+    #[test]
+    fn a_cross_drilled_shaft_commits_measures_meshes_and_exports() {
+        use crate::{ExportStepRequest, ImportStepRequest, MeshBodyRequest, MeshOptions};
+        // Volume two perpendicular cylinders with crossing axes share, by
+        // the trapezoidal rule on a smooth periodic integrand.
+        let shared = |big: f64, small: f64| {
+            let n = 64;
+            let sum: f64 = (0..n)
+                .map(|k| {
+                    let (s, c) = kcore::math::sincos(PI * f64::from(k) / f64::from(n));
+                    c * c * (big * big - small * small * s * s).sqrt()
+                })
+                .sum();
+            4.0 * small * small * sum * PI / f64::from(n)
+        };
+        let (big, small, height) = (1.0, 0.5, 6.0);
+        for place in [
+            at([0.0, 0.0, 0.0]),
+            frame([0.3, -0.2, 0.1], [0.36, 0.48, 0.8], [0.8, -0.6, 0.0]),
+        ] {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let down = |z: f64| place.with_origin(place.point_at(0.0, 0.0, z));
+            let across = Frame::new(place.point_at(-3.0, 0.0, 0.0), place.x(), place.y()).unwrap();
+            let shaft = cylinder(&mut session, &part, down(-3.0), big, height);
+            let drill = cylinder(&mut session, &part, across, small, 6.0);
+            let result = created(run(
+                &mut session,
+                &part,
+                BooleanStrategy::General,
+                BooleanOperation::Subtract,
+                &shaft,
+                &drill,
+            ));
+            let body = result.bodies()[0].clone();
+            for report in result.reports() {
+                assert_ne!(report.report().outcome(), CheckOutcome::Invalid);
+            }
+            let expected = PI * big * big * height - shared(big, small);
+            assert!(close(volume(&session, &part, &body), expected));
+
+            let view = session.part(part.clone()).unwrap();
+            let request = MeshBodyRequest::new(body.clone(), MeshOptions::new(1e-3));
+            let meshed = view.mesh_body(request).unwrap().into_result().unwrap();
+            let mesh = meshed.meshed().expect("meshed").mesh();
+            let facets = mesh.enclosed_volume();
+            // The chords leave the skin by at most the tolerance.
+            assert!((facets - expected).abs() < 1e-3 * 60.0, "{facets}");
+
+            let written = view
+                .export_step(ExportStepRequest::new(vec![body.clone()]))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let text = written.written().expect("written").text().to_owned();
+            assert_eq!(text.matches("ADVANCED_FACE").count(), 4);
+            let copy = session.create_part();
+            let read = session
+                .edit_part(copy)
+                .unwrap()
+                .import_step(ImportStepRequest::new(text.as_bytes()));
+            assert!(read.is_ok());
+
+            // The result is an operand like any other.
+            let second = cylinder(
+                &mut session,
+                &part,
+                Frame::new(place.point_at(0.0, -3.0, 0.1), place.y(), place.x()).unwrap(),
+                0.3,
+                6.0,
+            );
+            let twice = created(run(
+                &mut session,
+                &part,
+                BooleanStrategy::General,
+                BooleanOperation::Subtract,
+                &body,
+                &second,
+            ));
+            let left = volume(&session, &part, &twice.bodies()[0]);
+            // It removes less than from a solid shaft: the first hole is
+            // already gone.
+            assert!(left < expected && left > expected - shared(big, 0.3));
+        }
+    }
+
     #[test]
     fn general_refusals_are_typed_and_commit_nothing() {
         let mut session = Kernel::new().create_session();
         let part = session.create_part();
         let along_z = cylinder(&mut session, &part, at([0.0, 0.0, -3.0]), 1.0, 6.0);
-        let along_x = cylinder(
+        // Shifted sideways until the bore touches the shaft from inside.
+        let grazing = cylinder(
             &mut session,
             &part,
-            frame([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            frame([-3.0, 0.5, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
             0.5,
             6.0,
         );
@@ -645,13 +737,13 @@ mod tests {
             BooleanStrategy::General,
             BooleanOperation::Unite,
             &along_z,
-            &along_x,
+            &grazing,
         );
         assert!(
             matches!(
                 crossing,
                 BooleanOutcome::Refused(BooleanRefusal::General(
-                    GeneralBooleanRefusal::NonRepresentableIntersection { .. }
+                    GeneralBooleanRefusal::TangentContact { .. }
                 ))
             ),
             "{crossing:?}"
@@ -1137,13 +1229,13 @@ mod tests {
         let part = session.create_part();
         let plate = block(&mut session, &part, at([0.0, 0.0, 0.0]), [6.0, 6.0, 1.0]);
         let hole = cylinder(&mut session, &part, at([0.0, 0.0, -1.0]), 0.5, 2.0);
-        let across = cylinder(
-            &mut session,
-            &part,
-            frame([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-            0.3,
-            2.0,
-        );
+        // A ring off the hole's axis has no certified intersection with it.
+        let across = {
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let ring = TorusRequest::new(at([0.4, 0.0, 0.0]), 0.4, 0.2);
+            let made = edit.create_torus(ring).unwrap().into_result().unwrap();
+            made.body()
+        };
         let before = session.part(part.clone()).unwrap().bodies().count();
         let tools = vec![hole.clone(), across.clone()];
         let refused = many(

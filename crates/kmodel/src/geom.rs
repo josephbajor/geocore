@@ -604,6 +604,16 @@ impl Curve {
         };
         match inside {
             Some(true) => full,
+            // Away from its global minimum the distance to an ellipse may
+            // have a local one, nearer than the ends.
+            Some(false) if matches!(self, Curve::Ellipse(..)) => {
+                let arc = crate::geom_track::arc_distance(self, p, t0, t1, None);
+                if arc.hi() < ends.lo() {
+                    arc
+                } else {
+                    ispan(arc.lo().min(ends.lo()), ends.hi())
+                }
+            }
             Some(false) => ends,
             None => ispan(full.lo().min(ends.lo()), ends.hi()),
         }
@@ -704,6 +714,36 @@ mod tests {
             let r = norm_angle(a);
             assert!((0.0..TAU).contains(&r), "{a} -> {r}");
         }
+    }
+
+    /// The nearest point of the ellipse is off the arc, yet the arc comes
+    /// nearer in its interior than at its ends. Oracle: dense sampling.
+    #[test]
+    fn an_ellipse_arc_is_nearest_at_a_local_minimum() {
+        let c = Curve::Ellipse(world(), 2.0, 1.0);
+        let deg = TAU / 360.0;
+        let mut inner = 0;
+        for (p, t0, t1) in [
+            (Vec3::new(0.5, 0.3, 0.0), 210.0, 330.0),
+            (Vec3::new(0.5, 0.3, 0.4), 210.0, 330.0),
+            (Vec3::new(-0.2, 0.1, 0.0), 200.0, 300.0),
+            (Vec3::new(0.1, -0.2, 0.0), 20.0, 170.0),
+            (Vec3::new(3.0, 1.0, 0.0), 60.0, 200.0),
+            (Vec3::new(1.4, 0.1, 0.0), 45.0, 300.0),
+        ] {
+            let (t0, t1) = (t0 * deg, t1 * deg);
+            let d = c.dist_span(p, t0, t1, false);
+            let n = 20_000;
+            let at = |k: i32| (c.eval(t0 + (t1 - t0) * f64::from(k) / f64::from(n)) - p).norm();
+            let least = (0..=n).map(at).fold(f64::INFINITY, f64::min);
+            assert!(
+                d.lo() <= least + 1e-12 && d.hi() >= least - 1e-6,
+                "{p:?}: {d:?} but {least}"
+            );
+            assert!(d.hi() - d.lo() <= 0.02 * least, "{p:?}: {d:?}");
+            inner += i32::from(least < at(0).min(at(n)) - 1e-3);
+        }
+        assert!(inner >= 4);
     }
 
     #[test]

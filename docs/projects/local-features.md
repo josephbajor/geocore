@@ -61,7 +61,7 @@ the facade's lowering path, like the general Boolean.
 ### Open items
 
 - Spindle tori (rim fillets wider than the rim); edges whose blend needs a
-  hyperbola, spiric or quartic (rung 7 in the engine); unequal radii at a
+  hyperbola, spiric or quartic (not built by the blend yet); unequal radii at a
   vertex; two blends of opposite convexity beside a sharp edge; variable
   radius and setbacks.
 - Engine: rims ending on slot walls and eccentric tubes need non-conic

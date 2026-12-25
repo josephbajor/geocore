@@ -23,11 +23,12 @@
 //! has one, and a refusal names the tool the sequence stops at.
 
 use super::cull::{Bx, Tree};
-use super::model::{box_union, boxes_overlap, curve_box};
+use super::model::{box_union, boxes_overlap};
 use super::validate::validate;
 use super::{BoolOp, BooleanError, Operand, boolean};
 use crate::brep::{Brep, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx, VertexIx};
-use crate::geom::{Curve, Fr, Surface, TAU};
+use crate::geom::{Fr, Surface};
+use crate::geom_track::{Path, Track};
 use crate::numeric::EPS_OFF;
 use kgeom::vec::Vec3;
 
@@ -152,7 +153,7 @@ const FRAMES: usize = 6;
 
 /// What bounds a solid, for exact extents.
 struct Hull {
-    curves: Vec<(Curve, f64, f64, bool)>,
+    curves: Vec<(Track, f64, f64, bool)>,
     closed: Vec<Surface>,
     frames: Vec<Fr>,
     bbox: Bx,
@@ -160,11 +161,15 @@ struct Hull {
 
 impl Hull {
     fn of(b: &Brep) -> Option<Hull> {
+        let ext = super::supports::extent(&[b]);
         let mut curves = Vec::with_capacity(b.edges.len());
         for e in &b.edges {
-            let c = Curve::of(b.curves.get(e.curve.0)?)?;
+            let c = Track::of(b.curves.get(e.curve.0)?, &ext)?;
             curves.push(match e.span {
-                EdgeSpan::Ring => (c, 0.0, TAU, true),
+                EdgeSpan::Ring => {
+                    let (t0, t1) = c.window(&ext);
+                    (c, t0, t1, true)
+                }
                 EdgeSpan::Bounded { range, .. } => (c, range.0, range.1, false),
             });
         }
@@ -184,9 +189,9 @@ impl Hull {
     /// Exact box in the coordinates of `g` (model coordinates for `None`);
     /// `None` for an empty solid.
     fn extent(&self, g: Option<&Fr>) -> Option<Bx> {
-        let edges = self.curves.iter().map(|&(c, t0, t1, ring)| {
-            let c = g.map_or(c, |g| c.in_frame(g));
-            curve_box(&c, t0, t1, ring)
+        let edges = self.curves.iter().map(|(c, t0, t1, ring)| match g {
+            Some(g) => c.bounds_in(g, *t0, *t1, *ring),
+            None => c.bounds(*t0, *t1, *ring),
         });
         let whole = self.closed.iter().filter_map(|s| match g {
             Some(g) => s.closed_in_frame(g)?.closed_box(),
@@ -244,6 +249,10 @@ fn batches(tools: &[Brep]) -> Vec<Vec<usize>> {
     for (i, h) in hulls.iter().enumerate() {
         // An empty tool meets nothing.
         let mut taken = Vec::new();
+        if h.is_none() && !tools[i].faces.is_empty() {
+            // Nothing is known about it: a batch of its own.
+            taken.extend(0..out.len());
+        }
         if let Some(h) = h {
             for j in tree.query(|b| boxes_overlap(*b, h.bbox, CLEAR)) {
                 if j < i && hulls[j].as_ref().is_some_and(|k| !clear(k, h)) {
@@ -397,14 +406,32 @@ mod tests {
         assert_eq!(subtract_all(&plate, &[]).unwrap(), plate);
         let hole = |x: f64| cyl(x, 2.0, -1.0, 0.5, 3.0);
         // The second tool crosses the first hole's place with an oblique
-        // cylinder of another radius: not representable.
+        // cylinder of another radius: an intersection curve.
         let skew = cyl_in(
             &frame(v3(2.0, 2.0, -1.0), v3(0.3, 0.0, 1.0), v3(1.0, 0.0, 0.0)),
             0.3,
             3.5,
         );
-        let e = subtract_all(&plate, &[hole(2.0), skew, hole(6.0)]).unwrap_err();
+        let all = subtract_all(&plate, &[hole(2.0), skew.clone(), hole(6.0)]).unwrap();
+        let one = [hole(2.0), skew, hole(6.0)]
+            .iter()
+            .fold(plate.clone(), |s, t| {
+                boolean(&s, t, BoolOp::Subtract).unwrap()
+            });
+        assert!((vol(&all) - vol(&one)).abs() < 1e-9);
+        // A torus across the hole has no certified intersection with it.
+        let ring = crate::build::torus(
+            &frame(v3(2.4, 2.0, 0.5), v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0)),
+            0.4,
+            0.2,
+        )
+        .unwrap();
+        let e = subtract_all(&plate, &[hole(2.0), ring, hole(6.0)]).unwrap_err();
         assert_eq!(e.tool, Some(1));
+        assert!(matches!(
+            e.error,
+            BooleanError::NonRepresentableIntersection { .. }
+        ));
         let mut bad = hole(4.0);
         bad.faces.pop();
         let e = unite_all(&plate, &[hole(2.0), bad.clone()]).unwrap_err();

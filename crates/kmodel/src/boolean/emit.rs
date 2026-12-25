@@ -18,7 +18,7 @@ use crate::brep::{
     Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepVertex, CurveIx, EdgeIx,
     EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
-use crate::geom::TAU;
+use crate::geom_track::Path;
 use crate::measure;
 use ktopo::entity::{EdgeId, Sense};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,13 +75,16 @@ fn chains(m: &Model, faces: &[RFace]) -> Result<Vec<Chain>, BooleanError> {
             });
             continue;
         }
-        let circle = car.curv.is_closed();
+        let period = car.curv.period();
+        let circle = period.is_some();
         let mut keep: BTreeSet<usize> = segs
             .iter()
             .flat_map(|&g| m.segs[g].v)
             .filter(|&v| !droppable(v))
             .collect();
-        if circle && segs.len() == car.segs.len() {
+        if let Some(period) = period
+            && segs.len() == car.segs.len()
+        {
             if keep.is_empty() {
                 out.push(Chain {
                     carrier: c,
@@ -99,8 +102,8 @@ fn chains(m: &Model, faces: &[RFace]) -> Result<Vec<Chain>, BooleanError> {
                     .iter()
                     .filter(|e| e.1 != k)
                     .map(|e| {
-                        let d = (e.0 - tk).rem_euclid(TAU);
-                        ((d - 0.5 * TAU).abs(), e.1)
+                        let d = (e.0 - tk).rem_euclid(period);
+                        ((d - 0.5 * period).abs(), e.1)
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
                     .ok_or(internal("circle without second vertex"))?;
@@ -426,7 +429,7 @@ fn region_box(m: &Model, support: usize, lps: &[Vec<He>]) -> (kgeom::vec::Vec3, 
     for &(g, _) in lps.iter().flatten() {
         let sg = &m.segs[g];
         let c = &m.carriers[sg.carrier].curv;
-        let e = super::model::curve_box(c, sg.t0, sg.t1, sg.ring);
+        let e = c.bounds(sg.t0, sg.t1, sg.ring);
         bx = Some(bx.map_or(e, |x| super::model::box_union(x, e)));
     }
     bx.unwrap_or_default()

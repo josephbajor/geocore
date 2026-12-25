@@ -15,6 +15,10 @@
 //!   one solid touching (a cavity or pocket touching the outer skin, a
 //!   solid touching itself) are non-manifold and refused.
 //!
+//! Supports that do cross can still touch in the faces: a rim touches a
+//! wall in one point. Such a point is a vertex of the arrangement inside a
+//! cell of the touched face ([`touching`] looks for them too).
+//!
 //! A point contact that is a vertex of the arrangement in both touching
 //! cells is represented: the sewn result has a vertex joining the faces,
 //! and its fan is checked like any other (a sphere face whose corner rests
@@ -28,14 +32,14 @@ use super::model::{Model, NOV};
 use super::sew::RFace;
 use super::{BooleanError, internal};
 use crate::brep::Brep;
-use crate::numeric::{Mag, same_point};
+use crate::numeric::{EPS_OFF, Mag, same_point};
 use kgeom::vec::Vec3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Two selected cells of different operands touching at `at`.
+/// Two selected cells touching at `at`.
 #[derive(Debug, Clone, Copy)]
 pub struct Touch {
-    /// Indices into the selected-cell list (operand `A` first).
+    /// Indices into the selected-cell list.
     pub sel: [usize; 2],
     /// A point of the contact.
     pub at: Vec3,
@@ -97,22 +101,75 @@ fn pairs_at(out: &mut Vec<Touch>, a: &[(usize, bool)], b: &[(usize, bool)], at: 
     }
 }
 
-/// Pairs of selected cells of the two operands that touch at a contact.
+/// Selected cells that a vertex of other selected cells lies inside: the
+/// rim of a hole's end touching a wall, a corner resting on a face. The
+/// supports there may cross transversally, so no contact is recorded, but
+/// the vertex is an event on a carrier of the touched support.
+fn pierced(
+    m: &Model,
+    cells: &[Cell],
+    sel: &[Selected],
+    by_face: &BTreeMap<usize, Vec<usize>>,
+) -> Result<Vec<Touch>, BooleanError> {
+    let mut users: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (i, s) in sel.iter().enumerate() {
+        for &(g, _) in cells[s.cell].loops.iter().flatten() {
+            for v in m.segs[g].v {
+                if v != NOV {
+                    users.entry(v).or_default().insert(i);
+                }
+            }
+        }
+    }
+    let support = |i: usize| m.faces[cells[sel[i].cell].face].support;
+    let mut through: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for c in &m.carriers {
+        for (_, v) in &c.events {
+            if users.contains_key(v) {
+                through.entry(*v).or_default().extend(&c.supports);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (v, supports) in &through {
+        let p = m.verts[*v].p;
+        let around = &users[v];
+        for &s in supports {
+            if around.iter().any(|&i| support(i) == s) {
+                continue;
+            }
+            for f in &m.supports[s].faces {
+                let (Some(of_face), (lo, hi)) = (by_face.get(f), m.faces[*f].bbox) else {
+                    continue;
+                };
+                let off = (lo - p).max(p - hi);
+                if off.x.max(off.y).max(off.z) > EPS_OFF {
+                    continue;
+                }
+                for (i, vertex) in cells_at(m, cells, sel, of_face, p)? {
+                    if !vertex {
+                        out.extend(around.iter().map(|&k| Touch { sel: [k, i], at: p }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Pairs of selected cells that touch without sharing an edge or vertex.
 pub fn touching(
     m: &Model,
     loc: &Locs,
     cells: &[Cell],
     sel: &[Selected],
 ) -> Result<Vec<Touch>, BooleanError> {
-    if m.contacts.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut by_face: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, s) in sel.iter().enumerate() {
         by_face.entry(cells[s.cell].face).or_default().push(i);
     }
     let none = Vec::new();
-    let mut out = Vec::new();
+    let mut out = pierced(m, cells, sel, &by_face)?;
     for ct in &m.contacts {
         for &(f, g) in &ct.pairs {
             let (sf, sg) = (
@@ -152,7 +209,7 @@ pub fn touching(
     Ok(out)
 }
 
-/// Refuse results whose faces touch tangentially inside one solid.
+/// Refuse results whose faces touch inside one solid.
 pub fn separate(faces: &[RFace], out: &Brep, touches: &[Touch]) -> Result<(), BooleanError> {
     if touches.is_empty() {
         return Ok(());
@@ -181,7 +238,7 @@ pub fn separate(faces: &[RFace], out: &Brep, touches: &[Touch]) -> Result<(), Bo
         };
         if solid(t.sel[0])? == solid(t.sel[1])? {
             return Err(BooleanError::NonManifoldResult {
-                what: "result boundary touches itself tangentially",
+                what: "result boundary touches itself",
                 at: t.at.to_array(),
             });
         }

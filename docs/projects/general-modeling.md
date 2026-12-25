@@ -98,8 +98,7 @@ of the exact curve; `extract` recovers the exact curve (`ssi::recover`);
 Fast is Valid, Full Indeterminate. Evidence: `ssi::edge_tests::*` over the
 13 solids of `ssi/solids.rs` (quadrature oracle, OpenCascade, 38
 corruptions), `materialize::tests_section::*`, `kernel::lower::tests`.
-Meshes, STEP, queries and carrier substitution take these edges;
-Booleans refuse such operands by type.
+Meshes, STEP, queries, substitution and Booleans take these edges.
 
 ### Evidence
 
@@ -200,11 +199,11 @@ Booleans refuse such operands by type.
 ### Contract
 
 - `boolean::boolean(&Brep, &Brep, BoolOp) -> Result<Brep, BooleanError>`:
-  one cell-complex algorithm for Plane/Cylinder solids with Line/Circle
-  edges (any face topology, coincident supports, cavities, several lumps,
-  earlier results as operands). Output is validated against every `brep`
-  convention; faces are maximal; empty results are an empty `Brep`.
-  Deterministic; never panics; refusals are typed.
+  one cell-complex algorithm for solids on the five analytic surfaces with
+  conic and intersection-curve edges (any face topology, coincident
+  supports, cavities, several lumps, earlier results as operands). Output
+  is validated against every `brep` convention; faces are maximal; empty
+  results are an empty `Brep`. Deterministic; never panics; typed refusals.
 - `boolean::point_in_brep(&Brep, Point3) -> Result<bool, BooleanError>`:
   certified membership (errors on or near the boundary).
 - `measure::{volume, area, mass_properties, face_terms, shell_volume}`:
@@ -219,31 +218,31 @@ Booleans refuse such operands by type.
   enclosures for every coincidence, containment, distance and crossing-side
   decision; angular questions become linear deviations over the extent.
 - Stages (one module each under `crates/kmodel/src/boolean/`): `supports`
-  (coincident-surface classes, carriers, support-pair intersection curves),
-  `events` (global vertex clustering, elementary segments), `locate`
-  (point-in-face by chart parity, point-in-solid by ray casting with retry),
-  `arrange` (rotation-system loop tracing, hole grouping, cell samples with
-  clearance `SLIVER_FLOOR = 2e-7`), `classify` (material above/below each
-  cell), `sew` (cancel shared segments per support/orientation, manifold
-  edge and vertex-fan checks), `emit` (edge chaining, rings, shells by
-  signed volume, cavity assignment by point-in-shell), `validate`.
-- Refusals: `InvalidOperand`, `AmbiguousGeometry`, `TangentContact` (faces
-  meeting tangentially along a ruling), `NonRepresentableIntersection`
-  (oblique plane/cylinder, non-parallel cylinders), `NonManifoldResult`
-  (edge or vertex contact), `DegenerateSliver`, `InternalInconsistency`.
+  (coincident classes, carriers, support-pair curves), `events` (vertex
+  clustering, elementary segments), `locate` (point-in-face by chart
+  parity, point-in-solid by ray casting), `arrange` (loop tracing, hole
+  grouping, cell samples with clearance `SLIVER_FLOOR = 2e-7`), `classify`,
+  `sew` (cancel shared segments, manifold edge and vertex-fan checks),
+  `emit` (edge chaining, rings, shells, cavities), `validate`.
+- Refusals: `InvalidOperand`, `AmbiguousGeometry`, `TangentContact` (exact
+  tangencies and nodes), `NonRepresentableIntersection` (a torus against
+  an off-axis revolved surface, spline carriers), `NonManifoldResult`
+  (a result touching itself), `DegenerateSliver`, `InternalInconsistency`.
 
 ### Status
 
-Implemented: rung 1 engine over Plane/Cylinder/Cone/Sphere/Torus with
-Line/Circle/Ellipse edges. Pairs handled: plane×plane; plane×cylinder
-(circle, rulings, oblique ellipse); parallel cylinders; plane×sphere;
-sphere×sphere; plane×cone (circle, apex rulings, closed ellipse);
-plane×torus normal to or through the axis; coaxial revolution pairs; cones
-sharing an apex; quadrics of revolution about one inscribed sphere (two
-plane conics); contact along a circle; coincident supports of every class.
-Decisions do not depend on placement. Engine-level OpenCascade
-differential, 0 disagree: v1 set 315/319 agree (1e-7), 4 refuse; revolved
-set 406/413 agree (1e-6), 7 refuse; blend set 467 agree, 44 refuse.
+Implemented: rungs 1 and 7. Pairs meeting in conics are handled in closed
+form (plane×plane, plane×cylinder, parallel cylinders, plane×sphere,
+sphere×sphere, plane×cone, plane×torus normal to or through the axis,
+coaxial revolution pairs, cones sharing an apex, quadrics about one
+inscribed sphere, contact along a circle, coincident supports). Carriers
+meeting in any other curve get edges on certified `ssi` components;
+operands may carry such edges; every result passes `embed::certify` (a
+solid touching itself along a line, a circle or in a point is
+`NonManifoldResult`). Decisions do not depend on placement. Engine-level
+OpenCascade differential, 0 disagree: v1 set 318/319, revolved 413/413,
+sections 98/102, blends 599 agree, 24 refuse. Operation chains (20,930
+steps): 19,047 agree, 16,774 before rung 7.
 
 Facade: `BooleanBodiesRequest::with_strategy(BooleanStrategy::{Certified,
 General, CertifiedThenGeneral})` in `crates/kernel/src/boolean/general.rs`.
@@ -263,33 +262,34 @@ agreement at 1e-7 relative, 0 disagree under every strategy):
 | `general` | 222 | 93 | 4 |
 | `fallback` | 244 | 67 | 8 |
 
-`general` refuses exactly the engine's ratcheted four. A Full proof that
-exhausts its work budget does not fail the operation: `lower.rs` commits
-on the Fast check without a report, and neutral-path operations raise the
-graph visit ceiling (`a_solid_with_many_faces_takes_holes_one_at_a_time`).
+The table predates rung 7. A Full proof that exhausts its work budget
+does not fail the operation: `lower.rs` commits on the Fast check without
+a report, and neutral-path operations raise the graph visit ceiling.
 
 ### Evidence
 
 `crates/kmodel/src/boolean/tests/`: `occt::{occt_differential_ratchet,
 occt_revolved_differential_ratchet}` (fixtures
 `crates/kmodel/tests/fixtures/csg/`), `revolved::*`, `monge::*`,
-`touching::*`, `general_position::*` (closed forms in world and tilted
-frames), `matrix::{capability_matrix, set_algebra_identities}`,
+`touching::*`, `sections::*` (`cases_sections.txt`), `random_chains::*`,
+`general_position::*` (closed forms in world and tilted frames),
+`matrix::{capability_matrix, set_algebra_identities}`,
 `oracles::*` (membership oracle, random grid pairs, twelve-operation chain,
 general frames, bit-identical reruns, near-degenerate offsets, corrupted
 operands), `smoke::fixtures_are_valid_with_closed_form_measures`.
 
 ### Open items
 
-- Ratcheted refusals: crossing cylinders of unequal radii (3) and
-  `grid_blocks_chain_25` (non-manifold); revolved: hyperbolic plane/cone,
-  sphere off a revolution axis, oblique plane/torus, `tilted_hole_10`
-  (all rung 7: the engine does not yet build intersection-curve edges).
-- One Boolean is close to linear in the faces involved (`boolean/cull.rs`,
-  results bit-identical to the all-pairs scan) but copies and validates the
-  whole body: apply many tools with `subtract_all`/`unite_all` or
-  `PartEdit::boolean_tools` (512 holes in 0.23 s; `many`, `random_chains`
-  tests). No engine work is charged to the budget.
+- Refused: a torus against an off-axis revolved surface (no `ssi` pair),
+  exact tangencies and nodes, spline carriers, vertex fans, touching
+  multi-solid operand sets. The Full check's `LoopSelfIntersection`
+  refusals rose from 20 to 44 in the campaign (not investigated).
+- Cost: the store fits a spline when it writes an intersection-curve edge
+  and re-proves the exact curve on every read, about 0.3 s per body.
+- One Boolean is close to linear in the faces involved (`boolean/cull.rs`)
+  but copies and validates the whole body: apply many tools with
+  `subtract_all`/`unite_all` or `PartEdit::boolean_tools` (512 holes in
+  0.23 s). No engine work is charged to the budget.
 - Smooth (G1) junctions: a cap edge ending tangent to a coincident support
   is refused as `AmbiguousGeometry` (pinned in
   `build::tests_revolve::two_half_turns_unite_into_the_whole_turn`).

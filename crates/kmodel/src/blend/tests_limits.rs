@@ -187,7 +187,9 @@ fn attempt(limit: &Limit, blend: EdgeBlend) -> bool {
             | BlendError::Tool { .. }
             | BlendError::Boolean {
                 error:
-                    BooleanError::AmbiguousGeometry { .. } | BooleanError::DegenerateSliver { .. },
+                    BooleanError::AmbiguousGeometry { .. }
+                    | BooleanError::DegenerateSliver { .. }
+                    | BooleanError::NonManifoldResult { .. },
                 ..
             },
         ) => return false,

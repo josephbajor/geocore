@@ -100,7 +100,11 @@ fn moving(curve: &BrepCurve, t: f64) -> Option<(Point3, Vec3)> {
             let d = ellipse.eval_derivs(t, 1);
             (d.d[0], d.d[1])
         }
-        BrepCurve::Intersection(_) | BrepCurve::Spline(_) => return None,
+        BrepCurve::Intersection(curve) => {
+            let d = curve.eval_derivs(t, 1);
+            (d.d[0], d.d[1])
+        }
+        BrepCurve::Spline(_) => return None,
     };
     Some((point, way.normalized()?))
 }

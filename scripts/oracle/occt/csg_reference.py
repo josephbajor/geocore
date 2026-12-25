@@ -17,8 +17,9 @@ Run with the OpenCascade tool interpreter (not a repository dependency):
 
 The committed references were written with
 
-    csg_reference.py cases.txt > reference.tsv
+    csg_reference.py cases.txt --adaptive 1e-10 > reference.tsv
     csg_reference.py cases_revolved.txt --adaptive 1e-10 > reference_revolved.tsv
+    csg_reference.py cases_sections.txt --adaptive 1e-10 > reference_sections.tsv
 """
 
 from __future__ import annotations

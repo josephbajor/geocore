@@ -379,11 +379,11 @@ fn holes_break_out_close_in_and_leave(place: Frame) {
         &want,
         "past the top",
     );
-    // The way back would have to part the hyperbola: refused.
-    let back = offset_faces(&want.brep, &[(CUT, -0.7)]);
-    assert!(
-        matches!(back, Err(ResurfaceError::BoundaryCrosses { .. })),
-        "{back:?}"
+    // The way back parts the hyperbola.
+    same(
+        offset_faces(&want.brep, &[(CUT, -0.7)]),
+        &solid,
+        "back below the top",
     );
     // The slice of a torus lifted off it.
     let solid = sliced_torus("sliced", &place, (2.0, 0.6), (0.2, 0.1));
@@ -414,10 +414,36 @@ fn changes_of_shape_beyond_the_topology_are_refused(place: Frame) {
         let got = offset_faces(&hole.brep, &[(TOP, d)]);
         assert!(got.is_err(), "{d}: {got:?}");
     }
-    for z in [1.7, 2.3, 3.0] {
+    let moved = |z: f64| {
         let up = Transform::translation(direction(&place, [0.0, 0.0, z])).unwrap();
-        let got = move_faces(&hole.brep, &[HOLE], &up);
-        assert!(got.is_err(), "{z}: {got:?}");
+        move_faces(&hole.brep, &[HOLE], &up)
+    };
+    let got = moved(3.0);
+    assert!(got.is_err(), "{got:?}");
+    // The hole opened by an end of the shaft: what it takes is the integral
+    // over the height `sin(u) / 2` about its axis, below that end, of the
+    // shaft's section with the slab `|y| < cos(u) / 2`.
+    let asin = |x: f64| kcore::math::atan2(x, ((1.0 - x) * (1.0 + x)).sqrt());
+    for z in [1.7, 2.3] {
+        let slab = |u: f64| {
+            let h = 0.5 * cos(u);
+            2.0 * (h * (1.0 - h * h).sqrt() + asin(h)) * h
+        };
+        let (from, to) = (-0.5 * PI, asin((2.0 - z) / 0.5));
+        let steps = 2000;
+        let step = (to - from) / f64::from(steps);
+        let sum: f64 = (0..=steps)
+            .map(|i| {
+                let weight = match i {
+                    0 => 1.0,
+                    i if i == steps => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * slab(from + step * f64::from(i))
+            })
+            .sum();
+        same_volume(&moved(z).unwrap(), 4.0 * PI - sum * step / 3.0);
     }
     // The rod with two round ends a cylinder cuts from a ball: grown, the
     // ball's one face would fall into two.

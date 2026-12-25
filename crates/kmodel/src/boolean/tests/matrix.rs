@@ -418,7 +418,10 @@ pub fn rows() -> Vec<Row> {
             },
             b: || cyl(5.0, 4.0, -1.0, 0.4, 4.0),
             op: Subtract,
-            expect: Expect::Refuse("non-representable"),
+            // The hole crosses the bore in intersection curves: V = 160 −
+            // 2.5π − 0.32π + (4r² ∫ cos²θ √(R² − r² sin²θ) dθ over [0, π],
+            // R = 0.5, r = 0.4).
+            expect: Expect::Ok(151.5990103524899, 9, 3, 1),
         },
         Row {
             name: "hex_subtract_center_hole",

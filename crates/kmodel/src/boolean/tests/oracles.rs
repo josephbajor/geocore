@@ -7,7 +7,7 @@ use super::fixtures::*;
 use super::matrix::{Expect, check, rows};
 use super::occt::category;
 use crate::boolean::BoolOp::{self, *};
-use crate::boolean::{BooleanError, boolean, point_in_brep};
+use crate::boolean::{BooleanError, boolean, point_in_brep, points_in_brep};
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
 use core::f64::consts::PI;
 use kgeom::curve::{Circle, Line};
@@ -639,18 +639,20 @@ fn random_grid_pairs_match_membership_oracle() {
             crate::boolean::validate::validate(&r).unwrap_or_else(|e| panic!("case {case}: {e:?}"));
             vols[k] = vol(&r);
             let prog = op(o, Csg::P(pa), Csg::P(pb));
+            let mut points = Vec::new();
             for _ in 0..40 {
                 let p = v3(
                     -1.0 + 9.0 * rng.next(),
                     -1.0 + 9.0 * rng.next(),
                     -1.0 + 9.0 * rng.next(),
                 );
-                let Some(want) = prog.inside(p, 1e-3) else {
-                    continue;
-                };
-                let got =
-                    point_in_brep(&r, p).unwrap_or_else(|e| panic!("case {case} {o:?} {p:?}: {e}"));
-                assert_eq!(got, want, "case {case} {o:?}: membership at {p:?}");
+                points.extend(prog.inside(p, 1e-3).map(|want| (p, want)));
+            }
+            let at: Vec<Vec3> = points.iter().map(|q| q.0).collect();
+            let found =
+                points_in_brep(&r, &at).unwrap_or_else(|e| panic!("case {case} {o:?}: {e}"));
+            for (got, (p, want)) in found.into_iter().zip(points) {
+                assert_eq!(got, Ok(want), "case {case} {o:?}: membership at {p:?}");
             }
             done += 1;
         }

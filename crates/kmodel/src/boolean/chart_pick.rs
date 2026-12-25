@@ -3,8 +3,9 @@
 //! * Sphere: the stereographic pole is the candidate (from a fixed,
 //!   deterministic list) farthest from every charted carrier, so charted
 //!   curves stay well conditioned and no curve passes through the pole.
-//! * Torus: every carrier on a torus is a parallel (`v` constant) or a
-//!   meridian (`u` constant). A chart polar about `u` needs a cut parallel
+//! * Torus: a line, circle or ellipse on a torus is a parallel (`v`
+//!   constant) or a meridian (`u` constant); a general intersection curve
+//!   blocks the ranges of both angles it runs through. A chart polar about `u` needs a cut parallel
 //!   that no charted meridian segment crosses and no charted parallel lies
 //!   on; a chart polar about `v` needs such a cut meridian. The widest free
 //!   gap decides; a set of segments that blocks both is refused.
@@ -13,6 +14,8 @@ use super::chart::Kind;
 use super::model::Model;
 use super::{BooleanError, internal};
 use crate::geom::{Curve, Fr, TAU, norm_angle, torus_uv};
+use crate::geom_track::{Path, Track};
+use crate::numeric::{ipt, ispan, isqrt};
 use kgeom::vec::Vec3;
 
 /// Candidate pole directions (unit after normalization), in preference
@@ -126,6 +129,39 @@ fn widest_gap(arcs: Vec<(f64, f64)>) -> Option<(f64, f64)> {
     best
 }
 
+/// Angular arcs `(start, length)`.
+type Arcs = Vec<(f64, f64)>;
+
+/// Arcs that hold the angle about the axis and the angle about the tube of
+/// every point of a curve on a torus, from enclosures over short pieces.
+fn angle_ranges(c: &Track, (t0, t1): (f64, f64), f: &Fr, big: f64) -> Option<(Arcs, Arcs)> {
+    const PIECES: u32 = 32;
+    let at = |k: u32| t0 + (t1 - t0) * f64::from(k) / f64::from(PIECES);
+    let mut stack: Vec<(f64, f64, u32)> = (0..PIECES).map(|k| (at(k), at(k + 1), 0)).collect();
+    let (mut us, mut vs) = (Vec::new(), Vec::new());
+    while let Some((a, b, depth)) = stack.pop() {
+        let l = f.ilocal(c.ieval(ispan(a, b)));
+        let r = isqrt(l.x.square() + l.y.square()) - ipt(big);
+        let angles = (
+            super::chart_gen::iangle(l.x, l.y),
+            super::chart_gen::iangle(r, l.z),
+        );
+        match angles {
+            (Some((u, du)), Some((v, dv))) if du.width().max(dv.width()) <= 0.2 => {
+                us.push((u + du.lo(), du.width()));
+                vs.push((v + dv.lo(), dv.width()));
+            }
+            _ if depth < 40 => {
+                let m = 0.5 * (a + b);
+                stack.push((a, m, depth + 1));
+                stack.push((m, b, depth + 1));
+            }
+            _ => return None,
+        }
+    }
+    Some((us, vs))
+}
+
 /// Torus chart suited to the given segments.
 pub fn torus_cut(
     m: &Model,
@@ -148,7 +184,15 @@ pub fn torus_cut(
     };
     for &g in segs {
         let sg = &m.segs[g];
-        let Curve::Circle(cf, r) = m.carriers[sg.carrier].curv else {
+        let curv = &m.carriers[sg.carrier].curv;
+        if curv.section().is_some() {
+            let (us, vs) = angle_ranges(curv, (sg.t0, sg.t1), f, big)
+                .ok_or(internal("angles of an intersection curve on a torus"))?;
+            block_u.extend(us);
+            block_v.extend(vs);
+            continue;
+        }
+        let Some(Curve::Circle(cf, r)) = curv.plain() else {
             return Err(internal("non-circular carrier on a torus"));
         };
         let parallel = cf.z.cross(f.z).norm() < 0.5;

@@ -9,7 +9,7 @@ use kgeom::vec::{Point3, Vec3};
 
 use super::tests::{TOLERANCE, blends, expect, frames, near, pick, polygon};
 use super::{BlendError, EdgeBlend, FaceOrigin, blend_edges, blend_edges_traced};
-use crate::boolean::{BoolOp, BooleanError, boolean};
+use crate::boolean::{BoolOp, boolean};
 use crate::brep::{Brep, EdgeIx, FaceIx, VertexIx};
 use crate::build::{block, extrude_profile};
 use crate::check::check_brep;
@@ -386,13 +386,7 @@ fn two_fillets_of_both_kinds_alone_at_a_corner_are_refused() {
     assert_eq!(two.len(), 2);
     let result = blend_edges(&solid, &two, EdgeBlend::Fillet { radius: 0.2 });
     assert!(
-        matches!(
-            result,
-            Err(BlendError::Boolean {
-                error: BooleanError::NonRepresentableIntersection { .. },
-                ..
-            })
-        ),
+        matches!(result, Err(BlendError::Interference { .. })),
         "{result:?}"
     );
 }

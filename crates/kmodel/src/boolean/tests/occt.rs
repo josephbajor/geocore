@@ -17,6 +17,9 @@ const REFERENCE: &str = include_str!("../../../tests/fixtures/csg/reference.tsv"
 const CASES_REVOLVED: &str = include_str!("../../../tests/fixtures/csg/cases_revolved.txt");
 const REFERENCE_REVOLVED: &str = include_str!("../../../tests/fixtures/csg/reference_revolved.tsv");
 
+const CASES_SECTIONS: &str = include_str!("../../../tests/fixtures/csg/cases_sections.txt");
+const REFERENCE_SECTIONS: &str = include_str!("../../../tests/fixtures/csg/reference_sections.tsv");
+
 pub struct RefRow {
     pub volume: f64,
     pub area: f64,
@@ -117,27 +120,39 @@ fn fr(n: &[f64]) -> kgeom::frame::Frame {
     )
 }
 
+/// The primitive solid of a non-operation step.
+pub fn solid_of(step: &Step) -> Brep {
+    match step {
+        Step::Block(n) => {
+            let f = fr(n);
+            let (dx, dy, dz) = (n[9], n[10], n[11]);
+            let corner = f.point_at(-0.5 * dx, -0.5 * dy, -0.5 * dz);
+            prism(&f.with_origin(corner), &[rect(0.0, 0.0, dx, dy)], dz)
+        }
+        Step::Cyl(n) => cyl_in(&fr(n), n[9], n[10]),
+        Step::Cone(n) => crate::build::cone(&fr(n), n[9], n[10], n[11]).expect("cone"),
+        Step::Sphere(n) => crate::build::sphere(&fr(n), n[9]).expect("sphere"),
+        Step::Torus(n) => crate::build::torus(&fr(n), n[9], n[10]).expect("torus"),
+        Step::Op(_) => panic!("an operation is no solid"),
+    }
+}
+
+/// Every case of the fixture corpora.
+pub fn all_cases() -> Vec<(String, Vec<Step>)> {
+    let mut out = cases();
+    out.extend(parse_cases(CASES_REVOLVED));
+    out
+}
+
 pub fn run_case(steps: &[Step]) -> Result<Brep, BooleanError> {
     let mut stack: Vec<Brep> = Vec::new();
     for s in steps {
-        match s {
-            Step::Block(n) => {
-                let f = fr(n);
-                let (dx, dy, dz) = (n[9], n[10], n[11]);
-                let corner = f.point_at(-0.5 * dx, -0.5 * dy, -0.5 * dz);
-                stack.push(prism(&f.with_origin(corner), &[rect(0.0, 0.0, dx, dy)], dz));
-            }
-            Step::Cyl(n) => stack.push(cyl_in(&fr(n), n[9], n[10])),
-            Step::Cone(n) => {
-                stack.push(crate::build::cone(&fr(n), n[9], n[10], n[11]).expect("cone"))
-            }
-            Step::Sphere(n) => stack.push(crate::build::sphere(&fr(n), n[9]).expect("sphere")),
-            Step::Torus(n) => stack.push(crate::build::torus(&fr(n), n[9], n[10]).expect("torus")),
-            Step::Op(op) => {
-                let b = stack.pop().unwrap();
-                let a = stack.pop().unwrap();
-                stack.push(boolean(&a, &b, *op)?);
-            }
+        if let Step::Op(op) = s {
+            let b = stack.pop().unwrap();
+            let a = stack.pop().unwrap();
+            stack.push(boolean(&a, &b, *op)?);
+        } else {
+            stack.push(solid_of(s));
         }
     }
     Ok(stack.pop().unwrap())
@@ -162,12 +177,9 @@ fn close(a: f64, b: f64, tol: f64) -> bool {
 /// Ratchet: every refused case with its category. Improvements must shrink
 /// this list; a new refusal or any disagreement fails the test.
 const REFUSED: &[(&str, &str)] = &[
-    ("crossing_cylinders_subtract", "non-representable"),
-    ("crossing_cylinders_unite", "non-representable"),
     // Step 4 unites two blocks touching only along an edge: a non-manifold
     // intermediate, refused by contract (later steps would heal it).
     ("grid_blocks_chain_25", "non-manifold"),
-    ("shaft_cross_hole", "non-representable"),
 ];
 
 /// Outcome counts of one differential run.
@@ -264,33 +276,11 @@ fn occt_differential_ratchet() {
     );
     let expect: Vec<(String, &str)> = REFUSED.iter().map(|(n, c)| (n.to_string(), *c)).collect();
     assert_eq!(t.refused, expect, "refusal ratchet changed");
-    assert_eq!(t.exact, 315);
+    assert_eq!(t.exact, 318);
 }
 
-/// Revolved-set refusals with their categories (curated `nonconic` cases
-/// leave the representable domain on purpose).
-const REFUSED_REVOLVED: &[(&str, &str)] = &[
-    ("cone_nonconic_parallel_plane_subtract", "non-representable"),
-    (
-        "cone_nonconic_parallel_plane_subtract_tilted",
-        "non-representable",
-    ),
-    (
-        "sphere_nonconic_offaxis_cylinder_subtract",
-        "non-representable",
-    ),
-    (
-        "sphere_nonconic_offaxis_cylinder_subtract_tilted",
-        "non-representable",
-    ),
-    // A seeded tilted hole whose cylinder crosses a second cylinder.
-    ("tilted_hole_10", "non-representable"),
-    ("torus_nonconic_oblique_block_subtract", "non-representable"),
-    (
-        "torus_nonconic_oblique_block_subtract_tilted",
-        "non-representable",
-    ),
-];
+/// Revolved-set refusals with their categories.
+const REFUSED_REVOLVED: &[(&str, &str)] = &[];
 
 /// Ratchet of the revolved set (cones, spheres, tori, oblique cuts),
 /// compared at 1e-6 as its README prescribes.
@@ -317,6 +307,130 @@ fn occt_revolved_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), *c))
         .collect();
     assert_eq!(t.refused, expect, "revolved refusal ratchet changed");
-    assert_eq!(t.exact, 406);
+    assert_eq!(t.exact, 413);
     assert_eq!(t.sampled, 0);
+}
+
+/// Sections-set refusals with their categories.
+///
+/// `ssi` does not intersect tori with cylinders off their axis.
+const REFUSED_SECTIONS: &[(&str, &str)] = &[
+    ("chain_torus_sliced_drilled", "non-representable"),
+    ("chain_torus_sliced_drilled_tilted", "non-representable"),
+    ("section_torus_drilled", "non-representable"),
+    ("section_torus_drilled_tilted", "non-representable"),
+];
+
+/// Part `k` of [`SPLIT`] of the sections set: its evaluations of general
+/// curves are slow in a debug build.
+fn sections(k: usize) {
+    let mut refs = parse_reference(REFERENCE_SECTIONS);
+    let part: Vec<_> = parse_cases(CASES_SECTIONS)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| i % SPLIT == k)
+        .map(|(_, c)| c)
+        .collect();
+    refs.retain(|name, _| part.iter().any(|c| c.0 == *name));
+    let expect: Vec<(String, &str)> = REFUSED_SECTIONS
+        .iter()
+        .filter(|(n, _)| refs.contains_key(*n))
+        .map(|(n, c)| (n.to_string(), *c))
+        .collect();
+    let total = part.len();
+    let t = differential(part, &refs, 1e-6);
+    assert!(
+        t.wrong.is_empty(),
+        "disagreements with OpenCascade: {:#?}",
+        t.wrong
+    );
+    assert_eq!(t.refused, expect, "sections refusal ratchet changed");
+    assert_eq!(t.exact, total - expect.len());
+}
+
+const SPLIT: usize = 20;
+
+/// Surfaces meeting in curves that are no conics, inside the faces
+/// (`section_*`, `chain_*`, `shaft_*`) or only outside them (`apart_*`).
+mod sections_ratchet {
+    #[test]
+    fn part_00() {
+        super::sections(0);
+    }
+    #[test]
+    fn part_01() {
+        super::sections(1);
+    }
+    #[test]
+    fn part_02() {
+        super::sections(2);
+    }
+    #[test]
+    fn part_03() {
+        super::sections(3);
+    }
+    #[test]
+    fn part_04() {
+        super::sections(4);
+    }
+    #[test]
+    fn part_05() {
+        super::sections(5);
+    }
+    #[test]
+    fn part_06() {
+        super::sections(6);
+    }
+    #[test]
+    fn part_07() {
+        super::sections(7);
+    }
+    #[test]
+    fn part_08() {
+        super::sections(8);
+    }
+    #[test]
+    fn part_09() {
+        super::sections(9);
+    }
+    #[test]
+    fn part_10() {
+        super::sections(10);
+    }
+    #[test]
+    fn part_11() {
+        super::sections(11);
+    }
+    #[test]
+    fn part_12() {
+        super::sections(12);
+    }
+    #[test]
+    fn part_13() {
+        super::sections(13);
+    }
+    #[test]
+    fn part_14() {
+        super::sections(14);
+    }
+    #[test]
+    fn part_15() {
+        super::sections(15);
+    }
+    #[test]
+    fn part_16() {
+        super::sections(16);
+    }
+    #[test]
+    fn part_17() {
+        super::sections(17);
+    }
+    #[test]
+    fn part_18() {
+        super::sections(18);
+    }
+    #[test]
+    fn part_19() {
+        super::sections(19);
+    }
 }

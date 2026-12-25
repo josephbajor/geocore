@@ -12,8 +12,9 @@
 //! module it implicates; one that no longer fails must move to
 //! `recipes.txt`. Regenerate as the fixture README says.
 //!
-//! Wall time: budget 60 s in debug; measured 15 s on 16 threads (86 s of
-//! processor time) with the machine's 16 processors loaded 2.5 times over.
+//! Wall time: budget 60 s in debug; measured 82 s on 16 threads (some 200 s
+//! of processor time) with the machine's 16 processors loaded 3.5 times over,
+//! which is some 15 s of all of them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
@@ -273,60 +274,51 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-1071 agree
+997 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
-8 chamfer EngineRefused:NonRepresentableIntersection
+1 chamfer EdgeOutsideDomain:End
 1 chamfer2 Interference
 1 chamfer2 ToolRejected
-8 circular General:NonRepresentableIntersection
+1 circular General:NonRepresentableIntersection
 2 delete GapNotClosed
 1 draft ApexInFace
-1 fillet BodyOutsideDomain
 1 fillet EdgeOutsideDomain:End
-12 fillet EngineRefused:NonRepresentableIntersection
-5 fillet ToolRejected
-9 intersect General:NonRepresentableIntersection
+1 fillet EngineRefused:NonRepresentableIntersection
+4 fillet ToolRejected
+3 intersect General:NonRepresentableIntersection
 1 linear General:NonManifoldResult
-11 linear General:NonRepresentableIntersection
-1 mirror General:AmbiguousGeometry
-5 mirror General:NonRepresentableIntersection
-6 move BoundaryCrosses
-11 no reference
+4 move BoundaryCrosses
+9 no reference
 1 offset AmbiguousGeometry
 1 offset EdgeCollapses
 1 offset EdgeReverses
 2 offset Inverted
-2 pending chamfer EngineRefused:NonRepresentableIntersection
-1 pending chamferangle EngineRefused:NonRepresentableIntersection
-4 pending circular General:NonRepresentableIntersection
+1 pending circular General:NonRepresentableIntersection
 1 pending draft TangencyLost
 1 pending draft VertexUnresolved
-1 pending fillet EngineRefused:AmbiguousGeometry
-3 pending fillet EngineRefused:NonRepresentableIntersection
-2 pending intersect General:NonRepresentableIntersection
-2 pending linear General:NonRepresentableIntersection
+1 pending fillet EngineRefused:NonRepresentableIntersection
+1 pending linear General:NonRepresentableIntersection
 1 pending move BoundaryCrosses
-3 pending shell BoundaryCrosses
+1 pending shell BoundaryCrosses
 1 pending shell Inverted
-47 pending subtract General:NonRepresentableIntersection
-32 pending tools General:NonRepresentableIntersection
-4 pending unite General:NonRepresentableIntersection
-12 refused as expected
-21 refused by both
-1 shell BooleanRefused
+1 pending subtract General:NonRepresentableIntersection
+1 pending tools General:AmbiguousGeometry
+2 pending tools General:NonRepresentableIntersection
+15 refused as expected
+15 refused by both
+1 shell EdgeReverses
 2 shell FacesNoLongerMeet
-2 shell Inverted
-2 shell SurfaceCollapses
+1 shell Inverted
+3 shell SurfaceCollapses
 2 shell UnequalTangentOffsets
 2 subtract FullValidationRejected:LoopSelfIntersection
 7 subtract General:AmbiguousGeometry
 1 subtract General:LoweringRejected:InvalidBoundary
 5 subtract General:NonManifoldResult
-123 subtract General:NonRepresentableIntersection
-11 tools General:NonRepresentableIntersection
+11 subtract General:NonRepresentableIntersection
 1 unite FullValidationRejected:LoopSelfIntersection
-1 unite General:AmbiguousGeometry
-2 unite General:NonManifoldResult
-24 unite General:NonRepresentableIntersection
-63 unselected
+2 unite General:AmbiguousGeometry
+3 unite General:NonManifoldResult
+1 unite General:NonRepresentableIntersection
+27 unselected
 ";

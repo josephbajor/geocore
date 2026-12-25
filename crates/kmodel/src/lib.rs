@@ -22,6 +22,7 @@ mod geom;
 mod geom_meet;
 mod geom_rev;
 mod geom_roots;
+mod geom_track;
 pub mod materialize;
 pub mod measure;
 pub mod normalize;

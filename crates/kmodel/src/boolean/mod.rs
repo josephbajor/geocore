@@ -38,6 +38,7 @@ pub(crate) mod locate;
 mod many;
 pub(crate) mod model;
 mod parity;
+mod separate;
 mod sew;
 pub(crate) mod supports;
 pub mod validate;
@@ -176,11 +177,13 @@ pub(crate) fn internal(reason: &'static str) -> BooleanError {
 
 /// Combine two solids with a general Boolean operation.
 ///
-/// Both operands must satisfy the [`crate::brep`] conventions and lie on
-/// planes and cylinders with line and circle edges. The result is a valid
-/// [`Brep`] (possibly empty, possibly several lumps with cavities) whose
-/// faces are maximal, or a typed refusal. The function is deterministic:
-/// identical inputs give bit-identical outputs.
+/// Both operands must satisfy the [`crate::brep`] conventions: faces on
+/// planes, cylinders, cones, spheres and tori, edges on lines, circles,
+/// ellipses and certified intersection curves ([`crate::ssi::SsiCurve`]).
+/// The result is a valid [`Brep`] of the same classes (possibly empty,
+/// possibly several lumps with cavities) whose faces are maximal, or a
+/// typed refusal. The function is deterministic: identical inputs give
+/// bit-identical outputs.
 pub fn boolean(a: &Brep, b: &Brep, op: BoolOp) -> Result<Brep, BooleanError> {
     validate::validate(a).map_err(|(reason, index)| BooleanError::InvalidOperand {
         operand: Operand::A,
@@ -194,15 +197,30 @@ pub fn boolean(a: &Brep, b: &Brep, op: BoolOp) -> Result<Brep, BooleanError> {
     })?;
     let mut m = supports::build(&[a, b])?;
     events::run(&mut m)?;
-    apart::verify(&m)?;
+    if apart::verify(&m).is_err() {
+        // A separation that only owed checks could prove does not hold: the
+        // supports have to be intersected after all.
+        m = supports::build_with(&[a, b], true)?;
+        events::run(&mut m)?;
+        apart::verify(&m)?;
+    }
     let loc = locate::locate_segments(&m)?;
     let cells = arrange::arrange_faces(&m, &loc)?;
     let selected = classify::select(&m, &loc, &cells, op)?;
-    let touches = contact::touching(&m, &loc, &cells, &selected)?;
-    let faces = sew::sew(&m, &cells, &selected)?;
+    let mut touches = contact::touching(&m, &loc, &cells, &selected)?;
+    let (faces, hidden) = sew::sew(&m, &cells, &selected)?;
+    touches.extend(hidden);
     let out = emit::emit(&m, &cells, &faces)?;
     contact::separate(&faces, &out, &touches)?;
     validate::validate(&out).map_err(|(reason, _)| internal(reason))?;
+    // A second, independent look at the finished boundary. What it cannot
+    // decide is no worse known than before.
+    if let Err(crate::embed::Unfit::Meets { at, .. }) = crate::embed::certify(&out) {
+        return Err(BooleanError::NonManifoldResult {
+            what: "result boundary meets itself",
+            at: at.to_array(),
+        });
+    }
     Ok(out)
 }
 
@@ -212,13 +230,31 @@ pub fn boolean(a: &Brep, b: &Brep, op: BoolOp) -> Result<Brep, BooleanError> {
 /// certified outside, and a typed error for points on or too near the
 /// boundary (or for invalid input).
 pub fn point_in_brep(b: &Brep, p: Vec3) -> Result<bool, BooleanError> {
+    points_in_brep(b, &[p])?.remove(0)
+}
+
+/// [`point_in_brep`] for many points of one solid set, which is prepared
+/// once. The outer error is the solid's, the inner ones are the points'.
+pub fn points_in_brep(
+    b: &Brep,
+    points: &[Vec3],
+) -> Result<Vec<Result<bool, BooleanError>>, BooleanError> {
     validate::validate(b).map_err(|(reason, index)| BooleanError::InvalidOperand {
         operand: Operand::A,
         reason,
         index,
     })?;
-    let mut m = supports::build(&[b])?;
-    events::run(&mut m)?;
-    let faces: Vec<usize> = (0..m.faces.len()).collect();
-    locate::point_in_solid(&m, &faces, p)
+    // Solids of a set may touch each other: each is asked on its own.
+    let mut inside = vec![Ok(false); points.len()];
+    for k in 0..b.solids.len() {
+        let mut m = supports::build(&[&crate::embed::solid_alone(b, k)])?;
+        events::run(&mut m)?;
+        let faces: Vec<usize> = (0..m.faces.len()).collect();
+        for (state, &p) in inside.iter_mut().zip(points) {
+            if let Ok(before) = *state {
+                *state = locate::point_in_solid(&m, &faces, p).map(|now| before || now);
+            }
+        }
+    }
+    Ok(inside)
 }

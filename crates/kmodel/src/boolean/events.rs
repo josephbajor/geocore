@@ -13,11 +13,12 @@
 //! box of a face the carrier does not come near holds none.
 
 use super::cull::{Bx, Tree, line_in_box};
-use super::model::{CVert, Model, NOV, Seg, box_union, boxes_overlap, curve_box, in_box};
+use super::model::{CVert, Model, NOV, Seg, box_union, boxes_overlap, in_box};
 use super::{BooleanError, Operand, ambiguous, internal};
-use crate::geom::{Curve, Fr, Surface, TAU, norm_angle};
+use crate::geom::{Curve, Fr, Surface, norm_angle};
 use crate::geom_meet::{CurveMeet, PointKind, curve_meet_at, curve_meet_closed, curve_meet_in};
 use crate::geom_roots::Cell;
+use crate::geom_track::{Path, Track};
 use crate::numeric::{EPS_OFF, Mag, iabs, mag, same_point};
 use kgeom::vec::Vec3;
 use std::collections::BTreeMap;
@@ -102,13 +103,13 @@ fn carrier_boxes(m: &Model) -> Vec<Option<Bx>> {
 const CULL: f64 = 10.0 * EPS_OFF;
 
 /// Items of a tree of boxes that a curve comes near inside `within`.
-fn near_curve(tree: &Tree, c: &Curve, within: Bx) -> Vec<usize> {
-    match *c {
-        Curve::Line { o, d } => {
+fn near_curve(m: &Model, tree: &Tree, c: &Track, within: Bx) -> Vec<usize> {
+    match c.plain() {
+        Some(Curve::Line { o, d }) => {
             tree.query(|b| boxes_overlap(*b, within, CULL) && line_in_box(o, d, *b, CULL).is_some())
         }
         _ => {
-            let own = curve_box(c, 0.0, TAU, true);
+            let own = c.rough_box(&m.ext);
             tree.query(|b| boxes_overlap(*b, within, CULL) && boxes_overlap(*b, own, CULL))
         }
     }
@@ -119,7 +120,7 @@ fn edge_ranges(m: &Model) -> Vec<Option<(f64, f64)>> {
     let mut out: Vec<Option<(f64, f64)>> = vec![None; m.carriers.len()];
     for e in &m.edges {
         let curv = &m.carriers[e.carrier].curv;
-        if e.ring || curv.is_closed() {
+        if e.ring || curv.section().is_some() || curv.closed() {
             continue;
         }
         for v in e.raw_v {
@@ -145,7 +146,7 @@ fn carrier_crossings(
     for c in 0..m.carriers.len() {
         let Some(cb) = boxes[c] else { continue };
         let mut near: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for g in near_curve(&tree, &m.carriers[c].curv, cb) {
+        for g in near_curve(m, &tree, &m.carriers[c].curv, cb) {
             near.entry(m.faces[g].support).or_default().push(g);
         }
         for (s, faces) in near {
@@ -196,13 +197,13 @@ fn retry_crossing(
     s: usize,
     region: &Region,
 ) -> Result<(), BooleanError> {
-    let curv = m.carriers[c].curv;
+    let curv = m.carriers[c].curv.clone();
     let surf = m.supports[s].surf;
     let mut known = Vec::new();
     for v in &m.verts {
         if region.holds(v.p)
-            && mag(curv.dist_full(v.p)) == Mag::On
             && mag(iabs(surf.signed_dist(v.p))) == Mag::On
+            && curv.at(v.p) == Mag::On
         {
             known.push(v.p);
         }
@@ -217,7 +218,7 @@ fn retry_crossing(
         if k == c {
             continue;
         }
-        let other = m.carriers[k].curv;
+        let other = m.carriers[k].curv.clone();
         let mut cross = |with: &Surface| {
             if let CurveMeet::Points(ps) = curve_meet_in(
                 &other,
@@ -242,14 +243,14 @@ fn retry_crossing(
     }
     for p in candidates {
         if region.holds(p)
-            && mag(curv.dist_full(p)) == Mag::On
             && mag(iabs(surf.signed_dist(p))) == Mag::On
+            && curv.at(p) == Mag::On
             && !known.iter().any(|&q| same_point(p, q) != Mag::Off)
         {
             known.push(p);
         }
     }
-    let at = curv.eval(0.0);
+    let at = curv.any_point();
     match curve_meet_at(&curv, &surf, &m.ext, &known, &region.cells) {
         CurveMeet::Points(ps) => add_crossings(m, cl, on, ps, region)?,
         CurveMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
@@ -300,11 +301,11 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
     let points = Tree::new(m.verts.iter().map(|v| (v.p, v.p)).enumerate().collect());
     for (c, bx) in boxes.iter().enumerate() {
         let Some(cb) = bx else { continue };
-        for v in near_curve(&points, &m.carriers[c].curv, *cb) {
+        for v in near_curve(m, &points, &m.carriers[c].curv, *cb) {
             if !in_box(m.verts[v].p, *cb, EPS_OFF) {
                 continue;
             }
-            match mag(m.carriers[c].curv.dist_full(m.verts[v].p)) {
+            match m.carriers[c].curv.at(m.verts[v].p) {
                 Mag::On => on[c].push(v),
                 Mag::Off => {}
                 Mag::Ambiguous => return Err(ambiguous("vertex on carrier", m.verts[v].p)),
@@ -326,18 +327,18 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
 /// The surface standing on a line or circle perpendicular to a plane that
 /// holds it: another curve of the plane crosses the curve exactly where it
 /// crosses this surface, a transversal question with a closed form.
-fn wall_over(c: &Curve, plane: &Surface) -> Option<Surface> {
+fn wall_over(c: &Track, plane: &Surface) -> Option<Surface> {
     let Surface::Plane(f) = plane else {
         return None;
     };
-    match c {
+    match c.plain()? {
         Curve::Line { o, d } => Some(Surface::Plane(Fr {
-            o: *o,
-            x: *d,
+            o,
+            x: d,
             y: f.z,
             z: d.cross(f.z).normalized()?,
         })),
-        Curve::Circle(g, r) => Some(Surface::Cyl(*g, *r)),
+        Curve::Circle(g, r) => Some(Surface::Cyl(g, r)),
         Curve::Ellipse(..) => None,
     }
 }
@@ -492,11 +493,14 @@ fn order_events(
     c: usize,
     vs: Vec<usize>,
 ) -> Result<(), BooleanError> {
-    let curv = m.carriers[c].curv;
+    let curv = m.carriers[c].curv.clone();
+    let period = curv.period();
     let mut ev: Vec<(f64, usize)> = vs.iter().map(|&v| (curv.param(m.verts[v].p), v)).collect();
-    if curv.is_closed() && ev.len() == 1 {
-        // A circle needs two vertices to be split into proper arcs.
-        let t = ev[0].0 + 0.5 * TAU;
+    if let Some(period) = period
+        && ev.len() == 1
+    {
+        // A closed curve needs two vertices to be split into proper arcs.
+        let t = ev[0].0 + 0.5 * period;
         let p = curv.eval(t);
         let v = cl.find_or_add(m, p, None)?;
         if v == ev[0].1 {
@@ -510,9 +514,11 @@ fn order_events(
             return Err(ambiguous("event order on carrier", m.verts[w[0].1].p));
         }
     }
-    if curv.is_closed() && ev.len() >= 2 {
+    if let Some(period) = period
+        && ev.len() >= 2
+    {
         let (first, last) = (ev[0].0, ev[ev.len() - 1].0);
-        if first + TAU - last <= 0.0 {
+        if first + period - last <= 0.0 {
             return Err(ambiguous("event order on circle", m.verts[ev[0].1].p));
         }
     }
@@ -523,19 +529,21 @@ fn order_events(
 fn split_carriers(m: &mut Model) {
     for c in 0..m.carriers.len() {
         let ev = m.carriers[c].events.clone();
-        let circle = m.carriers[c].curv.is_closed();
+        let period = m.carriers[c].curv.period();
         let mut segs = Vec::new();
         let mut push = |m: &mut Model, s: Seg| {
             m.segs.push(s);
             segs.push(m.segs.len() - 1);
         };
-        if circle && ev.is_empty() {
+        if let Some(period) = period
+            && ev.is_empty()
+        {
             push(
                 m,
                 Seg {
                     carrier: c,
                     t0: 0.0,
-                    t1: TAU,
+                    t1: period,
                     v: [NOV, NOV],
                     ring: true,
                 },
@@ -553,14 +561,16 @@ fn split_carriers(m: &mut Model) {
                     },
                 );
             }
-            if circle && ev.len() >= 2 {
+            if let Some(period) = period
+                && ev.len() >= 2
+            {
                 let (l, f) = (ev[ev.len() - 1], ev[0]);
                 push(
                     m,
                     Seg {
                         carrier: c,
                         t0: l.0,
-                        t1: f.0 + TAU,
+                        t1: f.0 + period,
                         v: [l.1, f.1],
                         ring: false,
                     },
@@ -581,6 +591,23 @@ fn invalid_edge(m: &Model, e: usize, reason: &'static str) -> BooleanError {
         reason,
         index: e,
     }
+}
+
+/// Whether the segments hold the middle of an edge. Two parametrizations of
+/// one intersection curve advance differently, so sweeps do not compare;
+/// the two arcs between the edge's ends differ in which holds its middle.
+fn walks_over(m: &Model, e: usize, mut segs: impl Iterator<Item = usize>) -> bool {
+    let (own, t0, t1) = &m.edges[e].own;
+    let curv = &m.carriers[m.edges[e].carrier].curv;
+    let t = curv.param(own.eval(0.5 * (t0 + t1)));
+    segs.any(|g| {
+        let sg = &m.segs[g];
+        let along = match curv.period() {
+            Some(p) => crate::geom_track::wrap(t - sg.t0, p),
+            None => t - sg.t0,
+        };
+        along >= 0.0 && along <= sg.t1 - sg.t0
+    })
 }
 
 fn map_edges(m: &mut Model) -> Result<(), BooleanError> {
@@ -622,7 +649,7 @@ fn map_edges(m: &mut Model) -> Result<(), BooleanError> {
         let ia = position(a).ok_or(internal("edge start not an event"))?;
         let ib = position(b).ok_or(internal("edge end not an event"))?;
         let n = ev.len();
-        let idx: Vec<usize> = if m.carriers[c].curv.is_closed() {
+        let idx: Vec<usize> = if m.carriers[c].curv.closed() {
             let k = (ib + n - ia) % n;
             (0..k).map(|j| (ia + j) % n).collect()
         } else if ia < ib {
@@ -634,15 +661,22 @@ fn map_edges(m: &mut Model) -> Result<(), BooleanError> {
                 "edge direction inconsistent with its range",
             ));
         };
-        let walked: f64 = idx
-            .iter()
-            .map(|&i| m.segs[segs[i]].t1 - m.segs[segs[i]].t0)
-            .sum();
-        let tol = match m.carriers[c].curv {
-            Curve::Line { .. } => 1e-6,
-            ref cv => 1e-6 / cv.radius_scale().min(1.0),
+        let consistent = match m.carriers[c].curv.plain() {
+            // Parameters of coincident lines and conics advance alike.
+            Some(cv) => {
+                let walked: f64 = idx
+                    .iter()
+                    .map(|&i| m.segs[segs[i]].t1 - m.segs[segs[i]].t0)
+                    .sum();
+                let tol = match cv {
+                    Curve::Line { .. } => 1e-6,
+                    _ => 1e-6 / cv.radius_scale().min(1.0),
+                };
+                (walked - m.edges[e].sweep).abs() <= tol
+            }
+            None => walks_over(m, e, idx.iter().map(|&i| segs[i])),
         };
-        if (walked - m.edges[e].sweep).abs() > tol {
+        if !consistent {
             return Err(invalid_edge(
                 m,
                 e,
@@ -735,7 +769,15 @@ fn charts(m: &mut Model) {
             .fold(f64::NEG_INFINITY, f64::max);
         for &c in &m.supports[s].carriers {
             let car = &m.carriers[c];
-            match (surf, car.curv) {
+            let Some(curv) = car.curv.plain() else {
+                // Followed as far as the faces reach.
+                hmax = hmax.max(top);
+                for &(_, v) in &car.events {
+                    hmax = hmax.max(height(m.verts[v].p));
+                }
+                continue;
+            };
+            match (surf, curv) {
                 (Surface::Cyl(fr, _), Curve::Line { o, .. }) => {
                     let th = fr.angle_of(o);
                     for &(_, v) in &car.events {

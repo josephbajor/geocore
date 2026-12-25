@@ -820,18 +820,12 @@ fn normalize_refuses_inconsistent_arcs() {
 /// The operations that do not take intersection edges say so; none of them
 /// panics or drops an edge.
 #[test]
-fn other_operations_refuse_with_their_own_errors() {
-    use crate::boolean::{BoolOp, BooleanError, boolean};
+fn other_operations_take_intersection_edges() {
     use crate::resurface::resurface;
     let world = Frame::world();
     let hole = fixture("cross hole, off axis", &world);
     let cone = fixture("cone cut parallel to its axis", &world);
     for brep in [&hole, &cone] {
-        let result = boolean(brep, brep, BoolOp::Unite);
-        assert!(
-            matches!(result, Err(BooleanError::InvalidOperand { .. })),
-            "{result:?}"
-        );
         // Queries take them: the box of a solid cut from a shaft or a cone
         // is no larger than a generous one around the fixture.
         assert!(crate::query::bounds(brep).is_ok());

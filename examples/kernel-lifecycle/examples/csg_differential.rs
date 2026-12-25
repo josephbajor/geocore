@@ -17,7 +17,8 @@
 //!
 //! The reference for the revolved set (`cases_revolved.txt`) is accurate to
 //! about `3e-8` relative (see the fixture README); run it with
-//! `--tolerance=1e-6`.
+//! `--tolerance=1e-6`, like the sections set (`cases_sections.txt`), whose
+//! surfaces meet in curves that are no conics.
 //!
 //! `--strategy` selects the facade's Boolean algorithm: the certified
 //! pipelines (the default), the general engine, or the certified pipelines

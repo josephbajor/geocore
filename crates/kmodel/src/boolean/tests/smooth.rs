@@ -463,18 +463,25 @@ fn filleted_block_takes_further_cuts_across_the_fillet() {
             1,
         ),
     );
-    // A round hole through the fillet crosses its cylinder at right angles:
-    // outside the representable curve classes, refused with a type.
-    for (fname, f) in frames() {
-        let c = In(f);
-        let r = boolean(
-            &filleted(&c).unwrap(),
-            &c.cyl([2.0, 2.75, -1.0], [0.0, 0.0, 1.0], 0.1, 4.0),
-            Subtract,
-        );
-        assert!(
-            matches!(r, Err(BooleanError::NonRepresentableIntersection { .. })),
-            "{fname}: {r:?}"
-        );
-    }
+    // A round hole through the fillet crosses its cylinder at right angles
+    // in an intersection curve. Its depth at `y` is 1.5 + √(r² − (y − 2.5)²).
+    let depth = |s: f64| 1.5 + (0.25 - (0.25 + 0.1 * s) * (0.25 + 0.1 * s)).sqrt();
+    let n = 4000;
+    let removed: f64 = (0..n)
+        .map(|k| {
+            let (s, c) = kcore::math::sincos(PI * f64::from(k) / f64::from(n));
+            2.0 * 0.01 * s * s * depth(c) * PI / f64::from(n)
+        })
+        .sum();
+    each(
+        "fillet_round_hole",
+        |c| {
+            boolean(
+                &filleted(c)?,
+                &c.cyl([2.0, 2.75, -1.0], [0.0, 0.0, 1.0], 0.1, 4.0),
+                Subtract,
+            )
+        },
+        &want(4.0 * profile - removed, None, 8, 1),
+    );
 }

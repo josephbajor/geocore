@@ -30,7 +30,7 @@ use super::model::{Model, SideCheck, in_box};
 use super::supports::edge_box_in;
 use crate::geom::{Fr, Surface, torus_eval};
 use crate::geom_meet::{
-    CurveMeet, Rel, SurfMeet, curve_in_surface, curve_meet, curve_meet_at, same_curve, surface_meet,
+    CurveMeet, Rel, SurfMeet, curve_in_surface, curve_meet, curve_meet_at, surface_meet,
 };
 use crate::numeric::{EPS_OFF, EPS_ON, Mag, iabs, mag, same_point};
 use kgeom::vec::Vec3;
@@ -140,7 +140,7 @@ fn section_meets_only_vertices(m: &Model, f: usize, g: usize, h: &Surface) -> bo
             Rel::Yes => {
                 if m.carriers
                     .iter()
-                    .any(|c| same_curve(&c.curv, &k, &m.ext) == Rel::Yes)
+                    .any(|c| c.curv.same(&k.into(), &m.ext).0 == Rel::Yes)
                 {
                     continue;
                 }

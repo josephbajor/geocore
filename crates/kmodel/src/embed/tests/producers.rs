@@ -6,12 +6,12 @@ use core::f64::consts::PI;
 
 use super::random::hollow;
 use super::*;
-use crate::blend::{BlendError, EdgeBlend, FaceOrigin, blend_edges};
+use crate::blend::{BlendError, EdgeBlend, blend_edges};
+use crate::boolean::BooleanError;
 use crate::build::{BuildError, sphere, sweep_profile};
 use crate::check::check_orientation;
 use crate::offset::{offset_faces, shell, shell_outward};
 use crate::resurface::{ResurfaceError, draft_faces, move_faces};
-use ViolationKind::*;
 
 /// Thicknesses of walls that must stand.
 const WALLS: [f64; 4] = [3e-7, 1e-6, 1e-5, 0.1];
@@ -45,13 +45,6 @@ fn refused(
     assert!(faces.iter().all(|f| among.contains(f)), "{what}: {faces:?}");
     let local = place.inverse().unwrap().point(Vec3::from_array(at));
     assert!(there(local), "{what}: {kind:?} at {local:?}");
-}
-
-/// The producer's result passes the local checks it is held to.
-fn passes_local_checks(what: &str, brep: &Brep) {
-    let t = Tolerances::default();
-    crate::check::check_brep(brep, t).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-    check_orientation(brep, t).unwrap_or_else(|e| panic!("{what}: {e:?}"));
 }
 
 /// A channel with a boss of radius 1 on its left wall, cap at `x = 4`.
@@ -414,11 +407,17 @@ fn a_cut_grazing_a_reentrant_edge_is_caught() {
         let apart = cut(3.5);
         check(&apart).unwrap();
         assert_eq!(apart.solids.len(), 2);
-        let grazed = cut(3.0);
-        passes_local_checks("grazing cut", &grazed);
-        caught("grazing cut", &grazed, &place, &[EdgeMeetsFace], |p| {
-            near(p.x, 2.0) && near(p.y, 1.0) && within(p.z, 0.0, 5.0)
-        });
+        // The engine refuses it itself.
+        let grazed = boolean(
+            &placed,
+            &transform(&wedge(3.0), &place).unwrap(),
+            BoolOp::Subtract,
+        );
+        let Err(BooleanError::NonManifoldResult { at, .. }) = grazed else {
+            panic!("{grazed:?}");
+        };
+        let p = place.inverse().unwrap().point(Vec3::from_array(at));
+        assert!(near(p.x, 2.0) && near(p.y, 1.0) && within(p.z, 0.0, 5.0));
     }
 }
 
@@ -454,13 +453,14 @@ fn a_blend_grazing_a_neighbour_or_swallowing_it_is_refused() {
             built("bevel", bevel(d), 28.0 - d * d);
         }
         let grazed = bevel(2.0);
-        let Err(BlendError::NotEmbedded { between, at, .. }) = grazed else {
+        let Err(BlendError::Boolean {
+            error: BooleanError::NonManifoldResult { at, .. },
+            edge,
+        }) = grazed
+        else {
             panic!("{:?}", grazed.map(|_| ()));
         };
-        assert!(
-            between.contains(&Some(FaceOrigin::Edge(upright))),
-            "{between:?}"
-        );
+        assert_eq!(edge, upright);
         let p = place.inverse().unwrap().point(Vec3::from_array(at));
         assert!(near(p.x, 1.0) && near(p.y, 1.0) && within(p.z, 1.0, 2.0));
         // A chamfer as wide as the face beside it would remove that face;
