@@ -78,13 +78,12 @@ Rungs 1 and 3 of the critical path: general operations over the neutral
 
 ### Status
 
-Implemented. World-aligned shapes keep the certified tier; under 40
-seeded generic rigid frames extruded line/arc shapes split between the
-certified and general tiers and their Full verdicts between Valid and
-Indeterminate (per-shape counts pinned in
-`materialize::tests_general::rotated_*` and `*_materialize`). Winding
-loops lower in the general tier; Fast, tessellation, extraction and X_T
-round trip pass; Full is Indeterminate and body properties are refused.
+Implemented. A solid is planned once (`plan_lowering`) and the plan
+assembled per commit attempt, close to linear. World-aligned shapes keep
+the certified tier; a face whose loops span more than a period goes to
+the general tier, so seam and ring starts do not matter (`tests_seams`;
+tier counts under 40 frames in `materialize::tests_general`). Winding
+loops: Fast, meshes, extraction, X_T pass; Full is Indeterminate.
 
 Intersection-curve edges (rung 7): `BrepCurve::Intersection` carries one
 connected component of a surface/surface intersection that is not a
@@ -99,8 +98,8 @@ of the exact curve; `extract` recovers the exact curve (`ssi::recover`);
 Fast is Valid, Full Indeterminate. Evidence: `ssi::edge_tests::*` over the
 13 solids of `ssi/solids.rs` (quadrature oracle, OpenCascade, 38
 corruptions), `materialize::tests_section::*`, `kernel::lower::tests`.
-Meshes and STEP carry these edges; Booleans, queries and carrier
-substitution refuse them by type.
+Meshes, STEP, queries and carrier substitution take these edges;
+Booleans refuse such operands by type.
 
 ### Evidence
 
@@ -166,13 +165,14 @@ substitution refuse them by type.
 
 ### Status
 
-- **Plane face loop layout: landed.** Any plane face whose loops are bounded
-  `Line2d` spans, `Circle2d` arcs, and full circles is Full-certified by
+- **Plane face loop layout: landed.** Plane faces whose loops are bounded
+  `Line2d` spans, `Circle2d` arcs and full circles are Full-certified by
   crossing-parity containment and cross-loop disjointness
-  (`loop_proof/general_plane_layout.rs`), after the older specialized proofs.
-  Proven violations are faults (`FaultKind::FaceLoopLayout`, wrong loop
-  orientation). Non-convex and arc-bearing profile prisms with holes reach
-  Full `Valid` through the mixed profile-prism theorem.
+  (`loop_proof/general_plane_layout.rs`); proven violations are faults;
+  loops that touch themselves at vertices without crossing are accepted.
+  Profile prisms with holes reach `Valid` (mixed profile-prism theorem).
+- **Pair passes** take candidates from a box index, same predicates
+  (`candidates.rs`; plate of 400 holes 40 s to 95 ms; arcs still quadratic).
 - **Shell embedding: open.** General Plane/Cylinder shells outside the fixed
   theorem list stay Full `Indeterminate` (shell orientation and
   self-intersection gaps); the annulus is the smallest example.

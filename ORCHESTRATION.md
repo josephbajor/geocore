@@ -67,9 +67,9 @@ and replacement, mirror, scale and patterns, region generators with
 lineage, inquiry, chord-bounded meshes, and an embedding check that
 offsets, shells, moves, sweeps and blends call before returning a solid.
 Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form,
-the store boundary, meshes and STEP; the engine does not build such edges
-yet, and queries and carrier substitution refuse them. The engine stage of
-rung 7 is the queue head; rung 8 has started with its neutral-form stage,
+the store boundary, meshes, STEP, queries and carrier substitution; the
+engine does not build such edges yet. The engine stage of rung 7 is the
+queue head; rung 8 has started with its neutral-form stage,
 and the sketcher already solves ellipses and splines that the feature
 layer refuses until that stage lands. `examples/parametric-part` is the
 end-to-end check. A Full proof for whole-turn solids of revolution is held

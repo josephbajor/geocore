@@ -195,16 +195,22 @@ the facade's lowering path, like the general Boolean.
   `Part::body_bounds` give the tight box in any frame (exact edge extremes;
   sphere and torus critical points located on their faces).
   `kmodel::query::section` and `Part::section_body` return regions (outer
-  counter-clockwise, holes clockwise) of line, arc and ellipse-arc pieces
-  with area, perimeter and centroid.
+  counter-clockwise, holes clockwise) of line, arc, ellipse-arc and
+  intersection-curve pieces with area, perimeter and centroid; a section
+  is traced on the solid, without a Boolean. Check and measures decide
+  independently of placement and scale (integrated about a point near the
+  form; edge incidence by Taylor models where expanded residuals do not
+  settle).
 - Evidence: `measure::tests_inertia::*` (closed forms moved rigidly,
   Boolean additivity, worst relative error `3.4e-14`),
   `query::tests_bounds::*` (support functions to `1e-12`),
-  `query::tests_section::*`; kernel `measure::tests::*`, `query::tests::*`.
+  `query::tests_section::*`, `check::tests_placement::*`,
+  `measure::tests_charts::*`; kernel `measure::tests::*`, `query::tests::*`.
 - Open: a plane in a face's plane is refused (`Coincident`), as are
-  tangent planes and oblique torus sections (rung 7); an extreme inside the
-  point-location guard band is refused unless an edge attains it. Values
-  are floating-point with tested error, not enclosures.
+  planes tangent to the solid; an extreme inside the point-location guard
+  band is refused unless an edge attains it; incidence bounds exceed
+  `1e-8` for carriers of about `3e5` and larger. Values are floating-point
+  with tested error, not enclosures.
 
 ## Rays, picking, nearest points, clearances, entity values
 
@@ -213,15 +219,20 @@ the facade's lowering path, like the general Boolean.
   certified or refused at the kernel tolerance (on below `1e-8`, off above
   `1e-7`). Contacts come from interval subdivision of the signed distance,
   nearest pairs from the common normals of carrier skeletons, crossing
-  faces from `ssi::components`, nesting from one point per shell. Entity
-  values (length, area, curvature, chart extent) are floating point.
+  faces from `ssi::components`, nesting from one point per shell; contact
+  between face interiors needs no Boolean. Edges on intersection curves
+  are answered through a certified polynomial arc model (`ssi::model`).
+  Rays use a face tree. Entity values (length, area, curvature, chart
+  extent) are floating point.
   Facade: `Part::inquire_body` returns an owned `BodyInquiry` that answers
   with facade ids.
-- Evidence: `query::tests_{ray,nearest,distance,entity,occt}`,
-  `kernel::inquiry::tests`. OpenCascade: 840 points, 840 rays, 560 pairs,
-  worst difference `7.8e-11`.
+- Evidence: `query::tests_{ray,nearest,distance,entity,occt,curved}`,
+  `kernel::inquiry::tests`, `kernel::curved_tests` (12 OpenCascade files).
+  OpenCascade: 840 points, 840 rays, 560 pairs, worst difference
+  `7.8e-11`; on intersection-edge solids 520 of each, `3.9e-8`.
 - Open: equidistant continua that do not cancel term by term (level chain
-  links); intersection-curve edges; rays scan face boxes linearly.
+  links); contact along edges of intersection-edge bodies
+  (`OverlapUndecided`, needs the engine).
 
 ## Embedding check and gate
 
