@@ -7,7 +7,10 @@
 //! Cylinder faces use the intrinsic `S1 x R` topology: two whole-period
 //! horizontal rings bound an open axial band, and any number of contractible
 //! analytic holes must lie strictly in that band and be pairwise separated
-//! modulo the authored u period.
+//! modulo the authored u period. Cone and sphere faces use the same band
+//! layout (their `u` is the angle about the axis and `v` is not periodic);
+//! a torus face bounded by two such rings and no hole is one of the two
+//! bands they cut from `S1 x S1`.
 //!
 //! R1/R6 are preserved throughout. Every accepted relation encloses complete
 //! active carriers with outward intervals; no sampled chord stands in for an
@@ -131,7 +134,10 @@ pub(super) fn certify_analytic_face_layout(
     let face = store.get(face_id)?;
     match store.get(face.surface)? {
         SurfaceGeom::Plane(_) => certify_plane_layout(store, face_id).map(|outer| outer.is_some()),
-        SurfaceGeom::Cylinder(_) => certify_cylinder_layout(store, face_id),
+        SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_) | SurfaceGeom::Sphere(_) => {
+            certify_cylinder_layout(store, face_id)
+        }
+        SurfaceGeom::Torus(_) => certify_torus_band_layout(store, face_id),
         _ => Ok(false),
     }
 }
@@ -188,16 +194,23 @@ pub(super) fn certify_plane_layout(
     Ok(Some(face.loops[outer]))
 }
 
+/// The `S1 x R` band layout on a cylinder, a cone, or a sphere (whose
+/// latitude chart is `S1 x (-π/2, π/2)`): `u` is the angle about the axis
+/// with period `2π` and `v` is not periodic, so two disjoint whole-period
+/// horizontal rings bound one open band.
 fn certify_cylinder_layout(store: &Store, face_id: crate::entity::FaceId) -> Result<bool> {
     let face = store.get(face_id)?;
-    let SurfaceGeom::Cylinder(_) = store.get(face.surface)? else {
+    if !matches!(
+        store.get(face.surface)?,
+        SurfaceGeom::Cylinder(_) | SurfaceGeom::Cone(_) | SurfaceGeom::Sphere(_)
+    ) {
         return Ok(false);
-    };
+    }
     let period = core::f64::consts::TAU;
     let mut rings = Vec::with_capacity(2);
     let mut holes = Vec::with_capacity(face.loops.len().saturating_sub(2));
     for &loop_id in &face.loops {
-        if let Some(ring) = prepare_periodic_ring(store, face_id, loop_id, period)? {
+        if let Some(ring) = prepare_periodic_ring(store, face_id, loop_id, [Some(period), None])? {
             rings.push(ring);
             continue;
         }
@@ -227,6 +240,43 @@ fn certify_cylinder_layout(store: &Store, face_id: crate::entity::FaceId) -> Res
         &hole_bounds,
         period,
     ))
+}
+
+/// A torus face bounded by exactly two whole-period horizontal rings and no
+/// hole. On `S1 x S1` two disjoint `u` rings cut the torus into two open
+/// bands, and the face is one of them, whichever the ring senses select;
+/// the layout is certified when the ring heights are strictly separated
+/// modulo the `v` period.
+fn certify_torus_band_layout(store: &Store, face_id: crate::entity::FaceId) -> Result<bool> {
+    let face = store.get(face_id)?;
+    let SurfaceGeom::Torus(_) = store.get(face.surface)? else {
+        return Ok(false);
+    };
+    let period = core::f64::consts::TAU;
+    let [first, second] = face.loops.as_slice() else {
+        return Ok(false);
+    };
+    let (Some(first), Some(second)) = (
+        prepare_periodic_ring(store, face_id, *first, [Some(period); 2])?,
+        prepare_periodic_ring(store, face_id, *second, [Some(period); 2])?,
+    ) else {
+        return Ok(false);
+    };
+    if first.loop_id == second.loop_id || first.edges.iter().any(|edge| second.edges.contains(edge))
+    {
+        return Ok(false);
+    }
+    let Some(first_pieces) = canonical_periodic_pieces(first.height, period) else {
+        return Ok(false);
+    };
+    let Some(second_pieces) = canonical_periodic_pieces(second.height, period) else {
+        return Ok(false);
+    };
+    Ok(first_pieces.iter().all(|&left| {
+        second_pieces
+            .iter()
+            .all(|&right| intervals_strictly_separated(left, right))
+    }))
 }
 
 fn certify_periodic_band_layout(ring_heights: [Interval; 2], holes: &[Box2], period: f64) -> bool {
@@ -348,7 +398,7 @@ fn prepare_periodic_ring(
     store: &Store,
     face_id: crate::entity::FaceId,
     loop_id: LoopId,
-    period: f64,
+    periods: [Option<f64>; 2],
 ) -> Result<Option<PeriodicRing>> {
     let loop_ = store.get(loop_id)?;
     let [fin_id] = loop_.fins.as_slice() else {
@@ -380,9 +430,7 @@ fn prepare_periodic_ring(
     {
         return Ok(None);
     }
-    let offset = use_
-        .chart()
-        .apply(Point2::default(), [Some(period), None])?;
+    let offset = use_.chart().apply(Point2::default(), periods)?;
     let height = Interval::point(line.origin().y) + Interval::point(offset.y);
     if !finite_interval(height) {
         return Ok(None);

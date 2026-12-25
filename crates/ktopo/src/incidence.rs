@@ -756,9 +756,86 @@ fn direct_incidence_bound(
         SurfaceGeom::Sphere(sphere) => {
             sphere_curve_residual_bound(curve, sphere.frame().origin(), sphere.radius())
         }
-        SurfaceGeom::Cone(_) | SurfaceGeom::Torus(_) | SurfaceGeom::Nurbs(_) => None,
+        SurfaceGeom::Cone(cone) => {
+            let (sin, cos) = math::sincos(cone.half_angle());
+            revolved_harmonic_residual_bound(curve, cone.frame(), |rho, z| {
+                // Distance to the cone point at the same height and azimuth.
+                let lo = cone.radius() + z.0 * (sin / cos);
+                let hi = cone.radius() + z.1 * (sin / cos);
+                let (lo, hi) = if lo > 0.0 {
+                    (lo, hi)
+                } else if hi < 0.0 {
+                    (-hi, -lo)
+                } else {
+                    return None;
+                };
+                Some((rho.1 - lo).abs().max((rho.0 - hi).abs()))
+            })
+        }
+        SurfaceGeom::Torus(torus) => {
+            let (major, minor) = (torus.major_radius(), torus.minor_radius());
+            revolved_harmonic_residual_bound(curve, torus.frame(), |rho, z| {
+                // Distance to the torus is |d(p, spine) - r|, monotone in the
+                // squared spine distance.
+                let radial = |value: f64| (value - major) * (value - major);
+                let radial_lo = if rho.0 <= major && major <= rho.1 {
+                    0.0
+                } else {
+                    radial(rho.0).min(radial(rho.1))
+                };
+                let radial_hi = radial(rho.0).max(radial(rho.1));
+                let height_lo = if z.0 <= 0.0 && 0.0 <= z.1 {
+                    0.0
+                } else {
+                    (z.0 * z.0).min(z.1 * z.1)
+                };
+                let height_hi = (z.0 * z.0).max(z.1 * z.1);
+                let near = (radial_lo + height_lo).sqrt();
+                let far = (radial_hi + height_hi).sqrt();
+                Some((near - minor).abs().max((far - minor).abs()))
+            })
+        }
+        SurfaceGeom::Nurbs(_) => None,
         _ => None,
     }
+}
+
+/// Whole-curve distance bound of a circle or ellipse to a surface of
+/// revolution about `frame.z`. The trace's radial distance `ρ(t)` and
+/// height `z(t)` in the frame are enclosed from their exact harmonic
+/// coefficients (`ρ²` is a degree-two trigonometric polynomial); `distance`
+/// bounds the distance to the surface of any point with `ρ` and `z` in the
+/// given ranges. Tight for coaxial rings; other circles fail closed.
+fn revolved_harmonic_residual_bound(
+    curve: &CurveGeom,
+    frame: &Frame,
+    distance: impl Fn((f64, f64), (f64, f64)) -> Option<f64>,
+) -> Option<f64> {
+    let AnalyticTrace::Harmonic {
+        center,
+        cosine,
+        sine,
+    } = attached_curve_trace(curve)?
+    else {
+        return None;
+    };
+    let center = frame.to_local(center);
+    let cosine = local_vector(frame, cosine);
+    let sine = local_vector(frame, sine);
+    let z_amplitude = (cosine.z * cosine.z + sine.z * sine.z).sqrt();
+    let z = (center.z - z_amplitude, center.z + z_amplitude);
+    // |P(t)|² = k0 + k1·harmonic(t) + k2·harmonic(2t) in the xy plane.
+    let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y;
+    let (c, a, b) = (center - Point3::new(0.0, 0.0, center.z), cosine, sine);
+    let k0 = dot(c, c) + 0.5 * (dot(a, a) + dot(b, b));
+    let k1 = ((2.0 * dot(c, a)).powi(2) + (2.0 * dot(c, b)).powi(2)).sqrt();
+    let k2 = ((0.5 * (dot(a, a) - dot(b, b))).powi(2) + dot(a, b).powi(2)).sqrt();
+    let rho = (
+        (k0 - k1 - k2).max(0.0).sqrt(),
+        (k0 + k1 + k2).max(0.0).sqrt(),
+    );
+    let bound = distance(rho, z)?;
+    bound.is_finite().then_some(bound)
 }
 
 fn signed_plane_distance(frame: &Frame, point: Point3) -> f64 {
