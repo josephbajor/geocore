@@ -305,7 +305,14 @@ impl StepImportRefusal {
         let detail = error.to_string();
         match error {
             StepReadError::NoSolids => Self::NoSolids,
-            StepReadError::Unsupported { .. } => Self::OutsideDomain { detail },
+            // A sound model the neutral form does not hold, not a broken one.
+            StepReadError::Unsupported { .. }
+            | StepReadError::Normalize {
+                error:
+                    kmodel::normalize::NormalizeError::ConeApex { .. }
+                    | kmodel::normalize::NormalizeError::CarrierClass { .. },
+                ..
+            } => Self::OutsideDomain { detail },
             StepReadError::InvalidGeometry { .. }
             | StepReadError::VertexOffCurve { .. }
             | StepReadError::CurveOffSurface { .. }
@@ -644,50 +651,101 @@ mod tests {
     #[test]
     fn opencascade_files_import_with_their_reference_measures() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../kstep/tests/fixtures/occt");
-        let manifest = std::fs::read_to_string(format!("{directory}/manifest.tsv")).unwrap();
-        let mut rows = manifest.lines();
-        let header: Vec<&str> = rows.next().unwrap().split('\t').collect();
-        let column = |name: &str| header.iter().position(|field| *field == name).unwrap();
-        let (name, solids, volume, area) = (
-            column("fixture"),
-            column("solids"),
-            column("volume_m3"),
-            column("area_m2"),
-        );
         let mut session = Kernel::new().create_session();
         let mut read = 0;
-        for row in rows.filter(|row| !row.trim().is_empty()) {
-            let fields: Vec<&str> = row.split('\t').collect();
-            let bytes = std::fs::read(format!("{directory}/{}.step", fields[name])).unwrap();
-            let part = session.create_part();
-            let outcome = import(&mut session, &part, &bytes);
-            let imported = outcome.imported().unwrap_or_else(|| {
-                panic!("{}: import refused: {:?}", fields[name], outcome.refusal());
-            });
-            assert_eq!(
-                imported.bodies().len(),
-                fields[solids].parse::<usize>().unwrap(),
-                "{}",
-                fields[name]
+        for manifest in ["manifest.tsv", "curved_manifest.tsv"] {
+            let manifest = std::fs::read_to_string(format!("{directory}/{manifest}")).unwrap();
+            let mut rows = manifest.lines();
+            let header: Vec<&str> = rows.next().unwrap().split('\t').collect();
+            let column = |name: &str| header.iter().position(|field| *field == name).unwrap();
+            let (name, solids, volume, area) = (
+                column("fixture"),
+                column("solids"),
+                column("volume_m3"),
+                column("area_m2"),
             );
-            let measured = measures(&session, &part, imported.bodies());
-            let total_volume: f64 = measured.iter().map(|(v, _, _)| v).sum();
-            let total_area: f64 = measured.iter().map(|(_, a, _)| a).sum();
-            assert!(
-                close(total_volume, fields[volume].parse().unwrap()),
-                "{}: volume {total_volume} vs {}",
-                fields[name],
-                fields[volume]
-            );
-            assert!(
-                close(total_area, fields[area].parse().unwrap()),
-                "{}: area {total_area} vs {}",
-                fields[name],
-                fields[area]
-            );
-            read += 1;
+            for row in rows.filter(|row| !row.trim().is_empty()) {
+                let fields: Vec<&str> = row.split('\t').collect();
+                let fixture = fields[name];
+                let bytes = std::fs::read(format!("{directory}/{fixture}.step")).unwrap();
+                let part = session.create_part();
+                let outcome = import(&mut session, &part, &bytes);
+                if fixture == "cone_full" {
+                    // A cone face that reaches its apex is outside the
+                    // neutral form.
+                    assert!(
+                        matches!(
+                            outcome.refusal(),
+                            Some(StepImportRefusal::OutsideDomain { .. })
+                        ),
+                        "{fixture}: {:?}",
+                        outcome.refusal()
+                    );
+                    continue;
+                }
+                let imported = outcome.imported().unwrap_or_else(|| {
+                    panic!("{fixture}: import refused: {:?}", outcome.refusal());
+                });
+                assert_eq!(
+                    imported.bodies().len(),
+                    fields[solids].parse::<usize>().unwrap(),
+                    "{fixture}"
+                );
+                // The reference for the oblique cylinder carries
+                // OpenCascade's own integration error on its elliptic face
+                // (2.5e-6 against the closed form).
+                let tolerance = if fixture == "cylinder_oblique" {
+                    3e-6
+                } else {
+                    1e-9
+                };
+                let near = |actual: f64, expected: f64| {
+                    (actual - expected).abs() <= tolerance * expected.abs()
+                };
+                let measured = measures(&session, &part, imported.bodies());
+                let total_volume: f64 = measured.iter().map(|(v, _, _)| v).sum();
+                let total_area: f64 = measured.iter().map(|(_, a, _)| a).sum();
+                assert!(
+                    near(total_volume, fields[volume].parse().unwrap()),
+                    "{fixture}: volume {total_volume} vs {}",
+                    fields[volume]
+                );
+                assert!(
+                    near(total_area, fields[area].parse().unwrap()),
+                    "{fixture}: area {total_area} vs {}",
+                    fields[area]
+                );
+
+                // Written back and read again, the solids measure the same.
+                let written = session
+                    .part(part.clone())
+                    .unwrap()
+                    .export_step(ExportStepRequest::new(imported.bodies().to_vec()))
+                    .unwrap()
+                    .into_result()
+                    .unwrap();
+                let text = written
+                    .written()
+                    .unwrap_or_else(|| panic!("{fixture}: export refused: {:?}", written.refusal()))
+                    .text()
+                    .to_owned();
+                let again = session.create_part();
+                let outcome = import(&mut session, &again, text.as_bytes());
+                let reimported = outcome.imported().unwrap_or_else(|| {
+                    panic!("{fixture}: re-import refused: {:?}", outcome.refusal());
+                });
+                let remeasured = measures(&session, &again, reimported.bodies());
+                let volume_again: f64 = remeasured.iter().map(|(v, _, _)| v).sum();
+                let area_again: f64 = remeasured.iter().map(|(_, a, _)| a).sum();
+                assert!(
+                    (volume_again - total_volume).abs() <= 1e-11 * total_volume
+                        && (area_again - total_area).abs() <= 1e-11 * total_area,
+                    "{fixture}: round trip {volume_again} / {area_again} vs {total_volume} / {total_area}"
+                );
+                read += 1;
+            }
         }
-        assert_eq!(read, 13);
+        assert_eq!(read, 13 + 14);
     }
 
     #[test]

@@ -352,12 +352,45 @@ mod revolved_tests {
             .unwrap()
             .body();
         let part = session.part(part_id).unwrap();
+        let slant = (3.0_f64 * 3.0 + 1.5 * 1.5).sqrt();
+        // Volume, area, height of the centroid above the frame origin, faces.
         let cases = [
-            (ball, 4.0 / 3.0 * PI * 1.5_f64.powi(3), 1),
-            (ring, 2.0 * PI * PI * 3.0 * 0.75 * 0.75, 1),
-            (frustum, PI * 3.0 / 3.0 * (4.0 + 1.0 + 0.25), 3),
+            (
+                ball,
+                4.0 / 3.0 * PI * 1.5_f64.powi(3),
+                4.0 * PI * 2.25,
+                0.0,
+                1,
+            ),
+            (
+                ring,
+                2.0 * PI * PI * 3.0 * 0.75 * 0.75,
+                4.0 * PI * PI * 3.0 * 0.75,
+                0.0,
+                1,
+            ),
+            (
+                frustum,
+                PI * 3.0 / 3.0 * (4.0 + 1.0 + 0.25),
+                PI * (4.0 + 0.25) + PI * 2.5 * slant,
+                3.0 / 4.0 * (4.0 + 2.0 + 0.75) / (4.0 + 1.0 + 0.25),
+                3,
+            ),
         ];
-        for (body, volume, faces) in cases {
+        for (body, volume, area, height, faces) in cases {
+            // Exact boundary integrals through extraction.
+            let outcome = part
+                .measure_body(crate::MeasureBodyRequest::new(body.clone()))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let measure = outcome
+                .measure()
+                .unwrap_or_else(|| panic!("{:?}", outcome.refusal()));
+            assert!((measure.volume() - volume).abs() <= 1e-11 * volume);
+            assert!((measure.surface_area() - area).abs() <= 1e-11 * area);
+            let centroid = frame.point_at(0.0, 0.0, height);
+            assert!((measure.centroid().unwrap() - centroid).norm() <= 1e-11);
             assert_eq!(
                 part.body(body.clone()).unwrap().faces().unwrap().count(),
                 faces

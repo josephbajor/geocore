@@ -838,6 +838,121 @@ mod tests {
         }
     }
 
+    /// Slanted lines and arcs sweep cones, spheres and tori.
+    #[test]
+    fn curved_regions_revolve_to_solids_with_pappus_measures() {
+        let tilted = Frame::new(
+            crate::Point3::new(3.0, -1.2, 2.5),
+            crate::Vec3::new(0.36, 0.48, 0.8),
+            crate::Vec3::new(0.8, -0.6, 0.0),
+        )
+        .unwrap();
+        let y_axis = [point(0.0, -1.0), point(0.0, 1.0)];
+        let (r, big, small) = (1.3, 2.4, 0.7);
+        // Region, first moment about the axis, swept length times mean
+        // distance, area, faces after a whole and after a partial turn.
+        type Case = (&'static str, PlanarRegion, f64, f64, f64, usize, usize);
+        let cases: [Case; 4] = [
+            (
+                "bicone ring",
+                PlanarRegion::polygon(&[
+                    point(1.0, 0.0),
+                    point(2.0, -1.0),
+                    point(3.0, 0.0),
+                    point(2.0, 1.0),
+                ]),
+                // A square of side sqrt(2) centred at distance 2.
+                2.0 * 2.0,
+                4.0 * 2.0_f64.sqrt() * 2.0,
+                2.0,
+                4,
+                6,
+            ),
+            (
+                "ball",
+                PlanarRegion::new(vec![
+                    RegionSegment::Arc {
+                        to: point(0.0, r),
+                        center: point(0.0, 0.0),
+                        ccw: true,
+                    },
+                    RegionSegment::Line { to: point(0.0, -r) },
+                ]),
+                2.0 * r * r * r / 3.0,
+                2.0 * r * r,
+                0.5 * PI * r * r,
+                1,
+                3,
+            ),
+            (
+                "torus",
+                PlanarRegion::circle(point(big, 0.4), small),
+                PI * small * small * big,
+                2.0 * PI * small * big,
+                PI * small * small,
+                1,
+                3,
+            ),
+            (
+                "stadium ring",
+                PlanarRegion::new(slot(2.0, 0.8, 0.5)),
+                (2.0 * 0.8 * 2.0 * 0.5 + PI * 0.25) * 2.0,
+                (4.0 * 0.8 + 2.0 * PI * 0.5) * 2.0,
+                2.0 * 0.8 * 2.0 * 0.5 + PI * 0.25,
+                4,
+                6,
+            ),
+        ];
+        for frame in [Frame::world(), tilted] {
+            for (name, region, moment, swept, area, whole_faces, part_faces) in cases.clone() {
+                for extent in [RevolveExtent::Full, RevolveExtent::Angle(2.2)] {
+                    let (angle, ends, faces) = match extent {
+                        RevolveExtent::Full => (2.0 * PI, 0.0, whole_faces),
+                        _ => (2.2, 2.0 * area, part_faces),
+                    };
+                    let mut session = Kernel::new().create_session();
+                    let part_id = session.create_part();
+                    let outcome = revolve(
+                        &mut session,
+                        &part_id,
+                        frame,
+                        region.clone(),
+                        y_axis,
+                        extent,
+                    );
+                    let body = outcome.body().unwrap_or_else(|| {
+                        panic!("{name} {extent:?} was refused: {:?}", outcome.refusal())
+                    });
+                    let part = session.part(part_id).unwrap();
+                    assert_eq!(
+                        part.body(body.clone()).unwrap().faces().unwrap().count(),
+                        faces,
+                        "{name} {extent:?}"
+                    );
+                    let outcome = part
+                        .measure_body(MeasureBodyRequest::new(body))
+                        .unwrap()
+                        .into_result()
+                        .unwrap();
+                    let measure = outcome
+                        .measure()
+                        .unwrap_or_else(|| panic!("{name}: {:?}", outcome.refusal()));
+                    let (volume, surface) = (angle * moment, angle * swept + ends);
+                    assert!(
+                        (measure.volume() - volume).abs() <= 1e-11 * volume,
+                        "{name} {extent:?}: {} vs {volume}",
+                        measure.volume()
+                    );
+                    assert!(
+                        (measure.surface_area() - surface).abs() <= 1e-11 * surface,
+                        "{name} {extent:?}: area {} vs {surface}",
+                        measure.surface_area()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn regions_that_cannot_be_revolved_are_refused_with_the_rule() {
         let mut session = Kernel::new().create_session();

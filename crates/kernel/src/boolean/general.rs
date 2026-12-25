@@ -644,4 +644,123 @@ mod tests {
             }
         }
     }
+
+    /// Spheres, frusta and tori combine with blocks and cylinders through
+    /// the facade: extraction, the general engine, lowering and measurement
+    /// agree with closed forms in a world and a tilted placement.
+    #[test]
+    fn curved_primitives_combine_through_the_general_strategy() {
+        use crate::{ConeRequest, SphereRequest, TorusRequest};
+        let placements = [
+            at([0.0, 0.0, 0.0]),
+            frame([0.3, -0.2, 0.1], [0.36, 0.48, 0.8], [0.8, -0.6, 0.0]),
+        ];
+        let (ball_radius, bore) = (1.3_f64, 0.5_f64);
+        let reach = (ball_radius * ball_radius - bore * bore).sqrt();
+        let (major, minor, half_slab) = (3.0_f64, 0.75_f64, 0.3_f64);
+        let chord = (minor * minor - half_slab * half_slab).sqrt();
+        // Area of the tube disc between the two slab faces.
+        let disc_slice =
+            2.0 * (half_slab * chord + minor * minor * kcore::math::atan2(half_slab, chord));
+        let frustum = PI * 3.0 / 3.0 * (4.0 + 1.0 + 0.25);
+        for placement in placements {
+            let shifted =
+                move |x: f64, y: f64, z: f64| placement.with_origin(placement.point_at(x, y, z));
+            type Build = Box<dyn Fn(&mut Session, &PartId) -> (BodyId, BodyId)>;
+            let ball = move |session: &mut Session, part: &PartId| {
+                session
+                    .edit_part(part.clone())
+                    .unwrap()
+                    .create_sphere(SphereRequest::new(placement, ball_radius))
+                    .unwrap()
+                    .into_result()
+                    .unwrap()
+                    .body()
+            };
+            let cases: [(&str, BooleanOperation, Build, f64, usize); 4] = [
+                (
+                    "bored ball",
+                    BooleanOperation::Subtract,
+                    Box::new(move |session, part| {
+                        let drill = cylinder(session, part, shifted(0.0, 0.0, -3.0), bore, 6.0);
+                        (ball(session, part), drill)
+                    }),
+                    PI * (2.0 * reach).powi(3) / 6.0,
+                    1,
+                ),
+                (
+                    "half ball",
+                    BooleanOperation::Intersect,
+                    Box::new(move |session, part| {
+                        let half = block(session, part, shifted(0.0, 0.0, 2.0), [6.0, 6.0, 4.0]);
+                        (ball(session, part), half)
+                    }),
+                    2.0 / 3.0 * PI * ball_radius.powi(3),
+                    1,
+                ),
+                (
+                    "frustum with a stem",
+                    BooleanOperation::Unite,
+                    Box::new(move |session, part| {
+                        let cone = session
+                            .edit_part(part.clone())
+                            .unwrap()
+                            .create_cone(ConeRequest::new(placement, 2.0, 0.5, 3.0))
+                            .unwrap()
+                            .into_result()
+                            .unwrap()
+                            .body();
+                        let stem = cylinder(session, part, shifted(0.0, 0.0, 3.0), 0.5, 1.5);
+                        (cone, stem)
+                    }),
+                    frustum + PI * 0.25 * 1.5,
+                    1,
+                ),
+                (
+                    "torus slice",
+                    BooleanOperation::Intersect,
+                    Box::new(move |session, part| {
+                        let ring = session
+                            .edit_part(part.clone())
+                            .unwrap()
+                            .create_torus(TorusRequest::new(placement, major, minor))
+                            .unwrap()
+                            .into_result()
+                            .unwrap()
+                            .body();
+                        let slab = block(session, part, placement, [9.0, 9.0, 2.0 * half_slab]);
+                        (ring, slab)
+                    }),
+                    2.0 * PI * major * disc_slice,
+                    1,
+                ),
+            ];
+            for (name, operation, build, expected, bodies) in cases {
+                let mut session = Kernel::new().create_session();
+                let part = session.create_part();
+                let (left, right) = build(&mut session, &part);
+                let outcome = run(
+                    &mut session,
+                    &part,
+                    BooleanStrategy::General,
+                    operation,
+                    &left,
+                    &right,
+                );
+                let BooleanOutcome::Success(BooleanResult::Created(result)) = outcome else {
+                    panic!("{name}: {outcome:?}");
+                };
+                assert_eq!(result.bodies().len(), bodies, "{name}");
+                let total: f64 = result
+                    .bodies()
+                    .iter()
+                    .map(|body| volume(&session, &part, body))
+                    .sum();
+                assert!(
+                    (total - expected).abs() <= 1e-10 * expected,
+                    "{name}: volume {total} vs {expected}"
+                );
+            }
+        }
+    }
 }
