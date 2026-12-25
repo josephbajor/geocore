@@ -61,7 +61,7 @@ fn main() -> Result<(), AnyError> {
     let mut session = Kernel::new().create_session();
     let part = session.create_part();
     let mut edit = session.edit_part(part.clone())?;
-    let mut block = |edit: &mut PartEdit<'_>, at: Frame, extents: [f64; 3]| {
+    let block = |edit: &mut PartEdit<'_>, at: Frame, extents: [f64; 3]| {
         Ok::<_, AnyError>(
             edit.create_block(BlockRequest::new(at, extents))?
                 .into_result()?
