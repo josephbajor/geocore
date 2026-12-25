@@ -9,15 +9,18 @@
 //! boundary is then located by a path along the carrier
 //! ([`super::onface`]).
 
-use super::bounds::{critical_points, edge_extremes};
+use super::bounds::{Bounds, critical_points, edge_extremes, tight};
 use super::onface::{Membership, locate};
-use super::pieces::{Use, edge_piece, face_loops, face_surface};
-use super::{Entity, QueryError};
+use super::pieces::{Piece3, Pieces, Use, face_surface};
+use super::track::Track;
+use super::tree::FaceTree;
+use super::{Entity, QueryError, finite_frame};
 use crate::brep::{Brep, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::geom::{Curve, Surface, finite3};
 use crate::numeric::{EPS_OFF, EPS_ON, Mag, mag, point_distance};
 use kgeom::aabb::Aabb3;
 use kgeom::bvh::AabbBvh;
+use kgeom::frame::Frame;
 use kgeom::vec::Vec3;
 
 /// Largest coordinate magnitude admitted: beyond it one unit in the last
@@ -28,10 +31,10 @@ pub(super) const REACH: f64 = 1e5;
 #[derive(Debug, Clone)]
 pub(super) struct EdgeData {
     /// Carrier.
-    pub curve: Curve,
+    pub curve: Track,
     /// The edge as an explicit parametric piece.
     pub piece: Use,
-    /// Carrier parameter range (`(0, 2π)` for a ring).
+    /// Carrier parameter range (one period from zero for a ring).
     pub range: (f64, f64),
     /// Complete closed carrier.
     pub ring: bool,
@@ -86,6 +89,8 @@ pub struct Inquiry {
     pub(super) vertices: Vec<Vec3>,
     /// Vertices that end some edge.
     pub(super) used: Vec<bool>,
+    /// Hierarchy of the faces for rays.
+    pub(super) tree: FaceTree,
     pub(super) bbox: Aabb3,
 }
 
@@ -103,6 +108,23 @@ fn edge_box(edge: &Use) -> Aabb3 {
 }
 
 impl Inquiry {
+    /// The edges in the form the bounds work on.
+    pub(super) fn pieces(&self) -> Pieces<'_> {
+        Pieces::with(
+            &self.brep,
+            self.edges.iter().map(|e| match &e.curve {
+                Track::Section(model) => Some(model.clone()),
+                Track::Plain(_) => None,
+            }),
+        )
+    }
+
+    /// The tight box in the coordinates of `frame` (see
+    /// [`super::bounds::bounds_in`]).
+    pub fn bounds_in(&self, frame: &Frame) -> Result<Bounds, QueryError> {
+        tight(&self.pieces(), &finite_frame(frame)?)
+    }
+
     /// Prepare a copy of `b`, which must satisfy the conventions of
     /// [`crate::brep`] (every extracted, built or combined form does).
     /// Indices, ranges and carriers are checked; a form with an entity
@@ -122,16 +144,21 @@ impl Inquiry {
         let vertices: Vec<Vec3> = b.vertices.iter().map(|v| v.point).collect();
         let near = |p: Vec3| finite3(p) && p.to_array().iter().all(|c| c.abs() <= REACH);
         let mut used = vec![false; vertices.len()];
+        let pieces = Pieces::of(b);
         let mut edges = Vec::with_capacity(b.edges.len());
         for (index, e) in b.edges.iter().enumerate() {
             let face = owner[index];
             let invalid = || QueryError::InvalidForm { face };
-            let piece = edge_piece(b, index, face)?;
-            let curve = b
-                .curves
-                .get(e.curve.0)
-                .and_then(Curve::of)
-                .ok_or_else(invalid)?;
+            let piece = pieces.edge(index, face)?;
+            let curve = match &piece.piece {
+                Piece3::Section(model) => Track::Section(model.clone()),
+                _ => Track::Plain(
+                    b.curves
+                        .get(e.curve.0)
+                        .and_then(Curve::of)
+                        .ok_or_else(invalid)?,
+                ),
+            };
             let ends = match e.span {
                 EdgeSpan::Ring => None,
                 EdgeSpan::Bounded { vertices: ends, .. } => {
@@ -150,9 +177,9 @@ impl Inquiry {
             }
             edges.push(EdgeData {
                 curve,
-                piece,
                 range: piece.range,
                 ring: piece.ring,
+                piece,
                 ends,
                 bbox,
             });
@@ -160,7 +187,7 @@ impl Inquiry {
         let mut faces = Vec::with_capacity(b.faces.len());
         let mut bbox = Aabb3::empty();
         for face in 0..b.faces.len() {
-            let data = prepare_face(b, face, &edges)?;
+            let data = prepare_face(b, &pieces, face, &edges)?;
             if !(near(data.bbox.min) && near(data.bbox.max)) {
                 return Err(QueryError::InvalidForm { face });
             }
@@ -169,6 +196,7 @@ impl Inquiry {
         }
         Ok(Inquiry {
             brep: b.clone(),
+            tree: FaceTree::new(&faces),
             faces,
             edges,
             vertices,
@@ -232,6 +260,24 @@ impl Inquiry {
         }
     }
 
+    /// Bounds of `d·x` over a face; tight unless the face's carrier is a
+    /// sphere or torus, whose own extremes count wherever they lie.
+    pub(super) fn span_along(&self, face: usize, d: Vec3) -> (f64, f64) {
+        let f = &self.faces[face];
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &e in &f.edges {
+            let s = edge_extremes(&self.edges[e].piece, d);
+            low = low.min(s.0);
+            high = high.max(s.1);
+        }
+        for p in critical_points(&f.surf, d) {
+            let s = d.dot(p);
+            low = low.min(s);
+            high = high.max(s);
+        }
+        (low, high)
+    }
+
     /// Whether `p` lies on edge `e`: on one of its end vertices, on the edge
     /// itself, or off it.
     pub(super) fn place_on_edge(&self, e: usize, p: Vec3) -> Place {
@@ -247,8 +293,7 @@ impl Inquiry {
                 Mag::Ambiguous => unsure = true,
             }
         }
-        let (t0, t1) = edge.range;
-        match mag(edge.curve.dist_span(p, t0, t1, edge.ring)) {
+        match edge.curve.meets(p, edge.range, edge.ring) {
             Mag::Off => Place::Outside,
             Mag::On if !unsure => Place::Edge(e),
             _ => Place::Unsure,
@@ -308,11 +353,16 @@ impl Item {
     }
 }
 
-fn prepare_face(b: &Brep, face: usize, edges: &[EdgeData]) -> Result<FaceData, QueryError> {
+fn prepare_face(
+    b: &Brep,
+    pieces: &Pieces<'_>,
+    face: usize,
+    edges: &[EdgeData],
+) -> Result<FaceData, QueryError> {
     let invalid = QueryError::InvalidForm { face };
     let (surface, sign) = face_surface(b, face)?;
     let surf = Surface::of(&surface).ok_or(invalid.clone())?;
-    let loops = face_loops(b, face)?;
+    let loops = pieces.loops(face)?;
     if loops.is_empty() && !surf.is_closed() || loops.iter().any(Vec::is_empty) {
         return Err(invalid);
     }

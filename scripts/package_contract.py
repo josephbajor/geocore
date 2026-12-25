@@ -108,6 +108,7 @@ KERNEL_PACKAGE_FILES = {
     "src/query.rs",
     "src/inquiry.rs",
     "src/inquiry_tests.rs",
+    "src/curved_tests.rs",
     "src/solid.rs",
     "src/solid/tests_generators.rs",
     "src/solid/tests_large.rs",

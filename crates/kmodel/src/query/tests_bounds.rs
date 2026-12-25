@@ -11,7 +11,7 @@
 use super::QueryError;
 use super::bounds::{bounds, bounds_in};
 use super::onface::{Membership, locate};
-use super::pieces::{face_loops, face_surface};
+use super::pieces::{Pieces, face_surface};
 use crate::boolean::{BoolOp, boolean};
 use crate::brep::Brep;
 use crate::build::{self, Profile, ProfileSegment, RevolveAxis, RevolveSweep};
@@ -276,7 +276,7 @@ fn critical_points_on_and_off_curved_faces_are_located_with_certainty() {
         ] {
             let face = 0;
             let (surface, sign) = face_surface(brep, face).unwrap();
-            let loops = face_loops(brep, face).unwrap();
+            let loops = Pieces::of(brep).loops(face).unwrap();
             let found = locate(&Surface::of(&surface).unwrap(), sign, &loops, point, guard);
             if margin.abs() > 1e-6 {
                 let expected = if inside > 0.0 {
@@ -293,7 +293,7 @@ fn critical_points_on_and_off_curved_faces_are_located_with_certainty() {
     // Points on the boundary are never claimed.
     let rim = base.point_at((r * r - t * t).sqrt(), 0.0, t);
     let (surface, sign) = face_surface(&cap, 0).unwrap();
-    let loops = face_loops(&cap, 0).unwrap();
+    let loops = Pieces::of(&cap).loops(0).unwrap();
     assert_eq!(
         locate(&Surface::of(&surface).unwrap(), sign, &loops, rim, guard),
         Membership::Unknown

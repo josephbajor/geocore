@@ -9,6 +9,7 @@
 
 use kcore::operation::OperationScope;
 use kgraph::EvalLimits;
+use kmodel::ssi::{SsiError, recover::RecoverError};
 use kstep::{LengthUnit, ReadOptions, StepNote, StepReadError, WriteOptions};
 
 use crate::BodyId;
@@ -261,7 +262,9 @@ pub enum StepImportRefusal {
         detail: String,
     },
     /// A solid uses an entity class outside planes, cylinders, cones,
-    /// spheres, tori, lines, circles and ellipses, or reaches a cone's apex.
+    /// spheres, tori, lines, circles, ellipses and curves along the
+    /// intersection of an edge's two surfaces, has an edge whose surfaces'
+    /// intersection could not be decided, or reaches a cone's apex.
     OutsideDomain {
         /// Reader diagnostic naming the instance and line.
         detail: String,
@@ -313,10 +316,25 @@ impl StepImportRefusal {
                     kmodel::normalize::NormalizeError::ConeApex { .. }
                     | kmodel::normalize::NormalizeError::CarrierClass { .. },
                 ..
+            }
+            // The intersection of the edge's two surfaces is not available
+            // or could not be decided; the file may well be right.
+            | StepReadError::EdgeCurve {
+                error:
+                    RecoverError::Undecided(_)
+                    | RecoverError::Section(
+                        SsiError::NotSupported { .. }
+                        | SsiError::Coincident
+                        | SsiError::Ambiguous { .. }
+                        | SsiError::Limit(_),
+                    ),
+                ..
             } => Self::OutsideDomain { detail },
             StepReadError::InvalidGeometry { .. }
             | StepReadError::VertexOffCurve { .. }
             | StepReadError::CurveOffSurface { .. }
+            // The curve does not follow the surfaces, or misses its ends.
+            | StepReadError::EdgeCurve { .. }
             | StepReadError::InconsistentEdge { .. }
             | StepReadError::InconsistentOrientation { .. }
             | StepReadError::DisconnectedShell { .. }

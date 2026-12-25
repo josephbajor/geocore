@@ -7,8 +7,8 @@
 //!   the world frame or in a caller's frame, from the exact extents of every
 //!   face on its analytic carrier (see [`bounds`](mod@bounds)).
 //! * [`section`] — the cross-section of the solid by a plane as closed
-//!   outlines of line, circle-arc and ellipse-arc pieces in the plane's
-//!   coordinates, with exact area, perimeter and centroid (see
+//!   outlines of line, circle-arc, ellipse-arc and intersection-curve
+//!   pieces in the plane's coordinates, with exact area, perimeter and centroid (see
 //!   [`section`](mod@section)).
 //! * [`ray_cast`] — every contact of a ray with the boundary: entity, point,
 //!   normal, entering, leaving or grazing (see [`ray`]); [`pick`] — the
@@ -21,14 +21,21 @@
 //! * [`Inquiry`] — a solid prepared once for many of these, and the values
 //!   of its edges, faces and vertices (see [`entity`]).
 //!
+//! Edges may lie on lines, circles, ellipses and general intersection
+//! curves; the last are worked on through a certified polynomial model of
+//! the arc (`ssi::model`), never through sample points.
+//!
 //! Every decision is either certified with an explicit margin or refused
 //! with a typed [`QueryError`]; nothing is guessed.
 
+mod along;
+mod arcs;
 pub mod bounds;
 pub mod clearance;
 mod contact;
 mod cover;
 mod critical;
+mod cut;
 pub mod entity;
 mod expansion;
 mod index;
@@ -38,9 +45,13 @@ pub mod pick;
 mod pieces;
 pub mod ray;
 pub mod section;
+mod track;
+mod tree;
 
 #[cfg(test)]
 mod tests_bounds;
+#[cfg(test)]
+mod tests_curved;
 #[cfg(test)]
 mod tests_distance;
 #[cfg(test)]
@@ -121,7 +132,8 @@ pub enum QueryError {
     },
     /// A face of the section could not be measured.
     Measure(MeasureError),
-    /// The Boolean that cuts the solid refused or failed.
+    /// The Boolean that decides whether touching solids overlap refused or
+    /// failed.
     Boolean(BooleanError),
 }
 

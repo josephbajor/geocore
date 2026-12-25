@@ -13,7 +13,10 @@
 //!
 //! That leaves equations in one angle for circles, ellipses and tori
 //! (trigonometric, of degree at most six once squared), whose zeros are
-//! covered by [`super::cover`]; everything else is closed form.
+//! covered by [`super::cover`]; everything else is closed form. An edge on an
+//! intersection curve against a point, line, plane, circle or cone is one
+//! equation along the curve ([`super::along`]), against another such edge or
+//! an ellipse a search in two parameters ([`super::arcs`]).
 //!
 //! *Continua.* When a whole curve of pairs is critical (parallel axes,
 //! coaxial circles), the distance is constant along it. A continuum that
@@ -22,17 +25,21 @@
 //! outside as a whole, so one sample decides it. Continua along straight
 //! lines always leave a bounded face and are omitted.
 
+use super::along::section_pairs;
 use super::cover::{Angles, Cover, Trig, along, cover};
 use super::index::{EdgeData, FaceData};
+use super::track::Track;
 use crate::geom::{ConeG, Curve, Fr, Surface, TAU};
 use crate::numeric::{ipt, ispan, isqrt};
+use crate::ssi::model::Model;
 use kcore::interval::Interval;
 use kcore::math::{atan2, sincos};
 use kgeom::vec::Vec3;
+use std::sync::Arc;
 
 /// Half-width, in length along the curve, at which critical parameters are
 /// taken as located.
-const FLOOR: f64 = 1e-10;
+pub(super) const FLOOR: f64 = 1e-10;
 /// Initial cells per range.
 const START: usize = 12;
 
@@ -70,12 +77,12 @@ impl Conic {
 /// One nappe of a cone: points `apex + s (sa·m + ca·w)`, `s > 0`, `m ⟂ w`.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Nappe {
-    apex: Vec3,
-    x: Vec3,
-    y: Vec3,
-    w: Vec3,
-    sa: f64,
-    ca: f64,
+    pub apex: Vec3,
+    pub x: Vec3,
+    pub y: Vec3,
+    pub w: Vec3,
+    pub sa: f64,
+    pub ca: f64,
 }
 
 impl Nappe {
@@ -124,17 +131,25 @@ impl Nappe {
 }
 
 /// Skeleton of a carrier.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum Skeleton {
     Point(Vec3),
-    Line { o: Vec3, d: Vec3 },
+    Line {
+        o: Vec3,
+        d: Vec3,
+    },
     Conic(Conic),
-    Plane { o: Vec3, n: Vec3 },
+    Plane {
+        o: Vec3,
+        n: Vec3,
+    },
     Cone(Nappe),
+    /// An arc of an intersection curve.
+    Section(Arc<Model>),
 }
 
 /// A carrier as the points at distance `r` from its skeleton.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Carrier {
     pub skeleton: Skeleton,
     pub r: f64,
@@ -160,9 +175,10 @@ impl Carrier {
         };
         Carrier {
             skeleton: match e.curve {
-                Curve::Line { o, d } => Skeleton::Line { o, d },
-                Curve::Circle(f, r) => conic(&f, r, r),
-                Curve::Ellipse(f, a, b) => conic(&f, a, b),
+                Track::Plain(Curve::Line { o, d }) => Skeleton::Line { o, d },
+                Track::Plain(Curve::Circle(f, r)) => conic(&f, r, r),
+                Track::Plain(Curve::Ellipse(f, a, b)) => conic(&f, a, b),
+                Track::Section(ref m) => Skeleton::Section(m.clone()),
             },
             r: 0.0,
         }
@@ -199,12 +215,12 @@ pub(super) struct Pair {
 }
 
 /// Candidates of one pair of carriers.
-struct Out<'a> {
+pub(super) struct Out<'a> {
     pairs: &'a mut Vec<Pair>,
     ra: f64,
-    rb: f64,
+    pub(super) rb: f64,
     swap: bool,
-    resolved: bool,
+    pub(super) resolved: bool,
 }
 
 /// A unit vector perpendicular to `t` (to anything for a zero vector).
@@ -223,7 +239,7 @@ fn perpendicular(t: Vec3) -> Vec3 {
 impl Out<'_> {
     /// The surface points along the common normal `e` through the skeleton
     /// points `ca`, `cb`.
-    fn emit(&mut self, ca: Vec3, cb: Vec3, e: Vec3, slack: f64) {
+    pub(super) fn emit(&mut self, ca: Vec3, cb: Vec3, e: Vec3, slack: f64) {
         let signs = |r: f64| {
             if r > 0.0 {
                 &[1.0, -1.0][..]
@@ -242,7 +258,7 @@ impl Out<'_> {
 
     /// Emit along the common normal of two skeleton curves with tangents
     /// `ta`, `tb` (zero for a point) at `ca`, `cb`, located to `blur`.
-    fn join(&mut self, ca: Vec3, cb: Vec3, ta: Vec3, tb: Vec3, blur: f64) {
+    pub(super) fn join(&mut self, ca: Vec3, cb: Vec3, ta: Vec3, tb: Vec3, blur: f64) {
         let slack = 2.0 * blur;
         if self.ra == 0.0 && self.rb == 0.0 {
             return self.emit(ca, cb, Vec3::new(0.0, 0.0, 0.0), slack);
@@ -279,14 +295,17 @@ impl Out<'_> {
 }
 
 /// Collect every critical pair of two carriers; `false` when the critical
-/// parameters could not all be enclosed.
-pub(super) fn critical_pairs(a: &Carrier, b: &Carrier, pairs: &mut Vec<Pair>) -> bool {
+/// parameters could not all be enclosed. Pairs at least `within` apart may
+/// be left out.
+pub(super) fn critical_pairs(a: &Carrier, b: &Carrier, within: f64, pairs: &mut Vec<Pair>) -> bool {
     let rank = |s: &Skeleton| match s {
         Skeleton::Point(_) => 0,
         Skeleton::Line { .. } => 1,
         Skeleton::Conic(_) => 2,
         Skeleton::Plane { .. } => 3,
         Skeleton::Cone(_) => 4,
+        // First, so that its partner's radius is the second one.
+        Skeleton::Section(_) => -1,
     };
     let swap = rank(&a.skeleton) > rank(&b.skeleton);
     let (a, b) = if swap { (b, a) } else { (a, b) };
@@ -298,28 +317,29 @@ pub(super) fn critical_pairs(a: &Carrier, b: &Carrier, pairs: &mut Vec<Pair>) ->
         resolved: true,
     };
     let zero = Vec3::new(0.0, 0.0, 0.0);
-    match (a.skeleton, b.skeleton) {
-        (Skeleton::Point(p), Skeleton::Point(q)) => out.join(p, q, zero, zero, 0.0),
-        (Skeleton::Point(p), Skeleton::Line { o, d }) => {
+    match (&a.skeleton, &b.skeleton) {
+        (Skeleton::Section(m), other) => section_pairs(&mut out, m, other, within),
+        (&Skeleton::Point(p), &Skeleton::Point(q)) => out.join(p, q, zero, zero, 0.0),
+        (&Skeleton::Point(p), &Skeleton::Line { o, d }) => {
             out.join(p, o + d * (p - o).dot(d), zero, d, 0.0);
         }
-        (Skeleton::Point(p), Skeleton::Plane { o, n }) => {
+        (&Skeleton::Point(p), &Skeleton::Plane { o, n }) => {
             out.emit(p, p - n * (p - o).dot(n), n, 0.0);
         }
-        (Skeleton::Point(p), Skeleton::Conic(c)) => point_conic(&mut out, p, &c),
-        (Skeleton::Point(p), Skeleton::Cone(k)) => {
+        (&Skeleton::Point(p), Skeleton::Conic(c)) => point_conic(&mut out, p, c),
+        (&Skeleton::Point(p), Skeleton::Cone(k)) => {
             let m = k.radial(p).normalized().unwrap_or(k.x);
             for m in [m, -m] {
-                cone_foot(&mut out, p, &k, m, 0.0);
+                cone_foot(&mut out, p, k, m, 0.0);
             }
         }
-        (Skeleton::Line { o, d }, Skeleton::Line { o: q, d: e }) => {
+        (&Skeleton::Line { o, d }, &Skeleton::Line { o: q, d: e }) => {
             if let Some((x, y, n)) = skew(o, d, q, e) {
                 out.emit(x, y, n, 0.0);
             }
         }
-        (Skeleton::Line { o, d }, Skeleton::Conic(c)) => line_conic(&mut out, o, d, &c),
-        (Skeleton::Line { o, d }, Skeleton::Cone(k)) => {
+        (&Skeleton::Line { o, d }, Skeleton::Conic(c)) => line_conic(&mut out, o, d, c),
+        (&Skeleton::Line { o, d }, Skeleton::Cone(k)) => {
             for m in k.normal_to(d) {
                 let (g, n) = k.ruling(m);
                 if let Some((x, y, _)) = skew(o, d, k.apex, g)
@@ -331,17 +351,17 @@ pub(super) fn critical_pairs(a: &Carrier, b: &Carrier, pairs: &mut Vec<Pair>) ->
         }
         (Skeleton::Conic(c), Skeleton::Conic(k)) => {
             if k.circle {
-                conic_circle(&mut out, &c, &k);
+                conic_circle(&mut out, c, k);
             } else if c.circle {
                 out.swap = !out.swap;
                 (out.ra, out.rb) = (out.rb, out.ra);
-                conic_circle(&mut out, &k, &c);
+                conic_circle(&mut out, k, c);
             } else {
-                // Two ellipses: see `super::clearance::ellipses`.
+                // Two ellipses: see `super::clearance`.
                 out.resolved = false;
             }
         }
-        (Skeleton::Conic(c), Skeleton::Plane { o, n }) => {
+        (Skeleton::Conic(c), &Skeleton::Plane { o, n }) => {
             let (p, q) = (n.dot(c.a), n.dot(c.b));
             let base = if (p * p + q * q).sqrt() <= 1e-15 * c.speed() {
                 0.3
@@ -354,8 +374,8 @@ pub(super) fn critical_pairs(a: &Carrier, b: &Carrier, pairs: &mut Vec<Pair>) ->
                 out.emit(x, x - n * (x - o).dot(n), n, 0.0);
             }
         }
-        (Skeleton::Conic(c), Skeleton::Cone(k)) => conic_cone(&mut out, &c, &k),
-        (Skeleton::Cone(j), Skeleton::Cone(k)) => cones(&mut out, &j, &k),
+        (Skeleton::Conic(c), Skeleton::Cone(k)) => conic_cone(&mut out, c, k),
+        (Skeleton::Cone(j), Skeleton::Cone(k)) => cones(&mut out, j, k),
         // The common normals of a plane with a line, a plane or a cone, if
         // any, form continua along straight lines.
         _ => {}
@@ -398,9 +418,10 @@ fn floor(c: &Conic) -> f64 {
 
 /// Emit through `join` for every cell of a cover; `flat` is the bound on
 /// the derivative of the squared distance that the cover took as zero.
-fn each_cell(
+pub(super) fn each_cell(
     out: &mut Out<'_>,
-    c: &Conic,
+    range: (f64, f64),
+    speed: f64,
     found: Cover,
     flat: f64,
     mut visit: impl FnMut(&mut Out<'_>, f64, f64) -> Option<f64>,
@@ -409,14 +430,14 @@ fn each_cell(
         Cover::Unresolved => out.resolved = false,
         Cover::Cells(cells) => {
             for (t, h) in cells {
-                visit(out, t, h * c.speed());
+                visit(out, t, h * speed);
             }
         }
         Cover::All => {
             let first = out.pairs.len();
-            let t = c.range.0 + 0.3 * (c.range.1 - c.range.0);
+            let t = range.0 + 0.3 * (range.1 - range.0);
             let Some(d) = visit(out, t, 0.0) else { return };
-            let vary = flat * (c.range.1 - c.range.0);
+            let vary = flat * (range.1 - range.0);
             let slack = if d > 0.0 {
                 (vary / d).min(vary.sqrt())
             } else {
@@ -442,6 +463,18 @@ fn point_conic(out: &mut Out<'_>, p: Vec3, c: &Conic) {
         }
         return;
     }
+    from_point(out, p, c, &mut |out, t, blur| {
+        out.join(p, c.at(t), zero, c.tangent(t), blur);
+    });
+}
+
+/// Visit the critical points of the distance of a conic from a point.
+fn from_point(
+    out: &mut Out<'_>,
+    p: Vec3,
+    c: &Conic,
+    visit: &mut dyn FnMut(&mut Out<'_>, f64, f64),
+) {
     let axes = [
         Vec3::new(1.0, 0.0, 0.0),
         Vec3::new(0.0, 1.0, 0.0),
@@ -451,10 +484,9 @@ fn point_conic(out: &mut Out<'_>, p: Vec3, c: &Conic) {
     let size = c.speed() + (p - c.o).norm();
     let flat = size * noise(size, c.o, p);
     let found = cover(&derivative(d2), c.range, START, flat, floor(c));
-    each_cell(out, c, found, flat, |out, t, blur| {
-        let q = c.at(t);
-        out.join(p, q, zero, c.tangent(t), blur);
-        Some((q - p).norm())
+    each_cell(out, c.range, c.speed(), found, flat, |out, t, blur| {
+        visit(out, t, blur);
+        Some((c.at(t) - p).norm())
     });
 }
 
@@ -475,7 +507,7 @@ fn line_conic(out: &mut Out<'_>, o: Vec3, d: Vec3, c: &Conic) {
     let size = c.speed() + (w - d * w.dot(d)).norm();
     let flat = size * noise(size, c.o, o);
     let found = cover(&derivative(d2), c.range, START, flat, floor(c));
-    each_cell(out, c, found, flat, |out, t, blur| {
+    each_cell(out, c.range, c.speed(), found, flat, |out, t, blur| {
         let q = c.at(t);
         let x = o + d * (q - o).dot(d);
         out.join(x, q, d, c.tangent(t), blur);
@@ -548,6 +580,9 @@ fn conic_circle(out: &mut Out<'_>, c: &Conic, k: &Conic) {
     let (x, y) = (k.a * (1.0 / big), k.b * (1.0 / big));
     let n = x.cross(y);
     let part = |d: Vec3| along(c.o, c.a, c.b, k.o, d);
+    if let Some((m, off)) = upright(c, k, x, y) {
+        return for_feet(out, c, k, m, off);
+    }
     let radius = Radius::new(part(x), part(y), c.speed());
     let w2 = Trig::square_norm(&[part(x), part(y), part(n)]);
     let (dw, ddw) = (w2.deriv(), w2.deriv().deriv());
@@ -561,37 +596,88 @@ fn conic_circle(out: &mut Out<'_>, c: &Conic, k: &Conic) {
             (dw.at(&a) + d1 * factor, ddw.at(&a) + times(d2, factor))
         };
         let found = cover(&f, c.range, START, flat, floor(c));
-        each_cell(out, c, found, flat, |out, t, blur| {
-            let q = c.at(t);
-            let w = q - k.o;
-            let flat = x * w.dot(x) + y * w.dot(y);
-            if flat.norm() > 1e-7 * big {
-                let m = flat.normalized()? * side;
-                let foot = k.o + m * big;
-                out.join(q, foot, c.tangent(t), n.cross(m), blur);
-                return Some((q - foot).norm());
-            }
-            // On the circle's axis every point of the circle is equally far:
-            // the critical ones see the conic's tangent at a right angle.
-            let tangent = c.tangent(t);
-            let (tx, ty) = (tangent.dot(x), tangent.dot(y));
-            let amplitude = big * (tx * tx + ty * ty).sqrt();
-            let k0 = w.dot(tangent);
-            if amplitude > 1e-12 * size * size && k0.abs() <= amplitude * (1.0 + 1e-9) {
-                let ratio = (k0 / amplitude).clamp(-1.0, 1.0);
-                let half = atan2((1.0 - ratio * ratio).max(0.0).sqrt(), ratio);
-                let phase = atan2(ty, tx);
-                for u in [phase - half, phase + half] {
-                    let (s, cs) = sincos(u);
-                    let m = x * cs + y * s;
-                    out.join(q, k.o + m * big, tangent, n.cross(m), blur);
-                }
-            } else if amplitude <= 1e-12 * size * size {
-                out.join(q, k.o + x * big, tangent, y, blur);
-            }
-            Some((w.dot(w) + big * big).sqrt())
+        each_cell(out, c.range, c.speed(), found, flat, |out, t, blur| {
+            circle_feet(out, c.at(t), c.tangent(t), k, side, blur)
         });
     }
+}
+
+/// The radial direction of the plane through the axis of `k` that holds the
+/// conic, when there is one, and how far the conic leaves it.
+fn upright(c: &Conic, k: &Conic, x: Vec3, y: Vec3) -> Option<(Vec3, f64)> {
+    let flat = |v: Vec3| x * v.dot(x) + y * v.dot(y);
+    let parts = [flat(c.o - k.o), flat(c.a), flat(c.b)];
+    let longest = parts
+        .into_iter()
+        .fold(parts[0], |m, v| if v.norm() > m.norm() { v } else { m });
+    let m = longest.normalized()?;
+    let off: f64 = parts.iter().map(|v| (*v - m * v.dot(m)).norm()).sum();
+    let size = c.speed() + (c.o - k.o).norm();
+    (off <= noise(size, c.o, k.o)).then_some((m, off))
+}
+
+/// A conic in a plane through the axis of the circle `k`, as the spines of
+/// two linked rings: the nearest and the farthest point of the circle are
+/// the two fixed ones in that plane, so the distances are those of the conic
+/// from two points. Where the conic crosses the axis the whole circle is
+/// equally far, at least by its own radius; the distance has a saddle there
+/// and no tube reaches that far, so no minimum is lost.
+fn for_feet(out: &mut Out<'_>, c: &Conic, k: &Conic, m: Vec3, off: f64) {
+    let big = k.a.norm();
+    let n = k.a.cross(k.b).normalized().unwrap_or(k.a);
+    for side in [1.0, -1.0] {
+        let foot = k.o + m * (side * big);
+        let slack = off + noise(big, k.o, c.o);
+        let first = out.pairs.len();
+        from_point(out, foot, c, &mut |out, t, blur| {
+            out.join(c.at(t), foot, c.tangent(t), n.cross(m), blur);
+        });
+        for p in &mut out.pairs[first..] {
+            p.slack += slack;
+        }
+    }
+}
+
+/// The points of the circle `k` nearest to (`side` 1) or farthest from (−1)
+/// the point `q` of a curve with this tangent.
+pub(super) fn circle_feet(
+    out: &mut Out<'_>,
+    q: Vec3,
+    tangent: Vec3,
+    k: &Conic,
+    side: f64,
+    blur: f64,
+) -> Option<f64> {
+    let big = k.a.norm();
+    let (x, y) = (k.a * (1.0 / big), k.b * (1.0 / big));
+    let n = x.cross(y);
+    let size = (q - k.o).norm() + big;
+    let w = q - k.o;
+    let flat = x * w.dot(x) + y * w.dot(y);
+    if flat.norm() > 1e-7 * big {
+        let m = flat.normalized()? * side;
+        let foot = k.o + m * big;
+        out.join(q, foot, tangent, n.cross(m), blur);
+        return Some((q - foot).norm());
+    }
+    // On the circle's axis every point of the circle is equally far:
+    // the critical ones see the conic's tangent at a right angle.
+    let (tx, ty) = (tangent.dot(x), tangent.dot(y));
+    let amplitude = big * (tx * tx + ty * ty).sqrt();
+    let k0 = w.dot(tangent);
+    if amplitude > 1e-12 * size * size && k0.abs() <= amplitude * (1.0 + 1e-9) {
+        let ratio = (k0 / amplitude).clamp(-1.0, 1.0);
+        let half = atan2((1.0 - ratio * ratio).max(0.0).sqrt(), ratio);
+        let phase = atan2(ty, tx);
+        for u in [phase - half, phase + half] {
+            let (s, cs) = sincos(u);
+            let m = x * cs + y * s;
+            out.join(q, k.o + m * big, tangent, n.cross(m), blur);
+        }
+    } else if amplitude <= 1e-12 * size * size {
+        out.join(q, k.o + x * big, tangent, y, blur);
+    }
+    Some((w.dot(w) + big * big).sqrt())
 }
 
 /// A conic against a cone nappe: the signed distance along the near and the
@@ -616,19 +702,32 @@ fn conic_cone(out: &mut Out<'_>, c: &Conic, k: &Nappe) {
             )
         };
         let found = cover(&f, c.range, START, flat, floor(c));
-        each_cell(out, c, found, flat, |out, t, blur| {
-            let q = c.at(t);
-            let radial = k.radial(q);
-            if radial.norm() > 1e-7 * size {
-                cone_foot(out, q, k, radial.normalized()? * side, 2.0 * blur);
-            } else {
-                for m in k.normal_to(c.tangent(t)) {
-                    cone_foot(out, q, k, m, 2.0 * blur);
-                }
-            }
-            Some(1.0)
+        each_cell(out, c.range, c.speed(), found, flat, |out, t, blur| {
+            cone_feet(out, c.at(t), c.tangent(t), k, side, blur)
         });
     }
+}
+
+/// The foot of the point `q` of a curve with this tangent on the near
+/// (`side` 1) or far (−1) ruling.
+pub(super) fn cone_feet(
+    out: &mut Out<'_>,
+    q: Vec3,
+    tangent: Vec3,
+    k: &Nappe,
+    side: f64,
+    blur: f64,
+) -> Option<f64> {
+    let size = (q - k.apex).norm().max(f64::MIN_POSITIVE);
+    let radial = k.radial(q);
+    if radial.norm() > 1e-7 * size {
+        cone_foot(out, q, k, radial.normalized()? * side, 2.0 * blur);
+    } else {
+        for m in k.normal_to(tangent) {
+            cone_foot(out, q, k, m, 2.0 * blur);
+        }
+    }
+    Some(1.0)
 }
 
 /// Two cone nappes: rulings with parallel normals.

@@ -105,6 +105,16 @@ pub(super) fn cover(
     }) {
         return Cover::All;
     }
+    cover_cells(f, &|_| false, cells, floor)
+}
+
+/// Cover the zeros of `f` on the given cells, except where `skip` holds.
+pub(super) fn cover_cells(
+    f: &dyn Fn(Interval) -> (Interval, Interval),
+    skip: &dyn Fn(Interval) -> bool,
+    cells: Vec<(f64, f64)>,
+    floor: f64,
+) -> Cover {
     let mut stack = cells;
     let mut out: Vec<(f64, f64)> = Vec::new();
     let mut work = 0;
@@ -115,7 +125,7 @@ pub(super) fn cover(
         }
         let (m, h) = (0.5 * (a + b), 0.5 * (b - a));
         let (v, d) = f(ispan(a, b));
-        if v.lo() > 0.0 || v.hi() < 0.0 {
+        if v.lo() > 0.0 || v.hi() < 0.0 || skip(ispan(a, b)) {
             continue;
         }
         let bounded = d.lo().is_finite() && d.hi().is_finite();

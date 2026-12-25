@@ -19,11 +19,12 @@
 //!
 //! No contact can be missed: every part of the range is covered by pieces
 //! whose class is certified. The rule is the same for every carrier class
-//! and for lines, circles and ellipses.
+//! and for lines, circles, ellipses and intersection curves.
 
 use super::expansion::offset_range;
 use super::index::Inquiry;
-use crate::geom::{Curve, Fr, Surface, TAU};
+use super::track::{Track, quad};
+use crate::geom::{Fr, Surface};
 use crate::numeric::{EPS_OFF, EPS_ON, GRAZE_COSINE, IVec3, ipt, ispan, isqrt};
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -65,6 +66,9 @@ pub(super) struct Contact {
     pub kind: Kind,
     /// The signed distance rises through the contact (crossings).
     pub rising: bool,
+    /// The signed distance is strictly monotone over the span, which the
+    /// range cuts off: `t` is that end.
+    pub cut_off: bool,
 }
 
 /// Quotient enclosure; the whole line when undefined.
@@ -103,8 +107,8 @@ pub(super) fn offset(surf: &Surface, nappe: f64, p: IVec3) -> Interval {
 }
 
 /// Enclosures of [`offset`] and of its derivative along `c` over `t`.
-pub(super) fn signed(surf: &Surface, nappe: f64, c: &Curve, t: Interval) -> (Interval, Interval) {
-    let (p, v) = (c.ieval(t), c.ideriv(t));
+pub(super) fn signed(surf: &Surface, nappe: f64, c: &Track, t: Interval) -> (Interval, Interval) {
+    let (p, v) = c.both(t);
     let s = offset(surf, nappe, p);
     let local = |f: &Fr| {
         let w = |d: Vec3| v.dot(IVec3::of(d));
@@ -147,14 +151,15 @@ impl Inquiry {
         if edge.ring {
             let away = |t: f64| mid(offset(surf, nappe, edge.curve.ieval(ipt(t)))).abs();
             let mut best = (away(range.0), range.0);
+            let period = edge.curve.period();
             for k in 1..START {
-                let t = range.0 + TAU * (k as f64) / (START as f64);
+                let t = range.0 + period * (k as f64) / (START as f64);
                 let gap = away(t);
                 if gap > best.0 {
                     best = (gap, t);
                 }
             }
-            range = (best.1, best.1 + TAU);
+            range = (best.1, best.1 + period);
         }
         contacts(surf, nappe, &edge.curve, range)
     }
@@ -178,7 +183,7 @@ enum Class {
 }
 
 /// The contacts of `c` over `range` with the carrier, in parameter order.
-pub(super) fn contacts(surf: &Surface, nappe: f64, c: &Curve, range: (f64, f64)) -> Vec<Contact> {
+pub(super) fn contacts(surf: &Surface, nappe: f64, c: &Track, range: (f64, f64)) -> Vec<Contact> {
     let (t0, t1) = range;
     if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
         return Vec::new();
@@ -188,43 +193,55 @@ pub(super) fn contacts(surf: &Surface, nappe: f64, c: &Curve, range: (f64, f64))
         span: (a, b),
         kind: Kind::Unsure,
         rising: false,
+        cut_off: false,
     };
     let whole = signed(surf, nappe, c, ispan(t0, t1)).0;
     if whole.lo() > EPS_OFF || whole.hi() < -EPS_OFF {
         return Vec::new();
     }
-    if mid(signed(surf, nappe, c, ipt(0.5 * (t0 + t1))).0).abs() < NEAR
+    let along = Contact {
+        t: 0.5 * (t0 + t1),
+        span: range,
+        kind: Kind::Along,
+        rising: false,
+        cut_off: false,
+    };
+    if let Track::Section(m) = c
+        && m.follows(&quad(surf))
+    {
+        return vec![along];
+    }
+    if let Track::Plain(c) = c
+        && mid(offset(surf, nappe, c.ieval(ipt(0.5 * (t0 + t1))))).abs() < NEAR
         && let Some(s) = offset_range(surf, nappe, c, range)
     {
         if s.lo() > EPS_OFF || s.hi() < -EPS_OFF {
             return Vec::new();
         }
         if s.lo() >= -EPS_ON && s.hi() <= EPS_ON {
-            return vec![Contact {
-                t: 0.5 * (t0 + t1),
-                span: range,
-                kind: Kind::Along,
-                rising: false,
-            }];
+            return vec![along];
         }
     }
     let speed = c.ideriv(ispan(t0, t1)).norm().hi().max(1e-300);
     let floor = 0.01 * EPS_ON / speed;
     // A slope beyond this is a clean crossing however short the piece is.
     let steep = GRAZE_COSINE * speed;
-    let mut stack: Vec<(f64, f64)> = (0..START)
-        .rev()
-        .map(|k| {
-            let at = |k: usize| {
-                if k == START {
-                    t1
-                } else {
-                    t0 + (t1 - t0) * (k as f64) / (START as f64)
-                }
-            };
-            (at(k), at(k + 1))
-        })
-        .collect();
+    let mut stack: Vec<(f64, f64)> = match c {
+        Track::Section(m) => m.pieces(range),
+        Track::Plain(_) => (0..START)
+            .map(|k| {
+                let at = |k: usize| {
+                    if k == START {
+                        t1
+                    } else {
+                        t0 + (t1 - t0) * (k as f64) / (START as f64)
+                    }
+                };
+                (at(k), at(k + 1))
+            })
+            .collect(),
+    };
+    stack.reverse();
     let mut pieces: Vec<(f64, f64, Class)> = Vec::new();
     let mut work = 0;
     while let Some((a, b)) = stack.pop() {
@@ -271,7 +288,7 @@ pub(super) fn contacts(surf: &Surface, nappe: f64, c: &Curve, range: (f64, f64))
 }
 
 /// Merge classified pieces into contacts.
-fn episodes(surf: &Surface, nappe: f64, c: &Curve, pieces: &[(f64, f64, Class)]) -> Vec<Contact> {
+fn episodes(surf: &Surface, nappe: f64, c: &Track, pieces: &[(f64, f64, Class)]) -> Vec<Contact> {
     let mut out = Vec::new();
     let at = |t: f64| signed(surf, nappe, c, ipt(t)).0;
     // The certified side at a parameter, when it has one.
@@ -292,6 +309,7 @@ fn episodes(surf: &Surface, nappe: f64, c: &Curve, pieces: &[(f64, f64, Class)])
                 span: (a.0, b.1),
                 kind: Kind::Along,
                 rising: false,
+                cut_off: false,
             });
         }
         return out;
@@ -329,7 +347,7 @@ fn episodes(surf: &Surface, nappe: f64, c: &Curve, pieces: &[(f64, f64, Class)])
 fn episode(
     surf: &Surface,
     nappe: f64,
-    c: &Curve,
+    c: &Track,
     run: &[(f64, f64, Class)],
     side: &dyn Fn(f64) -> Option<bool>,
 ) -> Option<Contact> {
@@ -340,6 +358,7 @@ fn episode(
         span: (a, b),
         kind: Kind::Unsure,
         rising: false,
+        cut_off: false,
     };
     let clear = |t: f64| {
         let s = signed(surf, nappe, c, ipt(t)).0;
@@ -361,6 +380,7 @@ fn episode(
                     span: (t, t),
                     kind,
                     rising,
+                    cut_off: false,
                 })
             }
             // Stays on one side: away from the band at its near end, or an
@@ -382,6 +402,7 @@ fn episode(
                 Some(Contact {
                     t: end,
                     span: (end.min(far), end.max(far)),
+                    cut_off: true,
                     ..unsure
                 })
             }
@@ -408,12 +429,13 @@ fn episode(
             Kind::Cross { flat: true }
         },
         rising: !sa && sb,
+        cut_off: false,
     })
 }
 
 /// The root of the monotone `s` on `[a, b]` with a certified bound of its
 /// error in length along the curve.
-fn root(surf: &Surface, nappe: f64, c: &Curve, a: f64, b: f64, rising: bool) -> (f64, f64) {
+fn root(surf: &Surface, nappe: f64, c: &Track, a: f64, b: f64, rising: bool) -> (f64, f64) {
     let (mut lo, mut hi) = (a, b);
     let mut t = 0.5 * (a + b);
     for _ in 0..80 {
@@ -463,7 +485,7 @@ fn root(surf: &Surface, nappe: f64, c: &Curve, a: f64, b: f64, rising: bool) -> 
 
 /// The point of `[a, b]` where `s` is flattest: the sign change of `s'`, or
 /// the middle.
-fn flat_point(surf: &Surface, nappe: f64, c: &Curve, a: f64, b: f64) -> f64 {
+fn flat_point(surf: &Surface, nappe: f64, c: &Track, a: f64, b: f64) -> f64 {
     let slope = |t: f64| mid(signed(surf, nappe, c, ipt(t)).1);
     let (da, db) = (slope(a), slope(b));
     if !(da.is_finite() && db.is_finite() && da * db < 0.0) {

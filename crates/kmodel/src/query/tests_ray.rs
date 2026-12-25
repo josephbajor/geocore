@@ -535,3 +535,29 @@ fn picking_prefers_visible_vertices_then_edges_then_the_face() {
         );
     }
 }
+
+/// The face hierarchy finds every face whose own box a ray passes.
+#[test]
+fn the_face_tree_misses_no_box() {
+    let mut random = Random::new(12);
+    let base = frames()[1];
+    let (mut found, mut spared) = (0, 0);
+    for (name, b) in zoo(&base) {
+        let solid = Inquiry::new(&b).unwrap();
+        for _ in 0..200 {
+            let o = random.point(base.origin(), 5.0);
+            let d = random.direction();
+            let from = if random.unit() < 0.5 { 0.0 } else { 1.5 };
+            let tree = solid.tree.along(o, d, from);
+            for face in 0..b.faces.len() {
+                if solid.pass(face, o, d, from).is_some() {
+                    assert!(tree.contains(&face), "{name} {face}");
+                    found += 1;
+                } else if !tree.contains(&face) {
+                    spared += 1;
+                }
+            }
+        }
+    }
+    assert!(found > 500 && spared > found, "{found} {spared}");
+}

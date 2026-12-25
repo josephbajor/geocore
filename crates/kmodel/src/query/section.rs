@@ -1,38 +1,44 @@
 //! Plane sections of solids.
 //!
-//! The section of a solid by a plane is read off the general Boolean: the
-//! solid is intersected with a block standing below the plane (its top face
-//! on the plane, its other faces clear of the solid's tight box), and the
-//! faces of the result that lie on the plane, with outward normal along the
-//! plane's `z`, are the section's regions. Each region is one outer outline
-//! (counter-clockwise in the plane's `(x, y)` coordinates) and its holes
-//! (clockwise), made of line, circle-arc and ellipse-arc pieces.
+//! The outline is traced on the solid ([`super::cut`]): the plane cuts every
+//! face's carrier in the exact components of [`crate::ssi`], split where the
+//! plane passes the face's edges. The outlines make up the section's
+//! regions, each one outer outline (counter-clockwise in the plane's
+//! `(x, y)` coordinates) and its holes (clockwise), made of line,
+//! circle-arc, ellipse-arc and intersection-curve pieces.
 //!
 //! Area and centroid are exact up to rounding (the planar moments of
 //! [`crate::measure`]); the perimeter is exact for lines and circular arcs
 //! and resolved by adaptive Gauss–Legendre quadrature to about `1e-14`
-//! relative for elliptical arcs.
+//! relative for elliptical arcs. Pieces on intersection curves contribute to
+//! all three by the same quadrature.
 //!
 //! A plane that misses the solid gives an empty section. A plane that
 //! contains a planar face is refused as [`QueryError::Coincident`]; one that
 //! touches the solid only at its extreme in the plane's normal direction,
 //! or touches a curved face tangentially, as [`QueryError::Tangent`].
 
-use super::bounds::{GUARD, bounds_in, loose_bounds_in};
-use super::pieces::{Piece3, Use, face_loops, face_surface};
+use super::bounds::{GUARD, loose, tight};
+use super::cut::{chains, encloses};
+use super::index::Inquiry;
+use super::pieces::{Piece3, Use, face_surface};
 use super::{QueryError, finite_frame};
-use crate::boolean::{BoolOp, BooleanError, boolean};
 use crate::brep::{Brep, BrepSurface};
-use crate::build;
 use crate::geom::Fr;
-use crate::measure::planar::{Piece2, moments};
+use crate::measure::planar::{Moments, Piece2, moments};
 use crate::measure::quad::adaptive;
+use crate::ssi::SsiCurve;
+use crate::ssi::model::Model;
 use kcore::math::{atan2, sincos};
 use kgeom::frame::Frame;
+use kgeom::surface::Plane;
 use kgeom::vec::{Point2, Vec2, Vec3};
 
 /// One piece of a section outline, in the plane's `(x, y)` coordinates.
+// Plain `Copy` values by design, like the carriers of the neutral form.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum OutlinePiece {
     /// Straight piece.
     Line {
@@ -70,6 +76,63 @@ pub enum OutlinePiece {
         /// Signed swept parameter.
         sweep: f64,
     },
+    /// Arc of an intersection curve lying in the plane, for the curve's
+    /// parameter from `start` to `start + sweep`.
+    Intersection {
+        /// The curve, in space.
+        curve: SsiCurve,
+        /// The section plane's frame, whose `(x, y)` are the coordinates.
+        plane: Frame,
+        /// Parameter of the start point.
+        start: f64,
+        /// Signed swept parameter, at most one period in magnitude.
+        sweep: f64,
+    },
+}
+
+/// The model of a piece on an intersection curve.
+fn piece_model(curve: &SsiCurve, start: f64, sweep: f64) -> Option<Model> {
+    Model::new(
+        curve,
+        (start.min(start + sweep), start.max(start + sweep)),
+        false,
+    )
+}
+
+fn section_length(m: &Model) -> Option<f64> {
+    let mut total = 0.0;
+    for (a, b) in m.pieces(m.range()) {
+        let tolerance = [1e-13 * m.speed() * (b - a)];
+        total += adaptive(&mut |t| Some([m.deriv(t).norm()]), a, b, 1, tolerance)?[0];
+    }
+    Some(total)
+}
+
+/// Area and first moments left of an arc in the plane's chart.
+fn section_moments(m: &Model, fr: &Fr, forward: bool) -> Option<Moments> {
+    let mut sum = [0.0; 3];
+    for (a, b) in m.pieces(m.range()) {
+        let reach = fr.local(m.eval(a)).norm() + m.speed() * (b - a);
+        let size = 1e-15 * reach * m.speed() * (b - a);
+        let found = adaptive(
+            &mut |t| {
+                let p = fr.local(m.eval(t));
+                let dy = m.deriv(t).dot(fr.y);
+                Some([p.x * dy, 0.5 * p.x * p.x * dy, p.x * p.y * dy])
+            },
+            a,
+            b,
+            1,
+            [size, size * reach, size * reach],
+        )?;
+        for (x, y) in sum.iter_mut().zip(found) {
+            *x += y;
+        }
+    }
+    let sign = if forward { 1.0 } else { -1.0 };
+    let mut out = Moments::default();
+    (out[0][0], out[1][0], out[0][1]) = (sign * sum[0], sign * sum[1], sign * sum[2]);
+    Some(out)
 }
 
 impl OutlinePiece {
@@ -97,6 +160,15 @@ impl OutlinePiece {
                 let (sn, cs) = sincos(start + sweep * s);
                 center + major_axis * (major_radius * cs) + major_axis.perp() * (minor_radius * sn)
             }
+            OutlinePiece::Intersection {
+                ref curve,
+                ref plane,
+                start,
+                sweep,
+            } => {
+                let l = plane.to_local(curve.eval(start + sweep * s));
+                Point2::new(l.x, l.y)
+            }
         }
     }
 
@@ -121,6 +193,14 @@ impl OutlinePiece {
                 adaptive(&mut { speed }, start, start + sweep, panels, tolerance)
                     .map_or(f64::NAN, |v| v[0].abs())
             }
+            OutlinePiece::Intersection {
+                ref curve,
+                start,
+                sweep,
+                ..
+            } => piece_model(curve, start, sweep)
+                .and_then(|m| section_length(&m))
+                .unwrap_or(f64::NAN),
         }
     }
 
@@ -159,6 +239,16 @@ impl OutlinePiece {
                     t1: start + sweep,
                 }
             }
+            OutlinePiece::Intersection {
+                ref curve,
+                ref plane,
+                start,
+                sweep,
+            } => Piece2::Integrated(
+                piece_model(curve, start, sweep)
+                    .and_then(|m| section_moments(&m, &Fr::of(plane), sweep > 0.0))
+                    .unwrap_or([[f64::NAN; 4]; 4]),
+            ),
         }
     }
 }
@@ -201,7 +291,7 @@ pub struct SectionRegion {
 /// The section of a solid by a plane, in the plane's `(x, y)` coordinates.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Section {
-    /// Regions, in the order of the faces of the cut solid.
+    /// Regions, in the order in which the faces of the solid reach them.
     pub regions: Vec<SectionRegion>,
     /// Total area.
     pub area: f64,
@@ -221,17 +311,30 @@ impl Section {
 /// The section of `b` by the plane through `plane.origin()` with normal
 /// `plane.z()`, in the plane's `(x, y)` coordinates.
 pub fn section(b: &Brep, plane: &Frame) -> Result<Section, QueryError> {
+    Inquiry::new(b)?.section(plane)
+}
+
+impl Inquiry {
+    /// The section by a plane (see [`section()`]). Cutting one prepared solid
+    /// many times prepares its edges once.
+    pub fn section(&self, plane: &Frame) -> Result<Section, QueryError> {
+        cut(self, plane)
+    }
+}
+
+fn cut(solid: &Inquiry, plane: &Frame) -> Result<Section, QueryError> {
     let fr = finite_frame(plane)?;
     // The tight box decides misses and extreme contacts when it can be
-    // certified; the cutting block is placed clear of the loose box, which
-    // holds every sphere and torus carrier whole, so that its side and
-    // bottom faces meet no carrier of the solid.
-    let tight = match bounds_in(b, plane) {
+    // certified; otherwise the loose box, which holds every sphere and torus
+    // carrier whole, decides misses.
+    let pieces = solid.pieces();
+    let tight = match tight(&pieces, &fr) {
         Ok(found) => Some(found),
         Err(QueryError::Ambiguous { .. }) => None,
         Err(error) => return Err(error),
     };
-    let loose = loose_bounds_in(b, &fr)?;
+    let loose = loose(&pieces, &fr)?;
+    let b = &solid.brep;
     let reach = loose.min.norm().max(loose.max.norm());
     let guard = GUARD * (1.0 + reach);
     let reached = tight.unwrap_or(loose);
@@ -260,30 +363,8 @@ pub fn section(b: &Brep, plane: &Frame) -> Result<Section, QueryError> {
         });
     }
 
-    let extents = loose.extents();
-    let margin = 0.25 * extents.norm() + guard;
-    let low = loose.min.z - margin;
-    let c = loose.center();
-    let centre = fr.at(c.x, c.y, 0.5 * low);
-    let block_frame = Frame::new(centre, fr.z, fr.x).map_err(|_| QueryError::InvalidFrame)?;
-    let block = build::block(
-        &block_frame,
-        [extents.x + 2.0 * margin, extents.y + 2.0 * margin, -low],
-    )
-    .map_err(|_| QueryError::InvalidFrame)?;
-    let cut = boolean(b, &block, BoolOp::Intersect).map_err(|error| match error {
-        BooleanError::TangentContact { at, .. } => QueryError::Tangent { at },
-        BooleanError::AmbiguousGeometry { predicate, at } => QueryError::Ambiguous {
-            what: predicate,
-            at,
-        },
-        BooleanError::DegenerateSliver { at } => QueryError::Ambiguous {
-            what: "degenerate sliver",
-            at,
-        },
-        other => QueryError::Boolean(other),
-    })?;
-    read_section(&cut, &fr, guard)
+    let found = chains(solid, BrepSurface::Plane(Plane::new(*plane)), fr)?;
+    assemble(found, plane, &fr)
 }
 
 /// Whether plane frame `f` is the plane of `fr` within `guard`.
@@ -291,30 +372,71 @@ fn on_plane(f: &Fr, fr: &Fr, guard: f64) -> bool {
     f.z.cross(fr.z).norm() <= 1e-9 && fr.z.dot(f.o - fr.o).abs() <= guard
 }
 
-/// The regions of `cut` lying on the plane `fr`.
-fn read_section(cut: &Brep, fr: &Fr, guard: f64) -> Result<Section, QueryError> {
+/// One closed chain with its measures.
+struct Traced {
+    path: Vec<Use>,
+    outline: Outline,
+    moments: Moments,
+    length: f64,
+}
+
+/// Regions from the boundary chains.
+fn assemble(chains: Vec<Vec<Use>>, plane: &Frame, fr: &Fr) -> Result<Section, QueryError> {
+    let mut outers: Vec<(Traced, Vec<Traced>)> = Vec::new();
+    let mut holes = Vec::new();
+    for path in chains {
+        let start = path[0].piece.eval(path[0].range.0);
+        let failed = QueryError::Ambiguous {
+            what: "measure of a section outline",
+            at: start.to_array(),
+        };
+        let traced = trace(path, plane, fr).ok_or(failed.clone())?;
+        let area = traced.moments[0][0];
+        if !area.is_finite() || area == 0.0 {
+            return Err(failed);
+        }
+        if area > 0.0 {
+            outers.push((traced, Vec::new()));
+        } else {
+            holes.push(traced);
+        }
+    }
+    for hole in holes {
+        // The smallest outer outline around the hole owns it.
+        let mut owner: Option<(f64, usize)> = None;
+        for (k, (outer, _)) in outers.iter().enumerate() {
+            let area = outer.moments[0][0];
+            if owner.is_none_or(|o| area < o.0) && encloses(fr, &outer.path, &hole.path)? {
+                owner = Some((area, k));
+            }
+        }
+        let Some((_, k)) = owner else {
+            return Err(QueryError::Ambiguous {
+                what: "hole outside every outline",
+                at: hole.path[0].piece.eval(hole.path[0].range.0).to_array(),
+            });
+        };
+        outers[k].1.push(hole);
+    }
     let mut out = Section::default();
     let (mut sx, mut sy) = (0.0, 0.0);
-    for face in 0..cut.faces.len() {
-        let (surface, sign) = face_surface(cut, face)?;
-        let BrepSurface::Plane(p) = surface else {
-            continue;
+    for (outer, holes) in outers {
+        let sum = |a: usize, b: usize| {
+            outer.moments[a][b] + holes.iter().map(|h| h.moments[a][b]).sum::<f64>()
         };
-        let pf = Fr::of(p.frame());
-        if !on_plane(&pf, fr, guard) {
-            continue;
-        }
-        if sign * pf.z.dot(fr.z) <= 0.0 {
-            return Err(QueryError::Boolean(BooleanError::InternalInconsistency {
-                reason: "section face faces into the cut solid",
-            }));
-        }
-        let region = region(cut, face, fr)?;
-        sx += region.area * region.centroid.x;
-        sy += region.area * region.centroid.y;
-        out.area += region.area;
-        out.perimeter += region.perimeter;
-        out.regions.push(region);
+        let (area, mx, my) = (sum(0, 0), sum(1, 0), sum(0, 1));
+        let perimeter = outer.length + holes.iter().map(|h| h.length).sum::<f64>();
+        sx += mx;
+        sy += my;
+        out.area += area;
+        out.perimeter += perimeter;
+        out.regions.push(SectionRegion {
+            outer: outer.outline,
+            holes: holes.into_iter().map(|h| h.outline).collect(),
+            area,
+            perimeter,
+            centroid: Point2::new(mx / area, my / area),
+        });
     }
     if out.area > 0.0 {
         out.centroid = Some(Point2::new(sx / out.area, sy / out.area));
@@ -322,47 +444,32 @@ fn read_section(cut: &Brep, fr: &Fr, guard: f64) -> Result<Section, QueryError> 
     Ok(out)
 }
 
-fn region(cut: &Brep, face: usize, fr: &Fr) -> Result<SectionRegion, QueryError> {
-    let mut outer = None;
-    let mut holes = Vec::new();
-    let mut all = Vec::new();
-    for uses in face_loops(cut, face)? {
-        let outline = Outline {
-            pieces: uses
-                .iter()
-                .map(|u| outline_piece(u, fr))
-                .collect::<Option<Vec<_>>>()
-                .ok_or(QueryError::InvalidForm { face })?,
-        };
-        all.extend(outline.pieces.iter().map(OutlinePiece::piece2));
-        if outline.signed_area() > 0.0 {
-            if outer.is_some() {
-                return Err(QueryError::InvalidForm { face });
-            }
-            outer = Some(outline);
+fn trace(path: Vec<Use>, plane: &Frame, fr: &Fr) -> Option<Traced> {
+    let mut pieces = Vec::new();
+    let mut flat = Vec::new();
+    let mut length = 0.0;
+    for u in &path {
+        let piece = outline_piece(u, plane, fr)?;
+        if let Piece3::Section(m) = &u.piece {
+            flat.push(Piece2::Integrated(section_moments(m, fr, u.forward)?));
+            length += section_length(m)?;
         } else {
-            holes.push(outline);
+            flat.push(piece.piece2());
+            length += piece.length();
         }
+        pieces.push(piece);
     }
-    let outer = outer.ok_or(QueryError::InvalidForm { face })?;
-    let m = moments(&all);
-    let area = m[0][0];
-    if !(area > 0.0 && area.is_finite()) {
-        return Err(QueryError::InvalidForm { face });
-    }
-    let perimeter = outer.length() + holes.iter().map(Outline::length).sum::<f64>();
-    Ok(SectionRegion {
-        outer,
-        holes,
-        area,
-        perimeter,
-        centroid: Point2::new(m[1][0] / area, m[0][1] / area),
+    Some(Traced {
+        path,
+        outline: Outline { pieces },
+        moments: moments(&flat),
+        length,
     })
 }
 
 /// One traversed edge use as an outline piece in the chart of `fr`, or
 /// `None` when a conic does not lie in a plane parallel to the chart.
-fn outline_piece(u: &Use, fr: &Fr) -> Option<OutlinePiece> {
+fn outline_piece(u: &Use, plane: &Frame, fr: &Fr) -> Option<OutlinePiece> {
     let (ts, te) = if u.forward {
         u.range
     } else {
@@ -373,6 +480,12 @@ fn outline_piece(u: &Use, fr: &Fr) -> Option<OutlinePiece> {
         Point2::new(l.x, l.y)
     };
     match u.piece {
+        Piece3::Section(ref m) => Some(OutlinePiece::Intersection {
+            curve: *m.curve(),
+            plane: *plane,
+            start: ts,
+            sweep: te - ts,
+        }),
         Piece3::Line { .. } => Some(OutlinePiece::Line {
             start: chart(u.piece.eval(ts)),
             end: chart(u.piece.eval(te)),

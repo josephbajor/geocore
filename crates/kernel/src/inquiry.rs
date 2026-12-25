@@ -24,7 +24,9 @@ pub use kmodel::query::{
 use crate::error::Result;
 use crate::operation::{OperationOutcome, OperationSettings};
 use crate::session::Part;
-use crate::{BodyId, EdgeId, FaceId, PartId, Point3, Vec3, VertexId};
+use crate::{
+    BodyBounds, BodyId, EdgeId, FaceId, Frame, PartId, PlaneSection, Point3, Vec3, VertexId,
+};
 
 /// Typed request to prepare a solid for inquiries.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +80,13 @@ pub enum InquiryRefusal {
     /// The solids touch, and the general Boolean that would tell contact
     /// from overlap refused them.
     OverlapUndecided,
+    /// The section plane touches the solid without crossing it.
+    TangentPlane {
+        /// Where.
+        at: Point3,
+    },
+    /// The section plane contains a planar face of the solid.
+    CoincidentPlane,
     /// The entity does not belong to the prepared body, or is a seam or
     /// seam vertex the neutral form does not carry.
     UnknownEntity,
@@ -91,6 +100,11 @@ fn refusal(error: QueryError) -> InquiryRefusal {
             at: Point3::new(at[0], at[1], at[2]),
         },
         QueryError::Boolean(_) => InquiryRefusal::OverlapUndecided,
+        QueryError::InvalidFrame => InquiryRefusal::InvalidInput("frame is not finite"),
+        QueryError::Tangent { at } => InquiryRefusal::TangentPlane {
+            at: Point3::from_array(at),
+        },
+        QueryError::Coincident { .. } => InquiryRefusal::CoincidentPlane,
         _ => InquiryRefusal::OutsideDomain,
     }
 }
@@ -294,6 +308,20 @@ impl BodyInquiry {
             },
         };
         found.ok_or(InquiryRefusal::UnknownEntity)
+    }
+
+    /// The tight box in the coordinates of `frame`. See
+    /// [`kmodel::query::bounds_in`].
+    pub fn bounds_in(&self, frame: Frame) -> InquiryResult<BodyBounds> {
+        let found = self.inner.bounds_in(&frame).map_err(refusal)?;
+        Ok(BodyBounds::new(self.body(), frame, found.min, found.max))
+    }
+
+    /// The section by a plane, as [`Part::section_body`] gives it. Cutting
+    /// many times costs the preparation of the solid only once.
+    pub fn section(&self, plane: Frame) -> InquiryResult<PlaneSection> {
+        let found = self.inner.section(&plane).map_err(refusal)?;
+        PlaneSection::of(self.body(), plane, &found).ok_or(InquiryRefusal::OutsideDomain)
     }
 
     fn pieces_at(&self, vertex: VertexIx) -> Vec<EdgeIx> {
@@ -568,3 +596,7 @@ impl Part<'_> {
 #[cfg(test)]
 #[path = "inquiry_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "curved_tests.rs"]
+mod curved_tests;

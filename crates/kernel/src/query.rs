@@ -1,14 +1,15 @@
 //! Read-only geometric inquiries through the neutral modeling layer: tight
 //! bounding boxes and plane sections of solids.
 //!
-//! Both read a committed body into the neutral form and evaluate the exact
+//! Both read a committed body, with edges on lines, conics or general
+//! intersection curves, into the neutral form and evaluate the exact
 //! analytic answer in floating point; neither depends on the body's Full
 //! check, and neither changes the part. Every decision that could not be
 //! certified is a typed refusal value.
 
 use kcore::operation::OperationScope;
 use kgraph::EvalBudgetProfile;
-use kmodel::query::{OutlinePiece, QueryError};
+use kmodel::query::{OutlinePiece, QueryError, SurfaceKind};
 
 use crate::error::Result;
 use crate::operation::{OperationOutcome, OperationSettings};
@@ -72,6 +73,15 @@ pub struct BodyBounds {
 }
 
 impl BodyBounds {
+    pub(crate) const fn new(body: BodyId, frame: Frame, min: Point3, max: Point3) -> Self {
+        Self {
+            body,
+            frame,
+            min,
+            max,
+        }
+    }
+
     /// Bounded body.
     pub fn body(&self) -> BodyId {
         self.body.clone()
@@ -180,7 +190,36 @@ impl PlaneSectionRequest {
     }
 }
 
+/// An arc of a section outline that is no line, circle or ellipse: the
+/// plane's intersection with a cone, a torus or, along an edge, with any
+/// surface. It is evaluated exactly, not approximated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaneSectionCurve {
+    piece: OutlinePiece,
+    surfaces: [Option<SurfaceKind>; 2],
+}
+
+impl PlaneSectionCurve {
+    /// The two surfaces the curve is the intersection of; absent only for
+    /// values that are not finite.
+    pub const fn surfaces(&self) -> [Option<SurfaceKind>; 2] {
+        self.surfaces
+    }
+
+    /// Point at fraction `s ∈ [0, 1]` of the arc's parameter range.
+    pub fn point_at(&self, s: f64) -> Point2 {
+        self.piece.point_at(s)
+    }
+
+    /// Arc length.
+    pub fn length(&self) -> f64 {
+        self.piece.length()
+    }
+}
+
 /// One piece of a section outline in the plane's `(x, y)` coordinates.
+// Plain `Copy` values, like the neutral form's curves.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum PlaneSectionPiece {
@@ -219,11 +258,21 @@ pub enum PlaneSectionPiece {
         /// Signed swept parameter.
         sweep: f64,
     },
+    /// Arc of a general intersection curve.
+    Intersection(PlaneSectionCurve),
 }
 
 impl PlaneSectionPiece {
-    fn of(piece: &OutlinePiece) -> Self {
-        match *piece {
+    /// `None` for a class this version does not name.
+    fn of(piece: &OutlinePiece) -> Option<Self> {
+        Some(match *piece {
+            OutlinePiece::Intersection { ref curve, .. } => {
+                let (a, b) = curve.surfaces();
+                Self::Intersection(PlaneSectionCurve {
+                    piece: *piece,
+                    surfaces: [SurfaceKind::of(&a), SurfaceKind::of(&b)],
+                })
+            }
             OutlinePiece::Line { start, end } => Self::Line { start, end },
             OutlinePiece::Arc {
                 center,
@@ -251,7 +300,8 @@ impl PlaneSectionPiece {
                 start,
                 sweep,
             },
-        }
+            _ => return None,
+        })
     }
 }
 
@@ -304,6 +354,30 @@ pub struct PlaneSection {
 }
 
 impl PlaneSection {
+    /// `None` for an outline piece of a class this version does not name.
+    pub(crate) fn of(body: BodyId, plane: Frame, found: &kmodel::query::Section) -> Option<Self> {
+        let outline = |o: &kmodel::query::Outline| -> Option<Vec<PlaneSectionPiece>> {
+            o.pieces.iter().map(PlaneSectionPiece::of).collect()
+        };
+        let regions = found.regions.iter().map(|region| {
+            Some(PlaneSectionRegion {
+                outer: outline(&region.outer)?,
+                holes: region.holes.iter().map(outline).collect::<Option<_>>()?,
+                area: region.area,
+                perimeter: region.perimeter,
+                centroid: region.centroid,
+            })
+        });
+        Some(Self {
+            body,
+            plane,
+            regions: regions.collect::<Option<_>>()?,
+            area: found.area,
+            perimeter: found.perimeter,
+            centroid: found.centroid,
+        })
+    }
+
     /// Cut body.
     pub fn body(&self) -> BodyId {
         self.body.clone()
@@ -349,7 +423,8 @@ pub enum PlaneSectionRefusal {
     CoincidentFace,
     /// A decision of the cut landed in its guard band.
     Ambiguous,
-    /// The general Boolean that cuts the solid refused it.
+    /// The solid could not be cut. No longer reported: sections are traced
+    /// on the solid itself.
     CutRefused,
 }
 
@@ -427,11 +502,12 @@ impl Part<'_> {
     }
 
     /// The section of one solid by a plane: closed outlines of line,
-    /// circle-arc and ellipse-arc pieces in the plane's coordinates, with
-    /// area, perimeter and centroid.
+    /// circle-arc, ellipse-arc and intersection-curve pieces in the plane's
+    /// coordinates, with area, perimeter and centroid.
     ///
-    /// The section is read off a general Boolean of the solid with a block
-    /// standing on the plane; the part is not changed. A plane that misses
+    /// The outline is traced on the solid: where the plane cuts each face's
+    /// surface, between the points where it passes the face's edges. The
+    /// part is not changed. A plane that misses
     /// the solid gives an empty section.
     pub fn section_body(
         &self,
@@ -465,27 +541,10 @@ impl Part<'_> {
                     });
                 }
             };
-            let outline =
-                |o: &kmodel::query::Outline| o.pieces.iter().map(PlaneSectionPiece::of).collect();
-            let regions = found
-                .regions
-                .iter()
-                .map(|region| PlaneSectionRegion {
-                    outer: outline(&region.outer),
-                    holes: region.holes.iter().map(outline).collect(),
-                    area: region.area,
-                    perimeter: region.perimeter,
-                    centroid: region.centroid,
-                })
-                .collect();
-            Ok(PlaneSectionOutcome::Sectioned(PlaneSection {
-                body,
-                plane,
-                regions,
-                area: found.area,
-                perimeter: found.perimeter,
-                centroid: found.centroid,
-            }))
+            Ok(match PlaneSection::of(body, plane, &found) {
+                Some(section) => PlaneSectionOutcome::Sectioned(section),
+                None => PlaneSectionOutcome::Refused(PlaneSectionRefusal::OutsideDomain),
+            })
         })();
         Ok(scope.finish_typed(result))
     }

@@ -380,8 +380,8 @@ pub use properties::{
 };
 pub use query::{
     BodyBounds, BodyBoundsOutcome, BodyBoundsRefusal, BodyBoundsRequest, PlaneSection,
-    PlaneSectionOutcome, PlaneSectionPiece, PlaneSectionRefusal, PlaneSectionRegion,
-    PlaneSectionRequest,
+    PlaneSectionCurve, PlaneSectionOutcome, PlaneSectionPiece, PlaneSectionRefusal,
+    PlaneSectionRegion, PlaneSectionRequest,
 };
 pub use section::{
     BodySectionBudgetProfile, BodySectionGraph, CertifiedSectionPeriodicFaceEmbedding,

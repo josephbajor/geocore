@@ -6,13 +6,15 @@
 //! OpenCascade for pairs without a closed form.
 
 use super::tests_zoo::{Random, hollow, zoo};
-use super::{Clearance, PointClass, QueryError, distance};
+use super::{Clearance, Entity, Inquiry, PointClass, QueryError, distance};
 use crate::boolean::{BoolOp, boolean};
 use crate::brep::Brep;
 use crate::build::{block, cone, cylinder, sphere, torus};
 use crate::measure::tests::{frames, sub};
+use crate::ssi::solids;
 use crate::tess::{TessOptions, tessellate};
 use crate::transform::{Transform, transform};
+use kcore::math::sincos;
 use kgeom::frame::Frame;
 use kgeom::vec::Vec3;
 
@@ -350,12 +352,8 @@ fn crossing_thin_ring_walls_interfere() {
         // 1 + (x − 1)² + 2 (x − 1) cos t, least at t = π for x > 1.
         let link = |x: f64| ring(&sub(&base, [x, 0.0, 0.0], NORTH, EAST));
         check_pair("chain links", &a, &link(1.1), Gap(0.9 - 0.5));
-        // At x = 1 it is constant: a continuum that is not resolved.
-        let level = distance(&a, &link(1.0));
-        assert!(
-            matches!(level, Err(QueryError::Ambiguous { .. })),
-            "{level:?}"
-        );
+        // At x = 1 it is constant: every point is nearest.
+        check_pair("level links", &a, &link(1.0), Gap(1.0 - 0.5));
     }
 }
 
@@ -410,5 +408,129 @@ fn random_pairs_agree_with_meshes_both_ways() {
             d <= mesh + 1e-12 && mesh <= d + 0.5,
             "{name} {other}: {d} vs mesh {mesh}"
         );
+    }
+}
+
+/// An elliptic disc: a cylinder of radius `r` cut at both ends by parallel
+/// planes, whose rims are ellipses with semi-axes `r` and `r / cos α`.
+fn slanted(base: &Frame, r: f64, degrees: f64) -> Brep {
+    let (sn, cs) = sincos(degrees.to_radians());
+    let tool = |z: f64| {
+        block(
+            &sub(base, [sn * z, 0.0, cs * z], [sn, 0.0, cs], NORTH),
+            [40.0, 40.0, 2.0],
+        )
+        .unwrap()
+    };
+    let body = cylinder(&sub(base, [0.0, 0.0, -20.0], UP, EAST), r, 40.0).unwrap();
+    boolean(&body, &tool(0.0), BoolOp::Intersect).unwrap()
+}
+
+/// Two slanted discs whose elliptic rims face each other. In the plane of
+/// symmetry the tips of the rims are the nearest points: the first disc's
+/// upper tip and the second one's lower tip, moved apart along `x`.
+#[test]
+fn facing_elliptic_rims_have_the_distance_of_their_tips() {
+    for base in frames() {
+        for (degrees, other) in [(30.0, 30.0), (30.0, 40.0), (20.0, 50.0)] {
+            let a = slanted(&base, 1.0, degrees);
+            // Turned half a turn about z, the second disc shows the first
+            // one the side of its own `x = 1`.
+            let there = sub(&base, [6.0, 0.0, 0.0], UP, [-1.0, 0.0, 0.0]);
+            let b = slanted(&there, 1.0, other);
+            // A disc spans `|x sin α + z cos α| ≤ 1`: at `x = 1` the heights
+            // `(∓1 − sin α)/cos α`. Where the two overlap, rulings of the
+            // cylinders face each other.
+            let span = |d: f64| {
+                let (s, c) = sincos(f64::to_radians(d));
+                ((-1.0 - s) / c, (1.0 - s) / c)
+            };
+            let ((l0, h0), (l1, h1)) = (span(degrees), span(other));
+            assert!(l0.max(l1) < h0.min(h1));
+            check_pair("facing rulings", &a, &b, Gap(4.0));
+            // Lifted clear of each other, only the tips are left.
+            let lift = h0 - l1 + 0.7;
+            let up = sub(&base, [6.0, 0.0, lift], UP, [-1.0, 0.0, 0.0]);
+            let b = slanted(&up, 1.0, other);
+            let gap = (4.0_f64 * 4.0 + 0.7 * 0.7).sqrt();
+            check_pair("elliptic tips", &a, &b, Gap(gap));
+        }
+    }
+}
+
+/// Tangent contact of curved faces: at a point, along a line, and over a
+/// common piece of surface; and the same pairs pressed together or apart.
+#[test]
+fn tangent_curved_contacts_touch() {
+    for base in frames() {
+        let up = |o: [f64; 3]| sub(&base, o, UP, EAST);
+        let ball = |o: [f64; 3], r: f64| sphere(&up(o), r).unwrap();
+        let plate = block(&base, [4.0, 4.0, 1.0]).unwrap();
+        // The cylinder's axis along x, in and above the plate's top.
+        let lying =
+            |z: f64, r: f64| cylinder(&sub(&base, [-1.5, 0.0, z], EAST, NORTH), r, 3.0).unwrap();
+        let groove = boolean(
+            &plate,
+            &cylinder(&sub(&base, [-3.0, 0.0, 0.5], EAST, NORTH), 0.3, 6.0).unwrap(),
+            BoolOp::Subtract,
+        )
+        .unwrap();
+        let first = ball([0.0; 3], 1.0);
+        for (shift, want) in [(0.0, Touch), (0.01, Gap(0.01)), (-0.01, Overlap)] {
+            // Centres 1.5 apart along (0.6, 0, 0.8).
+            let d = 1.5 + shift;
+            let second = ball([0.6 * d, 0.0, 0.8 * d], 0.5);
+            check_pair("ball on ball", &first, &second, want);
+            let above = ball([0.3, -0.2, 0.5 + 0.7 + shift], 0.7);
+            check_pair("ball on plane", &plate, &above, want);
+            check_pair("cylinder on plane", &plate, &lying(0.8 + shift, 0.3), want);
+            check_pair(
+                "cylinder in its groove",
+                &groove,
+                &lying(0.5, 0.3 - shift),
+                want,
+            );
+        }
+    }
+}
+
+/// A ball resting on a plate beside a bore: the carriers of the ball and of
+/// the bore cross, the faces do not. And the same contact from inside, on a
+/// solid with intersection-curve edges, and with the ball let in.
+#[test]
+fn contact_inside_faces_needs_no_boolean() {
+    for base in frames() {
+        let up = |o: [f64; 3]| sub(&base, o, UP, EAST);
+        let ball = |o: [f64; 3], r: f64| sphere(&up(o), r).unwrap();
+        let plate = block(&base, [8.0, 5.0, 1.0]).unwrap();
+        for bore in [0.5, 1.0, 1.75] {
+            let tool = cylinder(&up([0.0, 0.0, -2.0]), bore, 4.0).unwrap();
+            let plate = boolean(&plate, &tool, BoolOp::Subtract).unwrap();
+            for (z, want) in [(1.5, Touch), (1.6, Gap(0.1)), (1.4, Overlap)] {
+                let above = ball([1.5, 1.0, z], 1.0);
+                check_pair("ball beside a bore", &plate, &above, want);
+            }
+        }
+        // Inside the plate, against its top; and in a cavity, against its
+        // wall at the point the ball's own frame starts from.
+        check_pair("ball let in", &plate, &ball([1.5, 1.0, 0.2], 0.3), Overlap);
+        let room = boolean(&plate, &ball([2.0, 0.0, 0.0], 0.4), BoolOp::Subtract).unwrap();
+        check_pair("ball in a room", &room, &ball([2.1, 0.0, 0.0], 0.3), Touch);
+        // The ball about a point that reaches a face's inside touches it.
+        let mut touched = 0;
+        for solid in solids::all(&base) {
+            let q = Inquiry::new(&solid.brep).unwrap();
+            let far = base.point_at(7.0, 6.0, 5.0);
+            let near = q.closest_point(far).unwrap();
+            let Entity::Face(_) = near.entity else {
+                continue;
+            };
+            let place = Frame::new(far, base.z(), base.x()).unwrap();
+            let tangent = sphere(&place, near.distance).unwrap();
+            check_pair(solid.name, &solid.brep, &tangent, Touch);
+            touched += 1;
+        }
+        println!("{touched} fixtures touched");
+        assert!(touched >= 3, "{touched}");
     }
 }

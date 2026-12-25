@@ -6,7 +6,9 @@
 //!
 //! * every edge contributes its exact extremes: line ends, and for a circle
 //!   or ellipse arc `o + a cos t + b sin t` its ends and the critical
-//!   parameters `atan2(d·b, d·a)` (and that plus `π`) inside its range;
+//!   parameters `atan2(d·b, d·a)` (and that plus `π`) inside its range; an
+//!   arc of an intersection curve its certified extremes, found by branch
+//!   and bound on its polynomial model and rounded outward;
 //! * on a plane, a cylinder and a cone (whose faces never reach the apex)
 //!   the critical set is empty or a union of rulings along which `d·x` is
 //!   constant, so it meets the face only in segments ending on the face
@@ -24,7 +26,7 @@
 //! the guard), otherwise the query is refused.
 
 use super::onface::{Membership, locate};
-use super::pieces::{Piece3, Use, edge_piece, face_loops, face_surface};
+use super::pieces::{Piece3, Pieces, Use, face_surface};
 use super::{QueryError, finite_frame};
 use crate::brep::Brep;
 use crate::geom::{Fr, Surface, norm_angle};
@@ -65,19 +67,24 @@ pub fn bounds(b: &Brep) -> Result<Bounds, QueryError> {
 
 /// The tight box of `b` in the coordinates of `frame`.
 pub fn bounds_in(b: &Brep, frame: &Frame) -> Result<Bounds, QueryError> {
-    let fr = finite_frame(frame)?;
+    tight(&Pieces::of(b), &finite_frame(frame)?)
+}
+
+/// The tight box of prepared edges' form in the coordinates of `fr`.
+pub(super) fn tight(pieces: &Pieces<'_>, fr: &Fr) -> Result<Bounds, QueryError> {
+    let b = pieces.brep();
     let axes = [fr.x, fr.y, fr.z];
-    let (mut lo, mut hi) = edge_bounds(b, &fr)?;
+    let (mut lo, mut hi) = edge_bounds(b, pieces, fr)?;
     let reach = lo
         .iter()
         .chain(&hi)
         .fold(0.0_f64, |m, v| m.max(v.abs()))
-        .max(closed_reach(b, &fr)?);
+        .max(closed_reach(b, fr)?);
     let guard = GUARD * (1.0 + reach);
     for (k, axis) in axes.iter().enumerate() {
         // `+d` for the maximum, `-d` for the minimum.
-        hi[k] = extend(b, *axis, fr.o, hi[k], guard)?;
-        lo[k] = -extend(b, -*axis, fr.o, -lo[k], guard)?;
+        hi[k] = extend(b, pieces, *axis, fr.o, hi[k], guard)?;
+        lo[k] = -extend(b, pieces, -*axis, fr.o, -lo[k], guard)?;
     }
     Ok(Bounds {
         min: Vec3::from_array(lo),
@@ -89,7 +96,13 @@ pub fn bounds_in(b: &Brep, frame: &Frame) -> Result<Bounds, QueryError> {
 /// location: the edges' exact box joined with the whole boxes of sphere and
 /// torus carriers.
 pub(crate) fn loose_bounds_in(b: &Brep, fr: &Fr) -> Result<Bounds, QueryError> {
-    let (mut lo, mut hi) = edge_bounds(b, fr)?;
+    loose(&Pieces::of(b), fr)
+}
+
+/// [`loose_bounds_in`] of prepared edges' form.
+pub(super) fn loose(pieces: &Pieces<'_>, fr: &Fr) -> Result<Bounds, QueryError> {
+    let b = pieces.brep();
+    let (mut lo, mut hi) = edge_bounds(b, pieces, fr)?;
     let axes = [fr.x, fr.y, fr.z];
     for face in 0..b.faces.len() {
         let (surface, _) = face_surface(b, face)?;
@@ -120,7 +133,7 @@ pub(crate) fn loose_bounds_in(b: &Brep, fr: &Fr) -> Result<Bounds, QueryError> {
 /// Exact box of every edge used by a face, in frame coordinates; faces
 /// without edges (whole spheres and tori) contribute their centres so that
 /// the box is never empty.
-pub(crate) fn edge_bounds(b: &Brep, fr: &Fr) -> Result<([f64; 3], [f64; 3]), QueryError> {
+fn edge_bounds(b: &Brep, pieces: &Pieces<'_>, fr: &Fr) -> Result<([f64; 3], [f64; 3]), QueryError> {
     if b.faces.is_empty() {
         return Err(QueryError::Empty);
     }
@@ -149,7 +162,7 @@ pub(crate) fn edge_bounds(b: &Brep, fr: &Fr) -> Result<([f64; 3], [f64; 3]), Que
                 continue;
             }
             used[index] = true;
-            let edge = edge_piece(b, index, face)?;
+            let edge = pieces.edge(index, face)?;
             for k in 0..3 {
                 let axis = [fr.x, fr.y, fr.z][k];
                 let (min, max) = edge_extremes(&edge, axis);
@@ -166,7 +179,8 @@ pub(crate) fn edge_bounds(b: &Brep, fr: &Fr) -> Result<([f64; 3], [f64; 3]), Que
     }
 }
 
-/// Exact `(min, max)` of `d·x` over an edge.
+/// Exact `(min, max)` of `d·x` over an edge; on an intersection curve
+/// certified bounds of them, outward by rounding.
 pub(crate) fn edge_extremes(edge: &Use, d: Vec3) -> (f64, f64) {
     let (t0, t1) = edge.range;
     let mut min = f64::INFINITY;
@@ -176,6 +190,7 @@ pub(crate) fn edge_extremes(edge: &Use, d: Vec3) -> (f64, f64) {
         max = max.max(value);
     };
     match edge.piece {
+        Piece3::Section(ref m) => return m.extremes(d),
         Piece3::Line { .. } => {
             take(d.dot(edge.piece.eval(t0)));
             take(d.dot(edge.piece.eval(t1)));
@@ -235,7 +250,14 @@ pub(crate) fn critical_points(s: &Surface, d: Vec3) -> Vec<Vec3> {
 
 /// The largest `d·(x − o)` over the solid, given the value `current`
 /// certified on the boundary edges.
-fn extend(b: &Brep, d: Vec3, o: Vec3, current: f64, guard: f64) -> Result<f64, QueryError> {
+fn extend(
+    b: &Brep,
+    pieces: &Pieces<'_>,
+    d: Vec3,
+    o: Vec3,
+    current: f64,
+    guard: f64,
+) -> Result<f64, QueryError> {
     // Candidates beyond the edges, largest first.
     let mut candidates: Vec<(f64, usize, Vec3)> = Vec::new();
     for face in 0..b.faces.len() {
@@ -257,7 +279,7 @@ fn extend(b: &Brep, d: Vec3, o: Vec3, current: f64, guard: f64) -> Result<f64, Q
         let (surface, sign) = face_surface(b, face)?;
         let s = Surface::of(&surface).ok_or(QueryError::InvalidForm { face })?;
         if loops_cache[face].is_none() {
-            loops_cache[face] = Some(face_loops(b, face)?);
+            loops_cache[face] = Some(pieces.loops(face)?);
         }
         let loops = loops_cache[face].as_deref().unwrap_or(&[]);
         match locate(&s, sign, loops, p, guard) {

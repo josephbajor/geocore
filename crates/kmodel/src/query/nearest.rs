@@ -158,7 +158,7 @@ impl Search {
     ) {
         let mut pairs = core::mem::take(&mut self.scratch);
         pairs.clear();
-        let resolved = critical_pairs(ca, cb, &mut pairs);
+        let resolved = critical_pairs(ca, cb, self.value, &mut pairs);
         for pair in &pairs {
             self.offer(a, b, *pair);
         }
@@ -369,7 +369,7 @@ impl Inquiry {
             take((q - o).dot(d).clamp(t0, t1), q);
         }
         let mut pairs = Vec::new();
-        let mut resolved = critical_pairs(&line, &edge, &mut pairs);
+        let mut resolved = critical_pairs(&line, &edge, f64::INFINITY, &mut pairs);
         for p in &pairs {
             let t = (p.a - o).dot(d);
             if t >= t0 && t <= t1 && on_edge(p.b) {
@@ -380,7 +380,7 @@ impl Inquiry {
             if t.is_finite() {
                 pairs.clear();
                 let p = o + d * t;
-                resolved &= critical_pairs(&Carrier::point(p), &edge, &mut pairs);
+                resolved &= critical_pairs(&Carrier::point(p), &edge, f64::INFINITY, &mut pairs);
                 for q in &pairs {
                     if on_edge(q.b) {
                         take(t, q.b);

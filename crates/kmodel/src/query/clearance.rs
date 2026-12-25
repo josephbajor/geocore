@@ -20,17 +20,20 @@
 //!    exactly when some shell of it does, decided by one point per shell.
 //!
 //! When the boundaries touch, whether the interiors overlap as well is
-//! decided by an edge passing through a face into the material, a vertex
-//! inside the other solid, or else by the general Boolean's intersection.
+//! decided by an edge passing through a face into the material or a vertex
+//! inside the other solid. When no edge comes near the other boundary, the
+//! faces cross (step 4) or are tangent between the insides of two faces; then
+//! nesting (step 5) decides. Contact along edges is left to the general
+//! Boolean's intersection.
 
+use super::arcs::{least, two_parameter};
 use super::contact::{Kind, offset};
-use super::cover::{Angles, Trig, along};
-use super::critical::{Carrier, Conic, Pair, Skeleton};
+use super::critical::{Carrier, Pair};
 use super::index::{Inquiry, Item, Place};
 use super::nearest::{PointClass, Search, Side, box_distance, rounding};
 use super::{Entity, QueryError};
 use crate::boolean::{BoolOp, boolean};
-use crate::brep::Brep;
+use crate::brep::{Brep, BrepShell};
 use crate::geom::{Surface, TAU, finite3, torus_eval};
 use crate::numeric::{EPS_OFF, EPS_ON, IVec3, Mag, iabs, ipt, isincos, ispan, mag};
 use crate::ssi::{Component, Domain, Singular, SsiError, components};
@@ -38,14 +41,12 @@ use kgeom::aabb::Aabb3;
 use kgeom::vec::{Point3, Vec3};
 use std::collections::VecDeque;
 
-/// Work cap of a two-parameter subdivision, in cells.
+/// Work cap of the cover of a torus, in cells.
 const CELLS: usize = 60_000;
 
 /// Offset at which a common point of two carriers counts as found; far
 /// below the coincidence threshold divided by the least crossing angle.
 const CONVERGED: f64 = 1e-12;
-/// Distances between ellipse arcs are resolved to this.
-const RESOLVED: f64 = 1e-3 * EPS_ON;
 
 /// A boundary point of one solid.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,7 +136,7 @@ impl Inquiry {
         if search.value - tolerance <= EPS_OFF {
             return Err(undecided("gap in the guard band", x));
         }
-        if let Some(at) = self.faces_cross(other)? {
+        if let Some(at) = self.faces_cross(other, false)? {
             return Ok(Clearance::Interfering { at });
         }
         for (solid, inner) in [(self, other), (other, self)] {
@@ -220,10 +221,7 @@ impl Inquiry {
     fn on_item(&self, item: Item, p: Vec3) -> Vec3 {
         match item {
             Item::Vertex(v) => self.vertices[v],
-            Item::Edge(e) => {
-                let c = &self.edges[e].curve;
-                c.eval(c.param(p))
-            }
+            Item::Edge(e) => self.edges[e].curve.project(p),
             Item::Face(f) => self.faces[f].surf.project(p),
         }
     }
@@ -231,11 +229,8 @@ impl Inquiry {
     fn pair(&self, other: &Inquiry, a: Item, b: Item, bound: f64, search: &mut Search) {
         let (ca, cb) = (self.carrier(a), other.carrier(b));
         let (sa, sb) = (Side::On(self, a), Side::On(other, b));
-        if let (Skeleton::Conic(p), Skeleton::Conic(q)) = (&ca.skeleton, &cb.skeleton)
-            && !p.circle
-            && !q.circle
-        {
-            ellipses((sa, p), (sb, q), bound, search);
+        if two_parameter(&ca.skeleton, &cb.skeleton) {
+            least((sa, &ca.skeleton), (sb, &cb.skeleton), bound, search);
             return;
         }
         search.carriers((sa, &ca), (sb, &cb), bound);
@@ -332,7 +327,7 @@ impl Inquiry {
     }
 
     /// Bound of the length of edge `e` over a parameter span.
-    fn edge_length(&self, e: usize, span: (f64, f64)) -> f64 {
+    pub(super) fn edge_length(&self, e: usize, span: (f64, f64)) -> f64 {
         let speed = self.edges[e].curve.ideriv(ispan(span.0, span.1)).norm();
         speed.hi() * (span.1 - span.0)
     }
@@ -356,6 +351,10 @@ impl Inquiry {
                 }
             }
         }
+        // A refusal here leaves the decision to the Boolean.
+        if let Ok(found) = self.smooth_contact(other, witness) {
+            return Ok(found);
+        }
         let common =
             boolean(&self.brep, &other.brep, BoolOp::Intersect).map_err(QueryError::Boolean)?;
         if common.solids.is_empty() {
@@ -366,8 +365,81 @@ impl Inquiry {
         })
     }
 
+    /// Decide overlap for boundaries that meet only between the insides of
+    /// faces: with no edge near the other boundary they cross in whole
+    /// closed curves or touch without crossing, and solids whose boundaries
+    /// do not cross are nested or have no common interior point.
+    fn smooth_contact(
+        &self,
+        other: &Inquiry,
+        witness: [Witness; 2],
+    ) -> Result<Clearance, QueryError> {
+        for (a, b) in [(self, other), (other, self)] {
+            for (e, edge) in a.edges.iter().enumerate() {
+                let near = edge.bbox.inflated(EPS_OFF);
+                for (f, face) in b.faces.iter().enumerate() {
+                    if !near.intersects(face.bbox) {
+                        continue;
+                    }
+                    let along = || {
+                        let found = a.edge_contacts(&face.surf, face.nappe, e);
+                        found.iter().any(|c| c.kind == Kind::Along)
+                    };
+                    if !matches!(a.edge_meets(e, b, f)?, Touch::None) || along() {
+                        return Err(undecided("contact at an edge", witness[0].point));
+                    }
+                }
+            }
+        }
+        if let Some(at) = self.faces_cross(other, true)? {
+            return Ok(Clearance::Interfering { at });
+        }
+        for (solid, inner) in [(self, other), (other, self)] {
+            for shell in inner.shells() {
+                let mut points = inner.shell_points(shell)?.into_iter();
+                let (at, class) = loop {
+                    let Some(p) = points.next() else {
+                        return Err(undecided("contact all over a shell", witness[0].point));
+                    };
+                    let class = solid.classify(p)?;
+                    if !matches!(class, PointClass::OnBoundary(_)) {
+                        break (p, class);
+                    }
+                };
+                if class == PointClass::Inside {
+                    return Ok(Clearance::Interfering { at });
+                }
+            }
+        }
+        Ok(Clearance::Touching { witness })
+    }
+
+    fn shells(&self) -> impl Iterator<Item = &BrepShell> {
+        let solids = self.brep.solids.iter();
+        solids.flat_map(|s| core::iter::once(&s.outer).chain(&s.cavities))
+    }
+
+    /// Points of a shell, more than one where it has no edges.
+    fn shell_points(&self, shell: &BrepShell) -> Result<Vec<Vec3>, QueryError> {
+        let Some(face) = shell.faces.first() else {
+            return Err(QueryError::Empty);
+        };
+        let Some(f) = self.faces.get(face.0) else {
+            return Err(QueryError::InvalidForm { face: face.0 });
+        };
+        let first = self.boundary_point(face.0);
+        let mut out = vec![first];
+        if f.edges.is_empty() {
+            let fr = f.surf.frame();
+            let r = first.dist(fr.o);
+            // On a sphere and on a torus alike, about its axis.
+            out.extend([fr.x * -r, fr.y * r, fr.y * -r].map(|d| fr.o + d));
+        }
+        Ok(out)
+    }
+
     /// Some point of a face's boundary, or of the face when it has none.
-    fn boundary_point(&self, face: usize) -> Vec3 {
+    pub(super) fn boundary_point(&self, face: usize) -> Vec3 {
         let f = &self.faces[face];
         match f.edges.first() {
             Some(&e) => {
@@ -523,8 +595,9 @@ impl Inquiry {
     }
 
     /// A common point of two crossing faces; no edge of either solid comes
-    /// near the other's boundary.
-    fn faces_cross(&self, other: &Inquiry) -> Result<Option<Vec3>, QueryError> {
+    /// near the other's boundary. With `touching`, tangency is no crossing,
+    /// and pairs that need more than their section are refused.
+    fn faces_cross(&self, other: &Inquiry, touching: bool) -> Result<Option<Vec3>, QueryError> {
         for (i, f) in self.faces.iter().enumerate() {
             for (j, g) in other.faces.iter().enumerate() {
                 if !f.bbox.inflated(EPS_OFF).intersects(g.bbox) {
@@ -545,10 +618,16 @@ impl Inquiry {
                         for (s, k, t, l) in [(self, i, other, j), (other, j, self, i)] {
                             let p = s.boundary_point(k);
                             if t.place(l, p) != Place::Outside {
+                                if touching {
+                                    return Err(undecided("faces on one carrier", p));
+                                }
                                 return Ok(Some(p));
                             }
                         }
                         continue;
+                    }
+                    Err(_) if touching => {
+                        return Err(undecided("whether two faces cross", self.boundary_point(i)));
                     }
                     Err(_) => {
                         if let Some(at) = self.torus_crosses(i, other, j)? {
@@ -558,8 +637,13 @@ impl Inquiry {
                     }
                 };
                 let mut samples: Vec<Vec3> = Vec::new();
-                for c in &section.components {
+                let tangent = |k: usize| {
+                    let same = |s: &Singular| matches!(s, Singular::Touch { component } if *component == k);
+                    touching && section.singular.iter().any(same)
+                };
+                for (k, c) in section.components.iter().enumerate() {
                     match c {
+                        _ if tangent(k) => {}
                         // Runs to infinity: not inside a bounded face.
                         Component::Line(_) => {}
                         Component::Circle(c) => {
@@ -577,8 +661,12 @@ impl Inquiry {
                     }
                 }
                 for s in &section.singular {
-                    if let Singular::Node { point, .. } | Singular::Isolated { point } = s {
-                        samples.push(*point);
+                    match s {
+                        Singular::Isolated { .. } if touching => {}
+                        Singular::Node { point, .. } | Singular::Isolated { point } => {
+                            samples.push(*point);
+                        }
+                        Singular::Touch { .. } => {}
                     }
                 }
                 for p in samples {
@@ -609,25 +697,11 @@ fn item_of(e: Entity) -> Item {
 /// Whether one of the faces is planar and the other lies wholly on one side
 /// of its plane.
 fn separated(a: &Inquiry, i: usize, b: &Inquiry, j: usize) -> bool {
-    use super::bounds::{critical_points, edge_extremes};
     let side = |x: &Inquiry, i: usize, y: &Inquiry, j: usize| {
         let Surface::Plane(fr) = x.faces[i].surf else {
             return false;
         };
-        let g = &y.faces[j];
-        let mut low = f64::INFINITY;
-        let mut high = f64::NEG_INFINITY;
-        for &e in &g.edges {
-            let edge = &y.edges[e];
-            let s = edge_extremes(&edge.piece, fr.z);
-            low = low.min(s.0);
-            high = high.max(s.1);
-        }
-        for p in critical_points(&g.surf, fr.z) {
-            let s = fr.z.dot(p);
-            low = low.min(s);
-            high = high.max(s);
-        }
+        let (low, high) = y.span_along(j, fr.z);
         let level = fr.z.dot(fr.o);
         low > level + EPS_OFF || high < level - EPS_OFF
     };
@@ -667,102 +741,6 @@ fn bend(surf: &Surface, p: Vec3) -> f64 {
         // The hole of a ring can be narrower than its tube.
         Surface::Torus(_, big, small) => small.min(big - small),
         Surface::Cone(k) => p.dist(k.apex()) * k.sa.min(k.ca),
-    }
-}
-
-/// The least distance between two ellipse arcs: branch and bound over the
-/// parameter rectangle. A cell is dropped when its distance is certainly
-/// no better than the best found, or when the squared distance is strictly
-/// monotone in one parameter over it (its least value then lies on the
-/// cell's rim, in a neighbour, or at an arc end, which the vertex pairs
-/// cover).
-fn ellipses(
-    (sa, p): (Side<'_>, &Conic),
-    (sb, q): (Side<'_>, &Conic),
-    bound: f64,
-    search: &mut Search,
-) {
-    // Differences in the frame of the second ellipse, where arcs of
-    // parallel ellipses keep a constant normal offset.
-    let x = q.a * (1.0 / q.a.norm());
-    let y = q.b * (1.0 / q.b.norm());
-    let axes = [x, y, x.cross(y)];
-    let trig = |c: &Conic, d: Vec3| {
-        let [o, a, b] = along(c.o, c.a, c.b, q.o, d);
-        Trig::first(o, a, b)
-    };
-    let first = axes.map(|d| trig(p, d));
-    let second = axes.map(|d| trig(q, d));
-    let (first_d, second_d) = (
-        first.each_ref().map(Trig::deriv),
-        second.each_ref().map(Trig::deriv),
-    );
-    let mut stack = Vec::new();
-    let steps = 8;
-    let at = |r: (f64, f64), k: i32| r.0 + (r.1 - r.0) * f64::from(k) / f64::from(steps);
-    for i in 0..steps {
-        for j in 0..steps {
-            stack.push((
-                (at(p.range, i), at(p.range, i + 1)),
-                (at(q.range, j), at(q.range, j + 1)),
-            ));
-        }
-    }
-    let mut work = 0;
-    while let Some((s, t)) = stack.pop() {
-        work += 1;
-        if work > CELLS {
-            search.unresolved(bound, p.o);
-            return;
-        }
-        search.blur(RESOLVED);
-        let (hs, ht) = (0.5 * (s.1 - s.0), 0.5 * (t.1 - t.0));
-        let (ms, mt) = (s.0 + hs, t.0 + ht);
-        let (a, b) = (Angles::of(ispan(s.0, s.1)), Angles::of(ispan(t.0, t.1)));
-        let mut d2 = kcore::interval::Interval::point(0.0);
-        let mut ds = d2;
-        let mut dt = d2;
-        for k in 0..3 {
-            let w = first[k].at(&a) - second[k].at(&b);
-            d2 = d2 + w.square();
-            ds = ds + w * first_d[k].at(&a);
-            dt = dt - w * second_d[k].at(&b);
-        }
-        let floor = d2.lo().max(0.0).sqrt();
-        if search.beyond(floor) {
-            continue;
-        }
-        if !ds.contains_zero() || !dt.contains_zero() {
-            continue;
-        }
-        let (x, y) = (p.at(ms), q.at(mt));
-        let middle = (x - y).dot(x - y);
-        let spread = |i: kcore::interval::Interval| i.lo().abs().max(i.hi().abs());
-        // Mean value: d² changes by at most 2|∂|·h over the half-cell.
-        let mean = middle - 2.0 * (spread(ds) * hs + spread(dt) * ht);
-        if mean > 0.0 && search.beyond(mean.sqrt() * (1.0 - 1e-14) + RESOLVED) {
-            continue;
-        }
-        let blur = hs * p.speed() + ht * q.speed();
-        search.offer(
-            sa,
-            sb,
-            Pair {
-                a: x,
-                b: y,
-                slack: 0.0,
-            },
-        );
-        if blur <= RESOLVED {
-            continue;
-        }
-        if hs * p.speed() >= ht * q.speed() {
-            stack.push(((s.0, ms), t));
-            stack.push(((ms, s.1), t));
-        } else {
-            stack.push((s, (t.0, mt)));
-            stack.push((s, (mt, t.1)));
-        }
     }
 }
 

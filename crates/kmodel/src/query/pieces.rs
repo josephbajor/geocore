@@ -4,14 +4,15 @@
 use super::QueryError;
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
 use crate::geom::finite3;
+use crate::ssi::model::Model;
 use kcore::math::sincos;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
-
-const TAU: f64 = core::f64::consts::TAU;
+use std::cell::RefCell;
+use std::sync::Arc;
 
 /// One edge carrier as an explicit parametric curve.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) enum Piece3 {
     /// `o + d·t`.
     Line {
@@ -29,9 +30,13 @@ pub(crate) enum Piece3 {
         /// Vector at `t = π/2`.
         b: Vec3,
     },
+    /// An arc of a general intersection curve.
+    Section(Arc<Model>),
 }
 
 impl Piece3 {
+    /// The piece of a line, circle or ellipse; `None` for non-finite data
+    /// and for an intersection curve, whose piece depends on the arc.
     pub(crate) fn of(c: &BrepCurve) -> Option<Piece3> {
         let piece = match c {
             BrepCurve::Line(l) => Piece3::Line {
@@ -54,12 +59,12 @@ impl Piece3 {
                     b: f.y() * e.minor_radius(),
                 }
             }
-            // No explicit piece: the caller refuses the face.
             BrepCurve::Intersection(_) => return None,
         };
         let finite = match piece {
             Piece3::Line { o, d } => finite3(o) && finite3(d),
             Piece3::Conic { o, a, b } => finite3(o) && finite3(a) && finite3(b),
+            Piece3::Section(_) => true,
         };
         finite.then_some(piece)
     }
@@ -71,6 +76,7 @@ impl Piece3 {
                 let (s, c) = sincos(t);
                 o + a * c + b * s
             }
+            Piece3::Section(ref m) => m.eval(t),
         }
     }
 
@@ -81,16 +87,17 @@ impl Piece3 {
                 let (s, c) = sincos(t);
                 b * c - a * s
             }
+            Piece3::Section(ref m) => m.deriv(t),
         }
     }
 }
 
 /// One directed use of an edge by a face loop.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Use {
     /// The edge carrier.
     pub piece: Piece3,
-    /// The edge's increasing parameter range (`(0, 2π)` for a ring).
+    /// The edge's increasing parameter range (one period from zero for a ring).
     pub range: (f64, f64),
     /// Whether the edge is a complete closed carrier.
     pub ring: bool,
@@ -106,46 +113,89 @@ impl Use {
     }
 }
 
-/// The edge of `b` at `index` as a piece with its range.
-pub(crate) fn edge_piece(b: &Brep, index: usize, face: usize) -> Result<Use, QueryError> {
-    let invalid = QueryError::InvalidForm { face };
-    let edge = b.edges.get(index).ok_or(invalid.clone())?;
-    let curve = b.curves.get(edge.curve.0).ok_or(invalid.clone())?;
-    let piece = Piece3::of(curve).ok_or(invalid.clone())?;
-    let (range, ring) = match edge.span {
-        EdgeSpan::Ring => ((0.0, TAU), true),
-        EdgeSpan::Bounded { range, .. } => (range, false),
-    };
-    if !(range.0.is_finite() && range.1.is_finite() && range.0 < range.1) {
-        return Err(invalid);
-    }
-    if ring && matches!(piece, Piece3::Line { .. }) {
-        return Err(invalid);
-    }
-    Ok(Use {
-        piece,
-        range,
-        ring,
-        forward: true,
-    })
+/// The edges of a form as pieces. The model of an intersection curve is
+/// built once however many faces use it.
+pub(crate) struct Pieces<'a> {
+    brep: &'a Brep,
+    models: RefCell<Vec<Option<Arc<Model>>>>,
 }
 
-/// The loops of face `face` as directed uses.
-pub(crate) fn face_loops(b: &Brep, face: usize) -> Result<Vec<Vec<Use>>, QueryError> {
-    let f = b.faces.get(face).ok_or(QueryError::InvalidForm { face })?;
-    f.loops
-        .iter()
-        .map(|lp| {
-            lp.uses
-                .iter()
-                .map(|u| {
-                    let mut out = edge_piece(b, u.edge.0, face)?;
-                    out.forward = u.sense == Sense::Forward;
-                    Ok(out)
-                })
-                .collect()
+impl<'a> Pieces<'a> {
+    pub(crate) fn of(brep: &'a Brep) -> Pieces<'a> {
+        Pieces {
+            brep,
+            models: RefCell::new(vec![None; brep.edges.len()]),
+        }
+    }
+
+    /// With the models some of the edges already have.
+    pub(crate) fn with(
+        brep: &'a Brep,
+        models: impl IntoIterator<Item = Option<Arc<Model>>>,
+    ) -> Pieces<'a> {
+        let mut models: Vec<Option<Arc<Model>>> = models.into_iter().collect();
+        models.resize(brep.edges.len(), None);
+        Pieces {
+            brep,
+            models: RefCell::new(models),
+        }
+    }
+
+    /// The form the edges belong to.
+    pub(crate) fn brep(&self) -> &'a Brep {
+        self.brep
+    }
+
+    /// The edge at `index`, used by `face`, as a piece with its range.
+    pub(crate) fn edge(&self, index: usize, face: usize) -> Result<Use, QueryError> {
+        let invalid = QueryError::InvalidForm { face };
+        let edge = self.brep.edges.get(index).ok_or(invalid.clone())?;
+        let curve = self.brep.curves.get(edge.curve.0).ok_or(invalid.clone())?;
+        let (range, ring) = match edge.span {
+            EdgeSpan::Ring => ((0.0, curve.period().ok_or(invalid.clone())?), true),
+            EdgeSpan::Bounded { range, .. } => (range, false),
+        };
+        if !(range.0.is_finite() && range.1.is_finite() && range.0 < range.1) {
+            return Err(invalid);
+        }
+        let piece = if let BrepCurve::Intersection(c) = curve {
+            let model = &mut self.models.borrow_mut()[index];
+            if model.is_none() {
+                *model = Model::new(c, range, ring).map(Arc::new);
+            }
+            model.clone().map(Piece3::Section)
+        } else {
+            Piece3::of(curve)
+        };
+        Ok(Use {
+            piece: piece.ok_or(invalid)?,
+            range,
+            ring,
+            forward: true,
         })
-        .collect()
+    }
+
+    /// The loops of face `face` as directed uses.
+    pub(crate) fn loops(&self, face: usize) -> Result<Vec<Vec<Use>>, QueryError> {
+        let f = self
+            .brep
+            .faces
+            .get(face)
+            .ok_or(QueryError::InvalidForm { face })?;
+        f.loops
+            .iter()
+            .map(|lp| {
+                lp.uses
+                    .iter()
+                    .map(|u| {
+                        let mut out = self.edge(u.edge.0, face)?;
+                        out.forward = u.sense == Sense::Forward;
+                        Ok(out)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// The carrier of face `face` and the sign of its outward normal relative

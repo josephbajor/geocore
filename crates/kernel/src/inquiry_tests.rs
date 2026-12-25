@@ -279,3 +279,49 @@ fn bad_input_and_foreign_ids_are_typed_and_the_snapshot_survives() {
         .unwrap();
     assert_eq!(ball.classify(origin), Ok(PointLocation::Inside));
 }
+
+/// A ball of radius 1 resting on a plate, its foot 0.8 beside a bore of
+/// radius 1: ball and bore meet as carriers, not as faces.
+#[test]
+fn a_ball_resting_beside_a_bore_touches_the_plate() {
+    let mut session = Kernel::new().create_session();
+    let part = session.create_part();
+    let mut edit = session.edit_part(part.clone()).unwrap();
+    let at = |x: f64, y: f64, z: f64| Frame::world().with_origin(Point3::new(x, y, z));
+    macro_rules! make {
+        ($call:ident, $request:expr) => {
+            edit.$call($request).unwrap().into_result().unwrap().body()
+        };
+    }
+    let block = make!(
+        create_block,
+        BlockRequest::new(Frame::world(), [8.0, 5.0, 1.0])
+    );
+    let bore = make!(
+        create_cylinder,
+        CylinderRequest::new(at(0.0, 0.0, -2.0), 1.0, 4.0)
+    );
+    let ball = make!(create_sphere, SphereRequest::new(at(1.5, 1.0, 1.5), 1.0));
+    let request = BooleanBodiesRequest::new(BooleanOperation::Subtract, block, bore)
+        .with_strategy(BooleanStrategy::General);
+    let outcome = edit.boolean_bodies(request).unwrap().into_result().unwrap();
+    let BooleanOutcome::Success(BooleanResult::Created(created)) = outcome else {
+        panic!("plate was not created: {outcome:?}");
+    };
+    let plate = created.bodies()[0].clone();
+    let view = session.part(part).unwrap();
+    let prepare = |body: BodyId| {
+        let outcome = view.inquire_body(BodyInquiryRequest::new(body)).unwrap();
+        let outcome = outcome.into_result().unwrap();
+        outcome.inquiry().expect("prepared").clone()
+    };
+    let (plate, ball) = (prepare(plate), prepare(ball));
+    for found in [plate.clearance(&ball), ball.clearance(&plate)] {
+        let Ok(BodyClearance::Touching { witness }) = found else {
+            panic!("{found:?}");
+        };
+        for (p, _) in witness {
+            assert!((p - Point3::new(1.5, 1.0, 0.5)).norm() < 1e-9, "{p:?}");
+        }
+    }
+}

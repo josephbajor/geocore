@@ -22,12 +22,14 @@
 //! * planar components reduce to conics ([`conic`]).
 
 pub mod approx;
+pub(crate) mod ball;
 pub mod canon;
 mod conic;
 pub mod curve;
 pub mod fiber;
 mod image;
 pub mod metric;
+pub(crate) mod model;
 pub mod num;
 pub mod query;
 pub mod reach;

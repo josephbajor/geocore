@@ -5,7 +5,8 @@
 //! plane, a ruling or coaxial circle of a cylinder or cone, a great circle
 //! of a sphere, a meridian or parallel circle of a torus), so its crossings
 //! with a boundary edge are the roots of `A₀ + A₁ t = 0` or
-//! `A₀ + A₁ cos t + A₂ sin t = 0`, in closed form. At the first crossing the face lies to the left of the boundary
+//! `A₀ + A₁ cos t + A₂ sin t = 0`, in closed form, or on an intersection
+//! curve the isolated roots of its polynomial model. At the first crossing the face lies to the left of the boundary
 //! seen from outside (the loop convention of [`crate::brep`]): if the path
 //! leaves the face there the point is on the face, otherwise not.
 //!
@@ -352,8 +353,16 @@ fn torus_angles(fr: &Fr, major: f64, p: Vec3) -> (f64, f64) {
 
 /// Edge parameters where `piece` meets the plane through `c` with unit
 /// normal `n`, or `None` when the edge lies in the plane or touches it.
-fn plane_roots(piece: &Piece3, c: Vec3, n: Vec3, guard: f64) -> Option<Vec<f64>> {
+/// (an intersection curve: where `matters`).
+fn plane_roots(
+    piece: &Piece3,
+    c: Vec3,
+    n: Vec3,
+    guard: f64,
+    matters: &dyn Fn(Vec3) -> bool,
+) -> Option<Vec<f64>> {
     match *piece {
+        Piece3::Section(ref m) => m.plane_roots(c, n, guard, matters),
         Piece3::Line { o, d } => {
             let (g0, g1) = (n.dot(o - c), n.dot(d));
             if g1.abs() <= 1e-12 * d.norm() {
@@ -405,23 +414,23 @@ fn walk(
         let length = leg.length();
         let last = index + 1 == legs.len();
         for u in loops.iter().flatten() {
-            let Some(roots) = plane_roots(&u.piece, origin, normal, guard) else {
+            // A touch off the leg decides nothing.
+            let matters = |x: Vec3| {
+                leg.offset(x, guard).is_some_and(|(at, back)| {
+                    let slack = 1e-3 * (1.0 + x.dist(p));
+                    at.min(back) >= -slack && (at <= length + slack || back <= slack)
+                })
+            };
+            let Some(roots) = plane_roots(&u.piece, origin, normal, guard, &matters) else {
                 return Walk::Invalid;
             };
             for root in roots {
-                let t = if matches!(u.piece, Piece3::Line { .. }) {
-                    root
-                } else {
+                let t = if let Piece3::Conic { .. } = u.piece {
                     u.range.0 + norm_angle(root - u.range.0)
+                } else {
+                    root
                 };
                 let x = u.piece.eval(t);
-                if x.dist(p) <= guard {
-                    return Walk::Decided(Membership::Unknown);
-                }
-                // Another component of the plane section, or off the leg.
-                let Some((offset, back)) = leg.offset(x, guard) else {
-                    continue;
-                };
                 let inside = t >= u.range.0 && t <= u.range.1;
                 let near_end = !u.ring
                     && (x.dist(u.piece.eval(u.range.0)) <= guard
@@ -429,6 +438,14 @@ fn walk(
                 if !inside && !near_end {
                     continue;
                 }
+                // On the edge itself, not on its extension.
+                if x.dist(p) <= guard {
+                    return Walk::Decided(Membership::Unknown);
+                }
+                // Another component of the plane section, or off the leg.
+                let Some((offset, back)) = leg.offset(x, guard) else {
+                    continue;
+                };
                 if offset.abs().min(back) <= guard {
                     // At a junction (the start is `p` itself only on the
                     // first leg, which the distance test above covers).

@@ -13,6 +13,8 @@
 use super::contact::{Contact, Kind, contacts};
 use super::index::{Inquiry, Item, Place};
 use super::nearest::admit;
+use super::track::Track;
+use super::tree::margin;
 use super::{Entity, QueryError};
 use crate::brep::Brep;
 use crate::geom::{Curve, Fr, Surface, finite3};
@@ -109,7 +111,7 @@ impl Inquiry {
     /// Parameters over which the line `o + t·d`, `t ≥ from`, passes the box
     /// of a face, with a margin that carries it clear of a face it crosses
     /// at the rim of the box.
-    fn pass(&self, face: usize, o: Vec3, d: Vec3, from: f64) -> Option<(f64, f64)> {
+    pub(super) fn pass(&self, face: usize, o: Vec3, d: Vec3, from: f64) -> Option<(f64, f64)> {
         let b = self.faces[face].bbox.inflated(EPS_OFF);
         let (lo, hi) = (b.min.to_array(), b.max.to_array());
         let (o, d) = (o.to_array(), d.to_array());
@@ -126,14 +128,14 @@ impl Inquiry {
             }
         }
         let slip = 1e-12 * (1.0 + t0.abs().max(t1.abs()));
-        let margin = 1e-6 + 0.02 * (b.max - b.min).norm();
+        let margin = margin(&b);
         let (t0, t1) = ((t0 - slip - margin).max(from - margin), t1 + slip + margin);
         (t0 <= t1 && t1 - slip - margin >= from - EPS_OFF).then_some((t0, t1))
     }
 
     fn face_contacts(&self, face: usize, o: Vec3, d: Vec3, range: (f64, f64)) -> Vec<Contact> {
         let f = &self.faces[face];
-        contacts(&f.surf, f.nappe, &Curve::Line { o, d }, range)
+        contacts(&f.surf, f.nappe, &Track::Plain(Curve::Line { o, d }), range)
     }
 
     /// Whether the stretch `span` of the line stays off the edges of a
@@ -156,7 +158,7 @@ impl Inquiry {
                 continue;
             };
             let mut found: Vec<(Contact, usize)> = Vec::new();
-            for face in 0..self.faces.len() {
+            for face in self.tree.along(p, d, 0.0) {
                 if let Some(range) = self.pass(face, p, d, 0.0) {
                     let range = (range.0.max(0.0), range.1);
                     found.extend(
@@ -225,7 +227,7 @@ impl Inquiry {
     /// Located contacts in order along the ray, one per entity and place.
     fn events(&self, o: Vec3, d: Vec3) -> Result<Vec<Event>, QueryError> {
         let mut out: Vec<Event> = Vec::new();
-        for face in 0..self.faces.len() {
+        for face in self.tree.along(o, d, 0.0) {
             let Some(range) = self.pass(face, o, d, 0.0) else {
                 continue;
             };
@@ -360,7 +362,7 @@ impl Inquiry {
         });
         for &e in &f.edges {
             let edge = &self.edges[e];
-            if let (Curve::Line { .. }, Some([a, b])) = (edge.curve, edge.ends)
+            if let (Track::Plain(Curve::Line { .. }), Some([a, b])) = (&edge.curve, edge.ends)
                 && on.get(&a) == Some(&true)
                 && on.get(&b) == Some(&true)
             {
