@@ -262,6 +262,9 @@ fn sketch_on_a_face_and_a_hole_on_a_sketch_side_survive_upstream_changes() {
 #[test]
 fn sketch_cut_that_splits_a_plate_orders_pieces_by_centroid() {
     let mut doc = Document::new();
+    // By source, the piece beside `Side(1)` would come first, here the right
+    // one; `tests::piece_names` has that order.
+    doc.set_piece_names(crate::PieceNames::ByPosition);
     for (name, source) in [("L", "60 mm"), ("G", "10 mm"), ("X", "20 mm")] {
         doc.add_parameter(name, source).expect("parameter");
     }

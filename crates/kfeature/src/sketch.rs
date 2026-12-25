@@ -10,12 +10,17 @@
 //! [`ConstraintRule`], and extracts closed profiles. Nothing here calls the
 //! modeling facade; the solved sketch is swept by `exec`.
 
+mod edits;
+
 use std::collections::BTreeSet;
+
+pub use edits::SketchEditError;
 
 use ksketch::{
     AnyConstraint, BranchFlip, Chamfer, ConstraintId, Dependency, Diagnostics, DrivenId, EllipseId,
-    EntityFreedom, OffsetChain, PointFreedom, PointId, Profile as SketchRegion, ProfileError,
-    ProfileSource, Sketch, SketchEntity, SketchError, SolveOptions, SolveReport, SolveStatus,
+    EntityFreedom, ExtendedConstraint, LineId, OffsetChain, PointFreedom, PointId,
+    Profile as SketchRegion, ProfileError, ProfileSource, Sketch, SketchEntity, SketchError,
+    SolveOptions, SolveReport, SolveStatus,
 };
 
 use crate::expr::{Expr, ExprError, Scope};
@@ -318,6 +323,14 @@ pub enum SketchFailure {
         /// Diagnosis at the solution.
         diagnostics: Diagnostics,
     },
+    /// The parallel of a line has shrunk to nothing and beyond: at this
+    /// distance the outline it is part of is not there any more.
+    OffsetReversed {
+        /// The parallel offset.
+        constraint: ConstraintId,
+        /// The line at the distance.
+        line: LineId,
+    },
     /// The sketch has no profile geometry at all.
     NoProfile,
 }
@@ -330,6 +343,7 @@ impl SketchFailure {
             | SketchFailure::UnderDetermined { diagnosis, .. } => Some(diagnosis),
             SketchFailure::Binding { .. }
             | SketchFailure::Measure { .. }
+            | SketchFailure::OffsetReversed { .. }
             | SketchFailure::Profile { .. }
             | SketchFailure::NoProfile => None,
         }
@@ -365,12 +379,8 @@ fn failed(failure: SketchFailure) -> SolveError {
     SolveError::Sketch(Box::new(failure))
 }
 
-/// Solve `def` with parameters `scope` in `frame`.
-pub(crate) fn solve(
-    def: &SketchDef,
-    scope: &Scope,
-    frame: kernel::Frame,
-) -> Result<SolvedSketch, SolveError> {
+/// The stored sketch with the values of its bindings.
+fn bound(def: &SketchDef, scope: &Scope) -> Result<Sketch, SolveError> {
     let mut sketch = def.sketch.clone();
     for binding in &def.bindings {
         let value = binding
@@ -386,10 +396,15 @@ pub(crate) fn solve(
                 })
             })?;
     }
+    Ok(sketch)
+}
+
+/// Solve from the coordinates `sketch` has.
+fn solved(sketch: &mut Sketch) -> Result<Diagnostics, SolveError> {
     let options = SolveOptions::default();
     let report = sketch.solve(&options);
-    let diagnostics = match (&report.status, &report.diagnostics) {
-        (SolveStatus::Solved, Some(diagnostics)) => diagnostics.clone(),
+    match (&report.status, &report.diagnostics) {
+        (SolveStatus::Solved, Some(diagnostics)) => Ok(diagnostics.clone()),
         _ => {
             let mut diagnosis = match &report.diagnostics {
                 Some(diagnostics) => SketchDiagnosis::of(diagnostics),
@@ -399,9 +414,47 @@ pub(crate) fn solve(
                     .unwrap_or_default(),
             };
             diagnosis.flips.clone_from(&report.flips);
-            return Err(failed(SketchFailure::NotSolved { report, diagnosis }));
+            Err(failed(SketchFailure::NotSolved { report, diagnosis }))
         }
-    };
+    }
+}
+
+/// Refuse a solution in which the parallel of a line runs against it where it
+/// ran along it as stored, or the other way round: its length went through
+/// nothing, and an outline of such lines is inside out.
+fn offsets_keep_direction(stored: &Sketch, solved: &Sketch) -> Result<(), SolveError> {
+    for (constraint, c) in stored.extended_constraints() {
+        let ExtendedConstraint::ParallelOffset { a, b, .. } = c else {
+            continue;
+        };
+        let along = |s: &Sketch| {
+            let run = |line| {
+                let line = s.line(line).ok()?;
+                let (p, q) = (s.point(line.start).ok()?, s.point(line.end).ok()?);
+                Some([q.x - p.x, q.y - p.y])
+            };
+            let ([ax, ay], [bx, by]) = (run(a)?, run(b)?);
+            Some(ax * bx + ay * by > 0.0)
+        };
+        if along(stored) != along(solved) {
+            return Err(failed(SketchFailure::OffsetReversed {
+                constraint,
+                line: b,
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Solve `def` with parameters `scope` in `frame`.
+pub(crate) fn solve(
+    def: &SketchDef,
+    scope: &Scope,
+    frame: kernel::Frame,
+) -> Result<SolvedSketch, SolveError> {
+    let mut sketch = bound(def, scope)?;
+    let diagnostics = solved(&mut sketch)?;
+    offsets_keep_direction(&def.sketch, &sketch)?;
     if def.rule == ConstraintRule::ProfileDetermined {
         let free = profile_freedom(&sketch, &diagnostics);
         if free != FreeProfile::default() {

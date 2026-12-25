@@ -13,6 +13,7 @@ use crate::failure::{BlendReason, FeatureFailure, kernel};
 use crate::feature::{BodyRef, ChamferShape, FeatureId};
 use crate::naming::blend::name_blend;
 use crate::naming::edges::{EdgeRef, resolve_edge_ref};
+use crate::naming::pieces::{Found, resolve_piece};
 
 /// Which blend, with its evaluated size.
 pub(super) enum Shape {
@@ -28,17 +29,22 @@ pub(super) fn blend(
     shape: Shape,
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     let target = ctx.input(target)?.clone();
+    // The edge of every reference: its place gives the blend face's name.
     let mut ids: Vec<EdgeId> = Vec::with_capacity(edges.len());
+    let mut found = Found::new();
     {
         let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
         for (index, reference) in edges.iter().enumerate() {
-            let edge = resolve_edge_ref(&part, &target.body, &target.names, reference).map_err(
-                |error| FeatureFailure::EdgeUnresolved {
+            let edge = resolve_edge_ref(&part, &target.names, reference).map_err(|error| {
+                FeatureFailure::EdgeUnresolved {
                     index: u32::try_from(index).unwrap_or(u32::MAX),
                     edge: Box::new(reference.clone()),
                     error: Box::new(error),
-                },
-            )?;
+                }
+            })?;
+            let joined =
+                (reference.faces.iter()).any(|face| target.names.resolve_pieces(face).is_empty());
+            found.push(reference, joined, edge.clone());
             ids.push(edge);
         }
     }
@@ -47,12 +53,20 @@ pub(super) fn blend(
         Shape::Fillet(radius) => EdgeBlendShape::Fillet { radius },
         Shape::Chamfer(distance, shape) => {
             if let Some(name) = shape.reference() {
-                let face = target.names.resolve(name).map_err(|error| {
-                    FeatureFailure::ReferenceFaceUnresolved {
-                        face: Box::new(name.clone()),
-                        error,
+                let face = match target.names.resolve(name) {
+                    Ok(face) => face,
+                    Err(error) => {
+                        let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
+                        let found = resolve_piece(&part, &target.names, name)?;
+                        let [face] = found.as_slice() else {
+                            return Err(FeatureFailure::ReferenceFaceUnresolved {
+                                face: Box::new(name.clone()),
+                                error,
+                            });
+                        };
+                        face.clone()
                     }
-                })?;
+                };
                 request_face = Some(face);
             }
             match shape {
@@ -68,7 +82,7 @@ pub(super) fn blend(
             }
         }
     };
-    let mut request = BlendEdgesRequest::new(target.body.clone(), ids.clone(), shape);
+    let mut request = BlendEdgesRequest::new(target.body.clone(), found.into_items(), shape);
     if let Some(face) = request_face {
         request = request.with_reference_face(face);
     }
@@ -101,7 +115,14 @@ pub(super) fn blend(
         _ => return Err(FeatureFailure::UnrecognizedOutcome("blend_edges")),
     };
     let part = edit.as_part();
-    let names = name_blend(&part, &created, &target.names, id, &ids)?;
+    let names = name_blend(
+        &part,
+        ctx.document.piece_names(),
+        &created,
+        &target.names,
+        id,
+        &ids,
+    )?;
     Ok(vec![BuiltBody {
         body: created.body(),
         names,

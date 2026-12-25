@@ -160,6 +160,7 @@ fn version_5_constructs_round_trip_and_are_gated() {
 #[test]
 fn older_texts_keep_their_version() {
     let mut plain = Document::new();
+    plain.set_piece_names(crate::PieceNames::ByPosition);
     plain.add_parameter("L", "100 mm").expect("new");
     let size = e3("L", "L", "L");
     let block = plain.add_feature(

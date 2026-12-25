@@ -10,7 +10,7 @@ use crate::feature::{
     Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
-use crate::naming::{FaceName, FaceRole, NameStep};
+use crate::naming::{FaceName, FaceRole, NameStep, PieceNames};
 
 pub(super) fn write(document: &Document) -> String {
     let parameters = std::iter::once(sym("parameters"))
@@ -32,6 +32,10 @@ pub(super) fn write(document: &Document) -> String {
             sym(document.combine_strategy().name()),
         ]),
     ];
+    if document.piece_names() != PieceNames::ByPosition {
+        let rule = sym(document.piece_names().name());
+        settings.push(list(vec![sym("piece-names"), rule]));
+    }
     if let Some(active) = document.rollback() {
         settings.push(list(vec![sym("rollback"), sym(&active.to_string())]));
     }
@@ -132,6 +136,7 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
                 sym(if *inner { "inner" } else { "outer" }),
             ]),
             NameStep::Corner => list(vec![sym("corner")]),
+            NameStep::Beside(faces) => tagged("beside", faces, face_name),
             NameStep::Instance { feature, instance } => list(vec![
                 sym("instance"),
                 number(feature.get()),
@@ -381,6 +386,7 @@ fn kind(k: &FeatureKind) -> SExpr {
         | FeatureKind::Draft { .. }
         | FeatureKind::MoveFaces { .. }
         | FeatureKind::ReplaceFace { .. }
+        | FeatureKind::DeleteFaces { .. }
         | FeatureKind::Drill(_)
         | FeatureKind::Split { .. } => list(vec![sym(k.label())]),
     }
@@ -518,7 +524,7 @@ fn kind_v4(k: &FeatureKind) -> Option<SExpr> {
     })
 }
 
-/// Feature kinds of format version 5.
+/// Feature kinds of format versions 5 and 8 that edit faces.
 fn kind_v5(k: &FeatureKind) -> Option<SExpr> {
     let mut items = vec![sym(k.label())];
     match k {
@@ -538,6 +544,9 @@ fn kind_v5(k: &FeatureKind) -> Option<SExpr> {
             faces,
             motion: m,
         } => items.extend([body(*target), tagged("faces", faces, face_name), motion(m)]),
+        FeatureKind::DeleteFaces { target, faces } => {
+            items.extend([body(*target), tagged("faces", faces, face_name)]);
+        }
         FeatureKind::ReplaceFace {
             target,
             face,

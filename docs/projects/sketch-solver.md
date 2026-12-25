@@ -249,8 +249,6 @@ Unit tests in `cargo test -p ksketch` (lib target, ~10 s debug):
   that start or end within about 1e-3 of a singular configuration can stall.
 - `Nearest` is a local minimum. At most 16 sides are tried to explain a
   failed solve.
-- `kfeature` does not call split, trim, extend, `offset_loops` or
-  `drag_points` yet.
 - No fillet, chamfer, or offset of ellipses and splines; no trim or extend
   of splines; `offset_loops` refuses touching or overlapping parallels; no rational or higher-degree splines, no
   tangency inside a spline. Profile tolerance is one relative band per call.

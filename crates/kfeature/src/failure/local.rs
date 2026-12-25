@@ -1,8 +1,8 @@
-//! Reasons of draft, move-face and replace-face refusals.
+//! Reasons of draft, move-face, replace-face and delete-face refusals.
 
 use kernel::{BodyEmbeddingFault, FaceId, LocalOpRefusal, Point3};
 
-/// Why the facade's draft, face move or face replacement built nothing; one
+/// Why the facade's draft, face move, replacement or deletion built nothing; one
 /// variant per [`LocalOpRefusal`] kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalOpReason {
@@ -48,6 +48,14 @@ pub enum LocalOpReason {
     ApexInFace,
     /// The boundary of a planar face would cross itself.
     BoundaryCrosses,
+    /// Every face of the target was to be deleted.
+    NothingLeft,
+    /// The faces around the named deleted one do not close the gap it
+    /// leaves.
+    GapNotClosed,
+    /// The faces around the named deleted one close the gap in more than one
+    /// way.
+    GapAmbiguous,
     /// A face's loops reversed, or the volume is no longer positive.
     Inverted,
     /// A guarded comparison landed in the guard band.
@@ -100,6 +108,9 @@ impl LocalOpReason {
             L::VertexUnresolved { at } => (R::VertexUnresolved, None, Some(*at)),
             L::ApexInFace { face } => (R::ApexInFace, Some(face), None),
             L::BoundaryCrosses { face } => (R::BoundaryCrosses, Some(face), None),
+            L::NothingLeft => plain(R::NothingLeft),
+            L::GapNotClosed { face } => (R::GapNotClosed, Some(face), None),
+            L::GapAmbiguous { face } => (R::GapAmbiguous, Some(face), None),
             L::Inverted => plain(R::Inverted),
             L::AmbiguousGeometry { at } => (R::AmbiguousGeometry, None, Some(*at)),
             L::InvalidResult => plain(R::InvalidResult),

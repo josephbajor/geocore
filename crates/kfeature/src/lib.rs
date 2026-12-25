@@ -102,15 +102,15 @@ pub use feature::{
 pub use incremental::{RegenReport, Regenerator};
 pub use naming::edges::{EdgeRef, EdgeRefError};
 pub use naming::{
-    BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, VertexName,
+    BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, PieceNames, VertexName,
 };
 pub use params::{ParamError, Parameter, ParameterTable};
 pub use probe::{BodyProbe, EmbeddingCheck, EntityName, Named, NamedClearance, NamedLocation};
 pub use regen::{FeatureRecord, FeatureStatus, Measurement, QueryError, RegenResult};
 pub use serialize::{ParseError, ParseErrorKind, parse_document, write_document};
 pub use sketch::{
-    ConstraintRule, DimensionBinding, ProfileSelection, SketchDef, SketchDiagnosis, SketchFailure,
-    SketchMeasure, SketchProfile, SketchPurpose, SolvedSketch,
+    ConstraintRule, DimensionBinding, ProfileSelection, SketchDef, SketchDiagnosis,
+    SketchEditError, SketchFailure, SketchMeasure, SketchProfile, SketchPurpose, SolvedSketch,
 };
 
 /// The sketch crate, re-exported so documents can be built without a

@@ -15,6 +15,7 @@ use crate::document::IssueKind;
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, kernel};
 use crate::feature::{ExtrudeExtent as Extent, ExtrudeOptions, FeatureId, Placement, Profile};
+use crate::naming::FaceRole;
 use crate::naming::generated::{Motion, SegmentRoles, name_generated, sketch_roles};
 use crate::sketch::{ProfileSelection, SketchFailure, select};
 
@@ -132,9 +133,7 @@ pub(super) fn profiles(
                 // A sketch for a layout.
                 return Err(SketchFailure::NoProfile.into());
             }
-            let regions = (profiles.into_iter())
-                .map(|profile| (region_of(profile), sketch_roles(profile)))
-                .collect();
+            let regions = (profiles.into_iter()).map(region_of).collect();
             Ok((plane, regions))
         }
         Profile::Path(path) => {
@@ -144,11 +143,110 @@ pub(super) fn profiles(
     }
 }
 
-/// Facade region of a sketch profile.
-pub(super) fn region_of(profile: &ksketch::Profile) -> PlanarRegion {
-    (profile.holes.iter()).fold(PlanarRegion::new(lower(&profile.outer)), |region, hole| {
-        region.with_hole(lower(hole))
-    })
+/// Facade region of a sketch profile, and the roles of its segments.
+fn region_of(profile: &ksketch::Profile) -> (PlanarRegion, SegmentRoles) {
+    let mut roles = sketch_roles(profile);
+    let mut loops = (std::iter::once(&profile.outer).chain(&profile.holes))
+        .zip(&mut roles)
+        .map(|(boundary, roles)| whole_segments(lower(boundary), roles));
+    let outer = loops.next().unwrap_or_default();
+    let region = loops.fold(PlanarRegion::new(outer), PlanarRegion::with_hole);
+    (region, roles)
+}
+
+/// The loop with every run of segments that go on along one line, circle or
+/// ellipse as one segment, as the pieces of a split curve do: they bound one
+/// face. It has the least role of the run, which is that of the curve that
+/// was split as long as its id is there.
+fn whole_segments(segments: Vec<RegionSegment>, roles: &mut Vec<FaceRole>) -> Vec<RegionSegment> {
+    let ends: Option<Vec<Point2>> = segments.iter().map(RegionSegment::end).collect();
+    // A closed curve is a loop by itself.
+    let Some(ends) = ends.filter(|ends| ends.len() > 1 && ends.len() == roles.len()) else {
+        return segments;
+    };
+    let size = ends.iter().fold(0.0, |m: f64, p| m.max(p.norm()));
+    let tol = crate::geom::tolerance(size);
+    let starts = ends.iter().cycle().skip(ends.len() - 1).copied();
+    let mut out: Vec<(Point2, RegionSegment, FaceRole)> = Vec::with_capacity(segments.len());
+    for ((from, segment), role) in starts.zip(segments).zip(roles.iter().copied()) {
+        match out.last_mut() {
+            Some(last) if continues((last.0, &last.1), (from, &segment), tol) => {
+                (last.1, last.2) = (segment, last.2.min(role));
+            }
+            _ => out.push((from, segment, role)),
+        }
+    }
+    // Over the start of the loop.
+    if let [first, .., last] = out.as_mut_slice()
+        && continues((last.0, &last.1), (first.0, &first.1), tol)
+    {
+        (first.0, first.2) = (last.0, first.2.min(last.2));
+        out.pop();
+    }
+    if let [(from, segment, _)] = out.as_mut_slice() {
+        match *segment {
+            RegionSegment::Arc { center, .. } => {
+                let radius = (*from - center).norm();
+                *segment = RegionSegment::Circle { center, radius };
+            }
+            RegionSegment::EllipticArc {
+                center,
+                axis,
+                other,
+                ..
+            } => {
+                *segment = RegionSegment::Ellipse {
+                    center,
+                    axis,
+                    other,
+                };
+            }
+            _ => {}
+        }
+    }
+    *roles = out.iter().map(|(_, _, role)| *role).collect();
+    out.into_iter().map(|(_, segment, _)| segment).collect()
+}
+
+/// Whether `b` goes on where `a` ends, along the same curve in the same
+/// direction. Each comes with its start.
+fn continues(
+    (start, a): (Point2, &RegionSegment),
+    (joint, b): (Point2, &RegionSegment),
+    tol: f64,
+) -> bool {
+    use RegionSegment as S;
+    let near = |p: Point2, q: Point2| (p - q).norm() <= tol;
+    match (a, b) {
+        (S::Line { .. }, S::Line { to }) => {
+            let (before, after, chord) = (joint - start, *to - joint, *to - start);
+            let off = chord.x * before.y - chord.y * before.x;
+            before.dot(after) > 0.0 && off.abs() <= tol * chord.norm()
+        }
+        (
+            S::Arc { center, ccw, .. },
+            S::Arc {
+                center: c, ccw: w, ..
+            },
+        ) => ccw == w && near(*center, *c),
+        (
+            S::EllipticArc {
+                center,
+                axis,
+                other,
+                ccw,
+                ..
+            },
+            S::EllipticArc {
+                center: c,
+                axis: x,
+                other: o,
+                ccw: w,
+                ..
+            },
+        ) => ccw == w && near(*center, *c) && near(*axis, *x) && (other - o).abs() <= tol,
+        _ => false,
+    }
 }
 
 /// An evaluated extrusion.
@@ -451,6 +549,13 @@ fn extrude_one(
     };
     Ok(BuiltBody {
         body: created.body(),
-        names: name_generated(&edit.as_part(), &created, roles, motion, source)?,
+        names: name_generated(
+            &edit.as_part(),
+            ctx.document.piece_names(),
+            &created,
+            roles,
+            motion,
+            source,
+        )?,
     })
 }

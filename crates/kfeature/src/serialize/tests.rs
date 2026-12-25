@@ -3,7 +3,7 @@ use crate::feature::{
     BodyRef, BooleanOp, CombineMode, FaceRef, FeatureKind, HoleDepth, PatternLayout, Placement,
     PlacementBase, PolygonProfile, Profile, RigidMotion,
 };
-use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
+use crate::naming::{BlockSide, FaceName, FaceRole, NameStep, PieceNames};
 use crate::{Expr, FeatureId};
 
 pub(super) fn e(source: &str) -> Expr {
@@ -28,6 +28,8 @@ pub(super) fn every_kind_v3() -> Document {
 
 fn every_kind_v3_parts() -> (Document, FeatureId, FeatureId) {
     let mut doc = Document::new();
+    // What a document says by itself is gated by its own version.
+    doc.set_piece_names(PieceNames::ByPosition);
     doc.add_parameter("L", "100 mm").expect("param");
     doc.add_parameter("quote", "L * 2 ^ 3").expect("param");
     let block = doc.add_feature(
@@ -418,6 +420,7 @@ fn add_sketches(doc: &mut Document, block: FeatureId) -> FeatureId {
 fn version_1_documents_still_parse_with_the_certified_strategy() {
     let current = write_document(&every_kind());
     let mut old = Document::new();
+    old.set_piece_names(PieceNames::ByPosition);
     old.add_parameter("L", "100 mm").expect("param");
     old.add_feature(
         "block",

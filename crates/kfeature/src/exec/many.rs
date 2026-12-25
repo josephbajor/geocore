@@ -15,10 +15,15 @@
 //! parts keeps all of them to the end, because removing or covering a part
 //! takes a tool that reaches the separating one. So the sequence splits a
 //! face, or the body, or is refused, exactly where the final result shows
-//! it. What can differ are names: split pieces are numbered at every step,
-//! and a separated face can be joined again around the tool by a flush face
-//! of another. A result with a split or a merged face is therefore given up
-//! and the run repeated one by one.
+//! it. Named by source ([`PieceNames::BySource`]), the pieces of a face
+//! have the names the finished body gives them either way, and a joined face
+//! has the least of the names that went into it. Named by position they can
+//! differ: pieces are numbered at every step, and a separated face can be
+//! joined again around the tool by a flush face of another. There a result
+//! with a split or a merged face is given up.
+//!
+//! In place of a run that was given up its halves are tried, each of them
+//! again a run of clear tools, down to single tools.
 //!
 //! *A chain* ([`Chain`]: copies of the body at equal steps, each clear of
 //! all but its neighbours): every step meets what an earlier one met, one
@@ -27,20 +32,21 @@
 //! may merge: a merged face carries the least of the names that went into
 //! it, in whatever order they did.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use kernel::{
     BodyId, BooleanResult, BooleanToolsOutcome, BooleanToolsRequest, EdgeId, FaceId, Part,
 };
 
 use super::clear::Extents;
-use super::{BuiltBody, Context, combine, delete_bodies};
+use super::{BuiltBody, Context, combine_step, delete_bodies};
 use crate::document::CombineStrategy;
 use crate::failure::{FeatureFailure, kernel};
 use crate::feature::BooleanOp;
 use crate::geom::GeomError;
-use crate::naming::FaceName;
+use crate::naming::pieces::name_families;
 use crate::naming::propagate::propagate;
+use crate::naming::{FaceName, FaceNames, PieceNames};
 
 #[cfg(test)]
 thread_local! {
@@ -90,6 +96,7 @@ pub(super) fn apply(
         original: target.body.clone(),
         current: vec![target],
         last: 0,
+        families: BTreeSet::new(),
     };
     let mut settled = true;
     let mut rest = steps.as_slice();
@@ -98,15 +105,42 @@ pub(super) fn apply(
             break;
         };
         rest = after;
-        if run.len() > 1 && settled && state.together(ctx, op, run, chain)? {
-            continue;
+        // Parts of the run still to be applied, the next one last. A part
+        // that has to go one by one as a whole is tried by halves, which
+        // leaves the tools at fault alone after a few tries.
+        let mut parts = vec![run];
+        let mut tries = most_tries(run.len());
+        while let Some(part) = parts.pop() {
+            if part.len() > 1 && settled && tries > 0 {
+                if !state.together(ctx, op, part, chain)? {
+                    tries -= 1;
+                    let (first, second) = part.split_at(part.len() / 2);
+                    parts.extend([second, first]);
+                }
+                continue;
+            }
+            for step in part {
+                let splits = state.one(ctx, op, step)?;
+                settled &= chain.is_none() || !splits;
+            }
         }
-        for step in run {
-            let splits = state.one(ctx, op, step)?;
-            settled &= chain.is_none() || !splits;
+    }
+    // Pieces are named by the finished body, not by those on the way.
+    if steps.len() > 1 && !state.families.is_empty() {
+        let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
+        for built in &mut state.current {
+            let mut entries = built.names.entries().to_vec();
+            name_families(&part, &mut entries, &state.families)?;
+            built.names = FaceNames::new(entries);
         }
     }
     Ok(state.current)
+}
+
+/// How many parts of a run of `tools` may be refused before the rest of it
+/// goes one by one: enough to single out two tools, few beside the run.
+fn most_tries(tools: usize) -> u32 {
+    2 * tools.checked_ilog2().unwrap_or(0)
 }
 
 struct Progress {
@@ -114,6 +148,8 @@ struct Progress {
     current: Vec<BuiltBody>,
     /// Instance of the last tool applied.
     last: u32,
+    /// Faces whose pieces were named on the way.
+    families: BTreeSet<FaceName>,
 }
 
 impl Progress {
@@ -152,10 +188,11 @@ impl Progress {
     ) -> Result<bool, FeatureFailure> {
         let body = self.body(step)?;
         let consumed = self.consumed(body, std::slice::from_ref(step));
-        let next = combine(ctx, op, body, &step.tool, step.instance, &consumed)?;
+        let (next, families) = combine_step(ctx, op, body, &step.tool, step.instance, &consumed)?;
         let known = known_names([body, &step.tool]);
         let splits = next.iter().any(|built| !all_known(built, &known));
         self.current = next;
+        self.families.extend(families);
         self.last = step.instance;
         Ok(splits)
     }
@@ -190,26 +227,30 @@ impl Progress {
         let BooleanToolsOutcome::Success(BooleanResult::Created(created)) = outcome else {
             return Ok(false);
         };
+        let rule = ctx.document.piece_names();
         let accepted = if let [result] = created.bodies() {
             let part = edit.as_part();
             let operands: Vec<_> = std::iter::once(&body.names)
                 .chain(run.iter().map(|step| &step.tool.names))
                 .collect();
-            let named = propagate(&part, result, created.journal(), &operands, None)?;
+            let named = propagate(&part, rule, result, created.journal(), &operands, None)?;
             let merged = named.merged;
             let built = BuiltBody {
                 body: result.clone(),
                 names: named.names,
             };
             let known = known_names(std::iter::once(body).chain(run.iter().map(|s| &s.tool)));
-            (all_known(&built, &known)
-                && (chain.is_some() || merged == 0)
-                && !has_rings_alike(&part, result)?)
-            .then_some(built)
+            // Named by source, pieces have the names of the sequence.
+            let same_names = if chain.is_none() && rule == PieceNames::BySource {
+                built.names.unnamed_count() == 0
+            } else {
+                all_known(&built, &known) && (chain.is_some() || merged == 0)
+            };
+            (same_names && !has_rings_alike(&part, result)?).then_some((built, named.families))
         } else {
             None
         };
-        let Some(built) = accepted else {
+        let Some((built, families)) = accepted else {
             let made: Vec<&BodyId> = created.bodies().iter().collect();
             delete_bodies(ctx.session, &ctx.part, &made)?;
             return Ok(false);
@@ -217,6 +258,7 @@ impl Progress {
         let consumed = self.consumed(body, run);
         delete_bodies(ctx.session, &ctx.part, &consumed)?;
         self.current = vec![built];
+        self.families.extend(families);
         self.last = run.last().map_or(self.last, |step| step.instance);
         #[cfg(test)]
         TOGETHER.with(|count| count.set(count.get() + run.len()));

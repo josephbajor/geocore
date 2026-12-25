@@ -11,7 +11,7 @@ use crate::feature::{
     RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
-use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
+use crate::naming::{BlockSide, FaceName, FaceRole, NameStep, PieceNames};
 use crate::params::ParameterTable;
 
 pub(super) type R<T> = Result<T, ParseError>;
@@ -239,6 +239,7 @@ pub(super) fn face_name(node: &SExpr) -> R<FaceName> {
                 inner: wall_side(step_items.next("wall side")?)?,
             },
             "corner" => NameStep::Corner,
+            "beside" => NameStep::Beside(beside(step, step_items.rest())?),
             "instance" => NameStep::Instance {
                 feature: feature_id(&mut step_items)?,
                 instance: small(step_items.next("instance")?, "instance")?,
@@ -253,6 +254,29 @@ pub(super) fn face_name(node: &SExpr) -> R<FaceName> {
         role,
         path,
     })
+}
+
+/// The faces a piece borders on, as the names that are given out have them:
+/// at least one, ascending, themselves without piece steps.
+fn beside(step: &SExpr, nodes: &[SExpr]) -> R<Vec<FaceName>> {
+    let mut faces: Vec<FaceName> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        // Looked at before the name is read, so that names do not nest.
+        let steps = Items::whole(node, "face name")?.items.iter();
+        let mut steps = steps.filter_map(|step| tagged(step, "name step").ok());
+        if steps.any(|(head, _)| matches!(head, "split" | "beside")) {
+            return Err(expected("a face name without piece steps", node));
+        }
+        let face = face_name(node)?;
+        if faces.last().is_some_and(|last| *last >= face) {
+            return Err(expected("face names in ascending order", node));
+        }
+        faces.push(face);
+    }
+    if faces.is_empty() {
+        return Err(expected("at least one face name", step));
+    }
+    Ok(faces)
 }
 
 /// Whether a wall face is on the inner side.
@@ -600,6 +624,12 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 surface: face_surface(items.next("face surface")?)?,
             })
         }),
+        "delete-faces" => apart(|| {
+            Ok(FeatureKind::DeleteFaces {
+                target: body(items.next("target")?)?,
+                faces: face_names(items.next("deleted faces")?, "faces")?,
+            })
+        }),
         "drill" => apart(|| super::shapes::read_drill(&mut items)),
         "split" => apart(|| super::shapes::read_split(&mut items)),
         _ => return Err(expected("feature kind", node)),
@@ -774,8 +804,7 @@ fn feature(node: &SExpr, version: u32) -> R<Feature> {
 }
 
 /// Refuse a document-level list under a header without it.
-fn check_list(construct: &'static str, version: u32, node: &SExpr) -> R<()> {
-    let since = super::version::DOCUMENT_LISTS;
+fn check_list(construct: &'static str, version: u32, since: u32, node: &SExpr) -> R<()> {
     if version < since {
         return Err(error(
             ParseErrorKind::NewerConstruct { construct, since },
@@ -785,8 +814,28 @@ fn check_list(construct: &'static str, version: u32, node: &SExpr) -> R<()> {
     Ok(())
 }
 
-/// Combine strategy and rollback marker (with its position).
-fn settings(node: &SExpr, version: u32) -> R<(CombineStrategy, Option<(usize, Pos)>)> {
+/// What a `(settings ...)` list says.
+struct Settings {
+    strategy: CombineStrategy,
+    piece_names: PieceNames,
+    /// Rollback marker, with its position.
+    rollback: Option<(usize, Pos)>,
+}
+
+/// `(piece-names <rule>)`.
+fn piece_names(node: &SExpr, version: u32) -> R<PieceNames> {
+    let mut items = tagged_as(node, "piece-names")?;
+    check_list("piece-names", version, super::version::PIECE_NAMES, node)?;
+    let rule = items.next("piece name rule")?;
+    let found = match rule {
+        SExpr::Symbol(name, _) => PieceNames::from_name(name),
+        _ => None,
+    };
+    items.finish()?;
+    found.ok_or_else(|| expected("piece name rule", rule))
+}
+
+fn settings(node: &SExpr, version: u32) -> R<Settings> {
     let mut settings = tagged_as(node, "settings")?;
     let mut strategy_items = tagged_as(settings.next("combine strategy")?, "combine-strategy")?;
     let name_node = strategy_items.next("strategy name")?;
@@ -796,17 +845,25 @@ fn settings(node: &SExpr, version: u32) -> R<(CombineStrategy, Option<(usize, Po
     }
     .ok_or_else(|| expected("combine strategy", name_node))?;
     strategy_items.finish()?;
+    let piece_names = match settings.next_if("piece-names") {
+        Some(node) => piece_names(node, version)?,
+        None => PieceNames::ByPosition,
+    };
     let mut rollback = None;
     if let [marker, ..] = settings.remaining() {
         let mut items = tagged_as(marker, "rollback")?;
-        check_list("rollback", version, marker)?;
+        check_list("rollback", version, super::version::DOCUMENT_LISTS, marker)?;
         let count = small(items.next("number of active features")?, "feature count")?;
         items.finish()?;
         settings.next("rollback")?;
         rollback = usize::try_from(count).ok().map(|n| (n, marker.pos()));
     }
     settings.finish()?;
-    Ok((strategy, rollback))
+    Ok(Settings {
+        strategy,
+        piece_names,
+        rollback,
+    })
 }
 
 fn parameters(node: &SExpr) -> R<ParameterTable> {
@@ -878,16 +935,25 @@ pub(super) fn parse(text: &str) -> R<Document> {
             end,
         )
     };
-    let (strategy, rollback) = if version >= 2 {
+    let settings = if version >= 2 {
         settings(nodes.next().ok_or_else(|| missing("settings"))?, version)?
     } else {
-        (CombineStrategy::Certified, None)
+        Settings {
+            strategy: CombineStrategy::Certified,
+            piece_names: PieceNames::ByPosition,
+            rollback: None,
+        }
     };
     let parameters = parameters(nodes.next().ok_or_else(|| missing("parameters"))?)?;
     let mut features_node = nodes.next().ok_or_else(|| missing("features"))?;
     let mut configurations_node = None;
     if matches!(tagged(features_node, "features"), Ok(("configurations", _))) {
-        check_list("configurations", version, features_node)?;
+        check_list(
+            "configurations",
+            version,
+            super::version::DOCUMENT_LISTS,
+            features_node,
+        )?;
         configurations_node = Some(features_node);
         features_node = nodes.next().ok_or_else(|| missing("features"))?;
     }
@@ -905,12 +971,13 @@ pub(super) fn parse(text: &str) -> R<Document> {
     }
     let mut document = Document::from_parts(parameters, features, next_id)
         .map_err(|e| error(ParseErrorKind::Document(e), next_node.pos()))?;
-    document.set_combine_strategy(strategy);
+    document.set_combine_strategy(settings.strategy);
+    document.set_piece_names(settings.piece_names);
     document.format = version;
     if let Some(node) = configurations_node {
         configurations(node, &mut document)?;
     }
-    if let Some((count, pos)) = rollback {
+    if let Some((count, pos)) = settings.rollback {
         document
             .roll_back(count)
             .map_err(|e| error(ParseErrorKind::Document(e), pos))?;

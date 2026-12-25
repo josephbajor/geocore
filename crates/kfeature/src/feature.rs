@@ -371,7 +371,7 @@ pub enum FaceSurface {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SplitKeep {
     /// Both sides: first the bodies below the plane, then those above it,
-    /// by centroid on each side.
+    /// each side in the order of [`crate::PieceNames`].
     Both,
     /// The side local `z` points to.
     Above,
@@ -652,6 +652,17 @@ pub enum FeatureKind {
         /// The new surface.
         surface: FaceSurface,
     },
+    /// Take faces off a body through `delete_faces`; the faces around the gap
+    /// grow until they meet. All faces of a hole, a pocket or a boss go
+    /// together, a chamfer or a fillet by itself. The other faces keep their
+    /// names; those that become one again have the name they had before they
+    /// were split.
+    DeleteFaces {
+        /// Body the faces are taken off (consumed).
+        target: BodyRef,
+        /// Faces by persistent name (each covers its split pieces).
+        faces: Vec<FaceName>,
+    },
 }
 
 /// How a feature uses a referenced body.
@@ -692,6 +703,7 @@ impl FeatureKind {
             FeatureKind::Draft { .. } => "draft",
             FeatureKind::MoveFaces { .. } => "move-faces",
             FeatureKind::ReplaceFace { .. } => "replace-face",
+            FeatureKind::DeleteFaces { .. } => "delete-faces",
         }
     }
 
@@ -743,6 +755,7 @@ impl FeatureKind {
             | FeatureKind::Draft { target, .. }
             | FeatureKind::MoveFaces { target, .. }
             | FeatureKind::ReplaceFace { target, .. }
+            | FeatureKind::DeleteFaces { target, .. }
             | FeatureKind::Mirror {
                 target,
                 mode: MirrorMode::Image | MirrorMode::Unite,
@@ -838,7 +851,8 @@ impl FeatureKind {
             | FeatureKind::Scale { target, .. }
             | FeatureKind::Draft { target, .. }
             | FeatureKind::MoveFaces { target, .. }
-            | FeatureKind::ReplaceFace { target, .. } => {
+            | FeatureKind::ReplaceFace { target, .. }
+            | FeatureKind::DeleteFaces { target, .. } => {
                 refs.push((*target, BodyUse::Consume));
             }
             FeatureKind::Mirror { target, mode, .. } => refs.push((
@@ -921,7 +935,8 @@ impl FeatureKind {
             | FeatureKind::Scale { target, .. }
             | FeatureKind::Draft { target, .. }
             | FeatureKind::MoveFaces { target, .. }
-            | FeatureKind::ReplaceFace { target, .. } => f(target, Consume),
+            | FeatureKind::ReplaceFace { target, .. }
+            | FeatureKind::DeleteFaces { target, .. } => f(target, Consume),
             FeatureKind::Mirror { target, mode, .. } => {
                 let read = *mode == MirrorMode::Copy;
                 f(target, if read { Read } else { Consume });
@@ -973,7 +988,8 @@ impl FeatureKind {
             }
             FeatureKind::Shell { open: faces, .. }
             | FeatureKind::Draft { faces, .. }
-            | FeatureKind::MoveFaces { faces, .. } => out.extend(faces.iter()),
+            | FeatureKind::MoveFaces { faces, .. }
+            | FeatureKind::DeleteFaces { faces, .. } => out.extend(faces.iter()),
             FeatureKind::ReplaceFace { face, .. } => out.push(face),
             FeatureKind::OffsetFaces { faces, .. } => out.extend(faces.iter().map(|(f, _)| f)),
             _ => {}

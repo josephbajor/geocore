@@ -15,7 +15,7 @@ use kernel::{BodyId, EdgeId, Part, Point3, VertexId};
 use super::{EdgeName, FaceName, FaceNames, NameError, VertexName};
 use crate::geom::{GeomError, lexicographic};
 
-fn join(faces: &[FaceName], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+pub(super) fn join(faces: &[FaceName], f: &mut fmt::Formatter<'_>) -> fmt::Result {
     for (i, face) in faces.iter().enumerate() {
         if i > 0 {
             f.write_str("&")?;

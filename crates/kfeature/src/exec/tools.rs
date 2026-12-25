@@ -10,7 +10,7 @@ use super::{BuiltBody, Context};
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, kernel};
 use crate::feature::{ExtrudeOptions, FeatureId, FeatureKind, HoleDepth, PolygonProfile, Profile};
-use crate::geom::{Rigid, body_extent};
+use crate::geom::Rigid;
 use crate::naming::classify::{Construction, classify};
 
 /// Fraction of the diameter by which a hole tool starts above its plane, so
@@ -249,8 +249,7 @@ pub(super) fn through_depth(
     start: Point3,
     direction: Vec3,
 ) -> Result<f64, FeatureFailure> {
-    let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
-    let (lo, hi) = body_extent(&part, &target.body, start, direction)?;
+    let (lo, hi) = ctx.extent(&target.body, start, direction)?;
     Ok(hi.max(0.0) + THROUGH_MARGIN * (hi - lo))
 }
 

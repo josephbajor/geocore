@@ -9,9 +9,9 @@
 //! the half of a two-sided extrusion behind the profile plane when the
 //! draft folds there; [`NameStep::Wall`] for the side of a thin wall and
 //! [`NameStep::Corner`] for its round corners. Faces that still share a name
-//! get [`NameStep::Split`] in geometric order.
+//! are told apart as [`PieceNames`] says.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use kernel::{
     BodyCreated, FaceId, GeneratedFaceSource as Source, GeneratedLineage, OutlineFeature, Part,
@@ -19,7 +19,7 @@ use kernel::{
 
 use super::classify::ClassifyError;
 use super::propagate::{discriminate, same_support};
-use super::{FaceName, FaceNames, FaceRole, NameStep};
+use super::{FaceName, FaceNames, FaceRole, NameStep, PieceNames};
 use crate::feature::FeatureId;
 use crate::geom::{GeomError, face_support, tolerance};
 
@@ -69,6 +69,7 @@ pub(crate) enum Motion {
 /// `instance`) from a profile with `roles`.
 pub(crate) fn name_generated(
     part: &Part<'_>,
+    rule: PieceNames,
     created: &BodyCreated,
     roles: &SegmentRoles,
     motion: Motion,
@@ -80,7 +81,7 @@ pub(crate) fn name_generated(
         .map(|(face, sources)| (face, sources.as_slice()))
         .collect();
     let revisited = match motion {
-        Motion::Path => revisited(part, lineage, roles)?,
+        Motion::Path if rule == PieceNames::ByPosition => revisited(part, lineage, roles)?,
         _ => HashMap::new(),
     };
     let faces = part
@@ -117,7 +118,7 @@ pub(crate) fn name_generated(
         };
         base.push((face, Some(name), None));
     }
-    Ok(discriminate(part, base, None)?)
+    Ok(discriminate(part, rule, base, BTreeSet::new(), None)?.0)
 }
 
 fn piece_of(source: &Source) -> Option<usize> {
@@ -165,8 +166,8 @@ fn named(
 ///
 /// A whole circle has no corners to say which of two legs on one line made
 /// a tube, and before the generator reported it both were named by the
-/// first leg and told apart by [`NameStep::Split`]. Documents use those
-/// names, so they stay.
+/// first leg and told apart by [`NameStep::Split`]. Documents that name
+/// pieces by position use those names, so they stay there.
 fn revisited(
     part: &Part<'_>,
     lineage: &GeneratedLineage,

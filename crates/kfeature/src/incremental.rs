@@ -38,6 +38,7 @@ use crate::exec::{Built, BuiltBody, Context, execute, sweep_part};
 use crate::expr::{EvalError, Scope};
 use crate::failure::FeatureFailure;
 use crate::feature::{BodyRef, BodyUse, Feature, FeatureId, FeatureKind};
+use crate::naming::PieceNames;
 use crate::regen::{FeatureRecord, FeatureStatus, RegenResult};
 use crate::sketch::SolvedSketch;
 
@@ -49,6 +50,7 @@ struct Recipe {
     /// Values of the expressions of `kind`, then of `seed`.
     values: Vec<Result<f64, EvalError>>,
     strategy: CombineStrategy,
+    piece_names: PieceNames,
     /// Referenced bodies, in reference order.
     bodies: Vec<BodyId>,
     /// Build numbers of the referenced sketches.
@@ -69,6 +71,7 @@ struct Inputs<'a> {
     seed: Option<&'a FeatureKind>,
     values: Vec<Result<f64, EvalError>>,
     strategy: CombineStrategy,
+    piece_names: PieceNames,
     bodies: Vec<BodyId>,
     sketches: Vec<u64>,
 }
@@ -76,6 +79,7 @@ struct Inputs<'a> {
 impl Inputs<'_> {
     fn matches(&self, recipe: &Recipe) -> bool {
         self.strategy == recipe.strategy
+            && self.piece_names == recipe.piece_names
             && self.bodies == recipe.bodies
             && self.sketches == recipe.sketches
             && self.values.len() == recipe.values.len()
@@ -90,6 +94,7 @@ impl Inputs<'_> {
             seed: self.seed.cloned(),
             values: self.values,
             strategy: self.strategy,
+            piece_names: self.piece_names,
             bodies: self.bodies,
             sketches: self.sketches,
         }
@@ -360,6 +365,7 @@ impl Regenerator {
                 sketches: &self.model.sketches,
                 strategy: document.combine_strategy(),
                 one_by_one: self.one_by_one,
+                extent: std::cell::RefCell::default(),
             };
             let outcome = execute(&mut ctx, feature);
             self.builds += 1;
@@ -444,6 +450,7 @@ impl Regenerator {
             seed,
             values: exprs.map(|expr| expr.eval(scope)).collect(),
             strategy: document.combine_strategy(),
+            piece_names: document.piece_names(),
             bodies: bodies
                 .filter_map(|(body, _)| self.model.bodies.get(&body))
                 .map(|built| built.body.clone())

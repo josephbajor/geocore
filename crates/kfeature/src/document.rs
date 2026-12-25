@@ -6,6 +6,7 @@ use std::fmt;
 use crate::configuration::Configuration;
 use crate::expr::{Expr, ExprError, is_valid_identifier};
 use crate::feature::{BodyRef, BodyUse, Feature, FeatureId, FeatureKind};
+use crate::naming::PieceNames;
 use crate::params::{ParamError, ParameterTable};
 
 /// What is wrong with one reference in the history.
@@ -149,6 +150,7 @@ pub struct Document {
     pub(crate) features: Vec<Feature>,
     pub(crate) next_id: u64,
     pub(crate) strategy: CombineStrategy,
+    pub(crate) piece_names: PieceNames,
     /// Number of active features when fewer than all.
     pub(crate) rollback: Option<usize>,
     /// Named sets of parameter overrides, in declaration order.
@@ -166,6 +168,7 @@ impl PartialEq for Document {
             && self.features == other.features
             && self.next_id == other.next_id
             && self.strategy == other.strategy
+            && self.piece_names == other.piece_names
             && self.rollback == other.rollback
             && self.configurations == other.configurations
     }
@@ -187,6 +190,7 @@ impl Document {
             features: Vec::new(),
             next_id: 1,
             strategy: CombineStrategy::default(),
+            piece_names: PieceNames::default(),
             rollback: None,
             configurations: Vec::new(),
             format: crate::serialize::BASE_VERSION,
@@ -214,6 +218,7 @@ impl Document {
             features,
             next_id,
             strategy: CombineStrategy::default(),
+            piece_names: PieceNames::default(),
             rollback: None,
             configurations: Vec::new(),
             format: crate::serialize::BASE_VERSION,
@@ -228,6 +233,19 @@ impl Document {
     /// Choose the Boolean strategy of every combining feature.
     pub fn set_combine_strategy(&mut self, strategy: CombineStrategy) {
         self.strategy = strategy;
+    }
+
+    /// How the pieces of split faces are named and the bodies of one result
+    /// ordered.
+    pub const fn piece_names(&self) -> PieceNames {
+        self.piece_names
+    }
+
+    /// Choose how the pieces of split faces are named and the bodies of one
+    /// result ordered. References the features hold to such pieces and
+    /// bodies are not rewritten.
+    pub fn set_piece_names(&mut self, rule: PieceNames) {
+        self.piece_names = rule;
     }
 
     /// Parameters.

@@ -5,18 +5,20 @@
 //! target live; the target is consumed and swept after regeneration. A
 //! refusal leaves the part unchanged.
 
-use kernel::{FaceId, OffsetFacesRequest, ShellBodyRequest, ShellOutcome, ShellRefusal};
+use kernel::{FaceId, OffsetFacesRequest, Part, ShellBodyRequest, ShellOutcome, ShellRefusal};
 
 use super::{BuiltBody, Context};
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, ShellReason, kernel};
 use crate::feature::{BodyRef, FeatureId, ShellSide};
+use crate::naming::pieces::{Found, resolve_piece};
 use crate::naming::propagate::propagate;
 use crate::naming::shell::name_shell;
 use crate::naming::{FaceName, FaceNames};
 
-/// Every face (split pieces included) carrying each listed name.
+/// The faces each listed name stands for (see [`resolve_piece`]).
 pub(super) fn resolve_all(
+    part: &Part<'_>,
     names: &FaceNames,
     listed: &[&FaceName],
 ) -> Result<Vec<Vec<FaceId>>, FeatureFailure> {
@@ -24,7 +26,7 @@ pub(super) fn resolve_all(
         .iter()
         .enumerate()
         .map(|(index, name)| {
-            let pieces = names.resolve_pieces(name);
+            let pieces = resolve_piece(part, names, name).map_err(FeatureFailure::Geometry)?;
             if pieces.is_empty() {
                 Err(FeatureFailure::FaceUnresolved {
                     index: u32::try_from(index).unwrap_or(u32::MAX),
@@ -36,6 +38,23 @@ pub(super) fn resolve_all(
             }
         })
         .collect()
+}
+
+/// The faces a list of names stands for, in the order of the list.
+pub(super) fn resolve_listed(
+    part: &Part<'_>,
+    names: &FaceNames,
+    listed: &[FaceName],
+) -> Result<Vec<FaceId>, FeatureFailure> {
+    let each: Vec<&FaceName> = listed.iter().collect();
+    let mut out = Found::new();
+    for (name, faces) in listed.iter().zip(resolve_all(part, names, &each)?) {
+        let joined = names.resolve_pieces(name).is_empty();
+        for face in faces {
+            out.push(name, joined, face);
+        }
+    }
+    Ok(out.into_items())
 }
 
 fn refused(names: &FaceNames, refusal: ShellRefusal) -> FeatureFailure {
@@ -63,15 +82,15 @@ pub(super) fn shell(
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     let target = ctx.input(target)?.clone();
     let thickness = ctx.positive(thickness, "shell thickness")?;
-    let listed: Vec<&FaceName> = open.iter().collect();
-    let faces: Vec<FaceId> = resolve_all(&target.names, &listed)?
-        .into_iter()
-        .flatten()
-        .collect();
+    let faces = {
+        let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
+        resolve_listed(&part, &target.names, open)?
+    };
     let side = match side {
         ShellSide::Inward => kernel::ShellSide::Inward,
         ShellSide::Outward => kernel::ShellSide::Outward,
     };
+    let rule = ctx.document.piece_names();
     let mut edit = ctx
         .session
         .edit_part(ctx.part.clone())
@@ -89,13 +108,13 @@ pub(super) fn shell(
     let part = edit.as_part();
     let mut out = Vec::with_capacity(created.bodies().len());
     for body in created.bodies() {
-        let names = name_shell(&part, body, created.journal(), &target.names, id)?;
+        let names = name_shell(&part, rule, body, created.journal(), &target.names, id)?;
         out.push(BuiltBody {
             body: body.clone(),
             names,
         });
     }
-    super::in_output_order(&part, out)
+    super::in_output_order(&part, rule, out)
 }
 
 /// Move the named faces of `target` by their signed outward distances.
@@ -113,11 +132,20 @@ pub(super) fn offset(
         .map(|(_, distance)| ctx.eval(distance))
         .collect::<Result<Vec<f64>, _>>()?;
     let listed: Vec<&FaceName> = faces.iter().map(|(name, _)| name).collect();
-    let offsets: Vec<(FaceId, f64)> = resolve_all(&target.names, &listed)?
-        .into_iter()
-        .zip(distances)
-        .flat_map(|(pieces, distance)| pieces.into_iter().map(move |face| (face, distance)))
-        .collect();
+    let pieces = {
+        let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
+        resolve_all(&part, &target.names, &listed)?
+    };
+    // One face by two distances is for the facade to refuse.
+    let mut offsets = Found::new();
+    for ((name, pieces), distance) in listed.into_iter().zip(pieces).zip(distances) {
+        let joined = target.names.resolve_pieces(name).is_empty();
+        for face in pieces {
+            offsets.push(name, joined, (face, distance));
+        }
+    }
+    let offsets: Vec<(FaceId, f64)> = offsets.into_items();
+    let rule = ctx.document.piece_names();
     let mut edit = ctx
         .session
         .edit_part(ctx.part.clone())
@@ -135,7 +163,7 @@ pub(super) fn offset(
     let part = edit.as_part();
     let mut out = Vec::with_capacity(created.bodies().len());
     for body in created.bodies() {
-        let named = propagate(&part, body, created.journal(), &[&target.names], None)?;
+        let named = propagate(&part, rule, body, created.journal(), &[&target.names], None)?;
         out.push(BuiltBody {
             body: body.clone(),
             names: named.names,

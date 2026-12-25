@@ -413,7 +413,7 @@ impl RegenResult {
     pub fn resolve_edge_ref(&self, body: BodyRef, edge: &EdgeRef) -> Result<EdgeId, QueryError> {
         let built = self.built(body)?;
         let part = self.session.part(self.part.clone())?;
-        resolve_edge_ref(&part, &built.body, &built.names, edge).map_err(QueryError::Edge)
+        resolve_edge_ref(&part, &built.names, edge).map_err(QueryError::Edge)
     }
 
     /// Every edge between the two faces of `edge` (its `nth` ignored), in
@@ -421,7 +421,7 @@ impl RegenResult {
     pub fn edges_between(&self, body: BodyRef, edge: &EdgeRef) -> Result<Vec<EdgeId>, QueryError> {
         let built = self.built(body)?;
         let part = self.session.part(self.part.clone())?;
-        edges_between(&part, &built.body, &built.names, edge).map_err(QueryError::Edge)
+        edges_between(&part, &built.names, edge).map_err(QueryError::Edge)
     }
 
     /// Names of every vertex of a body.

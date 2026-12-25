@@ -132,7 +132,14 @@ pub(super) fn turn_one(
     let source = (feature, instance);
     Ok(BuiltBody {
         body: created.body(),
-        names: name_generated(&edit.as_part(), &created, &roles, Motion::Forward, source)?,
+        names: name_generated(
+            &edit.as_part(),
+            ctx.document.piece_names(),
+            &created,
+            &roles,
+            Motion::Forward,
+            source,
+        )?,
     })
 }
 

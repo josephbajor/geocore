@@ -5,7 +5,7 @@ use super::{assert_volume, e, e3, rect, tilted};
 use crate::exec::many::TOGETHER;
 use crate::{
     BodyRef, CombineMode, Document, FeatureFailure, FeatureId, FeatureKind, FeatureStatus,
-    HoleDepth, PatternLayout, Placement, Profile, RegenResult,
+    HoleDepth, PatternLayout, PieceNames, Placement, Profile, RegenResult,
 };
 
 /// Regenerate both ways, compare, and return the model and how many tools
@@ -136,10 +136,11 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
         [&'static str; 4],
         [&'static str; 3],
         u32,
-        usize,
+        [usize; 2],
         f64,
     );
-    // Profile, height and depth, count, tools together, volume.
+    // Profile, height and depth, count, tools together by the rule for the
+    // names of pieces, volume.
     let cases: [Case; 6] = [
         // Slots across the plate: the top falls into strips.
         (
@@ -147,7 +148,7 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
             ["1", "-1", "1.5", "4"],
             ["0.5", "1", "2"],
             5,
-            0,
+            [4, 0],
             60.0 - 5.0 * 0.75,
         ),
         // Pockets inside it: nothing splits.
@@ -156,7 +157,7 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
             ["1", "1", "1.5", "2"],
             ["0.5", "1", "2"],
             5,
-            4,
+            [4, 4],
             60.0 - 5.0 * 0.25,
         ),
         // Ribs flush with the plate's sides.
@@ -165,7 +166,7 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
             ["1", "0", "1.5", "3"],
             ["1", "1", "2"],
             5,
-            0,
+            [4, 0],
             60.0 + 5.0 * 1.5,
         ),
         // Ribs inside.
@@ -174,7 +175,7 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
             ["1", "1", "1.5", "2"],
             ["1", "1", "2"],
             5,
-            4,
+            [4, 4],
             60.0 + 5.0 * 0.5,
         ),
         // Overlapping bosses: a step of 2 against a width of 3.
@@ -183,7 +184,7 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
             ["1", "1", "4", "2"],
             ["1", "1", "2"],
             5,
-            0,
+            [0, 0],
             60.0 + 11.0,
         ),
         // Bosses that touch along a face.
@@ -192,13 +193,17 @@ fn split_joined_and_meeting_tools_keep_the_names_of_the_sequence() {
             ["1", "1", "3", "2"],
             ["1", "1", "2"],
             5,
-            0,
+            [0, 0],
             60.0 + 10.0,
         ),
     ];
-    for placement in [Placement::world(), tilted()] {
+    let rules = [PieceNames::BySource, PieceNames::ByPosition];
+    for (placement, rule) in (0..4).map(|i| (i / 2, i % 2)) {
+        let placement = [Placement::world(), tilted()][placement].clone();
         for (mode, [x0, y0, x1, y1], [z, h, step], count, expected, volume) in cases {
+            let expected = expected[rule];
             let (mut doc, _) = plate(&placement, "20", "3");
+            doc.set_piece_names(rules[rule]);
             let row = repeated(
                 &mut doc,
                 &placement,
@@ -335,7 +340,7 @@ fn failures_are_those_of_the_sequence() {
 fn random_patterns_match_the_sequence() {
     let mut random = Random(0x2545_F491_4F6C_DD1D);
     let (mut together, mut clean) = (0, 0);
-    let rounds = 14;
+    let rounds = std::env::var("KFEATURE_SWEEP").map_or(14, |n| n.parse().expect("n"));
     for round in 0..rounds {
         let placement = if round % 4 == 3 {
             tilted()
@@ -344,38 +349,45 @@ fn random_patterns_match_the_sequence() {
         };
         let mut pick = |low: usize, high: usize| low + random.below(high - low + 1);
         let half = |n: usize| format!("{n} / 2");
-        let (mut doc, base) = plate(&placement, "12", "4");
-        let (x, y) = (pick(0, 6), pick(0, 7));
-        let (w, d) = (pick(1, 3), pick(1, 5));
-        let profile = rect(&half(x), &half(y), &half(x + w), &half(y + d));
-        let count = u32::try_from(pick(3, 7)).expect("small");
-        let direction = if round % 4 == 3 {
-            along(&placement)
-        } else {
-            [["1", "0", "0"], ["0", "1", "0"], ["1", "1", "0"]][pick(0, 2)]
-        };
-        let step = half(pick(1, 7));
-        let layout = linear(direction, &step, count);
-        if pick(0, 4) == 0 {
-            let target = BodyRef::first(base);
-            let kind = FeatureKind::BodyPattern {
-                target,
-                layout,
-                unite: true,
-            };
-            doc.add_feature("copies", kind);
-        } else {
-            let mode = if pick(0, 1) == 0 {
-                CombineMode::Add
+        let (mut doc, mut base) = plate(&placement, "12", "4");
+        // Every third part has its pieces named by position; every second one
+        // has a second pattern, on what the first left.
+        if round % 3 == 2 {
+            doc.set_piece_names(PieceNames::ByPosition);
+        }
+        for _ in 0..1 + round % 2 {
+            let (x, y) = (pick(0, 6), pick(0, 7));
+            let (w, d) = (pick(1, 3), pick(1, 5));
+            let profile = rect(&half(x), &half(y), &half(x + w), &half(y + d));
+            let count = u32::try_from(pick(3, 7)).expect("small");
+            let direction = if round % 4 == 3 {
+                along(&placement)
             } else {
-                CombineMode::Cut
+                [["1", "0", "0"], ["0", "1", "0"], ["1", "1", "0"]][pick(0, 2)]
             };
-            let tool = (
-                profile,
-                ["0", "1 / 2", "1"][pick(0, 2)],
-                ["1 / 2", "1"][pick(0, 1)],
-            );
-            repeated(&mut doc, &placement, mode, tool, layout);
+            let step = half(pick(1, 7));
+            let layout = linear(direction, &step, count);
+            if pick(0, 4) == 0 {
+                let target = BodyRef::first(base);
+                let kind = FeatureKind::BodyPattern {
+                    target,
+                    layout,
+                    unite: true,
+                };
+                base = doc.add_feature("copies", kind);
+            } else {
+                let mode = if pick(0, 1) == 0 {
+                    CombineMode::Add
+                } else {
+                    CombineMode::Cut
+                };
+                let tool = (
+                    profile,
+                    ["0", "1 / 2", "1"][pick(0, 2)],
+                    ["1 / 2", "1"][pick(0, 1)],
+                );
+                base = repeated(&mut doc, &placement, mode, tool, layout);
+            }
         }
         let (model, count) = both(&doc);
         together += count;

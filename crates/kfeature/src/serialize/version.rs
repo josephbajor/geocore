@@ -5,7 +5,7 @@ use crate::document::{CombineStrategy, Document};
 use crate::feature::{
     ChamferShape, ExtrudeExtent, ExtrudeOptions, FeatureKind, PatternLayout, Profile,
 };
-use crate::naming::{FaceName, FaceRole, NameStep};
+use crate::naming::{FaceName, FaceRole, NameStep, PieceNames};
 use crate::sketch::{ProfileSelection, SketchProfile};
 
 fn kind_since(kind: &FeatureKind) -> u32 {
@@ -17,6 +17,7 @@ fn kind_since(kind: &FeatureKind) -> u32 {
         {
             7
         }
+        FeatureKind::DeleteFaces { .. } => 8,
         FeatureKind::Drill(_) | FeatureKind::Split { .. } => 7,
         FeatureKind::Pattern { layout, .. } | FeatureKind::BodyPattern { layout, .. }
             if !matches!(
@@ -95,6 +96,7 @@ fn name_since(name: &FaceName) -> u32 {
             | NameStep::Piece(_)
             | NameStep::Instance { .. } => 4,
             NameStep::Wall { .. } | NameStep::Corner => 6,
+            NameStep::Beside(_) => PIECE_NAMES,
         })
         .max()
         .unwrap_or(1);
@@ -115,6 +117,9 @@ pub(super) fn newer_construct(kind: &FeatureKind, version: u32) -> Option<(&'sta
         .map(|since| ("face name", since))
 }
 
+/// First version with [`PieceNames::BySource`] and the names it gives.
+pub(super) const PIECE_NAMES: u32 = 8;
+
 /// First version with the rollback marker and configurations.
 pub(super) const DOCUMENT_LISTS: u32 = 5;
 
@@ -128,6 +133,10 @@ pub(super) fn of(document: &Document) -> u32 {
     let settings = match document.combine_strategy() {
         CombineStrategy::Certified => 1,
         _ => 2,
+    };
+    let settings = match document.piece_names() {
+        PieceNames::ByPosition => settings,
+        PieceNames::BySource => PIECE_NAMES,
     };
     let lists = if document.rollback().is_some() || !document.configurations().is_empty() {
         DOCUMENT_LISTS

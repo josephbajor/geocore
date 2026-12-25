@@ -29,11 +29,12 @@ mod sweep;
 mod tools;
 mod transform;
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kernel::{
     BodyId, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanRefusal, BooleanResult,
-    CopyBodyRequest, DeleteBodiesRequest, MeasureBodyRequest, Part, PartId, Session,
+    CopyBodyRequest, DeleteBodiesRequest, MeasureBodyRequest, Part, PartId, Point3, Session, Vec3,
 };
 
 pub use placement::MAX_PATTERN_COUNT;
@@ -43,9 +44,10 @@ use crate::document::{CombineStrategy, Document};
 use crate::expr::Scope;
 use crate::failure::{FeatureFailure, GeneralBooleanReason, InputError, kernel};
 use crate::feature::{BodyRef, BooleanOp, Feature, FeatureId, FeatureKind, PatternLayout};
-use crate::geom::{GeomError, lexicographic};
+use crate::geom::{GeomError, body_extent, lexicographic};
+use crate::naming::pieces::distinguish;
 use crate::naming::propagate::propagate;
-use crate::naming::{FaceNames, NameStep};
+use crate::naming::{FaceName, FaceNames, NameStep, PieceNames};
 use crate::sketch::{SolveError, SolvedSketch};
 
 /// One live body with its face names.
@@ -69,6 +71,16 @@ pub(crate) struct Context<'a> {
     /// Apply the tools of a feature one Boolean at a time even where
     /// [`many`] would apply them together.
     pub one_by_one: bool,
+    /// Last extent [`Context::extent`] computed.
+    pub extent: RefCell<Option<Extent>>,
+}
+
+/// Range of `(p - origin) · direction` over a body.
+pub(crate) struct Extent {
+    body: BodyId,
+    direction: Vec3,
+    origin: Point3,
+    range: (f64, f64),
 }
 
 /// What one feature produced.
@@ -85,6 +97,34 @@ impl Context<'_> {
         self.bodies
             .get(&reference)
             .ok_or(FeatureFailure::DanglingBody(reference))
+    }
+
+    /// Range of `(p - origin) · direction` over a body. Bodies never change,
+    /// so the parallel tools of a feature share one pass over their target.
+    pub(crate) fn extent(
+        &self,
+        body: &BodyId,
+        origin: Point3,
+        direction: Vec3,
+    ) -> Result<(f64, f64), FeatureFailure> {
+        let mut last = self.extent.borrow_mut();
+        let known = (last.as_ref()).filter(|e| e.body == *body && e.direction == direction);
+        if let Some(known) = known {
+            let shift = (origin - known.origin).dot(direction);
+            return Ok((known.range.0 - shift, known.range.1 - shift));
+        }
+        let part = self
+            .session
+            .part(self.part.clone())
+            .map_err(kernel("part"))?;
+        let range = body_extent(&part, body, origin, direction)?;
+        *last = Some(Extent {
+            body: body.clone(),
+            direction,
+            origin,
+            range,
+        });
+        Ok(range)
     }
 }
 
@@ -220,6 +260,7 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
             placement,
             surface,
         } => local::replace_face(ctx, *target, face, placement, surface)?,
+        FeatureKind::DeleteFaces { target, faces } => local::delete_faces(ctx, *target, faces)?,
         FeatureKind::Transform {
             source,
             motion,
@@ -243,6 +284,7 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
             let part = edit.as_part();
             let named = propagate(
                 &part,
+                ctx.document.piece_names(),
                 &created.body(),
                 created.journal(),
                 &[&source.names],
@@ -258,10 +300,8 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
 }
 
 /// Facade Boolean of two named bodies with the document's strategy,
-/// naming every result body. Result bodies are ordered by their centroid
-/// (lexicographic `x, y, z`), so output indices follow geometry rather than
-/// engine order. On success the bodies in `consumed` (feature-internal
-/// operands) are deleted.
+/// naming every result body, in the order of [`in_output_order`]. On success
+/// the bodies in `consumed` (feature-internal operands) are deleted.
 pub(crate) fn combine(
     ctx: &mut Context<'_>,
     op: BooleanOp,
@@ -270,6 +310,19 @@ pub(crate) fn combine(
     instance: u32,
     consumed: &[&BodyId],
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
+    combine_step(ctx, op, target, tool, instance, consumed).map(|(bodies, _)| bodies)
+}
+
+/// [`combine`], and the faces whose pieces it named anew.
+fn combine_step(
+    ctx: &mut Context<'_>,
+    op: BooleanOp,
+    target: &BuiltBody,
+    tool: &BuiltBody,
+    instance: u32,
+    consumed: &[&BodyId],
+) -> Result<(Vec<BuiltBody>, BTreeSet<FaceName>), FeatureFailure> {
+    let rule = ctx.document.piece_names();
     let operation = match op {
         BooleanOp::Unite => BooleanOperation::Unite,
         BooleanOp::Subtract => BooleanOperation::Subtract,
@@ -291,7 +344,7 @@ pub(crate) fn combine(
         BooleanOutcome::Success(BooleanResult::Created(created)) => created,
         BooleanOutcome::Success(BooleanResult::ProvenEmpty) => {
             delete_bodies(ctx.session, &ctx.part, consumed)?;
-            return Ok(Vec::new());
+            return Ok((Vec::new(), BTreeSet::new()));
         }
         BooleanOutcome::Refused(BooleanRefusal::General(refusal)) => {
             let (reason, at) = GeneralBooleanReason::of(&refusal);
@@ -314,9 +367,11 @@ pub(crate) fn combine(
     };
     let part = edit.as_part();
     let mut out = Vec::with_capacity(created.bodies().len());
+    let mut families = BTreeSet::new();
     for body in created.bodies() {
         let named = propagate(
             &part,
+            rule,
             body,
             created.journal(),
             &[&target.names, &tool.names],
@@ -326,27 +381,50 @@ pub(crate) fn combine(
             body: body.clone(),
             names: named.names,
         });
+        families.extend(named.families);
     }
-    let out = in_output_order(&part, out)?;
+    let out = in_output_order(&part, rule, out)?;
     delete_bodies(ctx.session, &ctx.part, consumed)?;
-    Ok(out)
+    Ok((out, families))
 }
 
-/// The bodies one operation made, ordered by [`body_key`]; measured only
-/// when there is an order to find.
+/// The bodies one operation made, in output order: by the faces that only
+/// they have, as far as the document's rule asks for that and there are any,
+/// then by [`body_key`]. Measured only when there is an order to find.
 fn in_output_order(
     part: &Part<'_>,
+    rule: PieceNames,
     bodies: Vec<BuiltBody>,
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     if bodies.len() < 2 {
         return Ok(bodies);
     }
-    let mut keyed = bodies
-        .into_iter()
-        .map(|built| Ok((body_key(part, &built.body)?, built)))
+    let sources = match rule {
+        PieceNames::ByPosition => vec![Vec::new(); bodies.len()],
+        PieceNames::BySource => body_sources(&bodies),
+    };
+    let mut keyed = (bodies.into_iter().zip(sources))
+        .map(|(built, sources)| Ok((sources, body_key(part, &built.body)?, built)))
         .collect::<Result<Vec<_>, GeomError>>()?;
-    keyed.sort_by(|a, b| lexicographic(&a.0, &b.0));
-    Ok(keyed.into_iter().map(|(_, built)| built).collect())
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| lexicographic(&a.1, &b.1)));
+    Ok(keyed.into_iter().map(|(_, _, built)| built).collect())
+}
+
+/// For every body the names of faces that together no other one has.
+fn body_sources(bodies: &[BuiltBody]) -> Vec<Vec<FaceName>> {
+    let faces: Vec<BTreeSet<FaceName>> = (bodies.iter())
+        .map(|built| {
+            let names = built.names.entries().iter();
+            names
+                .filter_map(|(_, name)| name.as_ref())
+                .map(FaceName::coarse)
+                .collect()
+        })
+        .collect();
+    let sets: Vec<BTreeSet<&FaceName>> = faces.iter().map(|set| set.iter().collect()).collect();
+    (distinguish(&sets).into_iter())
+        .map(|key| key.into_iter().cloned().collect())
+        .collect()
 }
 
 /// Geometric order key of a result body: its closed-form centroid, else

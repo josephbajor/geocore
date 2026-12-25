@@ -280,3 +280,97 @@ fn an_extrusion_ends_at_a_parallel_face_and_past_it() {
         );
     }
 }
+
+/// Over an ellipse and over a spline closed by a line, up to a face
+/// parallel to the sketch and past it. A slanted end is cut off by a half
+/// space as large as the solid, and how large a solid with such a face is
+/// cannot be asked yet; the cut itself would be the next refusal.
+#[test]
+fn an_extrusion_of_a_free_form_outline_ends_at_a_face() {
+    use super::derived_sketch::extrude as over;
+    use crate::geom::GeomError;
+    use crate::{FeatureFailure, FeatureStatus, SketchDef};
+    use ksketch::{ExtendedConstraint as X, Sketch, SplineKind};
+    let outlines = [true, false].map(|ellipse| {
+        let mut s = Sketch::new();
+        let at = [
+            (0.03, 0.08),
+            (0.05, 0.08),
+            (0.03, 0.09),
+            (0.01, 0.08),
+            (0.03, 0.07),
+        ]
+        .map(|(x, y)| s.add_point(x, y).expect("point"));
+        for point in at {
+            s.fix_point(point).expect("fix");
+        }
+        if ellipse {
+            let ellipse = (s.add_ellipse(at[0], at[1], 0.01, false)).expect("ellipse");
+            let value = 0.01;
+            s.add_extended_constraint(X::MinorSemiAxis { ellipse, value })
+                .expect("second axis");
+            return (s, PI * 0.02 * 0.01);
+        }
+        let through = [at[1], at[2], at[3], at[4], at[1]];
+        s.add_spline(SplineKind::Interpolated, &through[..4], false)
+            .expect("spline");
+        s.add_line(at[4], at[1], false).expect("line");
+        // Three cubics through four points, zero second derivatives at the
+        // ends: checked below against the same outline over a given height.
+        (s, f64::NAN)
+    });
+    // Each in one placement: such a solid takes seconds to build unoptimized.
+    for ((outline, area), placement) in outlines.iter().zip([Placement::world(), tilted()]) {
+        let (mut doc, _, slanted) = wedge(&placement);
+        params(
+            &mut doc,
+            &[("T", 0.02), ("L", 0.1), ("W", 0.05), ("h", 0.03)],
+        );
+        let shifted = placement.clone().with_offset(e3("0", "0", "-0.01"));
+        let sketch = doc.add_feature(
+            "sketch",
+            FeatureKind::Sketch(Box::new(SketchDef::new(shifted, outline.clone()))),
+        );
+        let plain = doc.add_feature("plain", over(sketch, "h"));
+        let plate = plate_in(&mut doc, &placement);
+        let mut kind = over(sketch, "o");
+        if let FeatureKind::Extrude { options, .. } = &mut kind {
+            options.extent = ExtrudeExtent::UpToFace(FaceRef {
+                body: BodyRef::first(plate),
+                face: FaceName::new(plate, FaceRole::CapEnd),
+            });
+        }
+        let post = doc.add_feature("post", kind);
+        assert_round_trip(&doc);
+        let mut kept = crate::Regenerator::new();
+        for [t, o] in [[0.02, 0.0], [0.03, -0.004]] {
+            params(&mut doc, &[("T", t), ("o", o)]);
+            let model = kept.regenerate(&doc);
+            assert!(model.is_clean(), "{:?}", model.records());
+            let volume = |id| model.measure(BodyRef::first(id)).expect("solid").volume;
+            let area = if area.is_nan() {
+                volume(plain) / 0.03
+            } else {
+                *area
+            };
+            let expected = area * (t + 0.01 + o);
+            assert!((volume(post) - expected).abs() < 1e-9 * expected, "{t} {o}");
+            assert!(volume(post) > 1e-6);
+        }
+        params(&mut doc, &[("o", 0.0)]);
+        options(&mut doc, post).extent = ExtrudeExtent::UpToFace(slanted);
+        let model = kept.regenerate(&doc);
+        assert!(
+            matches!(
+                model.status(post),
+                Some(FeatureStatus::Failed(FeatureFailure::Geometry(
+                    GeomError::UnsupportedSurface(_)
+                )))
+            ),
+            "{:?}",
+            model.status(post)
+        );
+    }
+}
+
+const PI: f64 = core::f64::consts::PI;

@@ -11,12 +11,14 @@
 //! come from. When a support cannot be read, journal piece 0 keeps the
 //! name. Faces without lineage use the geometric fallback of
 //! [`super::propagate`]; several faces left with one name are
-//! discriminated by [`NameStep::Split`] in geometric order.
+//! told apart as [`PieceNames`] says.
 
-use kernel::{BodyId, ChangeJournal, Part};
+use std::collections::{BTreeSet, HashMap};
 
-use super::propagate::{discriminate, face_lineage, geometric_match, same_support};
-use super::{FaceName, FaceNames, NameStep};
+use kernel::{BodyId, ChangeJournal, FaceId, Part};
+
+use super::propagate::{Edge, discriminate, face_lineage, geometric_match, same_support};
+use super::{FaceName, FaceNames, NameStep, PieceNames};
 use crate::feature::FeatureId;
 use crate::geom::{GeomError, face_support, tolerance};
 
@@ -24,15 +26,21 @@ use crate::geom::{GeomError, face_support, tolerance};
 /// named `source`.
 pub fn name_shell(
     part: &Part<'_>,
+    rule: PieceNames,
     body: &BodyId,
     journal: &ChangeJournal,
     source: &FaceNames,
     feature: FeatureId,
 ) -> Result<FaceNames, GeomError> {
     let lineage = face_lineage(journal);
+    // Lookup only.
+    let mut by_result: HashMap<&FaceId, Vec<&Edge>> = HashMap::new();
+    for edge in &lineage {
+        by_result.entry(&edge.result).or_default().push(edge);
+    }
     let mut base = Vec::new();
     for face in part.body(body.clone())?.faces()? {
-        let edges: Vec<_> = lineage.iter().filter(|e| e.result == face).collect();
+        let edges = by_result.get(&face).map_or(&[][..], Vec::as_slice);
         let mut named: Vec<(&FaceName, usize)> = edges
             .iter()
             .enumerate()
@@ -59,5 +67,5 @@ pub fn name_shell(
         };
         base.push((face, name, None));
     }
-    discriminate(part, base, None)
+    Ok(discriminate(part, rule, base, BTreeSet::new(), None)?.0)
 }

@@ -10,7 +10,7 @@ use crate::naming::NameStep;
 use crate::{
     BodyRef, CombineMode, Document, EdgeRef, FaceName, FaceRef, FaceRole, FeatureFailure,
     FeatureId, FeatureKind, FeatureStatus, HoleDepth, InputError, MirrorMode, PatternLayout,
-    Placement, PlacementBase, RegenResult,
+    PieceNames, Placement, PlacementBase, RegenResult,
 };
 
 const PI: f64 = core::f64::consts::PI;
@@ -382,8 +382,9 @@ fn circular_body_pattern_unites_a_plus() {
     }
 }
 
-/// Mirroring across a plane off the body and uniting leaves two bodies,
-/// ordered by centroid: the image at negative `x` comes first.
+/// Mirroring across a plane off the body and uniting leaves two bodies: the
+/// target, whose names are the lesser, and then its image. By position the
+/// image comes first, at negative `x`.
 #[test]
 fn disjoint_mirror_union_is_two_ordered_bodies() {
     let mut doc = Document::new();
@@ -397,19 +398,25 @@ fn disjoint_mirror_union_is_two_ordered_bodies() {
             mode: MirrorMode::Unite,
         },
     );
-    let model = clean(&doc);
     let bodies = [0, 1].map(|output| BodyRef {
         feature: pair,
         output,
     });
-    assert_eq!(model.final_bodies(), bodies);
-    for (body, mirrored) in bodies.into_iter().zip([true, false]) {
-        assert_volume(&model, body, v);
-        assert!(
-            all_named(&model, body)
-                .iter()
-                .all(|name| name.path.contains(&NameStep::Mirror(pair)) == mirrored)
-        );
+    for (rule, images) in [
+        (PieceNames::BySource, [false, true]),
+        (PieceNames::ByPosition, [true, false]),
+    ] {
+        doc.set_piece_names(rule);
+        let model = clean(&doc);
+        assert_eq!(model.final_bodies(), bodies);
+        for (body, mirrored) in bodies.into_iter().zip(images) {
+            assert_volume(&model, body, v);
+            assert!(
+                all_named(&model, body)
+                    .iter()
+                    .all(|name| name.path.contains(&NameStep::Mirror(pair)) == mirrored)
+            );
+        }
     }
 }
 

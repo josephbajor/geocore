@@ -96,14 +96,24 @@
 //! `(path-right line i)`, `(path-start)`, `(path-end)`,
 //! `(path-corner line i)`.
 //!
+//! Version 8 adds the deletion of faces,
+//!
+//! ```text
+//! (delete-faces (body f o) (faces <face name> ...))
+//! ```
+//!
+//! the setting `(piece-names by-source|by-position)` after the strategy (by
+//! position where it is missing; see [`PieceNames`]), and the name step
+//! `(beside <face name> ...)`, whose names are in ascending order and have
+//! no `split` or `beside` steps.
+//!
 //! Each construct is accepted only under a header of the version that
 //! introduced it or later ([`ParseErrorKind::NewerConstruct`]); older
 //! texts parse unchanged. Version 1 texts have no settings and regenerate
 //! with [`CombineStrategy::Certified`], the only Boolean behavior version 1
 //! had. The writer keeps the version a document was read from, so an older
 //! canonical text is written back byte for byte, and moves to a newer one
-//! only for a construct that needs it; new documents start at
-//! [`BASE_VERSION`].
+//! only for a construct that needs it.
 
 mod decode;
 mod encode;
@@ -123,6 +133,8 @@ pub(crate) mod tests_v5;
 pub(crate) mod tests_v6;
 #[cfg(test)]
 pub(crate) mod tests_v7;
+#[cfg(test)]
+mod tests_v8;
 mod version;
 
 use std::fmt;
@@ -131,13 +143,16 @@ use std::fmt;
 use crate::document::CombineStrategy;
 use crate::document::{DocError, Document};
 use crate::expr::ExprError;
+#[cfg(doc)]
+use crate::naming::PieceNames;
 use crate::params::ParamError;
 
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 7;
-/// Version a new document is written in while it uses nothing newer.
+pub const VERSION: u32 = 8;
+/// Version a document that was not read from a text is written in while it
+/// uses nothing newer. A new one does: [`PieceNames::BySource`].
 pub const BASE_VERSION: u32 = 4;
 /// Oldest version this reader accepts.
 pub const OLDEST_VERSION: u32 = 1;

@@ -479,6 +479,8 @@ pub fn nudged(source: &str) -> String {
 }
 
 #[cfg(test)]
+mod chain_features;
+#[cfg(test)]
 mod tests {
     use super::*;
     use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
@@ -633,6 +635,8 @@ mod tests {
                 // The text form regenerates to the same model, bit for bit,
                 // on top of the one kept from the last edit.
                 let reread = round_trip(&document).expect("document text parses");
+                assert_eq!(reread, document);
+                assert_eq!(write_document(&reread), write_document(&document));
                 assert_eq!(
                     fingerprint(kept.regenerate(&reread)),
                     fingerprint(&fresh),

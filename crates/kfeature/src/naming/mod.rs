@@ -14,8 +14,9 @@
 //! - Through a Boolean, each result face inherits the name of the operand
 //!   face it derives from, using the facade journal's `DerivedFrom`,
 //!   `Split`, `Merge`, and `Replaced` face lineage. Several result faces
-//!   deriving from one source face get [`NameStep::Split`] discriminators in
-//!   a deterministic geometric order. A face without face lineage falls
+//!   deriving from one source face are told apart by what they border on
+//!   ([`NameStep::Beside`]) or by a deterministic geometric order
+//!   ([`NameStep::Split`]); see [`PieceNames`]. A face without face lineage falls
 //!   back to geometric matching against the operand faces (same supporting
 //!   surface); see [`propagate`].
 //! - Through a rigid copy, faces follow the copy's exact `DerivedFrom`
@@ -37,6 +38,7 @@ pub mod blend;
 pub mod classify;
 pub mod edges;
 pub(crate) mod generated;
+pub(crate) mod pieces;
 pub mod propagate;
 pub mod shell;
 pub mod topology;
@@ -44,6 +46,8 @@ pub mod topology;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+
+pub use pieces::PieceNames;
 
 use kernel::FaceId;
 
@@ -156,10 +160,11 @@ pub enum FaceRole {
 }
 
 /// One provenance step appended to a face name after its creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NameStep {
-    /// The face was one of several pieces of a split source face; pieces
-    /// are numbered in deterministic geometric order.
+    /// The face is one of several pieces of a split source face, numbered in
+    /// deterministic geometric order: all of them, or only those that
+    /// [`NameStep::Beside`] cannot tell apart ([`PieceNames`]).
     Split(u32),
     /// The face belongs to a copy made by this feature while the original
     /// was kept.
@@ -193,6 +198,16 @@ pub enum NameStep {
     /// The face goes round a corner: of a wall, at the start of the segment
     /// the rest of the name designates; of a blend, at an end of the edge.
     Corner,
+    /// The piece of a split source face that borders on all of these faces.
+    /// They are sorted and have no piece steps of their own.
+    Beside(Vec<FaceName>),
+}
+
+impl NameStep {
+    /// Whether the step tells apart the pieces of one face.
+    pub const fn is_piece(&self) -> bool {
+        matches!(self, NameStep::Split(_) | NameStep::Beside(_))
+    }
 }
 
 /// Persistent face name.
@@ -226,17 +241,81 @@ impl FaceName {
         name
     }
 
-    /// Features the name mentions: the one that made the face and those
-    /// whose copies of it the path goes through.
+    /// Features the name mentions: the one that made the face, those whose
+    /// copies of it the path goes through, and those of the faces that tell
+    /// a piece from the others.
     pub fn features(&self) -> impl Iterator<Item = FeatureId> {
-        let steps = self.path.iter().filter_map(|step| match step {
-            NameStep::Split(_) | NameStep::Piece(_) | NameStep::Wall { .. } | NameStep::Corner => {
-                None
+        let mut out = vec![self.feature];
+        // Neighbours have none themselves, so this ends after one more round.
+        let mut names = vec![self];
+        while let Some(name) = names.pop() {
+            for step in &name.path {
+                match step {
+                    NameStep::Split(_)
+                    | NameStep::Piece(_)
+                    | NameStep::Wall { .. }
+                    | NameStep::Corner => {}
+                    NameStep::Copy(id) | NameStep::Mirror(id) | NameStep::Shell(id) => {
+                        out.push(*id);
+                    }
+                    NameStep::Instance { feature, .. } => out.push(*feature),
+                    NameStep::Beside(faces) => {
+                        out.extend(faces.iter().map(|face| face.feature));
+                        names.extend(faces);
+                    }
+                }
             }
-            NameStep::Copy(id) | NameStep::Mirror(id) | NameStep::Shell(id) => Some(*id),
-            NameStep::Instance { feature, .. } => Some(*feature),
-        });
-        std::iter::once(self.feature).chain(steps)
+        }
+        out.into_iter()
+    }
+
+    /// The path up to the piece steps at its end.
+    fn whole_path(&self) -> &[NameStep] {
+        let pieces = (self.path.iter().rev())
+            .take_while(|step| step.is_piece())
+            .count();
+        self.path
+            .get(..self.path.len() - pieces)
+            .unwrap_or_default()
+    }
+
+    /// Name of the face this one is a piece of; its own if it is not one.
+    pub fn whole(&self) -> FaceName {
+        FaceName {
+            path: self.whole_path().to_vec(),
+            ..*self
+        }
+    }
+
+    /// Whether this is `face` or a piece of it.
+    pub fn is_piece_of(&self, face: &FaceName) -> bool {
+        self.feature == face.feature
+            && self.instance == face.instance
+            && self.role == face.role
+            && self.path.starts_with(&face.path)
+            && (self.path.get(face.path.len()..).unwrap_or_default())
+                .iter()
+                .all(NameStep::is_piece)
+    }
+
+    /// The name without any piece step.
+    pub(crate) fn coarse(&self) -> FaceName {
+        let steps = self.path.iter().filter(|step| !step.is_piece());
+        FaceName {
+            path: steps.cloned().collect(),
+            ..*self
+        }
+    }
+
+    /// Apply `f` to the name and to those of the neighbours in it.
+    fn each_name(&mut self, f: &mut impl FnMut(&mut FaceName)) {
+        f(self);
+        for step in &mut self.path {
+            if let NameStep::Beside(faces) = step {
+                faces.iter_mut().for_each(&mut *f);
+                faces.sort();
+            }
+        }
     }
 }
 
@@ -301,6 +380,11 @@ impl fmt::Display for FaceName {
                 NameStep::Wall { inner: false } => f.write_str("/wall-out")?,
                 NameStep::Wall { inner: true } => f.write_str("/wall-in")?,
                 NameStep::Corner => f.write_str("/corner")?,
+                NameStep::Beside(faces) => {
+                    f.write_str("/beside[")?;
+                    topology::join(faces, f)?;
+                    f.write_str("]")?;
+                }
             }
         }
         Ok(())
@@ -389,10 +473,14 @@ impl FaceNames {
     pub(crate) fn with_wall_sides_exchanged(&self) -> FaceNames {
         let exchanged = self.entries().iter().map(|(face, name)| {
             let mut name = name.clone();
-            for step in name.iter_mut().flat_map(|name| &mut name.path) {
-                if let NameStep::Wall { inner } = step {
-                    *inner = !*inner;
-                }
+            if let Some(name) = &mut name {
+                name.each_name(&mut |name| {
+                    for step in &mut name.path {
+                        if let NameStep::Wall { inner } = step {
+                            *inner = !*inner;
+                        }
+                    }
+                });
             }
             (face.clone(), name)
         });
@@ -417,12 +505,14 @@ impl FaceNames {
         let moved = self.entries().iter().map(|(face, name)| {
             let mut name = name.clone();
             if let Some(name) = &mut name {
-                let tool = std::mem::replace(&mut name.instance, instance);
-                let step = NameStep::Instance {
-                    feature: seed,
-                    instance: tool,
-                };
-                name.path.insert(0, step);
+                name.each_name(&mut |name| {
+                    let tool = std::mem::replace(&mut name.instance, instance);
+                    let step = NameStep::Instance {
+                        feature: seed,
+                        instance: tool,
+                    };
+                    name.path.insert(0, step);
+                });
             }
             (face.clone(), name)
         });
@@ -453,25 +543,13 @@ impl FaceNames {
         }
     }
 
-    /// Every face carrying `name` itself or `name` followed only by
-    /// [`NameStep::Split`] steps, in body face order: the pieces a face was
-    /// split into.
+    /// Every face carrying `name` itself or `name` followed only by piece
+    /// steps, in body face order: the pieces a face was split into.
     pub fn resolve_pieces(&self, name: &FaceName) -> Vec<FaceId> {
         self.entries()
             .iter()
             .filter(|(_, carried)| {
-                carried.as_ref().is_some_and(|carried| {
-                    carried.feature == name.feature
-                        && carried.instance == name.instance
-                        && carried.role == name.role
-                        && carried.path.starts_with(&name.path)
-                        && carried
-                            .path
-                            .get(name.path.len()..)
-                            .unwrap_or_default()
-                            .iter()
-                            .all(|step| matches!(step, NameStep::Split(_)))
-                })
+                (carried.as_ref()).is_some_and(|carried| carried.is_piece_of(name))
             })
             .map(|(id, _)| id.clone())
             .collect()

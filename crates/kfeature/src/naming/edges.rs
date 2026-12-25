@@ -3,7 +3,9 @@
 //! An [`EdgeRef`] names an edge by the persistent names of the two faces
 //! it separates. A face name matches the face carrying it and every split
 //! piece of it ([`FaceNames::resolve_pieces`]), so a reference survives an
-//! upstream change that splits one of the faces. When the two faces share
+//! upstream change that splits one of the faces; and the name of a piece
+//! matches the whole face once that is no longer split, if the face borders
+//! on what told the piece from the others. When the two faces share
 //! several edges (the two rims of a hole through a plate face pair, two
 //! circles where a revolved groove meets one cylinder), `nth` picks one in
 //! a deterministic geometric order: edges sorted lexicographically by a
@@ -11,10 +13,12 @@
 //! the center of a vertex-less ring edge's circle). Keys closer than the
 //! model tolerance cannot be ordered and report [`EdgeRefError::Ambiguous`].
 
+use std::collections::HashSet;
 use std::fmt;
 
-use kernel::{AnalyticCurve, BodyId, EdgeId, FaceId, Part, Point3};
+use kernel::{AnalyticCurve, EdgeId, FaceId, Part, Point3};
 
+use super::pieces::resolve_piece;
 use super::{FaceName, FaceNames};
 use crate::geom::{GeomError, lexicographic, tolerance};
 
@@ -141,31 +145,41 @@ fn edge_key(part: &Part<'_>, edge: &EdgeId) -> Result<[f64; 3], EdgeRefError> {
     }
 }
 
-/// Edges of `body` between the faces named by `reference`, in the
-/// geometric order `nth` counts in.
+/// Edges between the faces of the body with these `names` that `reference`
+/// names, in the geometric order `nth` counts in.
 pub fn edges_between(
     part: &Part<'_>,
-    body: &BodyId,
     names: &FaceNames,
     reference: &EdgeRef,
 ) -> Result<Vec<EdgeId>, EdgeRefError> {
     let [a, b] = &reference.faces;
-    let pieces_a = names.resolve_pieces(a);
+    let pieces_a = resolve_piece(part, names, a)?;
     if pieces_a.is_empty() {
         return Err(EdgeRefError::NoSuchFace(a.clone()));
     }
-    let pieces_b = names.resolve_pieces(b);
+    let pieces_b = resolve_piece(part, names, b)?;
     if pieces_b.is_empty() {
         return Err(EdgeRefError::NoSuchFace(b.clone()));
     }
+    // Every edge sought bounds a piece of `a`, so only their loops are
+    // walked, not the whole body.
     let mut keyed: Vec<([f64; 3], EdgeId)> = Vec::new();
-    for edge in part.body(body.clone())?.edges()? {
-        let faces = edge_faces(part, &edge)?;
-        let [f, g] = faces.as_slice() else { continue };
-        let matches = (pieces_a.contains(f) && pieces_b.contains(g))
-            || (pieces_a.contains(g) && pieces_b.contains(f));
-        if matches {
-            keyed.push((edge_key(part, &edge)?, edge));
+    let mut seen: HashSet<EdgeId> = HashSet::new();
+    for face in &pieces_a {
+        for boundary in part.face(face.clone())?.loops() {
+            for fin in part.loop_(boundary)?.fins() {
+                let edge = part.fin(fin)?.edge();
+                if !seen.insert(edge.clone()) {
+                    continue;
+                }
+                let faces = edge_faces(part, &edge)?;
+                let [f, g] = faces.as_slice() else { continue };
+                let matches = (pieces_a.contains(f) && pieces_b.contains(g))
+                    || (pieces_a.contains(g) && pieces_b.contains(f));
+                if matches {
+                    keyed.push((edge_key(part, &edge)?, edge));
+                }
+            }
         }
     }
     keyed.sort_by(|x, y| lexicographic(&x.0, &y.0));
@@ -187,14 +201,13 @@ pub fn edges_between(
     Ok(keyed.into_iter().map(|(_, edge)| edge).collect())
 }
 
-/// Resolve an [`EdgeRef`] on `body`.
+/// Resolve an [`EdgeRef`] on the body with these `names`.
 pub fn resolve_edge_ref(
     part: &Part<'_>,
-    body: &BodyId,
     names: &FaceNames,
     reference: &EdgeRef,
 ) -> Result<EdgeId, EdgeRefError> {
-    let edges = edges_between(part, body, names, reference)?;
+    let edges = edges_between(part, names, reference)?;
     let count = edges.len();
     match reference.nth {
         None => {
@@ -210,6 +223,16 @@ pub fn resolve_edge_ref(
                     count,
                 }),
             }
+        }
+        // The count was among the edges of a piece, not of the whole face.
+        Some(_)
+            if count > 0
+                && (reference.faces.iter()).any(|face| names.resolve_pieces(face).is_empty()) =>
+        {
+            Err(EdgeRefError::Ambiguous {
+                edge: reference.clone(),
+                count,
+            })
         }
         Some(nth) => usize::try_from(nth)
             .ok()

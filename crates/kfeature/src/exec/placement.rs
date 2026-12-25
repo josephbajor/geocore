@@ -9,6 +9,7 @@ use crate::expr::{Expr, Scope};
 use crate::failure::{FeatureFailure, InputError};
 use crate::feature::{BodyRef, Placement, PlacementBase, RigidMotion};
 use crate::geom::{Rigid, Support, face_support};
+use crate::naming::pieces::resolve_piece;
 
 /// Largest accepted pattern count.
 pub const MAX_PATTERN_COUNT: u32 = 1000;
@@ -91,7 +92,7 @@ impl View<'_> {
         let faces = match body.names.resolve(&face_ref.face) {
             Ok(face) => vec![face],
             Err(error @ crate::naming::NameError::Dangling(_)) => {
-                let pieces = body.names.resolve_pieces(&face_ref.face);
+                let pieces = resolve_piece(&part, &body.names, &face_ref.face)?;
                 if pieces.is_empty() {
                     return Err(dangling(error));
                 }

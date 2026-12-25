@@ -531,13 +531,24 @@ fn sweep_failures_are_typed() {
 }
 
 /// A round bar with a jog: two straight legs on one line. A circle has no
-/// corners to say which leg is which, so documents know them as two pieces
-/// of the first leg's face, and the generator's own account must not rename
-/// them.
+/// corners to say which leg is which, so older documents know them as two
+/// pieces of the first leg's face; the generator says which piece of the
+/// path made each.
 #[test]
 fn legs_on_one_line_keep_their_names() {
-    for placement in [Placement::world(), tilted()] {
+    use crate::PieceNames::{ByPosition, BySource};
+    for (placement, rule, legs) in [
+        (
+            Placement::world(),
+            ByPosition,
+            ["piece0/split0", "piece0/split1"],
+        ),
+        (tilted(), ByPosition, ["piece0/split0", "piece0/split1"]),
+        (Placement::world(), BySource, ["piece0", "piece4"]),
+        (tilted(), BySource, ["piece0", "piece4"]),
+    ] {
         let mut doc = Document::new();
+        doc.set_piece_names(rule);
         params(&mut doc, &[("L", 2.0)]);
         let mut sketch = Sketcher::new(&doc);
         sketch.circle("0", "0", "0.5");
@@ -567,7 +578,8 @@ fn legs_on_one_line_keep_their_names() {
             .filter_map(|name| Some(name.split_once('/')?.1.to_owned()))
             .collect();
         steps.sort();
-        let legs = ["piece0/split0", "piece0/split1"];
-        assert_eq!(steps, [&legs[..], &["piece1", "piece2", "piece3"]].concat());
+        let mut expected = [&legs[..], &["piece1", "piece2", "piece3"]].concat();
+        expected.sort_unstable();
+        assert_eq!(steps, expected);
     }
 }

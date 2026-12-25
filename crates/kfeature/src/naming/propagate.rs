@@ -17,11 +17,12 @@
 //! same center and radii for spheres and tori); a unique match supplies the name, otherwise the face stays
 //! unnamed and resolving it reports a dangling name.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use kernel::{BodyId, ChangeJournal, FaceId, JournalEntity, LineageView, Part, Point3, Vec3};
 
-use super::{FaceName, FaceNames, NameStep};
+use super::pieces::{collisions, name_families};
+use super::{FaceName, FaceNames, NameStep, PieceNames};
 use crate::geom::{GeomError, Support, face_sort_key, face_support, lexicographic, tolerance};
 
 /// Outcome of naming one result body.
@@ -35,6 +36,9 @@ pub struct Propagation {
     pub from_geometry: usize,
     /// Faces that several operand faces went into.
     pub merged: usize,
+    /// Faces of the operands whose pieces were named anew
+    /// ([`PieceNames::BySource`]).
+    pub(crate) families: BTreeSet<FaceName>,
 }
 
 pub(crate) struct Edge {
@@ -216,6 +220,7 @@ pub(crate) fn geometric_match(
 /// every inherited name (used by copies that keep their original).
 pub fn propagate(
     part: &Part<'_>,
+    rule: PieceNames,
     body: &BodyId,
     journal: &ChangeJournal,
     operands: &[&FaceNames],
@@ -230,6 +235,7 @@ pub fn propagate(
     let faces: Vec<FaceId> = part.body(body.clone())?.faces()?.collect();
     let mut base: Vec<(FaceId, Option<FaceName>, Option<u32>)> = Vec::with_capacity(faces.len());
     let (mut from_lineage, mut from_geometry, mut merged) = (0, 0, 0);
+    let mut joined = BTreeSet::new();
     for face in faces {
         let edges = by_result.get(&face).map_or(&[][..], Vec::as_slice);
         merged += usize::from(
@@ -242,6 +248,13 @@ pub fn propagate(
             .filter_map(|e| lookup(operands, &e.source))
             .collect();
         names.sort();
+        names.dedup();
+        // Sorted, the pieces of one face are next to each other.
+        let pairs = names.windows(2).filter_map(|pair| match pair {
+            [a, b] => Some((a.whole(), b)),
+            _ => None,
+        });
+        joined.extend(pairs.filter_map(|(face, b)| b.is_piece_of(&face).then_some(face)));
         let split_index = edges.iter().find_map(|e| e.split_index);
         let name = if let Some(first) = names.first() {
             from_lineage += 1;
@@ -255,19 +268,48 @@ pub fn propagate(
         };
         base.push((face, name, split_index));
     }
-    let names = discriminate(part, base, step)?;
+    let (names, families) = discriminate(part, rule, base, joined, step)?;
     Ok(Propagation {
         names,
         from_lineage,
         from_geometry,
         merged,
+        families,
     })
+}
+
+/// Tell the faces apart that got one name, by the document's rule, and
+/// append `step` to every name. Under [`PieceNames::BySource`] that names
+/// anew the families that have such faces and those in `joined`; they are
+/// returned.
+pub(crate) fn discriminate(
+    part: &Part<'_>,
+    rule: PieceNames,
+    base: Vec<(FaceId, Option<FaceName>, Option<u32>)>,
+    joined: BTreeSet<FaceName>,
+    step: Option<NameStep>,
+) -> Result<(FaceNames, BTreeSet<FaceName>), GeomError> {
+    if rule == PieceNames::ByPosition {
+        return Ok((by_position(part, base, step)?, BTreeSet::new()));
+    }
+    let mut entries: Vec<_> = (base.into_iter())
+        .map(|(face, name, _)| (face, name))
+        .collect();
+    let mut families = collisions(&entries);
+    families.extend(joined);
+    name_families(part, &mut entries, &families)?;
+    if let Some(step) = step {
+        for name in entries.iter_mut().filter_map(|(_, name)| name.as_mut()) {
+            name.path.push(step.clone());
+        }
+    }
+    Ok((FaceNames::new(entries), families))
 }
 
 /// Append [`NameStep::Split`] to names carried by several faces: the
 /// journal's split order when every piece has one, else the faces'
 /// geometric sort key order.
-pub(crate) fn discriminate(
+fn by_position(
     part: &Part<'_>,
     base: Vec<(FaceId, Option<FaceName>, Option<u32>)>,
     step: Option<NameStep>,
@@ -287,8 +329,8 @@ pub(crate) fn discriminate(
         if group.first() != Some(&index) {
             continue;
         }
-        let named = |name: FaceName| match step {
-            Some(step) => name.with_step(step),
+        let named = |name: FaceName| match &step {
+            Some(step) => name.with_step(step.clone()),
             None => name,
         };
         if group.len() == 1 {
@@ -297,14 +339,19 @@ pub(crate) fn discriminate(
             }
             continue;
         }
+        let journal_order = (group.iter()).all(|&i| matches!(base.get(i), Some((_, _, Some(_)))));
         let mut keyed = Vec::with_capacity(group.len());
         for &i in group {
             let Some((face, _, split)) = base.get(i) else {
                 continue;
             };
-            keyed.push((i, *split, face_sort_key(part, face)?));
+            let place = if journal_order {
+                [0.0; 3]
+            } else {
+                face_sort_key(part, face)?
+            };
+            keyed.push((i, *split, place));
         }
-        let journal_order = keyed.iter().all(|(_, split, _)| split.is_some());
         if journal_order {
             keyed.sort_by_key(|(_, split, _)| *split);
         } else {

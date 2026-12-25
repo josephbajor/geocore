@@ -4,8 +4,8 @@
 //! `evaluate_surface`; no lower-layer crate is used.
 
 use kernel::{
-    AnalyticSurface, BodyId, FaceId, Frame, Part, Point3, Sense, SurfaceDerivativeOrder,
-    SurfaceEvaluationRequest, Vec3, VertexId,
+    AnalyticCurve, AnalyticSurface, BodyBoundsOutcome, BodyBoundsRequest, BodyId, FaceId, Frame,
+    Part, Point3, Sense, SurfaceDerivativeOrder, SurfaceEvaluationRequest, Vec3, VertexId,
 };
 
 /// Supporting-surface class key of facade planes.
@@ -254,7 +254,8 @@ pub fn face_vertex_positions(part: &Part<'_>, face: &FaceId) -> Result<Vec<Point
 
 /// Deterministic geometric sort key of a face: its lexicographically
 /// smallest vertex, or the surface point at its domain center when it has
-/// no vertices.
+/// no vertices, or the smallest center of its circular and elliptic edges
+/// when the facade does not know a domain.
 pub fn face_sort_key(part: &Part<'_>, face: &FaceId) -> Result<[f64; 3], GeomError> {
     let positions = face_vertex_positions(part, face)?;
     let key = positions
@@ -265,14 +266,24 @@ pub fn face_sort_key(part: &Part<'_>, face: &FaceId) -> Result<[f64; 3], GeomErr
         return Ok(key);
     }
     let view = part.face(face.clone())?;
-    let domain = view.domain().ok_or(GeomError::MissingDomain)?;
-    let d = evaluate(
-        part,
-        face,
-        domain.center(),
-        SurfaceDerivativeOrder::Position,
-    )?;
-    Ok([d.p.x, d.p.y, d.p.z])
+    if view.domain().is_some() {
+        let p = face_point(part, face)?;
+        return Ok([p.x, p.y, p.z]);
+    }
+    let mut centers: Vec<[f64; 3]> = Vec::new();
+    for boundary in view.loops() {
+        for fin in part.loop_(boundary)?.fins() {
+            let edge = part.edge(part.fin(fin)?.edge())?;
+            let Some(curve) = edge.curve() else { continue };
+            if let Some(
+                AnalyticCurve::Circle { frame, .. } | AnalyticCurve::Ellipse { frame, .. },
+            ) = part.curve(curve)?.analytic()
+            {
+                centers.push(frame.origin().to_array());
+            }
+        }
+    }
+    (centers.into_iter().min_by(lexicographic)).ok_or(GeomError::MissingDomain)
 }
 
 /// Total lexicographic order on coordinate triples (`total_cmp`).
@@ -288,8 +299,29 @@ pub fn lexicographic(a: &[f64; 3], b: &[f64; 3]) -> core::cmp::Ordering {
 /// Planes use the corners of their conservative parameter box; cylinders and
 /// cones the end cross-sections of their parameter box (center widened by
 /// the radius); spheres and tori their bounding sphere. Other surface
-/// classes are reported as unsupported.
+/// classes are reported as unsupported. When the facade does not know the
+/// parameter box of a face, the interval is that of its own bounds of the
+/// body.
 pub fn body_extent(
+    part: &Part<'_>,
+    body: &BodyId,
+    origin: Point3,
+    direction: Vec3,
+) -> Result<(f64, f64), GeomError> {
+    match extent_of_faces(part, body, origin, direction) {
+        Err(GeomError::MissingDomain) => {
+            let frame = Frame::from_z(origin, direction).map_err(|_| GeomError::Degenerate)?;
+            let request = BodyBoundsRequest::new(body.clone()).in_frame(frame);
+            match part.body_bounds(request)?.into_result()? {
+                BodyBoundsOutcome::Bounded(bounds) => Ok((bounds.min().z, bounds.max().z)),
+                _ => Err(GeomError::MissingDomain),
+            }
+        }
+        known => known,
+    }
+}
+
+fn extent_of_faces(
     part: &Part<'_>,
     body: &BodyId,
     origin: Point3,

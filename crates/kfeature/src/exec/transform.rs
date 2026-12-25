@@ -37,12 +37,20 @@ fn named(
     source: &BuiltBody,
     step: Option<NameStep>,
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
+    let rule = ctx.document.piece_names();
     let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
     created
         .bodies()
         .iter()
         .map(|body| {
-            let named = propagate(&part, body, created.journal(), &[&source.names], step)?;
+            let named = propagate(
+                &part,
+                rule,
+                body,
+                created.journal(),
+                &[&source.names],
+                step.clone(),
+            )?;
             Ok(BuiltBody {
                 body: body.clone(),
                 names: named.names,

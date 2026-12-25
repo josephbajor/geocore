@@ -66,7 +66,9 @@ impl FeatureKind {
                 }
             }
             FeatureKind::Drill(def) => def.exprs(&mut out),
-            FeatureKind::Boolean { .. } | FeatureKind::Split { .. } => {}
+            FeatureKind::Boolean { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::DeleteFaces { .. } => {}
             FeatureKind::Pattern { layout, .. } => layout.exprs(&mut out),
             FeatureKind::Transform { motion, .. } | FeatureKind::MoveFaces { motion, .. } => {
                 out.extend(motion.translation.iter().chain(motion.axis.iter()));
@@ -186,7 +188,9 @@ impl FeatureKind {
                 }
             }
             FeatureKind::Drill(def) => def.exprs_mut(f),
-            FeatureKind::Boolean { .. } | FeatureKind::Split { .. } => {}
+            FeatureKind::Boolean { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::DeleteFaces { .. } => {}
             FeatureKind::Pattern { layout, .. } => layout.exprs_mut(f),
             FeatureKind::Transform { motion, .. } | FeatureKind::MoveFaces { motion, .. } => {
                 motion

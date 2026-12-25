@@ -124,10 +124,10 @@ fn only_affected_features_run_again() {
 }
 
 /// `xorshift64*`, so that the edits are the same everywhere.
-pub(super) struct Random(pub(super) u64);
+pub(crate) struct Random(pub(crate) u64);
 
 impl Random {
-    pub(super) fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
@@ -159,6 +159,8 @@ fn random_edits_keep_the_model_equal_to_a_fresh_one() {
         } else {
             CertifiedThenGeneral
         });
+        // A new rule for names makes every result outdated.
+        doc.set_piece_names(crate::PieceNames::ALL[usize::from(round % 8 < 5)]);
         let count = doc.features().len();
         let feature = doc.features()[random.below(count)].id();
         match random.below(10) {
