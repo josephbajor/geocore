@@ -1,0 +1,103 @@
+# General modeling (`crates/kmodel`)
+
+Rungs 1 and 3 of the critical path: general operations over the neutral
+`kmodel::brep::Brep` form. Conventions live in `crates/kmodel/src/brep.rs`
+("Conventions") and are authoritative.
+
+## Neutral form boundary: check, extract, build, materialize
+
+### Contract
+
+- `check::check_brep(&Brep, Tolerances) -> Result<(), BrepCheckError>`:
+  verifies every `brep` convention (indices; bounded ranges increasing,
+  distinct vertices on the carrier at the range ends, arcs below a full turn;
+  rings are circles alone in their loop; closed loops; each edge used twice,
+  opposed, by two faces of one shell; faces partition into non-empty,
+  edge-connected shells; edge carriers on both face surfaces for
+  Line/Circle × Plane/Cylinder by closed-form residual bounds plus a rounding
+  guard). First violation returned with the offending index. Never panics.
+- `extract::extract_solid(&Store, BodyId) -> Result<Brep, ExtractError>`:
+  one solid body; each solid region becomes one `BrepSolid` (first shell
+  exterior, rest cavities). Accepts edges whose exact carrier is a line or
+  circle regardless of descriptor class (plain or verified intersection).
+  Store order of faces/loops/uses is kept; shared store geometry handles are
+  shared indices; `sources` name the store face/edge/vertex. Arc windows are
+  shifted to start in `[0, 2π)`. Refuses: non-solid, closed-surface faces,
+  surfaces other than Plane/Cylinder, curve-less or tolerant edges, tolerant
+  vertices, other carriers, closed edges with a vertex, seams, non-manifold
+  edges, and any convention violation (`ExtractError::Convention`).
+- `build::{block, cylinder, extrude_profile}` produce `Brep` directly.
+  `Profile { outer, holes }` of `ProfileSegment::{Line, Arc, Circle}`;
+  lines → planar sides, arcs → partial cylinder faces (two rulings, two
+  arcs), circles → full bands with ring edges, caps → planar faces with one
+  loop per profile loop. Validation: finite, non-degenerate, arc radius
+  agreement, no collinear/co-circular consecutive segments, simple loops,
+  holes strictly inside and unnested; orientation normalized (outer ccw,
+  holes cw). Pure-line decisions use exact `orient2d`/`polygon_orientation2d`;
+  arc decisions solve closed-form intersections, attributing contacts within
+  `1e-6 × profile scale` of a shared join vertex to the join (this admits
+  tangent joins).
+- `materialize::materialize(&mut Transaction, &Brep, Tolerances) ->
+  Result<Vec<BodyId>, MaterializeError>`: runs `check_brep`, builds one
+  `AnalyticShellInput` per shell, assembles without committing (caller picks
+  the commit level), one body per solid. No cavities → one
+  `assemble_analytic_shell_batch`; otherwise one
+  `assemble_analytic_shell_region` per solid. Pcurves: plane `Line2d`/
+  `Circle2d`; cylinder `(angle, height)` `Line2d`, period charts chained use
+  by use; rings carry closure winding. Line edges on a cylinder face are
+  re-expressed on the exact signed cylinder axis. Lineage: one unshared
+  source → derived-from; one source shared by exactly two faces in one
+  assembly call (or two bounded edges of one shell) → binary split; shared
+  otherwise → derived-from on each; two sources → face/ring merge or
+  bounded-edge two-source derivation; more → `FaceLineage`/`EdgeLineage`.
+  Vertex lineage is not representable in the assembler and is dropped.
+  Assembler rejections are `MaterializeError::Assembly` with the original
+  error.
+
+### Status
+
+Implemented; all listed shapes materialize Fast-valid; Full outcome per
+shape is pinned below.
+
+| Shape (world-aligned frame) | Full outcome | Gap kinds |
+| --- | --- | --- |
+| block, cylinder (`build`) | Valid | — |
+| slot | Valid | — |
+| rounded rectangle (four tangent fillets) | Valid | — |
+| D-shape; D-shape crossing the angular origin | Valid | — |
+| plate with two circular holes | Valid | — |
+| plate with slot-shaped hole | Valid | — |
+| annulus (tube) | Indeterminate | ShellOrientation, ShellSelfIntersection |
+| disk | Valid | — |
+| block with block cavity | Valid | — |
+
+### Evidence
+
+- `kmodel` unit tests (`cargo test -p kmodel`, < 2 s debug):
+  `check::tests::every_convention_violation_has_its_specific_error`,
+  `check::tests::arbitrary_nonsense_never_panics`,
+  `extract::tests::verified_intersection_edges_extract_and_round_trip`,
+  `extract::tests::unsupported_bodies_are_refused_with_typed_errors`,
+  `build::tests::generated_primitives_match_ktopo_primitives`,
+  `build::tests::extruded_profiles_materialize_with_pinned_full_outcomes`
+  (closed-form volume vs tessellation volume, certified volume when
+  Full-valid, X_T export/re-import Fast-valid),
+  `build::tests::invalid_profiles_are_refused_with_specific_errors`,
+  `materialize::tests::ktopo_primitives_round_trip_through_the_neutral_form`,
+  `materialize::tests::materialized_copies_extract_again_with_the_same_counts`,
+  `materialize::tests::cavities_and_multiple_solids_materialize_as_regions_and_bodies`,
+  `materialize::tests::lineage_is_recorded_as_derivation_split_and_merge`,
+  `materialize::tests::winding_bounded_loops_on_a_band_are_refused`.
+
+### Open items
+
+- Plane/Cylinder ruling certificates need an exact zero of plane normal ·
+  cylinder axis; extrusions in frames whose axes are not exactly
+  representable may be refused at assembly (`Assembly`/`PairingCertification`).
+- Cylinder/Cylinder rulings must be strict transverse secants: tangent
+  arc–arc joins (S-curves) are refused at assembly.
+- A band whose bounded loops wind around the axis needs a seam:
+  `MaterializeError::WindingLoop`.
+- Annulus/tube Full proof gaps (shell orientation and self-intersection for
+  coaxial bands) belong to rung 2.
+- Merge lineage with more than two sources; vertex lineage.

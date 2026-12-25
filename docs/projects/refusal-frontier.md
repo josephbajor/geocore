@@ -94,6 +94,12 @@ Pin: `crates/kgraph/tests/*` and owner tests. Missing: exact persisted analytic 
 - [open] <!-- frontier-key: variant::IntersectionCertificateError::UnsupportedCarrierParameterization --> `variant::IntersectionCertificateError::UnsupportedCarrierParameterization` @ `crates/kgraph/src/intersection.rs`; [open] <!-- frontier-key: variant::IntersectionCertificateError::UnsupportedTraceParameterization --> `variant::IntersectionCertificateError::UnsupportedTraceParameterization` @ `crates/kgraph/src/intersection.rs`
 - [open] <!-- frontier-key: variant::SurfaceValidity::Indeterminate --> `variant::SurfaceValidity::Indeterminate` @ `crates/kgraph/src/eval.rs`; [open] <!-- frontier-key: variant::ValidityGap::IllConditioned --> `variant::ValidityGap::IllConditioned` @ `crates/kgraph/src/eval.rs`
 
+### KMODEL
+
+Pin: `crates/kmodel/src/extract/tests.rs`. Missing: neutral-form carriers beyond Plane/Cylinder faces and Line/Circle edges. Dependencies: critical-path rung 6 (ellipse edges; cone, sphere, and torus faces).
+- [open] <!-- frontier-key: variant::ExtractError::UnsupportedCurve --> `variant::ExtractError::UnsupportedCurve` @ `crates/kmodel/src/extract.rs`; [open] <!-- frontier-key: variant::ExtractError::UnsupportedEdgeForm --> `variant::ExtractError::UnsupportedEdgeForm` @ `crates/kmodel/src/extract.rs`
+- [open] <!-- frontier-key: variant::ExtractError::UnsupportedSurface --> `variant::ExtractError::UnsupportedSurface` @ `crates/kmodel/src/extract.rs`
+
 ### KOPS
 
 Pin: `crates/kops/tests/*` and owner tests. Missing: exact intersection carrier or completion proof. Dependencies: exact geometry followed by graph publication.
