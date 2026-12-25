@@ -921,3 +921,52 @@ fn three_fillets_meet_in_a_spherical_corner() {
         "{result:?}"
     );
 }
+
+/// Both rims of a hole chamfered so far that the two cones share their
+/// apex at mid height: one double cone carries both chamfers, one on each
+/// nappe.
+#[test]
+fn rim_chamfers_on_the_two_nappes_of_one_cone() {
+    use crate::brep::BrepSurface;
+    use crate::check::check_orientation;
+    let (l, w, t, round, bore, d) = (8.0, 5.0, 1.0, 1.0, 0.3, 0.2);
+    assert!(near(0.5 * t, bore + d));
+    for frame in frames() {
+        let solid = block(&frame, [l, w, t]).unwrap();
+        let upright = pick(&solid, &frame, |p, _| {
+            near(p[0].abs(), 0.5 * l) && near(p[1].abs(), 0.5 * w)
+        });
+        let rounded = blend_edges(&solid, &upright, EdgeBlend::Fillet { radius: round }).unwrap();
+        let below = Frame::new(frame.point_at(0.0, 0.0, -t), frame.z(), frame.x()).unwrap();
+        let drill = cylinder(&below, bore, 2.0 * t).unwrap();
+        let drilled = boolean(&rounded, &drill, BoolOp::Subtract).unwrap();
+        let rims = pick(&drilled, &frame, |p, curve| {
+            matches!(curve, BrepCurve::Circle(c) if near(c.radius(), bore))
+                && near(p[0], 0.0)
+                && near(p[1], 0.0)
+        });
+        assert_eq!(rims.len(), 2);
+        let result = blend_edges(&drilled, &rims, EdgeBlend::Chamfer { distance: d }).unwrap();
+        check_orientation(&result, Tolerances::default()).unwrap();
+        let cones: Vec<_> = result
+            .faces
+            .iter()
+            .filter(|face| matches!(result.surfaces[face.surface.0], BrepSurface::Cone(_)))
+            .map(|face| face.surface)
+            .collect();
+        assert_eq!(cones.len(), 2);
+        assert_eq!(cones[0], cones[1], "one carrier for both nappes");
+        let base = l * w - (4.0 - PI) * round * round;
+        let ring = PI * ((bore + d).powi(2) - bore * bore);
+        expect(
+            "double cone",
+            &result,
+            (base - PI * bore * bore) * t - 2.0 * PI * (bore + d / 3.0) * d * d,
+            2.0 * (base - PI * bore * bore - ring)
+                + (2.0 * (l - 2.0 * round) + 2.0 * (w - 2.0 * round) + 2.0 * PI * round) * t
+                + 2.0 * PI * bore * (t - 2.0 * d)
+                + 2.0 * PI * (2.0 * bore + d) * d * 2.0_f64.sqrt(),
+            13,
+        );
+    }
+}

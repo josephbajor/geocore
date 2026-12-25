@@ -23,7 +23,7 @@
 
 use super::planar::{Piece2, affine_product, moments};
 use super::revolved::{self, Meridian};
-use super::{MeasureError, Path, Use, use_loops};
+use super::{MeasureError, Path, Use, near_nappe, use_loops};
 use crate::brep::{Brep, BrepSurface};
 use crate::geom::Fr;
 use kcore::math::sincos;
@@ -60,15 +60,14 @@ pub fn face_second_moments(b: &Brep, face: usize) -> Result<[f64; 6], MeasureErr
         BrepSurface::Plane(plane) => return plane_second(&loops, &Fr::of(plane.frame()), face),
         BrepSurface::Cylinder(c) => (Meridian::Cylinder { radius: c.radius() }, c.frame()),
         BrepSurface::Cone(c) => {
+            let c = near_nappe(c, &loops);
             let (sin, cos) = sincos(c.half_angle());
-            (
-                Meridian::Cone {
-                    radius: c.radius(),
-                    sin,
-                    cos,
-                },
-                c.frame(),
-            )
+            let meridian = Meridian::Cone {
+                radius: c.radius(),
+                sin,
+                cos,
+            };
+            return revolved::second_terms(meridian, &Fr::of(c.frame()), sign, &loops, face);
         }
         BrepSurface::Sphere(sp) => (
             Meridian::Sphere {

@@ -976,7 +976,7 @@ fn boundaries_the_charts_cannot_integrate_are_refused() {
     assert_eq!(face_terms(&tilted.0, 7), Err(MeasureError::InvalidIndex));
 
     // An edge that is not on the face's surface: the rim of a cap moved off
-    // its sphere, and a cone face bounded on the carrier's other nappe.
+    // its sphere.
     let mut moved = spherical_cap(&Frame::world(), 1.3, [0.0, 0.0, 1.0], 0.3, WORLD_SPIN);
     let BrepCurve::Circle(rim) = moved.curves[0] else {
         unreachable!()
@@ -986,27 +986,52 @@ fn boundaries_the_charts_cannot_integrate_are_refused() {
         face_terms(&moved, 0),
         Err(MeasureError::UnsupportedEdge { face: 0 })
     );
-    let mut nappe = build::cone(&Frame::world(), 1.0, 0.5, 1.0).unwrap();
-    let lateral = nappe
-        .faces
-        .iter()
-        .position(|face| matches!(nappe.surfaces[face.surface.0], BrepSurface::Cone(_)))
-        .unwrap();
-    for curve in &mut nappe.curves {
-        let BrepCurve::Circle(ring) = *curve else {
+}
+
+/// A cone carrier is the whole double cone. Re-framing it from the other
+/// side of the apex (origin reflected through the apex, axis reversed)
+/// leaves the surface, the face and its outward side unchanged, so the
+/// face, now on the far nappe of its carrier, measures the same.
+#[test]
+fn a_cone_face_on_the_far_nappe_of_its_carrier_measures_the_same() {
+    for frame in frames() {
+        let upright = build::cone(&frame, 1.0, 0.5, 1.0).unwrap();
+        let mut far = upright.clone();
+        let lateral = far
+            .faces
+            .iter()
+            .position(|face| matches!(far.surfaces[face.surface.0], BrepSurface::Cone(_)))
+            .unwrap();
+        let slot = far.faces[lateral].surface.0;
+        let BrepSurface::Cone(cone) = far.surfaces[slot] else {
             unreachable!()
         };
-        // Mirror both rings through the apex, two heights above the base.
-        let frame = Frame::new(
-            Point3::new(0.0, 0.0, 4.0 - ring.frame().origin().z),
-            ring.frame().z(),
-            ring.frame().x(),
+        let apex = cone.apex();
+        let reflected = Frame::new(
+            apex + (apex - cone.frame().origin()),
+            -cone.frame().z(),
+            cone.frame().x(),
         )
         .unwrap();
-        *curve = circle(frame, ring.radius());
+        far.surfaces[slot] =
+            BrepSurface::Cone(Cone::new(reflected, cone.radius(), cone.half_angle()).unwrap());
+        check_brep(&far, Tolerances::default()).unwrap();
+        let (direct, other) = (
+            face_terms(&upright, lateral).unwrap(),
+            face_terms(&far, lateral).unwrap(),
+        );
+        assert!((other.area - direct.area).abs() <= 1e-13 * direct.area);
+        assert!((other.volume - direct.volume).abs() <= 1e-13);
+        let (a, b) = (
+            mass_properties(&upright).unwrap(),
+            mass_properties(&far).unwrap(),
+        );
+        assert!((a.volume - b.volume).abs() <= 1e-13 * a.volume);
+        assert!((a.centroid - b.centroid).norm() <= 1e-13);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((a.inertia_origin[i][j] - b.inertia_origin[i][j]).abs() <= 1e-12);
+            }
+        }
     }
-    assert_eq!(
-        face_terms(&nappe, lateral),
-        Err(MeasureError::UnsupportedEdge { face: lateral })
-    );
 }

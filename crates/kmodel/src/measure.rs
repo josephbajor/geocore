@@ -38,6 +38,8 @@ pub use inertia::{AXIS_SEPARATION, PrincipalInertia, face_second_moments, princi
 use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx};
 use crate::geom::Fr;
 use kcore::math::{atan2, sincos};
+use kgeom::frame::Frame;
+use kgeom::surface::Cone;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 use revolved::Meridian;
@@ -197,6 +199,7 @@ pub fn face_terms(b: &Brep, face: usize) -> Result<FaceTerms, MeasureError> {
             }
         }
         BrepSurface::Cone(cone) => {
+            let cone = near_nappe(cone, &loops);
             let (sin, cos) = sincos(cone.half_angle());
             let meridian = Meridian::Cone {
                 radius: cone.radius(),
@@ -225,6 +228,25 @@ pub fn face_terms(b: &Brep, face: usize) -> Result<FaceTerms, MeasureError> {
             face,
         ),
     }
+}
+
+/// The cone framed so that the face bounded by `loops` lies on the nappe
+/// its chart covers. A cone carrier is the whole double cone and a face may
+/// lie on either nappe; the natural normal points away from the axis on
+/// both, so the mirrored frame (origin reflected through the apex, axis
+/// reversed) keeps the face's sense.
+fn near_nappe(cone: &Cone, loops: &[Vec<Use>]) -> Cone {
+    let Some((path, start, _)) = loops.iter().flatten().next() else {
+        return *cone;
+    };
+    let (apex, frame) = (cone.apex(), cone.frame());
+    if (path.eval(*start) - apex).dot(frame.z()) >= 0.0 {
+        return *cone;
+    }
+    let mirrored = apex + (apex - frame.origin());
+    Frame::new(mirrored, -frame.z(), frame.x())
+        .and_then(|flipped| Cone::new(flipped, cone.radius(), cone.half_angle()))
+        .unwrap_or(*cone)
 }
 
 /// The face's loops as traversed edge uses: carrier and parameter path
