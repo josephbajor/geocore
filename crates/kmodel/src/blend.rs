@@ -42,6 +42,10 @@
 //! such end is cut on a piece of its own and glued to the rest; the cut must
 //! have made exactly one face there.
 //!
+//! Where that third face is narrower than the blend, the tool runs on to the
+//! faces after it along the boundary of the edge's two faces, and is cut by
+//! each (`walls`).
+//!
 //! # Where edges meet
 //!
 //! * Two edges at a vertex mitre: where the solid (or the space around it)
@@ -60,14 +64,16 @@
 //!
 //! Applying a tool to the input must change the volume by the tool's own
 //! (it lies wholly inside, or outside, the solid). Tools of edges without a
-//! common vertex must not overlap. In the result each blend must still meet
+//! common vertex must not overlap, unless the tool of an edge that joins them
+//! covers all they share. In the result each blend must still meet
 //! both faces it was made between along its contact curves: a blend that
 //! reaches exactly to the far side of a face passes the volume test but
 //! leaves no such face. And the tool must have lain on the two faces all the
 //! way from the edge to the contact curves: its strips on them vanish with
 //! what they cover, so any piece of a strip left in the result is a place
-//! where the tool ran past the face's end or bridged a hole in it. Anything
-//! else is [`Interference`](BlendError::Interference). The finished boundary
+//! where the tool ran past the face's end or bridged a hole in it. Nor may
+//! the end of a tool leave a new edge with one of the two faces: there the
+//! tool stopped before the face did, and left a sliver of it. Anything else is [`Interference`](BlendError::Interference). The finished boundary
 //! is certified by [`crate::embed`]: a blend that touches another part of it
 //! is [`NotEmbedded`](BlendError::NotEmbedded).
 //!
@@ -105,7 +111,10 @@ mod tests_fixture;
 mod tests_limits;
 #[cfg(test)]
 pub(crate) mod tests_occt;
+#[cfg(test)]
+mod tests_recipes;
 mod trace;
+mod walls;
 
 use plan::{Job, Order, Traced, run};
 use section::Size;

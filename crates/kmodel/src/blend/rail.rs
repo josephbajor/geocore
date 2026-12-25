@@ -50,9 +50,17 @@ impl Motion {
         }
     }
 
-    /// A section direction in space at `t`.
+    /// A section direction in space at `t`. Not the difference of two points:
+    /// far from the origin that loses digits, and a fillet solved with such
+    /// directions misses its faces by enough to split the contact in two.
     pub(super) fn lift(&self, t: f64, v: Vec2) -> Vec3 {
-        self.at(t, v) - self.at(t, Vec2::new(0.0, 0.0))
+        match self {
+            Motion::Slide { x, y, .. } => *x * v.x + *y * v.y,
+            Motion::Turn { frame } => {
+                let (sin, cos) = sincos(t);
+                (frame.x() * cos + frame.y() * sin) * v.x + frame.z() * v.y
+            }
+        }
     }
 
     /// Unit direction of travel at `t`.
@@ -231,6 +239,8 @@ impl Motion {
 pub(super) struct Rail {
     /// The edge to name in a refusal.
     pub(super) edge: EdgeIx,
+    /// The edge itself, in the solid being blended.
+    pub(super) at: EdgeIx,
     pub(super) motion: Motion,
     /// Parameter range and end vertices; `None` for a whole circle.
     pub(super) span: Option<((f64, f64), [VertexIx; 2])>,
@@ -410,6 +420,7 @@ pub(super) fn rail(
     }
     Ok(Rail {
         edge: report,
+        at: edge,
         motion,
         span,
         faces: sides.map(|(face, _)| face),

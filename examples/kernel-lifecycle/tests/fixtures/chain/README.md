@@ -43,5 +43,4 @@ Values come from OpenCascade, except the last rows of these two:
     python3 $D/chain_campaign.py recipes.txt reference.tsv --pin \
         --runner target/release/examples/chain_runner --occt $P --work $T/w
 
-After pinning, restore those two rows (in `reference.tsv` and `wrong.tsv`) by
-hand.
+After pinning, restore those two rows (both in `reference.tsv`) by hand.

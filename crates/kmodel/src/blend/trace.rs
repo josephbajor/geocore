@@ -31,8 +31,10 @@ pub(super) enum FaceTag {
     Ball(usize),
     /// A tool face on a neighbour of the job's edge.
     Strip(usize),
-    /// A cross-section closing the job's tool.
-    Cap(usize),
+    /// A face the job's tool ends on. For each of the edge's two faces,
+    /// whether that face goes on past the end, so that the blend stops inside
+    /// it.
+    Cap(usize, [bool; 2]),
 }
 
 /// What a labelled edge is.

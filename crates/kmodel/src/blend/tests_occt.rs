@@ -176,6 +176,24 @@ fn differential() -> Tally {
 /// Refused cases with their classes. Improvements must shrink this list; a
 /// new refusal or any disagreement fails the test.
 const REFUSED: &[(&str, &str)] = &[
+    ("across_fillet_3p0_fillet_1p0", "boolean:non-representable"),
+    (
+        "across_fillet_3p0_fillet_1p0_tilted",
+        "boolean:non-representable",
+    ),
+    (
+        "across_fillet_5p0_fillet_2p0_tilted",
+        "boolean:non-representable",
+    ),
+    ("around_fillet_3p0_fillet_1p0", "boolean:non-representable"),
+    (
+        "around_fillet_3p0_fillet_1p0_tilted",
+        "boolean:non-representable",
+    ),
+    (
+        "around_fillet_5p0_fillet_2p0_tilted",
+        "boolean:non-representable",
+    ),
     ("boss_foot_loop_fillet_tilted", "boolean:ambiguous"),
     ("bracket_hole_8_chamfer", "interference"),
     ("bracket_hole_8_chamfer_tilted", "interference"),
@@ -235,6 +253,10 @@ const REFUSED: &[(&str, &str)] = &[
         "boolean:non-representable",
     ),
     ("stepped_shaft_end_10", "tool:SpindleTorus"),
+    ("wall_step_3p0_chamfer", "interference"),
+    ("wall_step_3p0_chamfer_tilted", "interference"),
+    ("wall_step_3p0_fillet", "interference"),
+    ("wall_step_3p0_fillet_tilted", "interference"),
 ];
 
 /// Cases without a comparable OpenCascade answer, with the kernel's
@@ -258,25 +280,51 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("rounded_one_edge_chamfer_tilted", "chain:1 -> solid"),
     ("rounded_one_edge_fillet_tilted", "chain:1 -> solid"),
     ("l_concave_and_top_chamfer_tilted", "corner:0 -> solid"),
-    ("slant_end_1p4_chamfer", "invalid -> interference"),
-    ("slant_end_2p0_chamfer", "invalid -> interference"),
+    ("slant_end_1p4_chamfer", "invalid -> solid"),
+    ("slant_end_2p0_chamfer", "invalid -> solid"),
     ("shoulder_5_chamfer", "failed:blend0 -> interference"),
     ("shoulder_30_chamfer", "failed:blend0 -> interference"),
-    ("nicked_edge_2p0_chamfer", "failed:blend0 -> solid"),
+    ("nicked_edge_2p0_chamfer", "failed:blend0 -> interference"),
     ("shoulder_5_fillet", "failed:blend0 -> interference"),
     ("shoulder_30_fillet", "failed:blend0 -> interference"),
-    ("nicked_edge_2p0_fillet", "failed:blend0 -> solid"),
-    ("slant_end_1p4_chamfer_tilted", "invalid -> interference"),
-    ("slant_end_2p0_chamfer_tilted", "invalid -> interference"),
+    ("nicked_edge_2p0_fillet", "failed:blend0 -> interference"),
+    ("slant_end_1p4_chamfer_tilted", "invalid -> solid"),
+    ("slant_end_2p0_chamfer_tilted", "invalid -> solid"),
     ("shoulder_5_chamfer_tilted", "failed:blend0 -> interference"),
     (
         "shoulder_30_chamfer_tilted",
         "failed:blend0 -> interference",
     ),
-    ("nicked_edge_2p0_chamfer_tilted", "failed:blend0 -> solid"),
+    (
+        "nicked_edge_2p0_chamfer_tilted",
+        "failed:blend0 -> interference",
+    ),
     ("shoulder_5_fillet_tilted", "failed:blend0 -> interference"),
     ("shoulder_30_fillet_tilted", "failed:blend0 -> interference"),
-    ("nicked_edge_2p0_fillet_tilted", "failed:blend0 -> solid"),
+    (
+        "nicked_edge_2p0_fillet_tilted",
+        "failed:blend0 -> interference",
+    ),
+    ("ends_on_fillet_chamfer", "chain:1 -> solid"),
+    ("ends_on_equal_fillet_chamfer", "chain:1 -> solid"),
+    ("beside_fillet_chamfer", "chain:1 -> solid"),
+    ("ends_on_fillet_fillet", "chain:1 -> solid"),
+    ("ends_on_equal_fillet_fillet", "chain:1 -> solid"),
+    ("beside_fillet_fillet", "chain:1 -> solid"),
+    ("wall_turned_3p0_chamfer", "failed:blend0 -> solid"),
+    ("wall_cavity_3p0_chamfer", "failed:blend0 -> solid"),
+    ("wall_turned_3p0_fillet", "failed:blend0 -> solid"),
+    ("wall_cavity_3p0_fillet", "failed:blend0 -> solid"),
+    ("ends_on_fillet_chamfer_tilted", "chain:1 -> solid"),
+    ("ends_on_equal_fillet_chamfer_tilted", "chain:1 -> solid"),
+    ("beside_fillet_chamfer_tilted", "chain:1 -> solid"),
+    ("ends_on_fillet_fillet_tilted", "chain:1 -> solid"),
+    ("ends_on_equal_fillet_fillet_tilted", "chain:1 -> solid"),
+    ("beside_fillet_fillet_tilted", "chain:1 -> solid"),
+    ("wall_turned_3p0_chamfer_tilted", "failed:blend0 -> solid"),
+    ("wall_cavity_3p0_chamfer_tilted", "failed:blend0 -> solid"),
+    ("wall_turned_3p0_fillet_tilted", "failed:blend0 -> solid"),
+    ("wall_cavity_3p0_fillet_tilted", "failed:blend0 -> solid"),
 ];
 
 /// Known wrong answers (minimal cases, kept failing until fixed).
@@ -305,7 +353,7 @@ fn occt_blend_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), c.to_string()))
         .collect();
     assert_eq!(t.excluded, excluded, "excluded outcomes changed");
-    assert_eq!(t.agree.len(), 467);
+    assert_eq!(t.agree.len(), 569);
 }
 
 /// Mesh every solid of the ratchet: the volume between the triangles may
@@ -332,17 +380,17 @@ fn meshes_enclose_the_volume(part: usize, count: usize) {
 
 #[test]
 fn meshes_of_blended_solids_first_third() {
-    meshes_enclose_the_volume(0, 164);
+    meshes_enclose_the_volume(0, 201);
 }
 
 #[test]
 fn meshes_of_blended_solids_second_third() {
-    meshes_enclose_the_volume(1, 147);
+    meshes_enclose_the_volume(1, 190);
 }
 
 #[test]
 fn meshes_of_blended_solids_last_third() {
-    meshes_enclose_the_volume(2, 166);
+    meshes_enclose_the_volume(2, 208);
 }
 
 /// Development aid: the differential on case files named by

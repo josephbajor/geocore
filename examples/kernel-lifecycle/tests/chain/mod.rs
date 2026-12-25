@@ -264,17 +264,14 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-1745 agree
+1761 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
-9 chamfer EngineRefused:NonRepresentableIntersection
-4 chamfer Interference
-2 chamfer2 Interference
+8 chamfer EngineRefused:NonRepresentableIntersection
+1 chamfer2 Interference
 1 chamfer2 ToolRejected
-1 chamferangle Interference
 1 circular General:LoweringRejected:FastCheck
 10 circular General:NonRepresentableIntersection
 18 fillet EngineRefused:NonRepresentableIntersection
-2 fillet Interference
 2 fillet ToolRejected
 13 intersect General:NonRepresentableIntersection
 1 linear General:NonManifoldResult
@@ -286,12 +283,10 @@ const EXPECTED: &str = "
 13 no reference
 1 offset EdgeCollapses
 2 offset Inverted
-3 pending chamfer EngineRefused:NonRepresentableIntersection
-3 pending chamfer Interference
+2 pending chamfer EngineRefused:NonRepresentableIntersection
 1 pending chamferangle EngineRefused:NonRepresentableIntersection
 4 pending circular General:NonRepresentableIntersection
 1 pending draft TangencyLost
-1 pending fillet EngineRefused:AmbiguousGeometry
 3 pending fillet EngineRefused:NonRepresentableIntersection
 2 pending intersect General:NonRepresentableIntersection
 2 pending linear General:NonRepresentableIntersection
@@ -310,7 +305,7 @@ const EXPECTED: &str = "
 1 subtract General:LoweringRejected:FastCheck
 1 subtract General:LoweringRejected:InvalidBoundary
 6 subtract General:NonManifoldResult
-148 subtract General:NonRepresentableIntersection
+149 subtract General:NonRepresentableIntersection
 1 subtract General:OperandInvalid
 13 tools General:NonRepresentableIntersection
 1 unite FullValidationRejected:LoopSelfIntersection

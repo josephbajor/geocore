@@ -43,15 +43,15 @@ fn every_blend_survives(part: usize, count: usize) {
 
 #[test]
 fn blended_solids_round_trip_first_third() {
-    every_blend_survives(0, 164);
+    every_blend_survives(0, 201);
 }
 
 #[test]
 fn blended_solids_round_trip_second_third() {
-    every_blend_survives(1, 147);
+    every_blend_survives(1, 190);
 }
 
 #[test]
 fn blended_solids_round_trip_last_third() {
-    every_blend_survives(2, 166);
+    every_blend_survives(2, 208);
 }

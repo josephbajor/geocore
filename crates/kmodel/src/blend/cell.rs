@@ -312,7 +312,7 @@ pub(super) fn swept(
     let mut caps = Vec::with_capacity(2);
     for (station, t) in stations.into_iter().enumerate() {
         let outward = motion.tangent(t) * if station == 0 { -1.0 } else { 1.0 };
-        let label = labels.face(FaceTag::Cap(job));
+        let label = labels.face(FaceTag::Cap(job, [false; 2]));
         let edges = across[station];
         let face = shape.patch(
             section_plane(rail, t)?,

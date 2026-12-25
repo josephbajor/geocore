@@ -738,6 +738,95 @@ def campaign_families(c: Cases):
             c.add(f"vee_end_{name}_chamfer{tag}", "slotted_rim", vee(half, start), stage("chamfer", 0.1 if half < 1 else 0.8, chosen))
 
 
+# Blends that meet earlier blends, and edges whose end walls stop short ------
+
+def meeting_families(c: Cases):
+    hx, hy, hz = 20.0, 15.0, 10.0
+    s = math.sqrt(0.5)
+
+    def add(name, *rest):
+        c.add(name.replace(".", "p"), *rest)
+
+    for tag, fr in FRAMES:
+        solid = [block(fr, (0, 0, 0), (2 * hx, 2 * hy, 2 * hz))]
+        upright = line(fr, (hx, hy, -hz), (hx, hy, hz))
+        front = line(fr, (-hx, hy, hz), (hx, hy, hz))
+
+        def rim(cut, rounded):
+            # The top edges after the corner (hx, hy) was blended.
+            sel = [line(fr, (-hx, hy, hz), (hx - cut, hy, hz)), line(fr, (hx, -hy, hz), (hx, hy - cut, hz))]
+            if rounded:
+                w = cut * (1 - s)
+                sel.append(arc(fr, (hx - cut, hy - cut, hz), cut, (hx - w, hy - w, hz)))
+            else:
+                sel.append(line(fr, (hx - cut, hy, hz), (hx, hy - cut, hz)))
+            return sel, [line(fr, (-hx, -hy, hz), (hx, -hy, hz)), line(fr, (-hx, -hy, hz), (-hx, hy, hz))]
+
+        for kind in KINDS:
+            # Across one earlier blend: along it on both sides, and around.
+            for first, size, second in [("fillet", 5.0, 2.0), ("fillet", 3.0, 1.0), ("chamfer", 4.0, 1.0), ("chamfer", 4.0, 3.0)]:
+                along, rest = rim(size, first == "fillet")
+                name = f"{first}_{fmt(size)}_{kind}_{fmt(second)}"
+                before = stage(first, size, [upright])
+                add(f"across_{name}{tag}", "blend_across_blend", solid, before, stage(kind, second, along))
+                add(f"around_{name}{tag}", "blend_beside_blend", solid, before, stage(kind, second, along + rest))
+            # An edge that ends on an earlier blend.
+            for first in KINDS:
+                add(f"ends_on_{first}_{kind}{tag}", "blend_across_blend", solid, stage(first, 4.0, [front]),
+                      stage(kind, 2.0, [line(fr, (hx, hy, -hz), (hx, hy, hz - 4.0))]))
+                add(f"ends_on_equal_{first}_{kind}{tag}", "blend_across_blend", solid, stage(first, 3.0, [front]),
+                      stage(kind, 3.0, [line(fr, (hx, hy, -hz), (hx, hy, hz - 3.0))]))
+                add(f"beside_{first}_{kind}{tag}", "blend_beside_blend", solid, stage(first, 4.0, [upright]),
+                      stage(kind, 2.0, [line(fr, (-hx, -hy, hz), (hx, -hy, hz)), line(fr, (hx, -hy, hz), (hx, hy - 4.0, hz))]))
+            # Two blends of one face that leave a narrow strip between them.
+            opposite = line(fr, (-hx, hy, -hz), (hx, hy, -hz))
+            for size in (9.5, 9.99):
+                add(f"narrow_strip_{size}_{kind}{tag}", "blend_beside_blend", solid, stage(kind, 10.0, [front]), stage(kind, size, [opposite]))
+
+        # A boss that ends on a wall; the wall turns away (or stops) under
+        # the blend, at `gap` from the boss.
+        def boss(profile, at, width=6.0, height=20.0):
+            return [prism(fr, profile, 40.0), block(fr, (at + width / 2, 0, 20), (width, 20, height)), "unite"]
+
+        turned = [(0, -40), (40, -40), (40, -20), (20, 0), (0, 0)]
+        step = [(0, -40), (40, -40), (40, -4), (20, -4), (20, 0), (0, 0)]
+        steep = [(0, -40), (24, -40), (22, -6), (20, 0), (0, 0)]
+        for kind in KINDS:
+            for name, profile in [("turned", turned), ("step", step), ("steep", steep)]:
+                for size in (1.0, 3.0):
+                    add(f"wall_{name}_{fmt(size)}_{kind}{tag}", "wall_end", boss(profile, 18.0),
+                          stage(kind, size, [line(fr, (18, 0, 10), (18, 10, 10))]))
+            # The same wall as a cavity: the blend fills.
+            around = [block(fr, (0, 0, 0), (200, 200, 200)), *boss(turned, 18.0), "subtract"]
+            for size in (1.0, 3.0):
+                add(f"wall_cavity_{fmt(size)}_{kind}{tag}", "wall_end", around, stage(kind, size, [line(fr, (18, 0, 10), (18, 10, 10))]))
+            # A boss that hangs over the wall's top.
+            top = [prism(fr, [(0, -40), (40, -40), (40, 0), (0, 0)], 40.0), block(fr, (20, 0, 37), (10, 20, 10)), "unite"]
+            for size in (1.0, 1.5):
+                add(f"overhang_{fmt(size)}_{kind}{tag}", "many_booleans", top, stage(kind, size, [
+                    line(fr, (15, -10, 42), (15, 10, 42)), line(fr, (15, 10, 32), (15, 10, 42))]))
+
+        # Bodies of several earlier Booleans.
+        body = [block(fr, (0, 0, 0), (60, 40, 20)), block(fr, (-15, 0, 10), (20, 24, 16)), "subtract",
+                block(fr, (18, 0, 12), (14, 20, 16)), "unite", cylinder(fr, (18, 0, -20), 4.0, 50.0), "subtract",
+                block(fr, (30, -20, 0), (12, 14, 60)), "subtract"]
+        floor = [(-25, -12), (-5, -12), (-5, 12), (-25, 12)]
+        selections = {
+            "pocket": loop_edges(fr, floor, 10.0),
+            "boss_top": loop_edges(fr, [(11, -10), (25, -10), (25, 10), (11, 10)], 20.0),
+            "bore": [circle(fr, (18, 0, 20), 4.0), circle(fr, (18, 0, -10), 4.0)],
+            "outline": [line(fr, (-30, 20, 10), (30, 20, 10)), line(fr, (-30, -20, 10), (-30, 20, 10))],
+            "foot_side": [line(fr, (11, -10, 10), (11, 10, 10))],
+            "notch": [line(fr, (24, -13, -10), (24, -13, 10))],
+        }
+        for name, sel in selections.items():
+            for kind in KINDS:
+                add(f"body_{name}_{kind}{tag}", "many_booleans", body, stage(kind, 1.5, sel))
+        for kind in KINDS:
+            add(f"body_staged_{kind}{tag}", "many_booleans", body, stage(kind, 1.5, selections["pocket"]),
+                  stage(kind, 1.0, selections["bore"]), stage(kind, 2.0, selections["outline"]))
+
+
 def all_cases() -> list[list[str]]:
     c = Cases()
     block_families(c)
@@ -750,6 +839,7 @@ def all_cases() -> list[list[str]]:
     round_families(c)
     uneven_families(c)
     campaign_families(c)
+    meeting_families(c)
     return c.entries
 
 

@@ -232,7 +232,7 @@ pub(super) fn corner(
             *slot = shape.edge(curve, Some((range, ends)), Vec::new());
         }
         let outward = rail.motion.tangent(t) * if ends[i] == 0 { 1.0 } else { -1.0 };
-        let label = labels.face(FaceTag::Cap(jobs[i]));
+        let label = labels.face(FaceTag::Cap(jobs[i], [false; 2]));
         let face = shape.patch(
             section_plane(rail, t)?,
             outward,

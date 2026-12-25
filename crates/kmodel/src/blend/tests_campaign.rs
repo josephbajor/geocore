@@ -69,10 +69,11 @@ fn the_rim_of_a_pocket_mitres_at_its_corners() {
 }
 
 /// The edge between a slot's wall and an oblique face is as far from the
-/// wall's other end as `3√5/5` along the wall. A wider chamfer would run
-/// into the material beyond the slot.
+/// wall's other end as `3√5/5` along the wall. A wider chamfer stops there,
+/// at the plane of the slot's next wall. Volumes from OpenCascade: the
+/// chamfer's prism, cut off by that plane, taken from the solid.
 #[test]
-fn a_chamfer_may_not_pass_the_end_of_a_wall() {
+fn a_chamfer_stops_at_the_end_of_a_wall() {
     let limit = 0.6 * ROOT5;
     let third = 1.0 / 3.0;
     for frame in frames() {
@@ -91,11 +92,14 @@ fn a_chamfer_may_not_pass_the_end_of_a_wall() {
             near(p[0], 15.0) && near(p[1], 13.75) && near(p[2], 8.5)
         });
         assert_eq!(edges.len(), 1);
-        let [inside, _] = blends(limit - 1.0e-3);
-        blend_edges(&solid, &edges, inside).unwrap();
-        for size in [limit + 1.0e-3, 1.4, 2.0] {
+        for size in [limit - 1.0e-3, limit + 1.0e-3, 1.4, 2.0] {
             let [chamfer, _] = blends(size);
-            assert_interference(blend_edges(&solid, &edges, chamfer), "past the wall");
+            let made = blend_edges(&solid, &edges, chamfer).unwrap();
+            assert_eq!(made.faces.len(), 12);
+            if size == 2.0 {
+                let v = volume(&made).unwrap();
+                assert!((v - 31_269.016_666_506_43).abs() < 1.0e-6, "{v}");
+            }
         }
     }
 }
@@ -161,7 +165,7 @@ fn a_concave_blend_may_not_bridge_a_hole() {
 
 /// The value `right`, or the engine's word that a meeting curve is outside
 /// the class it handles: these hold on both sides of the engine's change.
-fn right_or_no_curve(name: &str, result: Result<Brep, BlendError>, right: f64) {
+pub(super) fn right_or_no_curve(name: &str, result: Result<Brep, BlendError>, right: f64) {
     match result {
         Ok(made) => {
             let v = volume(&made).unwrap();

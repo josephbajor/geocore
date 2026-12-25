@@ -13,8 +13,8 @@ use kgeom::frame::Frame;
 
 use super::cell::{Cell, Joint, glue, swept};
 use super::corner::{Meeting, NoSeat, Seat, corner, seat};
-use super::ends::{Cut, End, beyond, cut, ended, ending, faces_at, mitre, open};
-use super::rail::{Rail, rail};
+use super::ends::{Cut, End, Stopped, beyond, ended, ending, faces_at, mitre, open, stopped};
+use super::rail::{Motion, Rail, rail};
 use super::section::Size;
 use super::trace::{EdgeTag, FaceTag, Labels};
 use super::{ALIGNED, BlendDomain, BlendError, CONTAINED, FaceOrigin};
@@ -90,7 +90,7 @@ fn meetings(rails: &[Rail]) -> Vec<(VertexIx, Vec<JobEnd>)> {
 }
 
 /// A corner patch to build.
-struct Patch {
+pub(super) struct Patch {
     vertex: VertexIx,
     members: [JobEnd; 3],
     seat: Seat,
@@ -439,7 +439,8 @@ fn cells(
         };
         let mut range = [start, stop];
         let mut stops = [Stop::Flat; 2];
-        let mut cuts: [Option<Cut>; 2] = [None; 2];
+        let mut cuts: [Option<Cut>; 2] = [None, None];
+        let mut free = [[false; 2]; 2];
         for end in 0..2 {
             let patch = patches.iter().enumerate().find_map(|(index, patch)| {
                 let slot = patch.members.iter().position(|at| *at == (job, end))?;
@@ -448,14 +449,26 @@ fn cells(
             stops[end] = match patch {
                 Some(stop) => stop,
                 None => match ending(input, rail, end)? {
-                    End::Across(_) => Stop::Flat,
-                    End::Smooth => next(rails, meetings, vertices[end], (job, end))
-                        .map_or(Stop::Flat, Stop::Joined),
-                    End::Cut(face) => {
-                        let cut = cut(input, rail, end, face)?;
-                        range[end] = cut.to;
-                        cuts[end] = Some(cut);
-                        Stop::Cut
+                    End::Smooth => match next(rails, meetings, vertices[end], (job, end)) {
+                        Some(other) => Stop::Joined(other),
+                        None => {
+                            free[end] = [true; 2];
+                            Stop::Flat
+                        }
+                    },
+                    end_on @ (End::Across(face) | End::Cut(face)) => {
+                        let flat = matches!(end_on, End::Across(_));
+                        match stopped(input, rail, end, face, flat)? {
+                            Stopped::Flat(sides) => {
+                                free[end] = sides;
+                                Stop::Flat
+                            }
+                            Stopped::Cut(cut) => {
+                                range[end] = cut.to;
+                                cuts[end] = Some(cut);
+                                Stop::Cut
+                            }
+                        }
                     }
                 },
             };
@@ -478,7 +491,14 @@ fn cells(
         if (range[1] - range[0]) * speed <= crate::numeric::EPS_OFF {
             return Err(BlendError::Interference { edge });
         }
-        cells.push(ended(input, rail, range, cuts, job, labels)?);
+        let mut cell = ended(input, rail, range, cuts, job, labels)?;
+        for (cap, free) in cell.caps.iter().zip(free) {
+            if let Some(cap) = cap {
+                let label = labels.face(FaceTag::Cap(job, free));
+                cell.brep.faces[cap.face].sources = vec![label];
+            }
+        }
+        cells.push(cell);
     }
     for (index, patch) in patches.iter().enumerate() {
         let meeting = meeting(input, rails, patch.vertex, patch.members);
@@ -662,7 +682,9 @@ fn tools(
 
 /// Refuse blends that run into each other: the tools of edges without a
 /// common vertex may not overlap. (Tools of edges sharing a vertex may; that
-/// is their mitre.)
+/// is their mitre.) Beside a short edge between them they may, as long as
+/// the tool of that edge covers all they have in common: then the three
+/// blends meet as they would two by two.
 fn apart(
     site: &Traced,
     jobs: &[Job],
@@ -710,23 +732,36 @@ fn apart(
             .iter()
             .any(|[(p, _), (q, _)]| (*p, *q) == (a, b) || (*p, *q) == (b, a))
     };
+    // Whether two cells share a vertex of this pass, or one of the caller's.
+    let meet = |a: usize, b: usize| {
+        let share = |f: &dyn Fn(usize) -> Vec<VertexIx>| {
+            let own = f(b);
+            f(a).iter().any(|vertex| own.contains(vertex))
+        };
+        share(&here) || share(&vertices)
+    };
     for b in 0..cells.len() {
         for a in 0..b {
             // One adds outside the solid, the other removes inside.
             if convex(a) != convex(b) || joined(a, b) || clear(&boxes[a], &boxes[b]) {
                 continue;
             }
-            // Share a vertex of this pass, or one of the caller's.
-            let meet = |f: &dyn Fn(usize) -> Vec<VertexIx>| {
-                let own = f(b);
-                f(a).iter().any(|vertex| own.contains(vertex))
-            };
-            if meet(&here) || meet(&vertices) {
+            if meet(a, b) {
                 continue;
             }
             let edge = named(rails, patches, b);
-            let common = boolean(&cells[a].brep, &cells[b].brep, BoolOp::Intersect)
-                .map_err(|error| BlendError::Boolean { edge, error })?;
+            let act = |x: &Brep, y: &Brep, op| {
+                boolean(x, y, op).map_err(|error| BlendError::Boolean { edge, error })
+            };
+            let mut common = act(&cells[a].brep, &cells[b].brep, BoolOp::Intersect)?;
+            for (c, between) in cells.iter().enumerate() {
+                if common.solids.is_empty() {
+                    break;
+                }
+                if c != a && c != b && convex(c) == convex(a) && meet(a, c) && meet(c, b) {
+                    common = act(&common, &between.brep, BoolOp::Subtract)?;
+                }
+            }
             if !common.solids.is_empty() {
                 return Err(BlendError::Interference { edge });
             }
@@ -735,13 +770,63 @@ fn apart(
     Ok(())
 }
 
-/// Apply every tool in turn.
+/// Apply a joined tool in pieces, where the engine has given `refusal` for
+/// the whole.
 ///
-/// A joined tool is applied whole. Its cross-sections are gone, and with
-/// them planes the engine may need to prove that faces on surfaces crossing
-/// in a curve it cannot represent touch at a vertex only; when it refuses
-/// the whole tool, the cells are applied one by one, corner patches first.
-/// Both ways remove or add the same region.
+/// The cells' cross-sections, gone from the whole, are planes the engine may
+/// need to prove that faces on surfaces crossing in a curve it cannot
+/// represent touch at a vertex only. Which of them it has depends on what is
+/// already gone, so the order matters to it: corner patches and pieces around
+/// arcs, which cross their neighbours' carriers, go first while the faces
+/// beside them are whole; if that is refused as well they go last. Every
+/// order removes or adds the same region.
+fn cell_by_cell(
+    input: &Brep,
+    earlier: Option<&Brep>,
+    rails: &[Rail],
+    patches: &[Patch],
+    cells: &[Cell],
+    tool: &Tool,
+    refusal: BlendError,
+) -> Result<Brep, BlendError> {
+    let rank = |cell: usize| match rails.get(cell) {
+        None => 0,
+        Some(rail) if matches!(rail.motion, Motion::Turn { .. }) => 1,
+        Some(_) => 2,
+    };
+    let mut order = tool.cells.clone();
+    order.sort_by_key(|cell| (rank(*cell), *cell));
+    for _ in 0..2 {
+        let mut current = earlier.cloned();
+        let mut refused = false;
+        for &cell in &order {
+            let edge = named(rails, patches, cell);
+            let piece = &cells[cell].brep;
+            // Cells of one tool do not overlap: without earlier tools each
+            // moves its own volume from what is there.
+            let placed = match (earlier, &current) {
+                (None, Some(so_far)) => place(so_far, None, piece, tool.convex, edge),
+                _ => place(input, current.as_ref(), piece, tool.convex, edge),
+            };
+            match placed {
+                Ok(next) => current = Some(next),
+                Err(BlendError::Boolean { .. }) => {
+                    refused = true;
+                    break;
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        if let Some(made) = current.filter(|_| !refused) {
+            return Ok(made);
+        }
+        order.reverse();
+    }
+    Err(refusal)
+}
+
+/// Apply every tool in turn, whole or, where the engine refuses that, cell by
+/// cell.
 fn apply(
     input: &Brep,
     rails: &[Rail],
@@ -755,27 +840,8 @@ fn apply(
         let whole = place(input, result.as_ref(), &tool.brep, tool.convex, lead);
         let next = match whole {
             Err(BlendError::Boolean { edge, error }) if tool.cells.len() > 1 => {
-                let mut order = tool.cells.clone();
-                order.sort_by_key(|cell| (*cell < rails.len(), *cell));
-                let mut current = result.clone();
-                for cell in order {
-                    let edge = named(rails, patches, cell);
-                    let piece = &cells[cell].brep;
-                    // Cells of one tool do not overlap: without earlier
-                    // tools each moves its own volume from what is there.
-                    let placed = match (&result, &current) {
-                        (None, Some(so_far)) => place(so_far, None, piece, tool.convex, edge),
-                        _ => place(input, current.as_ref(), piece, tool.convex, edge),
-                    };
-                    match placed {
-                        Ok(next) => current = Some(next),
-                        Err(BlendError::Boolean { .. }) => {
-                            return Err(BlendError::Boolean { edge, error });
-                        }
-                        Err(other) => return Err(other),
-                    }
-                }
-                current.ok_or(BlendError::Interference { edge })?
+                let refusal = BlendError::Boolean { edge, error };
+                cell_by_cell(input, result.as_ref(), rails, patches, cells, tool, refusal)?
             }
             Err(BlendError::Interference { edge }) => {
                 // Name the edge at fault when one alone already does not fit.
@@ -799,7 +865,7 @@ fn apply(
 
 /// Remove `tool` from (or add it to) `current`, the input with earlier tools
 /// applied. Applied to the input alone it must move exactly its own volume.
-fn place(
+pub(super) fn place(
     input: &Brep,
     current: Option<&Brep>,
     tool: &Brep,
@@ -834,6 +900,24 @@ fn place(
     Ok(next)
 }
 
+/// The job, if any, whose tool ends on one of the two `faces` of an edge that
+/// was not there before while the other is a neighbour of its blend.
+fn cut_short(rails: &[Rail], tags: &[Vec<FaceTag>], faces: &[usize]) -> Option<usize> {
+    let [a, b] = faces[..] else {
+        return None;
+    };
+    [(a, b), (b, a)].into_iter().find_map(|(end, side)| {
+        tags[end].iter().find_map(|tag| match tag {
+            FaceTag::Cap(job, free) => (0..2)
+                .any(|own| {
+                    !free[own] && tags[side].contains(&FaceTag::Kept(rails[*job].faces[own]))
+                })
+                .then_some(*job),
+            _ => None,
+        })
+    })
+}
+
 /// Read what every face of the result comes from, and check that every
 /// blend lies on, and still meets, both faces it was made between.
 ///
@@ -842,11 +926,15 @@ fn place(
 /// piece of strip in the result is a place where the tool has left the
 /// neighbour, over a hole it has bridged or past the neighbour's end.
 ///
+/// The other way round, a new edge between a neighbour and a face the tool
+/// ends on is a place where the neighbour goes on beside the blend: the tool
+/// has stopped before the neighbour did and has left a sliver.
+///
 /// The contact of a blend with a neighbour may be cut short by other blends,
 /// but it must exist, and beyond it there must be the neighbour itself: a
 /// blend that reaches exactly to the far side of a face moves its own volume
 /// and yet leaves nothing of the face to be tangent to.
-fn lineage(
+pub(super) fn lineage(
     result: &Brep,
     labels: &Labels,
     site: &Traced,
@@ -872,7 +960,15 @@ fn lineage(
     }
     let mut met = vec![[false; 2]; rails.len()];
     for (edge, faces) in beside.iter().enumerate() {
-        for tag in labels.edge_tags(result, edge) {
+        let own = labels.edge_tags(result, edge);
+        if own.is_empty()
+            && let Some(job) = cut_short(rails, &tags, faces)
+        {
+            return Err(BlendError::Interference {
+                edge: rails[job].edge,
+            });
+        }
+        for tag in own {
             let EdgeTag::Contact(job, side) = tag else {
                 continue;
             };
@@ -910,7 +1006,7 @@ fn lineage(
                 }
                 // A tool's end shows where a blend stops at a vertex the
                 // edge could run past.
-                FaceTag::Cap(job) => merge(&mut made, &[jobs[job].origin]),
+                FaceTag::Cap(job, _) => merge(&mut made, &[jobs[job].origin]),
                 // Refused above.
                 FaceTag::Strip(_) => {}
             }
