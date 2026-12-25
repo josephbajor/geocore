@@ -193,8 +193,6 @@ more than `max_solids` placements.
 
 - B-spline curves and surfaces, surface models and faces split along
   seams are refused on read; intersection edges (rung 7) are not written.
-- Nesting depth is bounded by `MAX_NESTING_CAP` but the parser recurses
-  (768 KiB of stack in debug at depth 250).
 - R5 licensed-host replay of written files (SolidWorks/Onshape/NX import).
 - Assembly direction follows OCCT (`rep_1` = component); files using the
   opposite convention place components wrongly. Not yet cross-checked with

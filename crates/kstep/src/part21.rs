@@ -542,7 +542,85 @@ impl<'a> Parser<'a> {
     }
 
     /// A parenthesized parameter list at the current token.
+    ///
+    /// Read without recursion: the aggregates and typed parameters that are
+    /// still open wait on an explicit stack, so the thread's stack use does
+    /// not depend on the input and `max_depth` bounds only memory.
     fn list(&mut self, depth: usize) -> Result<Vec<Param>, StepReadError> {
+        let mut open: Vec<OpenList> = Vec::new();
+        self.open_list(depth, None, &mut open)?;
+        // True while the innermost open list has not read anything yet.
+        let mut fresh = true;
+        loop {
+            if fresh && self.tok == Tok::Close {
+                self.bump()?;
+                if let Some(items) = self.close_list(&mut open)? {
+                    return Ok(items);
+                }
+            } else {
+                let inner = open.last().map_or(depth, |list| list.depth) + 1;
+                let scalar = match &self.tok {
+                    Tok::Open => {
+                        self.open_list(inner, None, &mut open)?;
+                        fresh = true;
+                        continue;
+                    }
+                    Tok::Keyword(_) => {
+                        let Tok::Keyword(name) = self.bump()? else {
+                            return Err(self.fail("a parameter"));
+                        };
+                        self.open_list(inner, Some(name), &mut open)?;
+                        fresh = true;
+                        continue;
+                    }
+                    Tok::Int(v) => Param::Int(*v),
+                    Tok::Real(v) => Param::Real(*v),
+                    Tok::Str(s) => Param::Str(s.clone()),
+                    Tok::Enum(s) => Param::Enum(s.clone()),
+                    Tok::Id(id) => Param::Ref(*id),
+                    Tok::Dollar => Param::Unset,
+                    Tok::Star => Param::Derived,
+                    Tok::Binary(s) => Param::Binary(s.clone()),
+                    _ => return Err(self.fail("a parameter")),
+                };
+                self.bump()?;
+                if let Some(list) = open.last_mut() {
+                    list.items.push(scalar);
+                }
+            }
+            // The innermost open list has just received an item: read what
+            // follows it, closing lists for as long as they end.
+            loop {
+                match self.bump()? {
+                    Tok::Comma => {
+                        fresh = false;
+                        break;
+                    }
+                    Tok::Close => {
+                        if let Some(items) = self.close_list(&mut open)? {
+                            return Ok(items);
+                        }
+                    }
+                    Tok::Eof => return Err(StepReadError::UnexpectedEnd { line: self.line }),
+                    _ => {
+                        return Err(StepReadError::Syntax {
+                            line: self.line,
+                            expected: "',' or ')'",
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Consume `(` and push a list at `depth`; `typed` names the typed
+    /// parameter it is the argument list of.
+    fn open_list(
+        &mut self,
+        depth: usize,
+        typed: Option<String>,
+        open: &mut Vec<OpenList>,
+    ) -> Result<(), StepReadError> {
         if depth >= self.max_depth {
             return Err(StepReadError::NestingTooDeep {
                 line: self.line,
@@ -550,54 +628,51 @@ impl<'a> Parser<'a> {
             });
         }
         self.expect(Tok::Open, "'('")?;
-        let mut items = Vec::new();
-        if self.tok == Tok::Close {
-            self.bump()?;
-            return Ok(items);
-        }
-        loop {
-            items.push(self.param(depth + 1)?);
-            match self.bump()? {
-                Tok::Comma => continue,
-                Tok::Close => return Ok(items),
-                Tok::Eof => return Err(StepReadError::UnexpectedEnd { line: self.line }),
-                _ => {
-                    return Err(StepReadError::Syntax {
-                        line: self.line,
-                        expected: "',' or ')'",
-                    });
-                }
-            }
-        }
+        open.push(OpenList {
+            typed,
+            items: Vec::new(),
+            depth,
+        });
+        Ok(())
     }
 
-    fn param(&mut self, depth: usize) -> Result<Param, StepReadError> {
-        let p = match &self.tok {
-            Tok::Open => return self.list(depth).map(Param::List),
-            Tok::Keyword(_) => {
-                let rec = self.record(depth)?;
-                let mut params = rec.params;
-                if params.len() != 1 {
+    /// Pop the innermost list after its `)`. The outermost list's items are
+    /// returned; any other becomes one item of the list around it.
+    fn close_list(
+        &mut self,
+        open: &mut Vec<OpenList>,
+    ) -> Result<Option<Vec<Param>>, StepReadError> {
+        let Some(mut done) = open.pop() else {
+            return Err(self.fail("a parameter"));
+        };
+        let Some(parent) = open.last_mut() else {
+            return Ok(Some(done.items));
+        };
+        let value = match done.typed {
+            None => Param::List(done.items),
+            Some(name) => {
+                if done.items.len() != 1 {
                     return Err(StepReadError::Syntax {
                         line: self.line,
                         expected: "one value in typed parameter",
                     });
                 }
-                return Ok(Param::Typed(rec.name, Box::new(params.remove(0))));
+                Param::Typed(name, Box::new(done.items.remove(0)))
             }
-            Tok::Int(v) => Param::Int(*v),
-            Tok::Real(v) => Param::Real(*v),
-            Tok::Str(s) => Param::Str(s.clone()),
-            Tok::Enum(s) => Param::Enum(s.clone()),
-            Tok::Id(id) => Param::Ref(*id),
-            Tok::Dollar => Param::Unset,
-            Tok::Star => Param::Derived,
-            Tok::Binary(s) => Param::Binary(s.clone()),
-            _ => return Err(self.fail("a parameter")),
         };
-        self.bump()?;
-        Ok(p)
+        parent.items.push(value);
+        Ok(None)
     }
+}
+
+/// A parameter list whose `)` has not been read yet.
+struct OpenList {
+    /// Name of the typed parameter this list is the argument of.
+    typed: Option<String>,
+    /// Items read so far.
+    items: Vec<Param>,
+    /// Nesting depth, counted as the limit counts it.
+    depth: usize,
 }
 
 /// Parse a complete exchange structure.
@@ -658,6 +733,68 @@ mod tests {
         assert_eq!(decode_directives("x\\\\y"), "x\\y");
         assert_eq!(decode_directives("\\X2\\zz\\X0\\"), "\\X2\\zz\\X0\\");
         assert_eq!(decode_directives("\\X4\\0001F600\\X0\\"), "\u{1F600}");
+    }
+
+    /// Lists and typed parameters nested to the limit parse on a thread
+    /// with a 128 KiB stack (the recursive reader needed about 3 KiB a
+    /// level in an unoptimized build), the value at the bottom survives,
+    /// and one level more is refused by depth, not by the stack.
+    #[test]
+    fn nesting_to_the_limit_does_not_use_the_stack() {
+        const LIMIT: usize = 256;
+        fn nested(levels: usize) -> String {
+            let mut text = String::from("#1 = A(");
+            for level in 0..levels {
+                text.push_str(if level % 2 == 0 { "(" } else { "T(" });
+            }
+            text.push('7');
+            text.push_str(&")".repeat(levels));
+            text.push_str(");");
+            wrap(&text)
+        }
+        let reader = std::thread::Builder::new()
+            .stack_size(128 * 1024)
+            .spawn(|| {
+                let ex = parse(&nested(LIMIT - 1), LIMIT).expect("nesting at the limit");
+                let Body::Simple(record) = &ex.data[&1].body else {
+                    panic!("simple");
+                };
+                let mut value = &record.params[0];
+                let mut levels = 0;
+                loop {
+                    value = match value {
+                        Param::List(items) => {
+                            assert_eq!(items.len(), 1);
+                            &items[0]
+                        }
+                        Param::Typed(name, inner) => {
+                            assert_eq!(name, "T");
+                            inner
+                        }
+                        other => {
+                            assert_eq!(*other, Param::Int(7));
+                            break;
+                        }
+                    };
+                    levels += 1;
+                }
+                assert_eq!(levels, LIMIT - 1);
+                assert!(matches!(
+                    parse(&nested(LIMIT), LIMIT),
+                    Err(StepReadError::NestingTooDeep { limit: LIMIT, .. })
+                ));
+                // A typed parameter takes exactly one value at any depth.
+                let two = nested(10).replacen('7', "7,8", 1);
+                assert!(matches!(
+                    parse(&two, LIMIT),
+                    Err(StepReadError::Syntax {
+                        expected: "one value in typed parameter",
+                        ..
+                    })
+                ));
+            })
+            .expect("thread starts");
+        reader.join().expect("parsed on a small stack");
     }
 
     #[test]
