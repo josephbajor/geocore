@@ -272,6 +272,16 @@ Pin: `crates/kernel/src/solid.rs` owner tests. Missing: lowering of every valid 
 - [open] <!-- frontier-key: variant::SolidRefusal::AssemblyRejected --> `variant::SolidRefusal::AssemblyRejected` @ `crates/kernel/src/solid.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::CandidateTopologyInvalid --> `variant::SolidRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/solid.rs`
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::InvalidRegion --> `variant::SolidRefusal::InvalidRegion` @ `crates/kernel/src/solid.rs`
 
+### STEP
+
+Pin: `crates/kernel/src/step.rs` owner tests. Missing: STEP entity classes beyond Plane/Cylinder faces with Line/Circle edges, and lowering of every valid neutral solid. Dependencies: critical-path rung 6 carrier breadth; `crates/kstep`.
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepExportRefusal::NoBodies --> `variant::StepExportRefusal::NoBodies` @ `crates/kernel/src/step.rs`; [open] <!-- frontier-key: variant::StepExportRefusal::OutsideDomain --> `variant::StepExportRefusal::OutsideDomain` @ `crates/kernel/src/step.rs`
+- [open] <!-- frontier-key: variant::StepExportRefusal::WriterRejected --> `variant::StepExportRefusal::WriterRejected` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::CandidateTopologyInvalid --> `variant::StepImportRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/step.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::ContextRejected --> `variant::StepImportRefusal::ContextRejected` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::FullValidationRejected --> `variant::StepImportRefusal::FullValidationRejected` @ `crates/kernel/src/step.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::InconsistentModel --> `variant::StepImportRefusal::InconsistentModel` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::LimitExceeded --> `variant::StepImportRefusal::LimitExceeded` @ `crates/kernel/src/step.rs`
+- [open] <!-- frontier-key: variant::StepImportRefusal::LoweringRejected --> `variant::StepImportRefusal::LoweringRejected` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::MalformedFile --> `variant::StepImportRefusal::MalformedFile` @ `crates/kernel/src/step.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::NoSolids --> `variant::StepImportRefusal::NoSolids` @ `crates/kernel/src/step.rs`; [open] <!-- frontier-key: variant::StepImportRefusal::OutsideDomain --> `variant::StepImportRefusal::OutsideDomain` @ `crates/kernel/src/step.rs`
+
 ## Audited exclusions
 
 These are generic status/cause/error wrappers whose concrete producers are entries above, or ledger rows outside the implemented-path campaign. They are inventoried so a concrete boundary cannot hide behind them.

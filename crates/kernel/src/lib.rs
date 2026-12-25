@@ -277,6 +277,7 @@ mod properties;
 mod section;
 mod session;
 mod solid;
+mod step;
 mod tessellation;
 mod view;
 
@@ -369,6 +370,10 @@ pub use session::{Kernel, Part, PartEdit, Session};
 pub use solid::{
     ExtrudeRegionRequest, PlanarRegion, RegionFault, RegionFaultKind, RegionSegment, SolidOutcome,
     SolidRefusal,
+};
+pub use step::{
+    ExportStepRequest, ExportStepResult, ImportStepRequest, ImportStepResult, StepExportOutcome,
+    StepExportRefusal, StepIgnoredEntity, StepImportOutcome, StepImportRefusal, StepLengthUnit,
 };
 pub use tessellation::{BodyMesh, EdgePolyline, FaceTriangleRange, TessellateBodyRequest};
 pub use view::{

@@ -15,6 +15,7 @@ dependencies = [
  "kgraph",
  "kmodel",
  "kops",
+ "kstep",
  "ktopo",
  "kxt",
 ]

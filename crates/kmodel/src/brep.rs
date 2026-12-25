@@ -189,3 +189,115 @@ pub struct Brep {
     /// Solids; each face belongs to exactly one shell of exactly one solid.
     pub solids: Vec<BrepSolid>,
 }
+
+impl Brep {
+    /// Append every solid of `other` to this form.
+    ///
+    /// The tables of `other` are copied after this form's tables and every
+    /// index is shifted accordingly, so the two sets of solids share no
+    /// carrier, vertex, edge, or face. The result satisfies the conventions
+    /// whenever both operands do and their solids do not overlap.
+    pub fn append(&mut self, other: &Brep) {
+        let surfaces = self.surfaces.len();
+        let curves = self.curves.len();
+        let vertices = self.vertices.len();
+        let edges = self.edges.len();
+        let faces = self.faces.len();
+        let shell = |shell: &BrepShell| BrepShell {
+            faces: shell
+                .faces
+                .iter()
+                .map(|face| FaceIx(face.0 + faces))
+                .collect(),
+        };
+
+        self.surfaces.extend_from_slice(&other.surfaces);
+        self.curves.extend_from_slice(&other.curves);
+        self.vertices.extend_from_slice(&other.vertices);
+        self.edges.extend(other.edges.iter().map(|edge| BrepEdge {
+            curve: CurveIx(edge.curve.0 + curves),
+            span: match edge.span {
+                EdgeSpan::Bounded {
+                    range,
+                    vertices: [start, end],
+                } => EdgeSpan::Bounded {
+                    range,
+                    vertices: [VertexIx(start.0 + vertices), VertexIx(end.0 + vertices)],
+                },
+                EdgeSpan::Ring => EdgeSpan::Ring,
+            },
+            sources: edge.sources.clone(),
+        }));
+        self.faces.extend(other.faces.iter().map(|face| {
+            BrepFace {
+                surface: SurfaceIx(face.surface.0 + surfaces),
+                sense: face.sense,
+                loops: face
+                    .loops
+                    .iter()
+                    .map(|boundary| BrepLoop {
+                        uses: boundary
+                            .uses
+                            .iter()
+                            .map(|edge_use| EdgeUse {
+                                edge: EdgeIx(edge_use.edge.0 + edges),
+                                sense: edge_use.sense,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                sources: face.sources.clone(),
+            }
+        }));
+        self.solids
+            .extend(other.solids.iter().map(|solid| BrepSolid {
+                outer: shell(&solid.outer),
+                cavities: solid.cavities.iter().map(&shell).collect(),
+            }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build, check::check_brep, measure};
+    use kcore::tolerance::Tolerances;
+    use kgeom::frame::Frame;
+
+    #[test]
+    fn appended_solids_keep_the_conventions_and_add_their_measures() {
+        let far = Frame::new(
+            Point3::new(10.0, 0.0, 0.0),
+            kgeom::vec::Vec3::new(0.0, 1.0, 0.0),
+            kgeom::vec::Vec3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let block = build::block(&Frame::world(), [2.0, 3.0, 4.0]).unwrap();
+        let cylinder = build::cylinder(&far, 1.5, 2.0).unwrap();
+        let mut both = Brep::default();
+        both.append(&block);
+        both.append(&cylinder);
+
+        check_brep(&both, Tolerances::default()).unwrap();
+        assert_eq!(both.solids.len(), 2);
+        assert_eq!(both.faces.len(), block.faces.len() + cylinder.faces.len());
+        let expected = measure::volume(&block).unwrap() + measure::volume(&cylinder).unwrap();
+        // One sum over all faces rounds differently from two partial sums.
+        assert!((measure::volume(&both).unwrap() - expected).abs() <= 1e-12 * expected);
+        // The second solid's tables are the cylinder's, shifted.
+        let shift = block.faces.len();
+        assert_eq!(
+            both.solids[1].outer.faces,
+            cylinder.solids[0]
+                .outer
+                .faces
+                .iter()
+                .map(|face| FaceIx(face.0 + shift))
+                .collect::<Vec<_>>()
+        );
+        // Appending to an empty form is the identity.
+        let mut alone = Brep::default();
+        alone.append(&cylinder);
+        assert_eq!(alone, cylinder);
+    }
+}
