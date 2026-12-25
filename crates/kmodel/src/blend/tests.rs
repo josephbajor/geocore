@@ -639,51 +639,63 @@ fn several_edges_are_blended_together() {
     }
 }
 
-/// Two fillets at a corner are a known refusal with a typed engine reason;
-/// a chain of smoothly joined edges is blended by one tool per edge.
+/// Two fillets that meet at a corner mitre along a quarter ellipse; a chain
+/// of smoothly joined edges is blended by one tool per edge.
 #[test]
 fn fillets_that_meet_and_chains_of_smooth_edges() {
-    let frame = Frame::world();
     let (dx, dy, dz, round) = (4.0, 3.0, 2.0, 0.6);
-    let solid = block(&frame, [dx, dy, dz]).unwrap();
-    let refused = |result: Result<Brep, BlendError>| {
-        assert!(
-            matches!(
-                result,
-                Err(BlendError::Boolean {
-                    error: BooleanError::NonRepresentableIntersection { .. },
-                    ..
-                })
-            ),
-            "{result:?}"
+    // Two fillets of radius `r` on the top edges along x and y that meet at
+    // a corner: each removes a spandrel prism `(1 − π/4)r²` along its whole
+    // edge; the prisms overlap in the mitre `∫₀ʳ (r − √(r² − w²))² dw =
+    // (5/3 − π/2)r³`, where the two cylinders meet along a quarter ellipse.
+    // The top face loses two strips sharing an `r × r` square, each side
+    // face one strip, each far end face a spandrel; the cylinders keep
+    // `(π/2)r(ℓ − r) + r²` each.
+    let r = 0.4;
+    for frame in frames() {
+        let solid = block(&frame, [dx, dy, dz]).unwrap();
+        let corner = pick(&solid, &frame, |p, _| {
+            near(p[2], 1.0) && (near(p[0], 2.0) || near(p[1], 1.5))
+        });
+        assert_eq!(corner.len(), 2);
+        let result = blend_edges(&solid, &corner, EdgeBlend::Fillet { radius: r })
+            .unwrap_or_else(|e| panic!("two fillets at a corner: {e:?}"));
+        expect(
+            "two fillets at a corner",
+            &result,
+            dx * dy * dz - (dx + dy) * (1.0 - 0.25 * PI) * r * r
+                + (5.0 / 3.0 - 0.5 * PI) * r.powi(3),
+            2.0 * (dx * dy + dy * dz + dz * dx) - (2.0 - 0.5 * PI) * r * (dx + dy)
+                + (1.0 - 0.5 * PI) * r * r,
+            8,
         );
-    };
-    // Two fillets at a corner: their cylinders cross in a curve the engine
-    // does not represent. Flip to a closed form when it does.
-    let corner = pick(&solid, &frame, |p, _| {
-        near(p[2], 1.0) && (near(p[0], 2.0) || near(p[1], 1.5))
-    });
-    assert_eq!(corner.len(), 2);
-    refused(blend_edges(
-        &solid,
-        &corner,
-        EdgeBlend::Fillet { radius: 0.4 },
-    ));
+    }
     // A chain of edges that run smoothly into each other (the top loop of
     // a rounded prism): the tool of one edge touches the faces of the next
     // at single points. The section runs along the straight edges and once
-    // around through the four corner arcs.
-    for frame in frames() {
+    // around through the four corner arcs. In the small set the corner
+    // tori's whole boxes and tangent circles reach each other although the
+    // corner faces do not.
+    let sets = [
+        ([dx, dy, dz], round, 0.2),
+        ([0.08, 0.03, 0.012], 0.010, 0.004),
+    ];
+    for (frame, ([dx, dy, dz], round, size)) in frames()
+        .into_iter()
+        .flat_map(|frame| sets.map(|set| (frame, set)))
+    {
         let solid = block(&frame, [dx, dy, dz]).unwrap();
         let upright = pick(&solid, &frame, |p, _| {
-            near(p[0].abs(), 2.0) && near(p[1].abs(), 1.5)
+            near(p[0].abs(), 0.5 * dx) && near(p[1].abs(), 0.5 * dy)
         });
         let rounded = blend_edges(&solid, &upright, EdgeBlend::Fillet { radius: round }).unwrap();
-        let chain = pick(&rounded, &frame, |p, _| near(p[2], 1.0));
+        let chain = pick(&rounded, &frame, |p, _| near(p[2], 0.5 * dz));
         assert_eq!(chain.len(), 8);
         let straight = 2.0 * (dx - 2.0 * round) + 2.0 * (dy - 2.0 * round);
         let base = dx * dy - (4.0 - PI) * round * round;
-        for blend in blends(0.2) {
+        // The small set repeats only the fillet, whose tools are tori.
+        let which = blends(size).into_iter().skip(usize::from(dx < 1.0));
+        for blend in which {
             let s = section([round, dz], [[-1.0, 0.0], [0.0, -1.0]], blend);
             let result = blend_edges(&rounded, &chain, blend)
                 .unwrap_or_else(|e| panic!("chain {blend:?}: {e:?}"));
@@ -819,7 +831,7 @@ fn the_corner_patch_is_a_closed_solid_with_closed_form_measures() {
 fn three_fillets_meet_in_a_spherical_corner() {
     let (dx, dy, dz, r) = (4.0, 3.0, 2.0, 0.4);
     let spandrel = (1.0 - 0.25 * PI) * r * r;
-    for (tilted, frame) in frames().into_iter().enumerate() {
+    for frame in frames() {
         let solid = block(&frame, [dx, dy, dz]).unwrap();
         // One corner: the block less the patch `r³(1 − π/6)` and three
         // spandrel prisms long `dx − r`, `dy − r`, `dz − r`. Each fillet
@@ -833,35 +845,19 @@ fn three_fillets_meet_in_a_spherical_corner() {
         });
         assert_eq!(three.len(), 3);
         let run = (dx - r) + (dy - r) + (dz - r);
-        let result = blend_edges(&solid, &three, EdgeBlend::Fillet { radius: r });
-        if tilted == 1 {
-            // Known refusal in this frame only: a tangency of one edge tool
-            // falls inside the engine's guard band. Flip to the closed form
-            // (the other arm) when it is decided.
-            assert!(
-                matches!(
-                    result,
-                    Err(BlendError::Boolean {
-                        error: BooleanError::AmbiguousGeometry { .. },
-                        ..
-                    })
-                ),
-                "{result:?}"
-            );
-        } else {
-            let result = result.unwrap_or_else(|e| panic!("one corner: {e:?}"));
-            expect(
-                "one corner",
-                &result,
-                dx * dy * dz - r.powi(3) * (1.0 - PI / 6.0) - spandrel * run,
-                2.0 * (dx * dy + dy * dz + dz * dx)
-                    - (2.0 - 0.5 * PI) * r * run
-                    - 3.0 * spandrel
-                    - 3.0 * r * r
-                    + 0.5 * PI * r * r,
-                10,
-            );
-        }
+        let result = blend_edges(&solid, &three, EdgeBlend::Fillet { radius: r })
+            .unwrap_or_else(|e| panic!("one corner: {e:?}"));
+        expect(
+            "one corner",
+            &result,
+            dx * dy * dz - r.powi(3) * (1.0 - PI / 6.0) - spandrel * run,
+            2.0 * (dx * dy + dy * dz + dz * dx)
+                - (2.0 - 0.5 * PI) * r * run
+                - 3.0 * spandrel
+                - 3.0 * r * r
+                + 0.5 * PI * r * r,
+            10,
+        );
         // Every edge: the box `A × B × C` with `A = dx − 2r`, ... grown by
         // a ball; 6 + 12 + 8 faces.
         let (a, b, c) = (dx - 2.0 * r, dy - 2.0 * r, dz - 2.0 * r);

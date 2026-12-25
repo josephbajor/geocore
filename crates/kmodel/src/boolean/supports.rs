@@ -82,6 +82,7 @@ pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
         faces: Vec::new(),
         contacts: Vec::new(),
         pending: Vec::new(),
+        crossings: Vec::new(),
     };
     for (op, b) in ops.iter().enumerate() {
         ingest(&mut m, op, b)?;
@@ -322,24 +323,23 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
             let at = (m.faces[f0].bbox.0.max(m.faces[g0].bbox.0)
                 + m.faces[f0].bbox.1.min(m.faces[g0].bbox.1))
                 * 0.5;
-            let (curves, tangents) =
+            let (curves, tangents, crossings) =
                 match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
-                    SurfMeet::Meet { curves, tangents } => (curves, tangents),
+                    SurfMeet::Meet {
+                        curves,
+                        tangents,
+                        crossings,
+                    } => (curves, tangents, crossings),
                     SurfMeet::NonRepresentable(what) => {
-                        let mut checks = Vec::new();
-                        let mut apart = true;
-                        for &(f, g) in &pairs {
-                            match super::apart::faces_apart(m, f, g) {
-                                Some(c) => checks.extend(c),
-                                None => apart = false,
-                            }
-                        }
-                        if apart {
-                            // Interior extremes of sphere and torus faces are
-                            // checked once faces can locate points.
-                            for c in checks {
-                                m.pending.push((c, what, at));
-                            }
+                        // Alternative proofs per pair; the side checks they
+                        // owe for sphere and torus faces are discharged once
+                        // faces can locate points.
+                        let proofs: Vec<_> = pairs
+                            .iter()
+                            .map(|&(f, g)| super::apart::faces_apart(m, f, g))
+                            .collect();
+                        if proofs.iter().all(|p| !p.is_empty()) {
+                            m.pending.extend(proofs.into_iter().map(|p| (p, what, at)));
                             continue;
                         }
                         return Err(BooleanError::NonRepresentableIntersection {
@@ -356,6 +356,7 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
             for tg in tangents {
                 tangency(m, &pairs, tg)?;
             }
+            m.crossings.extend(crossings.into_iter().map(|p| (p, s, t)));
         }
     }
     Ok(())
@@ -404,9 +405,9 @@ fn overlap_in(m: &Model, f: usize, g: usize, s: usize) -> bool {
 /// A tangential contact of two supports where faces of both operands may
 /// reach it is recorded as a [`Contact`]; a contact along a curve becomes
 /// a carrier too, so events split it and location tells which of its
-/// pieces lie on both operands' faces. A contact along an existing edge
-/// carrier (a G1 junction reused from an earlier result) is decided by that
-/// edge and needs no record.
+/// pieces lie inside faces of both operands. Pieces that are edges of a
+/// face (a G1 junction reused from an earlier result) are decided by the
+/// arrangement.
 fn tangency(m: &mut Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(), BooleanError> {
     let ordered = |m: &Model, (f, g): (usize, usize)| {
         if m.faces[f].op == 0 { (f, g) } else { (g, f) }
@@ -430,13 +431,6 @@ fn tangency(m: &mut Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(),
             Ok(())
         }
         Tangency::Curve(c) => {
-            for cr in &m.carriers {
-                match same_curve(&cr.curv, &c, &m.ext) {
-                    Rel::Yes => return Ok(()),
-                    Rel::No => {}
-                    Rel::Ambiguous(what) => return Err(ambiguous(what, c.eval(0.0))),
-                }
-            }
             let mut hits = Vec::new();
             let mut at = None;
             for &(f, g) in pairs {

@@ -508,38 +508,6 @@ fn differential() -> Tally {
 /// Refused cases with their classes. Improvements must shrink this list; a
 /// new refusal or any disagreement fails the test.
 const REFUSED: &[(&str, &str)] = &[
-    ("block_all_0_fillet_tilted", "boolean:ambiguous"),
-    ("block_top_loop_0_fillet", "boolean:non-representable"),
-    (
-        "block_top_loop_0_fillet_tilted",
-        "boolean:non-representable",
-    ),
-    ("block_top_loop_1_fillet", "boolean:non-representable"),
-    (
-        "block_top_loop_1_fillet_tilted",
-        "boolean:non-representable",
-    ),
-    ("block_top_loop_2_fillet", "boolean:non-representable"),
-    (
-        "block_top_loop_2_fillet_tilted",
-        "boolean:non-representable",
-    ),
-    ("block_vertex2_02", "boolean:non-representable"),
-    ("block_vertex2_03_tilted", "boolean:non-representable"),
-    ("block_vertex2_06", "boolean:non-representable"),
-    ("block_vertex2_07_tilted", "boolean:non-representable"),
-    ("block_vertex2_10", "boolean:non-representable"),
-    ("block_vertex2_11_tilted", "boolean:non-representable"),
-    ("chamfered_top_loop_fillet_0p5", "boolean:non-representable"),
-    (
-        "chamfered_top_loop_fillet_0p5_tilted",
-        "boolean:non-representable",
-    ),
-    ("chamfered_top_loop_fillet_0p8", "boolean:non-representable"),
-    (
-        "chamfered_top_loop_fillet_0p8_tilted",
-        "boolean:non-representable",
-    ),
     ("cone_rim_base_03_tilted", "tool:SpindleTorus"),
     ("cone_rim_base_07_tilted", "tool:SpindleTorus"),
     ("cone_rim_base_10", "tool:SpindleTorus"),
@@ -551,19 +519,8 @@ const REFUSED: &[(&str, &str)] = &[
     ("cylinder_rim_bottom_10", "tool:SpindleTorus"),
     ("cylinder_rim_top_03_tilted", "tool:SpindleTorus"),
     ("cylinder_rim_top_15_tilted", "tool:SpindleTorus"),
-    ("hole_rim_bottom_07_tilted", "boolean:non-representable"),
-    ("hole_rim_top_03_tilted", "boolean:non-representable"),
     ("l_concave_and_top_fillet", "domain:corner"),
     ("l_concave_and_top_fillet_tilted", "domain:corner"),
-    ("plate_top_and_hole_fillet", "boolean:non-representable"),
-    (
-        "plate_top_and_hole_fillet_tilted",
-        "boolean:non-representable",
-    ),
-    (
-        "rounded_top_loop_chamfer_0p8_0p5_tilted",
-        "boolean:ambiguous",
-    ),
     ("rounded_top_loop_fillet_0p4_0p4", "tool:AxisContact"),
     ("rounded_top_loop_fillet_0p4_0p4_tilted", "tool:AxisContact"),
     ("rounded_top_loop_fillet_0p8_0p5", "tool:SpindleTorus"),
@@ -635,5 +592,5 @@ fn occt_blend_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), c.to_string()))
         .collect();
     assert_eq!(t.excluded, excluded, "excluded outcomes changed");
-    assert_eq!(t.agree.len(), 308);
+    assert_eq!(t.agree.len(), 330);
 }

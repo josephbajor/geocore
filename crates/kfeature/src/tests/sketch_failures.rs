@@ -266,7 +266,7 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
         "along x",
         FeatureKind::Cylinder {
             placement: Placement::on(PlacementBase::WorldYZ).with_offset(e3("0", "0", "-3")),
-            radius: e("1"),
+            radius: e("0.5"),
             height: e("6"),
         },
     );
@@ -290,9 +290,8 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
     );
     let other = unit_block(&mut doc, "10");
     let model = doc.regenerate();
-    // Pinned expected refusal: the two side cylinders meet in a quartic
-    // curve the engine does not represent. Flip to `Ok` (volume
-    // 2 * 6 pi - 16 / 3) when that intersection lands.
+    // Pinned expected refusal: cylinders of unequal radii meet in a quartic
+    // curve the engine does not represent.
     let Some(FeatureStatus::Failed(FeatureFailure::GeneralBooleanRefused {
         op,
         instance,
@@ -326,7 +325,7 @@ fn crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate(
         ]
     );
     let pi = core::f64::consts::PI;
-    assert_volume(&model, BodyRef::first(along_x), 6.0 * pi);
+    assert_volume(&model, BodyRef::first(along_x), 1.5 * pi);
     let part = model.session().part(model.part_id()).expect("part");
     assert_eq!(part.bodies().count(), 3);
 }

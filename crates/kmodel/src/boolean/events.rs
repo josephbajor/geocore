@@ -8,10 +8,11 @@
 //! same geometric segment therefore has one identity on every support that
 //! contains it, which makes sewing purely combinatorial.
 
-use super::model::{CVert, Model, NOV, Seg, box_union, boxes_overlap, in_box};
+use super::model::{CVert, Model, NOV, Seg, box_union, in_box};
 use super::{BooleanError, Operand, ambiguous, internal};
-use crate::geom::{Curve, Surface, TAU, norm_angle};
+use crate::geom::{Curve, Fr, Surface, TAU, norm_angle};
 use crate::geom_meet::{CurveMeet, PointKind, curve_meet_at, curve_meet_in};
+use crate::geom_roots::Cell;
 use crate::numeric::{EPS_OFF, Mag, iabs, mag, same_point};
 use kgeom::vec::Vec3;
 use std::collections::BTreeMap;
@@ -96,37 +97,54 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
         let v = cl.find_or_add(m, p, src)?;
         m.raw_canon.push(v);
     }
+    // Crossings of two intersection curves of one support pair are
+    // vertices wherever the curves can be events (inside the box of the
+    // pair's faces); the safety pass below makes them events of both. The
+    // surfaces touch there, so they are also the known contacts that let
+    // root isolation certify curves touching a surface at them.
+    for k in 0..m.crossings.len() {
+        let (p, s, t) = m.crossings[k];
+        let reach = m.supports[s]
+            .faces
+            .iter()
+            .chain(&m.supports[t].faces)
+            .map(|&f| m.faces[f].bbox)
+            .reduce(box_union)
+            .is_some_and(|b| in_box(p, b, EPS_OFF));
+        if reach {
+            cl.find_or_add(m, p, None)?;
+        }
+    }
     let boxes: Vec<_> = (0..m.carriers.len()).map(|c| carrier_box(m, c)).collect();
+    // Exact boxes of every face in the frame of every support.
+    let local: Vec<Vec<(Vec3, Vec3)>> = (0..m.supports.len())
+        .map(|s| {
+            let fr = *m.supports[s].surf.frame();
+            (0..m.faces.len())
+                .map(|f| super::supports::face_box_in(m, f, &fr))
+                .collect()
+        })
+        .collect();
     let mut on: Vec<Vec<usize>> = vec![Vec::new(); m.carriers.len()];
-    type Deferred = (usize, usize, (Vec3, Vec3), Vec<(Vec3, Vec3)>, &'static str);
-    let mut deferred: Vec<Deferred> = Vec::new();
+    let mut deferred: Vec<(usize, usize, Region)> = Vec::new();
     for c in 0..m.carriers.len() {
         let Some(cb) = boxes[c] else { continue };
         for s in 0..m.supports.len() {
             if m.carriers[c].supports.contains(&s) {
                 continue;
             }
-            let fboxes: Vec<_> = m.supports[s]
-                .faces
-                .iter()
-                .map(|&f| m.faces[f].bbox)
-                .collect();
-            if !fboxes.iter().any(|b| boxes_overlap(*b, cb, EPS_OFF)) {
+            let Some(region) = region(m, &local, c, s, cb) else {
                 continue;
-            }
-            let relevant = clipped(&fboxes, cb);
-            if relevant.is_empty() {
-                continue;
-            }
+            };
             match curve_meet_in(
                 &m.carriers[c].curv,
                 &m.supports[s].surf,
                 &m.ext,
-                &relevant,
+                &region.cells,
                 crate::geom_roots::QUICK_PIECES,
             ) {
-                CurveMeet::Points(ps) => add_crossings(m, &mut cl, &mut on[c], ps, cb, &fboxes)?,
-                CurveMeet::Ambiguous(what) => deferred.push((c, s, cb, fboxes, what)),
+                CurveMeet::Points(ps) => add_crossings(m, &mut cl, &mut on[c], ps, &region)?,
+                CurveMeet::Ambiguous(_) => deferred.push((c, s, region)),
             }
         }
     }
@@ -135,56 +153,63 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
     // canonical vertex on both the carrier and the support (where a curve
     // ends on, or crosses, a smooth junction of the other operand) is
     // certified by a contact core, and the rest is isolated around it.
-    for (c, s, cb, fboxes, _) in deferred {
+    for (c, s, region) in deferred {
         let curv = m.carriers[c].curv;
         let surf = m.supports[s].surf;
         let mut known = Vec::new();
         for v in &m.verts {
-            if in_box(v.p, cb, EPS_OFF)
+            if region.holds(v.p)
                 && mag(curv.dist_full(v.p)) == Mag::On
                 && mag(iabs(surf.signed_dist(v.p))) == Mag::On
             {
                 known.push(v.p);
             }
         }
-        // Only crossings inside the carrier's box and a face box of the
-        // support become events; double roots elsewhere do not matter.
-        let relevant = clipped(&fboxes, cb);
         // A curve touches a surface typically where it crosses a curve of
         // that surface (a smooth junction, or the line along which a plane
         // holding the curve is tangent to the surface): crossings of the
         // support's other carriers with the supports holding this one, on
         // this carrier, are candidate contacts too.
+        let mut candidates: Vec<Vec3> = Vec::new();
         for &k in &m.supports[s].carriers {
             if k == c {
                 continue;
             }
-            for &sp in &m.carriers[c].supports {
-                if m.carriers[k].supports.contains(&sp) {
-                    continue;
-                }
+            let other = m.carriers[k].curv;
+            let mut cross = |with: &Surface| {
                 if let CurveMeet::Points(ps) = curve_meet_in(
-                    &m.carriers[k].curv,
-                    &m.supports[sp].surf,
+                    &other,
+                    with,
                     &m.ext,
-                    &relevant,
+                    &region.cells,
                     crate::geom_roots::QUICK_PIECES,
                 ) {
-                    for (p, _) in ps {
-                        if in_box(p, cb, EPS_OFF)
-                            && mag(curv.dist_full(p)) == Mag::On
-                            && mag(iabs(surf.signed_dist(p))) == Mag::On
-                            && !known.iter().any(|&q| same_point(p, q) != Mag::Off)
-                        {
-                            known.push(p);
-                        }
-                    }
+                    candidates.extend(ps.into_iter().map(|(p, _)| p));
+                }
+            };
+            for &sp in &m.carriers[c].supports {
+                if !m.carriers[k].supports.contains(&sp) {
+                    cross(&m.supports[sp].surf);
+                } else if let Some(wall) = wall_over(&curv, &m.supports[sp].surf) {
+                    // Both curves lie in one plane, tangent to the surface
+                    // along the other: they cross where this one meets the
+                    // other, in the plane.
+                    cross(&wall);
                 }
             }
         }
+        for p in candidates {
+            if region.holds(p)
+                && mag(curv.dist_full(p)) == Mag::On
+                && mag(iabs(surf.signed_dist(p))) == Mag::On
+                && !known.iter().any(|&q| same_point(p, q) != Mag::Off)
+            {
+                known.push(p);
+            }
+        }
         let at = curv.eval(0.0);
-        match curve_meet_at(&curv, &surf, &m.ext, &known, &relevant) {
-            CurveMeet::Points(ps) => add_crossings(m, &mut cl, &mut on[c], ps, cb, &fboxes)?,
+        match curve_meet_at(&curv, &surf, &m.ext, &known, &region.cells) {
+            CurveMeet::Points(ps) => add_crossings(m, &mut cl, &mut on[c], ps, &region)?,
             CurveMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
         }
     }
@@ -222,32 +247,93 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
     face_charts(m)
 }
 
-/// Face boxes clipped to a carrier box (inflated by `EPS_OFF`, the event
-/// filter's pad); empty clips are dropped.
-fn clipped(fboxes: &[(Vec3, Vec3)], cb: (Vec3, Vec3)) -> Vec<(Vec3, Vec3)> {
-    let pad = Vec3::new(EPS_OFF, EPS_OFF, EPS_OFF);
-    fboxes
-        .iter()
-        .map(|b| ((b.0 - pad).max(cb.0 - pad), (b.1 + pad).min(cb.1 + pad)))
-        .filter(|b| b.0.x <= b.1.x && b.0.y <= b.1.y && b.0.z <= b.1.z)
-        .collect()
+/// The surface standing on a line or circle perpendicular to a plane that
+/// holds it: another curve of the plane crosses the curve exactly where it
+/// crosses this surface, a transversal question with a closed form.
+fn wall_over(c: &Curve, plane: &Surface) -> Option<Surface> {
+    let Surface::Plane(f) = plane else {
+        return None;
+    };
+    match c {
+        Curve::Line { o, d } => Some(Surface::Plane(Fr {
+            o: *o,
+            x: *d,
+            y: f.z,
+            z: d.cross(f.z).normalized()?,
+        })),
+        Curve::Circle(g, r) => Some(Surface::Cyl(*g, *r)),
+        Curve::Ellipse(..) => None,
+    }
 }
 
-/// Cluster the crossings of a carrier that fall inside its box and some
-/// face box of the crossed support into events of the carrier. A
-/// tangential touch becomes an event too: the split gives the arrangement
-/// a vertex where the curves meet, and the rotation system orders tangent
-/// departures by curvature.
+/// Where crossings of a carrier with a support can matter: inside the
+/// carrier's box (its supports' faces) and a face of the support, each
+/// judged both in model coordinates and in the support's own frame, where
+/// boxes stay tight however the model is placed. One cell per face of the
+/// support; `None` when no face can meet the carrier.
+struct Region {
+    cells: Vec<Cell>,
+}
+
+impl Region {
+    /// Whether `p` lies in some cell (boxes inflated by `EPS_OFF`).
+    fn holds(&self, p: Vec3) -> bool {
+        self.cells.iter().any(|cell| {
+            cell.iter().all(|(fr, b)| {
+                let q = fr.map_or(p, |f| f.local(p));
+                in_box(q, *b, EPS_OFF)
+            })
+        })
+    }
+}
+
+fn region(
+    m: &Model,
+    local: &[Vec<(Vec3, Vec3)>],
+    c: usize,
+    s: usize,
+    cb: (Vec3, Vec3),
+) -> Option<Region> {
+    let fr = *m.supports[s].surf.frame();
+    // The carrier's box in the support's frame.
+    let mut cbl: Option<(Vec3, Vec3)> = None;
+    for &sp in &m.carriers[c].supports {
+        for &f in &m.supports[sp].faces {
+            let b = local[s][f];
+            cbl = Some(cbl.map_or(b, |o| box_union(o, b)));
+        }
+    }
+    let cbl = cbl?;
+    let pad = Vec3::new(EPS_OFF, EPS_OFF, EPS_OFF);
+    let clip = |b: (Vec3, Vec3), by: (Vec3, Vec3)| {
+        let out = ((b.0 - pad).max(by.0 - pad), (b.1 + pad).min(by.1 + pad));
+        (out.0.x <= out.1.x && out.0.y <= out.1.y && out.0.z <= out.1.z).then_some(out)
+    };
+    let cells: Vec<Cell> = m.supports[s]
+        .faces
+        .iter()
+        .filter_map(|&g| {
+            let world = clip(m.faces[g].bbox, cb)?;
+            let own = clip(local[s][g], cbl)?;
+            Some(vec![(None, world), (Some(fr), own)])
+        })
+        .collect();
+    (!cells.is_empty()).then_some(Region { cells })
+}
+
+/// Cluster the crossings of a carrier that fall inside the region of the
+/// crossed support into events of the carrier. A tangential touch becomes
+/// an event too: the split gives the arrangement a vertex where the curves
+/// meet, and the rotation system orders tangent departures by curvature.
 fn add_crossings(
     m: &mut Model,
     cl: &mut Clusters,
     on: &mut Vec<usize>,
     ps: Vec<(Vec3, PointKind)>,
-    cb: (Vec3, Vec3),
-    fboxes: &[(Vec3, Vec3)],
+    region: &Region,
 ) -> Result<(), BooleanError> {
     for (p, _kind) in ps {
-        if !in_box(p, cb, EPS_OFF) || !fboxes.iter().any(|b| in_box(p, *b, EPS_OFF)) {
+        if !region.holds(p) {
             continue;
         }
         let v = cl.find_or_add(m, p, None)?;

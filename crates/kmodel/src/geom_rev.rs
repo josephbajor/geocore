@@ -10,10 +10,12 @@
 //! across the axis.
 //!
 //! The remaining representable meets are class specific: oblique planes and
-//! cones (ellipses, or rulings when the plane passes through the apex), and
-//! cones sharing an apex (common rulings). Everything else is a quartic
-//! space curve and is refused, after certified disjointness checks that let
-//! far-apart operands through.
+//! cones (ellipses, or rulings when the plane passes through the apex),
+//! cones sharing an apex (common rulings), and cylinders and cones with
+//! crossing axes circumscribed about one sphere (two plane conics, Monge;
+//! [`inscribed_sphere`]). Everything else is a quartic space curve and is
+//! refused, after certified disjointness checks that let far-apart operands
+//! through.
 
 use crate::geom::{ConeG, Curve, Fr, Surface};
 use crate::geom_meet::{Extent, Rel, SurfMeet, Tangency, axis_dist, foot, iv, rel_from};
@@ -269,7 +271,11 @@ fn coaxial(s: &Surface, t: &Surface, ax: &Axis, ext: &Extent) -> SurfMeet {
             curves.push(ax.circle(rho, h));
         }
     }
-    SurfMeet::Meet { curves, tangents }
+    SurfMeet::Meet {
+        curves,
+        tangents,
+        crossings: Vec::new(),
+    }
 }
 
 /// Axis of a revolution surface other than the sphere.
@@ -372,14 +378,163 @@ pub fn rev_meet(s: &Surface, t: &Surface, ext: &Extent) -> SurfMeet {
                     if disjoint(s, t) {
                         SurfMeet::none()
                     } else {
-                        SurfMeet::NonRepresentable(
+                        inscribed_sphere(s, t, ext).unwrap_or(SurfMeet::NonRepresentable(
                             "non-coaxial surfaces of revolution (quartic intersection)",
-                        )
+                        ))
                     }
                 }
             }
         }
     }
+}
+
+/// A cylinder or cone written about a point `c` of its axis: the surface
+/// is `|w|² − ρ² − L(w)²` with `w = P − c`, `L(w) = (w·a − d)/k`, where `ρ`
+/// is the radius of the sphere about `c` inscribed in it (tangent along the
+/// circle `L = 0`): `k = 1, d = 0` for a cylinder; for a cone of half-angle
+/// `α` and signed radius `σ` at `c`, `k = cos α`, `d = −σ cos α sin α`.
+fn about_center(s: &Surface, c: Vec3) -> Option<(Vec3, f64, f64)> {
+    match s {
+        Surface::Cyl(f, _) => Some((f.z, 1.0, 0.0)),
+        Surface::Cone(k) => {
+            let sigma = k.srad(k.f.local(c).z);
+            Some((k.f.z, k.ca, -sigma * k.ca * k.sa))
+        }
+        _ => None,
+    }
+}
+
+/// Meet of two cylinders or cones with crossing axes that are circumscribed
+/// about one common sphere (Monge): with `Sᵢ = |w|² − ρ² − Lᵢ²` both
+/// vanish exactly where `L₁ = ±L₂`, so the intersection is the plane
+/// sections of either surface by the two planes `L₁ ∓ L₂ = 0`, which
+/// cross each other on the line where the surfaces touch. Equal cylinders
+/// with intersecting axes are the everyday case (two ellipses).
+///
+/// `None` when the pair is certified outside the configuration (axes
+/// apart, or inscribed radii distinct, beyond `EPS_OFF`); a typed
+/// ambiguity inside the guard band. Every conic is certified on both
+/// surfaces before it is returned.
+pub(crate) fn inscribed_sphere(s: &Surface, t: &Surface, ext: &Extent) -> Option<SurfMeet> {
+    let (p, q) = (axis_of(s)?, axis_of(t)?);
+    let cr = p.a.cross(q.a);
+    let n2 = cr.dot(cr);
+    if n2.is_nan() || n2 <= 1e-24 {
+        return None;
+    }
+    // Certified distance between the axes, and their closest points.
+    let w0 = IVec3::diff(p.o, q.o);
+    let gap = iabs(w0.dot(iv(cr))).checked_div(iv(cr).norm())?;
+    if gap.lo() > EPS_OFF {
+        return None;
+    }
+    let (w, b) = (p.o - q.o, p.a.dot(q.a));
+    let (dp, dq) = (p.a.dot(w), q.a.dot(w));
+    let den = 1.0 - b * b;
+    let (sp, sq) = ((b * dq - dp) / den, (dq - b * dp) / den);
+    let c = ((p.o + p.a * sp) + (q.o + q.a * sq)) * 0.5;
+    if !crate::geom::finite3(c) {
+        return Some(SurfMeet::Ambiguous("inscribed sphere centre"));
+    }
+    // Radii of the spheres about `c` inscribed in each surface.
+    let (rs, rt) = (iabs(s.signed_dist(c)), iabs(t.signed_dist(c)));
+    let dr = iabs(rs - rt);
+    if dr.lo() > EPS_OFF {
+        return None;
+    }
+    if gap.hi() > EPS_ON || dr.hi() > EPS_ON {
+        return Some(SurfMeet::Ambiguous(
+            "surfaces near a common inscribed sphere",
+        ));
+    }
+    if rs.lo() <= EPS_OFF {
+        return Some(SurfMeet::Ambiguous("inscribed sphere at a cone apex"));
+    }
+    let ((a1, k1, d1), (a2, k2, d2)) = (about_center(s, c)?, about_center(t, c)?);
+    // Section either surface; a cylinder's sections are always closed.
+    let (cut, other) = if matches!(t, Surface::Cyl(..)) {
+        (t, s)
+    } else {
+        (s, t)
+    };
+    let mut curves = Vec::new();
+    let mut planes = Vec::new();
+    for sg in [1.0, -1.0] {
+        let n = a1 / k1 - a2 * (sg / k2);
+        let len = n.norm();
+        if len.is_nan() || len <= 1e-6 {
+            return Some(SurfMeet::Ambiguous("inscribed-sphere section plane"));
+        }
+        let off = (d1 / k1 - sg * d2 / k2) / len;
+        let Some(ax) = Axis::through(c + n * (off / len), n / len) else {
+            return Some(SurfMeet::Ambiguous("inscribed-sphere section plane"));
+        };
+        let plane = Fr {
+            o: ax.o,
+            x: ax.x,
+            y: ax.y,
+            z: ax.a,
+        };
+        let meet = match cut {
+            Surface::Cyl(g, r) => crate::geom_meet::plane_cyl(&plane, g, *r, ext),
+            Surface::Cone(k) => plane_cone(&plane, k, ext),
+            _ => return Some(SurfMeet::Ambiguous("surface class")),
+        };
+        match meet {
+            SurfMeet::Meet {
+                curves: cs,
+                tangents,
+                ..
+            } if tangents.is_empty() => {
+                for k in cs {
+                    if crate::geom_meet::curve_in_surface(&k, other, ext) != Rel::Yes {
+                        return Some(SurfMeet::Ambiguous("inscribed-sphere conic off a surface"));
+                    }
+                    curves.push(k);
+                }
+            }
+            SurfMeet::Meet { .. } => {
+                return Some(SurfMeet::Ambiguous("inscribed-sphere section tangent"));
+            }
+            SurfMeet::NonRepresentable(_) => {
+                return Some(SurfMeet::NonRepresentable(
+                    "inscribed-sphere section outside ellipses",
+                ));
+            }
+            SurfMeet::Ambiguous(what) => return Some(SurfMeet::Ambiguous(what)),
+        }
+        planes.push(plane);
+    }
+    // The two families cross where both planes meet the surface.
+    let (f1, f2) = (planes[0], planes[1]);
+    let Some(u) = f1.z.cross(f2.z).normalized() else {
+        return Some(SurfMeet::Ambiguous("inscribed-sphere section planes"));
+    };
+    let (h1, h2) = (f1.o.dot(f1.z), f2.o.dot(f2.z));
+    let k12 = f1.z.dot(f2.z);
+    let det = 1.0 - k12 * k12;
+    let o = f1.z * ((h1 - k12 * h2) / det) + f2.z * ((h2 - k12 * h1) / det);
+    let line = Curve::Line {
+        o: foot(o, u, c),
+        d: u,
+    };
+    let crossings = match crate::geom_meet::curve_meet(&line, cut, ext) {
+        crate::geom_meet::CurveMeet::Points(ps) => {
+            if ps
+                .iter()
+                .any(|(_, kind)| *kind != crate::geom_meet::PointKind::Transversal)
+            {
+                return Some(SurfMeet::Ambiguous("inscribed-sphere conics touch"));
+            }
+            ps.into_iter().map(|(x, _)| x).collect()
+        }
+        crate::geom_meet::CurveMeet::Ambiguous(what) => return Some(SurfMeet::Ambiguous(what)),
+    };
+    Some(SurfMeet::Meet {
+        curves,
+        tangents: Vec::new(),
+        crossings,
+    })
 }
 
 /// Meet of a plane with a cone, sphere or torus.
@@ -430,7 +585,7 @@ fn plane_rev(f: &Fr, s: &Surface, ext: &Extent) -> SurfMeet {
 }
 
 /// Meet of a plane and a cone.
-fn plane_cone(f: &Fr, c: &ConeG, ext: &Extent) -> SurfMeet {
+pub(crate) fn plane_cone(f: &Fr, c: &ConeG, ext: &Extent) -> SurfMeet {
     let n = f.z;
     let a = c.f.z;
     let len = ext.len;
@@ -567,7 +722,11 @@ fn cones_sharing_apex(c: &ConeG, d: &ConeG, ext: &Extent) -> SurfMeet {
             return SurfMeet::Ambiguous("cones sharing an apex near tangency");
         }
     }
-    SurfMeet::Meet { curves, tangents }
+    SurfMeet::Meet {
+        curves,
+        tangents,
+        crossings: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -588,7 +747,9 @@ mod tests {
 
     fn curves(m: SurfMeet) -> Vec<Curve> {
         match m {
-            SurfMeet::Meet { curves, tangents } => {
+            SurfMeet::Meet {
+                curves, tangents, ..
+            } => {
                 assert!(tangents.is_empty(), "{tangents:?}");
                 curves
             }
@@ -630,6 +791,87 @@ mod tests {
             curves(rev_meet(&torus, &Surface::Cyl(w, 3.0), &ext())).len(),
             2
         );
+    }
+
+    #[test]
+    fn surfaces_about_one_sphere_meet_in_two_conics() {
+        let at = |o: Vec3, z: Vec3| {
+            let x = if z.x.abs() < 0.9 {
+                Vec3::new(1.0, 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, 1.0, 0.0)
+            };
+            let x = (x - z * x.dot(z)).normalized().unwrap();
+            fr(o, z, x)
+        };
+        let unit = |x: f64, y: f64, z: f64| Vec3::new(x, y, z).normalized().unwrap();
+        let c = Vec3::new(0.3, -0.2, 0.7);
+        // A cone of half-angle 30° with radius `2 tan 30°` at `c` (its
+        // apex 2 away) has the unit sphere about `c` inscribed.
+        let cone = |a: Vec3| {
+            let (sa, ca) = (0.5, 0.75f64.sqrt());
+            Surface::Cone(ConeG {
+                f: at(c, a),
+                r: 2.0 * sa / ca,
+                sa,
+                ca,
+            })
+        };
+        let pairs = [
+            (
+                Surface::Cyl(at(c, unit(1.0, 0.0, 0.0)), 1.0),
+                Surface::Cyl(at(c, unit(0.2, 1.0, 0.3)), 1.0),
+            ),
+            (
+                Surface::Cyl(at(c, unit(0.0, 0.0, 1.0)), 1.0),
+                cone(unit(1.0, 0.1, 0.0)),
+            ),
+            (cone(unit(1.0, 0.0, 0.2)), cone(unit(0.0, 1.0, -0.1))),
+        ];
+        for (s, t) in pairs {
+            let Some(SurfMeet::Meet {
+                curves,
+                tangents,
+                crossings,
+            }) = inscribed_sphere(&s, &t, &ext())
+            else {
+                panic!("{s:?} {t:?}")
+            };
+            assert!(tangents.is_empty());
+            assert_eq!(curves.len(), 2, "{curves:?}");
+            for k in &curves {
+                for i in 0..64 {
+                    let p = k.eval(core::f64::consts::TAU * f64::from(i) / 64.0);
+                    for u in [&s, &t] {
+                        let d = u.signed_dist(p);
+                        assert!(d.lo().abs() < 1e-12 && d.hi().abs() < 1e-12, "{d:?}");
+                    }
+                }
+            }
+            // The conics cross twice, at points of both surfaces and both
+            // conics, at the inscribed sphere's radius from its centre.
+            assert_eq!(crossings.len(), 2);
+            for p in crossings {
+                assert!(((p - c).norm() - 1.0).abs() < 1e-12);
+                for k in &curves {
+                    assert!(k.dist_full(p).hi() < 1e-12);
+                }
+            }
+        }
+        // Radii apart by more than the separation threshold: outside the
+        // configuration; inside the guard band: a typed ambiguity.
+        let base = Surface::Cyl(at(c, unit(1.0, 0.0, 0.0)), 1.0);
+        let off = |r: f64| Surface::Cyl(at(c, unit(0.0, 1.0, 0.0)), r);
+        assert!(inscribed_sphere(&base, &off(1.0 + 1e-6), &ext()).is_none());
+        assert!(matches!(
+            inscribed_sphere(&base, &off(1.0 + 5e-8), &ext()),
+            Some(SurfMeet::Ambiguous(_))
+        ));
+        let skew = Surface::Cyl(at(c + Vec3::new(0.0, 0.0, 5e-8), unit(0.0, 1.0, 0.0)), 1.0);
+        assert!(matches!(
+            inscribed_sphere(&base, &skew, &ext()),
+            Some(SurfMeet::Ambiguous(_))
+        ));
     }
 
     #[test]

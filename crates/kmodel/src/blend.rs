@@ -38,8 +38,9 @@
 //! or all concave, get the rolling ball's spherical patch (see
 //! [`corner`](self::corner)): each fillet starts at the ball's cross-section
 //! and the corner cell less the ball is one more tool. Two fillets meeting
-//! at a vertex are made independently; their cylinders cross, which the
-//! Boolean engine refuses today.
+//! at a vertex are made independently; fillets of equal radius mitre along
+//! the ellipse in which their cylinders cross, and fillets of unequal radii
+//! cross in a quartic the Boolean engine refuses today.
 
 use kcore::math::sincos;
 use kgeom::curve::Curve;

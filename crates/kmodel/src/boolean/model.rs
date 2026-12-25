@@ -175,9 +175,13 @@ pub struct Model {
     pub faces: Vec<OpFace>,
     /// Tangential contacts between the operands.
     pub contacts: Vec<Contact>,
-    /// Side checks of separation proofs still owed for sphere and torus
-    /// faces (see `super::apart`), with the refusal they stand for.
-    pub pending: Vec<(SideCheck, &'static str, Vec3)>,
+    /// Separated face pairs: per pair the alternative proofs, each the side
+    /// checks it still owes for sphere and torus faces (see
+    /// `super::apart`), with the refusal that stands when none holds.
+    pub pending: Vec<(Vec<Vec<SideCheck>>, &'static str, Vec3)>,
+    /// Points where two intersection curves of one support pair cross
+    /// (the supports touch there), with the pair: vertices of both curves.
+    pub crossings: Vec<(Vec3, usize, usize)>,
 }
 
 /// A separation proof's claim that face `face` lies on one closed side of
@@ -190,6 +194,8 @@ pub struct SideCheck {
     pub plane: crate::geom::Fr,
     /// The face lies on the side the normal points to.
     pub above: bool,
+    /// The face must stay clear of the plane, not merely on its side.
+    pub strict: bool,
 }
 
 impl Model {

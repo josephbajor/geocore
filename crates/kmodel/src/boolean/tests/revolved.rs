@@ -60,10 +60,10 @@ impl In {
     pub(super) fn cyl(&self, base: [f64; 3], axis: [f64; 3], r: f64, h: f64) -> Brep {
         cyl_in(&self.at(base, axis), r, h)
     }
-    fn cone(&self, base: [f64; 3], axis: [f64; 3], rb: f64, rt: f64, h: f64) -> Brep {
+    pub(super) fn cone(&self, base: [f64; 3], axis: [f64; 3], rb: f64, rt: f64, h: f64) -> Brep {
         crate::build::cone(&self.at(base, axis), rb, rt, h).unwrap()
     }
-    fn torus(&self, c: [f64; 3], axis: [f64; 3], big: f64, small: f64) -> Brep {
+    pub(super) fn torus(&self, c: [f64; 3], axis: [f64; 3], big: f64, small: f64) -> Brep {
         crate::build::torus(&self.at(c, axis), big, small).unwrap()
     }
 }

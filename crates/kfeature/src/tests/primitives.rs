@@ -351,9 +351,8 @@ fn torus_handle_on_a_block_top_matches_closed_form() {
 /// hemispherical end of the shaft's own radius (tangent-continuous along
 /// the rim) unites to `pi Rc^2 L + 2/3 pi Rc^3` at three parameter sets;
 /// a torus bead resting on the shaft (spine radius `Rc + r`, touching it
-/// along a circle) is refused as tangent contact at the touching circle.
-/// Pinned: flip to `pi Rc^2 L + 2 pi^2 (Rc + r) r^2` (the interiors are
-/// disjoint) when the engine unites solids touching along a curve.
+/// along a circle) unites to two bodies, the shaft `pi Rc^2 L` and
+/// the bead `2 pi^2 (Rc + r) r^2` (the interiors are disjoint).
 #[test]
 fn tangent_junctions_on_a_shaft() {
     let names = ["Rc", "L", "r"];
@@ -416,26 +415,14 @@ fn tangent_junctions_on_a_shaft() {
             BodyRef::first(domed),
             PI * rc * rc * l + 2.0 / 3.0 * PI * rc * rc * rc,
         );
-        let Some(FeatureStatus::Failed(FeatureFailure::GeneralBooleanRefused {
-            reason, at, ..
-        })) = model.status(beaded)
-        else {
-            panic!("expected the pinned refusal: {:?}", model.status(beaded));
+        assert_eq!(model.status(beaded), Some(&FeatureStatus::Ok));
+        assert_measured_volume(&model, BodyRef::first(beaded), PI * rc * rc * l);
+        // The solids touch without sharing an edge: two output bodies.
+        let ring = BodyRef {
+            feature: beaded,
+            output: 1,
         };
-        // The bead touches the shaft along a whole circle; the engine
-        // cannot yet certify that contact as tangential there.
-        assert_eq!(*reason, crate::GeneralBooleanReason::AmbiguousGeometry);
-        // The engine names a point of the touching circle.
-        let at = at.expect("refusal point");
-        assert!(((at.x * at.x + at.y * at.y).sqrt() - rc).abs() < 1e-9);
-        assert!((at.z - l / 2.0).abs() < 1e-9);
-        // The operands stay final and measure in closed form.
-        assert_measured_volume(&model, BodyRef::first(second), PI * rc * rc * l);
-        assert_measured_volume(
-            &model,
-            BodyRef::first(bead),
-            2.0 * PI * PI * (rc + r) * r * r,
-        );
+        assert_measured_volume(&model, ring, 2.0 * PI * PI * (rc + r) * r * r);
     }
 }
 

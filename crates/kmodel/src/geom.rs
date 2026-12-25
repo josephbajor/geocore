@@ -614,7 +614,10 @@ impl Curve {
 /// local minimum can be mistaken for the global one.
 fn ellipse_dist2d(e0: f64, e1: f64, y0: f64, y1: f64) -> (f64, [f64; 2]) {
     let len = |a: f64, b: f64| (a * a + b * b).sqrt();
-    if y1 > 0.0 {
+    // A `y1` so small against `e1` that the bracket's lower end `y1/e1 − 1`
+    // rounds to `−1` is the `y1 = 0` case to rounding (the distance is
+    // continuous in `y1`; the bisection would otherwise divide by zero).
+    if y1 > 0.0 && y1 / e1 - 1.0 > -1.0 {
         if y0 > 0.0 {
             let z0 = y0 / e0;
             let z1 = y1 / e1;
@@ -737,6 +740,21 @@ mod tests {
             }
             let d = e.dist_full(p);
             assert!(d.lo() <= best + 1e-12 && d.hi() >= best - 1e-9, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn ellipse_distance_on_the_normal_through_the_centre() {
+        // In-plane offsets far below the semi-axes: the nearest points are
+        // the ends of the minor axis.
+        let e = Curve::Ellipse(world(), 0.5656854249492381, 0.4);
+        for (x, y) in [(8.3e-17, -2.1e-17), (0.0, 1e-300), (1e-17, 0.0), (0.0, 0.0)] {
+            let d = e.dist_full(Vec3::new(x, y, 0.3));
+            let want = (0.4f64 * 0.4 + 0.3 * 0.3).sqrt();
+            assert!(
+                d.lo() <= want && d.hi() >= want && d.hi() - d.lo() < 1e-11,
+                "{d:?}"
+            );
         }
     }
 

@@ -14,7 +14,7 @@ use super::chart::{
     pick_chart, ray_hit,
 };
 use super::locate::{Loc, Locs};
-use super::model::{He, Model};
+use super::model::{Contact, He, Model};
 use super::{BooleanError, ambiguous, internal};
 use crate::numeric::{ANGLE_DISTINCT, ANGLE_TIE, SLIVER_FLOOR};
 use kgeom::vec::Vec3;
@@ -334,11 +334,14 @@ fn face_segments(m: &Model, loc: &Locs, f: usize) -> BTreeSet<usize> {
     let face = &m.faces[f];
     let mut out: BTreeSet<usize> = face.bnd_set.keys().copied().collect();
     for &c in &m.supports[face.support].carriers {
-        // A tangential contact curve separates nothing: the material on
-        // both sides of it is the same.
-        if m.contacts.iter().any(|ct| ct.carrier == Some(c)) {
-            continue;
-        }
+        // A tangential contact curve separates nothing: the material of the
+        // face touching there is the same on both sides of it. Another face
+        // may still cross along the same curve.
+        let touches = |ff: usize| {
+            m.contacts.iter().any(|ct| {
+                ct.carrier == Some(c) && ct.pairs.iter().any(|&p| p == (f, ff) || p == (ff, f))
+            })
+        };
         for &g in &m.carriers[c].segs {
             if out.contains(&g) {
                 continue;
@@ -349,7 +352,9 @@ fn face_segments(m: &Model, loc: &Locs, f: usize) -> BTreeSet<usize> {
             }
             let other = l.iter().any(|&(ff, k)| {
                 let o = &m.faces[ff];
-                o.op != face.op && (o.support != face.support || k == Loc::Boundary)
+                o.op != face.op
+                    && !(k == Loc::Interior && touches(ff))
+                    && (o.support != face.support || k == Loc::Boundary)
             });
             if other {
                 out.insert(g);
@@ -407,22 +412,30 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
     Ok(cells)
 }
 
+/// Distance from `p` to a tangential contact: its point, or the whole of its
+/// curve.
+fn contact_dist(m: &Model, ct: &Contact, p: Vec3) -> f64 {
+    match ct.carrier {
+        None => (p - ct.at).norm(),
+        Some(c) => m.carriers[c].curv.dist_full(p).lo(),
+    }
+}
+
 /// Sample of a loop-free cell (a whole closed face): the candidate point of
 /// the support farthest from every tangential contact of the face, so the
 /// classification sample stays clear of surfaces that only touch it.
 fn loop_free_sample(m: &Model, f: usize, ch: &Chart) -> Vec3 {
-    let near: Vec<Vec3> = m
+    let near: Vec<&Contact> = m
         .contacts
         .iter()
         .filter(|c| c.pairs.iter().any(|&(a, b)| a == f || b == f))
-        .map(|c| c.at)
         .collect();
     let cands = ch.kind.sample_candidates();
     let mut best = (f64::NEG_INFINITY, ch.kind.any_point());
     for p in cands {
         let d = near
             .iter()
-            .map(|&q| (p - q).norm())
+            .map(|c| contact_dist(m, c, p))
             .fold(f64::INFINITY, f64::min);
         if d > best.0 {
             best = (d, p);
@@ -462,7 +475,7 @@ pub fn sample_point(
     cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     // Samples keep away from tangential contacts on the support, where
     // the other operand's surface approaches only quadratically.
-    let contacts: Vec<Vec3> = m
+    let contacts: Vec<&Contact> = m
         .contacts
         .iter()
         .filter(|c| {
@@ -470,7 +483,6 @@ pub fn sample_point(
                 .iter()
                 .any(|&(a, b)| m.faces[a].support == ch.s || m.faces[b].support == ch.s)
         })
-        .map(|c| c.at)
         .collect();
     let clearance = 1e-3 * m.ext.len;
     let mut last = m.seg_mid(lps[0][0].0);
@@ -512,7 +524,7 @@ pub fn sample_point(
             if !clear {
                 continue;
             }
-            if contacts.iter().any(|&c| (p - c).norm() < clearance) {
+            if contacts.iter().any(|c| contact_dist(m, c, p) < clearance) {
                 continue;
             }
             let qp = ch.pt(m, p, None);

@@ -460,7 +460,7 @@ mod tests {
             &mut session,
             &part,
             frame([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
-            1.0,
+            0.5,
             6.0,
         );
         let corner = block(&mut session, &part, at([10.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);

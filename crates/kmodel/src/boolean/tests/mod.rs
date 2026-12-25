@@ -6,6 +6,7 @@ mod blends;
 mod corner;
 mod fixtures;
 mod matrix;
+mod monge;
 mod occt;
 mod oracles;
 mod revolved;

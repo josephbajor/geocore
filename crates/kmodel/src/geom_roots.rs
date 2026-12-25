@@ -16,9 +16,16 @@
 //! root is then refined by bisection. No root can be missed, and every
 //! reported root is isolated.
 
-use crate::geom::{Curve, Surface, TAU};
+use crate::geom::{Curve, Fr, Surface, TAU};
 use crate::numeric::{ipt, ispan};
 use kgeom::vec::Vec3;
+
+/// One cell of a region of interest: the points inside every one of its
+/// boxes, each given in the local coordinates of its frame (`None`: model
+/// coordinates). A region is a union of cells; boxes in a frame attached to
+/// the geometry (a support's axis or plane) stay tight however the model is
+/// placed, where model-axis boxes of tilted geometry grow.
+pub type Cell = Vec<(Option<Fr>, (Vec3, Vec3))>;
 
 /// Initial number of uniform pieces.
 const START: usize = 32;
@@ -240,7 +247,8 @@ pub enum Root {
 /// Roots of `c` on `s` over `[t0, t1]` when some are contacts at the known
 /// parameters `known` (points certified on both the curve and the surface,
 /// typically tangential, where plain isolation meets a double root), and
-/// only roots inside the boxes `relevant` matter (all of them when empty).
+/// only roots inside the region `relevant` (a union of [`Cell`]s) matter
+/// (all of them when empty).
 ///
 /// Around each known parameter a *core* `[t − h, t + h]` is certified by a
 /// mean-value bound: `|F(c(t'))| ≤ |F(c(t))| + max|F'|·h` over the core,
@@ -248,8 +256,8 @@ pub enum Root {
 /// along the surface normal over the core's box inflated by `EPS_ON`. A
 /// core is accepted when the whole of it lies within `EPS_ON / 2` of the
 /// surface: every root inside is the known contact. Parameter pieces whose
-/// curve enclosure misses every relevant box (inflated by `EPS_OFF`) are
-/// cut out too, unreported. Without cuts this is plain isolation. The gaps
+/// curve enclosure misses every relevant cell (some box of each, inflated
+/// by `EPS_OFF`) are cut out too, unreported. Without cuts this is plain isolation. The gaps
 /// between cuts are isolated as open
 /// ranges, so the signs at cut ends must be certified; anything else
 /// returns `None`. `reach` is the largest core half-length tried, in model
@@ -260,7 +268,7 @@ pub fn curve_surface_roots_at(
     (t0, t1): (f64, f64),
     known: &[f64],
     reach: f64,
-    relevant: &[(Vec3, Vec3)],
+    relevant: &[Cell],
     budget: usize,
 ) -> Option<Vec<Root>> {
     if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
@@ -353,34 +361,50 @@ pub fn curve_surface_roots_at(
 }
 
 /// Append to `cuts` the parameter pieces of `[t0, t1]` whose certified
-/// curve enclosure misses every box of `relevant` inflated by `EPS_OFF`.
+/// curve enclosure misses every cell of `relevant` (misses some box of the
+/// cell inflated by `EPS_OFF`).
 fn irrelevant(
     c: &Curve,
     t0: f64,
     t1: f64,
-    relevant: &[(Vec3, Vec3)],
+    relevant: &[Cell],
     cuts: &mut Vec<(f64, f64, Option<usize>)>,
 ) {
-    use crate::numeric::EPS_OFF;
-    let misses = |b: &crate::numeric::IVec3| {
-        relevant.iter().all(|(lo, hi)| {
-            b.x.hi() < lo.x - EPS_OFF
-                || b.x.lo() > hi.x + EPS_OFF
-                || b.y.hi() < lo.y - EPS_OFF
-                || b.y.lo() > hi.y + EPS_OFF
-                || b.z.hi() < lo.z - EPS_OFF
-                || b.z.lo() > hi.z + EPS_OFF
+    use crate::numeric::{EPS_OFF, IVec3};
+    // The curve in the coordinates of every box.
+    let local: Vec<Vec<(Curve, (Vec3, Vec3))>> = relevant
+        .iter()
+        .map(|cell| {
+            cell.iter()
+                .map(|(fr, b)| (fr.map_or(*c, |f| c.in_frame(&f)), *b))
+                .collect()
         })
+        .collect();
+    let miss = |b: &IVec3, (lo, hi): (Vec3, Vec3)| {
+        b.x.hi() < lo.x - EPS_OFF
+            || b.x.lo() > hi.x + EPS_OFF
+            || b.y.hi() < lo.y - EPS_OFF
+            || b.y.lo() > hi.y + EPS_OFF
+            || b.z.hi() < lo.z - EPS_OFF
+            || b.z.lo() > hi.z + EPS_OFF
     };
-    let inside = |b: &crate::numeric::IVec3| {
-        relevant.iter().any(|(lo, hi)| {
-            b.x.lo() >= lo.x
-                && b.x.hi() <= hi.x
-                && b.y.lo() >= lo.y
-                && b.y.hi() <= hi.y
-                && b.z.lo() >= lo.z
-                && b.z.hi() <= hi.z
-        })
+    let within = |b: &IVec3, (lo, hi): (Vec3, Vec3)| {
+        b.x.lo() >= lo.x
+            && b.x.hi() <= hi.x
+            && b.y.lo() >= lo.y
+            && b.y.hi() <= hi.y
+            && b.z.lo() >= lo.z
+            && b.z.hi() <= hi.z
+    };
+    let misses = |t: kcore::interval::Interval| {
+        local
+            .iter()
+            .all(|cell| cell.iter().any(|(k, bx)| miss(&k.ieval(t), *bx)))
+    };
+    let inside = |t: kcore::interval::Interval| {
+        local
+            .iter()
+            .any(|cell| cell.iter().all(|(k, bx)| within(&k.ieval(t), *bx)))
     };
     let mut stack: Vec<(f64, f64, u32)> = (0..START)
         .rev()
@@ -395,10 +419,10 @@ fn irrelevant(
         })
         .collect();
     while let Some((a, b, depth)) = stack.pop() {
-        let bx = c.ieval(ispan(a, b));
-        if misses(&bx) {
+        let t = ispan(a, b);
+        if misses(t) {
             cuts.push((a, b, None));
-        } else if depth < 8 && !inside(&bx) {
+        } else if depth < 8 && !inside(t) {
             let m = 0.5 * (a + b);
             stack.push((m, b, depth + 1));
             stack.push((a, m, depth + 1));

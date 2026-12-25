@@ -12,7 +12,7 @@
 //! ([`crate::geom_roots`]).
 
 use crate::geom::{Curve, Fr, Surface, TAU};
-use crate::geom_roots::{MAX_PIECES, Root, curve_surface_roots_at};
+use crate::geom_roots::{Cell, MAX_PIECES, Root, curve_surface_roots_at};
 use crate::numeric::{EPS_OFF, EPS_ON, IVec3, iabs, ipt, isqrt};
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -265,6 +265,9 @@ pub enum SurfMeet {
         curves: Vec<Curve>,
         /// Tangential contacts.
         tangents: Vec<Tangency>,
+        /// Points where two of the curves cross each other (the supports
+        /// touch there); each is a vertex of both curves.
+        crossings: Vec<Vec3>,
     },
     /// The intersection is a curve class outside lines, circles and
     /// ellipses.
@@ -279,6 +282,7 @@ impl SurfMeet {
         SurfMeet::Meet {
             curves: Vec::new(),
             tangents: Vec::new(),
+            crossings: Vec::new(),
         }
     }
 
@@ -287,6 +291,7 @@ impl SurfMeet {
         SurfMeet::Meet {
             curves,
             tangents: Vec::new(),
+            crossings: Vec::new(),
         }
     }
 
@@ -295,6 +300,7 @@ impl SurfMeet {
         SurfMeet::Meet {
             curves: Vec::new(),
             tangents: vec![t],
+            crossings: Vec::new(),
         }
     }
 }
@@ -331,7 +337,7 @@ fn plane_plane(f: &Fr, g: &Fr, ext: &Extent) -> SurfMeet {
     SurfMeet::curves(vec![Curve::Line { o, d }])
 }
 
-fn plane_cyl(f: &Fr, g: &Fr, r: f64, ext: &Extent) -> SurfMeet {
+pub(crate) fn plane_cyl(f: &Fr, g: &Fr, r: f64, ext: &Extent) -> SurfMeet {
     let n = f.z;
     let a = g.z;
     let perp_tilt = n.cross(a).norm() * r;
@@ -435,7 +441,10 @@ fn cyl_cyl(f: &Fr, r1: f64, g: &Fr, r2: f64, ext: &Extent) -> SurfMeet {
     {
         return SurfMeet::none();
     }
-    SurfMeet::NonRepresentable("crossing cylinders (non-parallel axes)")
+    let (s, t) = (Surface::Cyl(*f, r1), Surface::Cyl(*g, r2));
+    crate::geom_rev::inscribed_sphere(&s, &t, ext).unwrap_or(SurfMeet::NonRepresentable(
+        "crossing cylinders (non-parallel axes)",
+    ))
 }
 
 /// Kind of a curve/surface intersection point.
@@ -462,15 +471,15 @@ pub fn curve_meet(c: &Curve, s: &Surface, ext: &Extent) -> CurveMeet {
     curve_meet_in(c, s, ext, &[], MAX_PIECES)
 }
 
-/// [`curve_meet`] where only crossings inside the boxes `relevant` matter
-/// (all when empty): root isolation skips the rest of the curve, so double
+/// [`curve_meet`] where only crossings inside the region `relevant` matter
+/// (a union of [`Cell`]s; all when empty): root isolation skips the rest of the curve, so double
 /// roots there do not refuse, and stops after `budget` pieces per range.
 /// Closed forms report every crossing.
 pub fn curve_meet_in(
     c: &Curve,
     s: &Surface,
     ext: &Extent,
-    relevant: &[(Vec3, Vec3)],
+    relevant: &[Cell],
     budget: usize,
 ) -> CurveMeet {
     match (c, s) {
@@ -509,7 +518,7 @@ pub fn curve_meet_at(
     s: &Surface,
     ext: &Extent,
     known: &[Vec3],
-    relevant: &[(Vec3, Vec3)],
+    relevant: &[Cell],
 ) -> CurveMeet {
     roots_meet(c, s, ext, known, relevant, MAX_PIECES)
 }
@@ -519,7 +528,7 @@ fn roots_meet(
     s: &Surface,
     ext: &Extent,
     known: &[Vec3],
-    relevant: &[(Vec3, Vec3)],
+    relevant: &[Cell],
     budget: usize,
 ) -> CurveMeet {
     let (t0, t1) = if c.is_closed() {

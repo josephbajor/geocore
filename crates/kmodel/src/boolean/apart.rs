@@ -5,7 +5,10 @@
 //! hyperbola, a quartic) while the bounded faces on them only touch at
 //! boundary points — blends at tangent-continuous junctions produce this
 //! constantly. Such a pair needs no carrier. The proof is a separating
-//! plane: a plane support `H` of the model with face `f` in one closed side
+//! plane. Faces whose edges have a gap wider than `4·EPS_OFF` along some
+//! support plane's normal or some axis of the pair's own frames are
+//! separated strictly by the plane in the middle of the gap, and share no
+//! point. Touching faces are separated by a plane support `H` of the model with face `f` in one closed side
 //! and face `g` in the other, within `EPS_ON`. Sides come from exact boxes
 //! in `H`'s frame: the extremes of a linear function over a plane, cylinder
 //! or cone face lie on its edges; over a sphere or torus face they may also
@@ -32,16 +35,69 @@ use crate::geom_meet::{
 use crate::numeric::{EPS_OFF, EPS_ON, Mag, iabs, mag, same_point};
 use kgeom::vec::Vec3;
 
-/// Whether faces `f` and `g` (on different supports) are certified to meet
-/// at most in operand vertices: `Some` with the side checks still owed for
-/// sphere and torus faces, `None` when unproven.
-pub fn faces_apart(m: &Model, f: usize, g: usize) -> Option<Vec<SideCheck>> {
-    for h in &m.supports {
-        let Surface::Plane(fr) = h.surf else { continue };
+/// Proofs that faces `f` and `g` (on different supports) meet at most in
+/// operand vertices. Each is a list of side checks still owed for sphere
+/// and torus faces, and any one of them suffices once [`verify`]
+/// discharges it; no proof means unproven.
+pub fn faces_apart(m: &Model, f: usize, g: usize) -> Vec<Vec<SideCheck>> {
+    let owed = |fr: &Fr, f_above: bool, strict: bool| -> Vec<SideCheck> {
+        [(f, f_above), (g, !f_above)]
+            .into_iter()
+            .filter(|&(x, _)| m.supports[m.faces[x].support].surf.is_closed())
+            .map(|(face, above)| SideCheck {
+                face,
+                plane: *fr,
+                above,
+                strict,
+            })
+            .collect()
+    };
+    // Frames whose local z is a candidate direction.
+    let turned = |fr: &Fr| {
+        [
+            *fr,
+            Fr {
+                o: fr.o,
+                x: fr.y,
+                y: fr.z,
+                z: fr.x,
+            },
+            Fr {
+                o: fr.o,
+                x: fr.z,
+                y: fr.x,
+                z: fr.y,
+            },
+        ]
+    };
+    let planes = m.supports.iter().filter_map(|h| match h.surf {
+        Surface::Plane(fr) => Some(fr),
+        _ => None,
+    });
+    let own = [f, g]
+        .into_iter()
+        .flat_map(|x| turned(m.supports[m.faces[x].support].surf.frame()));
+    let mut proofs = Vec::new();
+    for (touching, mut fr) in planes.map(|p| (true, p)).chain(own.map(|p| (false, p))) {
         let (Some(bf), Some(bg)) = (edge_box_in(m, f, &fr), edge_box_in(m, g, &fr)) else {
             continue;
         };
         let (fl, fh, gl, gh) = (bf.0.z, bf.1.z, bg.0.z, bg.1.z);
+        let gap = (fl - gh).max(gl - fh);
+        if gap > 4.0 * EPS_OFF {
+            let f_above = fl > gh;
+            let level = 0.5 * if f_above { fl + gh } else { gl + fh };
+            fr.o += fr.z * level;
+            let checks = owed(&fr, f_above, true);
+            if checks.is_empty() {
+                return vec![checks];
+            }
+            proofs.push(checks);
+            continue;
+        }
+        if !touching {
+            continue;
+        }
         let f_above = if fl >= -EPS_ON && gh <= EPS_ON {
             true
         } else if fh <= EPS_ON && gl >= -EPS_ON {
@@ -49,23 +105,18 @@ pub fn faces_apart(m: &Model, f: usize, g: usize) -> Option<Vec<SideCheck>> {
         } else {
             continue;
         };
-        let checks: Vec<SideCheck> = [(f, f_above), (g, !f_above)]
-            .into_iter()
-            .filter(|&(x, _)| m.supports[m.faces[x].support].surf.is_closed())
-            .map(|(face, above)| SideCheck {
-                face,
-                plane: fr,
-                above,
-            })
-            .collect();
         let plane = Surface::Plane(fr);
         if section_meets_only_vertices(m, f, g, &plane)
             || section_meets_only_vertices(m, g, f, &plane)
         {
-            return Some(checks);
+            let checks = owed(&fr, f_above, false);
+            if checks.is_empty() {
+                return vec![checks];
+            }
+            proofs.push(checks);
         }
     }
-    None
+    proofs
 }
 
 /// Every point of `f`'s support on plane `h` and on `g`'s support, within
@@ -74,7 +125,9 @@ fn section_meets_only_vertices(m: &Model, f: usize, g: usize, h: &Surface) -> bo
     let sf = m.supports[m.faces[f].support].surf;
     let sg = m.supports[m.faces[g].support].surf;
     let curves = match surface_meet(&sf, h, &m.ext) {
-        SurfMeet::Meet { curves, tangents } if tangents.is_empty() => curves,
+        SurfMeet::Meet {
+            curves, tangents, ..
+        } if tangents.is_empty() => curves,
         _ => return false,
     };
     let (fb, gb) = (m.faces[f].bbox, m.faces[g].bbox);
@@ -106,7 +159,7 @@ fn section_meets_only_vertices(m: &Model, f: usize, g: usize, h: &Surface) -> bo
                         mag(k.dist_full(p)) == Mag::On && mag(iabs(sg.signed_dist(p))) == Mag::On
                     })
                     .collect();
-                match curve_meet_at(&k, &sg, &m.ext, &known, &[fb, gb]) {
+                match curve_meet_at(&k, &sg, &m.ext, &known, &[vec![(None, fb), (None, gb)]]) {
                     CurveMeet::Points(ps) => ps,
                     CurveMeet::Ambiguous(_) => return false,
                 }
@@ -158,29 +211,31 @@ fn critical_points(s: &Surface, h: &Fr) -> Option<Vec<Vec3>> {
     }
 }
 
-/// Discharge the owed side checks: every interior critical point of a
-/// sphere or torus face on the wrong side of its separating plane must be
-/// certified outside the face; otherwise the separation is unproven and the
-/// pair is refused as non-representable.
+/// Discharge the owed side checks: for some proof of every separated pair,
+/// each critical point of a sphere or torus face on the wrong side of the
+/// separating plane must be certified outside the face; otherwise the
+/// separation is unproven and the pair is refused as non-representable.
 pub fn verify(m: &Model) -> Result<(), BooleanError> {
-    for &(c, what, at) in &m.pending {
-        let refuse = || BooleanError::NonRepresentableIntersection {
-            what,
-            at: at.to_array(),
-        };
-        let surf = m.supports[m.faces[c.face].support].surf;
-        let pts = critical_points(&surf, &c.plane).ok_or_else(refuse)?;
-        for p in pts {
-            let z = (p - c.plane.o).dot(c.plane.z);
-            let wrong = if c.above {
-                z < -0.5 * EPS_ON
-            } else {
-                z > 0.5 * EPS_ON
-            };
-            if wrong && !matches!(point_in_face(m, c.face, p, None), Ok(Loc::Outside)) {
-                return Err(refuse());
-            }
+    for (proofs, what, at) in &m.pending {
+        if !proofs.iter().any(|p| p.iter().all(|c| holds(m, c))) {
+            return Err(BooleanError::NonRepresentableIntersection {
+                what,
+                at: at.to_array(),
+            });
         }
     }
     Ok(())
+}
+
+fn holds(m: &Model, c: &SideCheck) -> bool {
+    let surf = m.supports[m.faces[c.face].support].surf;
+    let Some(pts) = critical_points(&surf, &c.plane) else {
+        return false;
+    };
+    pts.into_iter().all(|p| {
+        let z = (p - c.plane.o).dot(c.plane.z);
+        let depth = if c.above { z } else { -z };
+        let wrong = depth < if c.strict { EPS_OFF } else { -0.5 * EPS_ON };
+        !wrong || matches!(point_in_face(m, c.face, p, None), Ok(Loc::Outside))
+    })
 }

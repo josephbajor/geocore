@@ -45,33 +45,6 @@ fn refused(model: &RegenResult, id: FeatureId) -> (BlendReason, Option<u32>) {
     }
 }
 
-/// A pinned engine refusal: today `feature` is refused for `expected`;
-/// once the engine builds it, the final body must match `flip` (and this
-/// pin becomes a passing test).
-fn pinned(
-    doc: &Document,
-    feature: FeatureId,
-    expected: impl Fn(BlendReason) -> bool,
-    flip: f64,
-) -> BlendReason {
-    let model = doc.regenerate();
-    match model.status(feature) {
-        Some(FeatureStatus::Ok) => {
-            assert_volume(&model, BodyRef::first(feature), flip);
-            panic!("pinned refusal now builds and matches its flip value {flip}: unpin it");
-        }
-        _ => {
-            let (reason, _) = refused(&model, feature);
-            assert!(
-                expected(reason),
-                "unexpected reason {reason:?}: {:?}",
-                failure(&model, feature)
-            );
-            reason
-        }
-    }
-}
-
 /// `feature` builds cleanly and its body has the closed-form `volume`.
 fn builds(doc: &Document, feature: FeatureId, volume: f64) {
     let model = doc.regenerate();
@@ -601,13 +574,12 @@ fn every_facade_refusal_class_maps_to_a_reason() {
     }
 }
 
-/// Pinned: fillets on two edges meeting at a block corner (the third edge
-/// sharp). The engine refuses the second tool (crossing cylinders,
-/// NonRepresentableIntersection). Flip: the two fillets meet in a mitre,
+/// Fillets on two edges meeting at a block corner (the third edge sharp)
+/// mitre where their cylinders cross along a quarter ellipse:
 /// `L W H - (L + W)(1 - pi/4) r^2 + (5/3 - pi/2) r^3` (the corner cube
 /// both tools remove, `integral (r - sqrt(r^2 - w^2))^2 dw`).
 #[test]
-fn fillets_that_meet_at_a_vertex_are_pinned() {
+fn fillets_that_meet_at_a_vertex_mitre() {
     use BlockSide::{PosX, PosY, PosZ};
     for (l, w, h, r) in [
         (0.04, 0.03, 0.02, 0.003),
@@ -629,19 +601,9 @@ fn fillets_that_meet_at_a_vertex_are_pinned() {
                 "r",
             ),
         );
-        let flip = l * w * h - (l + w) * fillet_area(r) + (5.0 / 3.0 - PI / 2.0) * r * r * r;
-        pinned(
-            &doc,
-            meet,
-            |reason| {
-                reason
-                    == BlendReason::EngineRefused(
-                        GeneralBooleanReason::NonRepresentableIntersection,
-                    )
-            },
-            flip,
-        );
-        // Chamfers on the same pair mitre today.
+        let mitre = l * w * h - (l + w) * fillet_area(r) + (5.0 / 3.0 - PI / 2.0) * r * r * r;
+        builds(&doc, meet, mitre);
+        // Chamfers on the same pair mitre too.
         doc.feature_mut(meet).expect("feature").kind = chamfer(
             BodyRef::first(b),
             vec![
@@ -666,8 +628,8 @@ fn fillets_that_meet_at_a_vertex_are_pinned() {
 /// radius `r`, blend size `s`: `(L W - (4 - pi) r^2) T - A(s) (2 (L - 2r) +
 /// 2 (W - 2r)) - 2 pi (r - c(s)) A(s)`, with section area `A` and
 /// centroid offset `c`: fillet `(1 - pi/4) s^2` and
-/// `s (10 - 3 pi) / (12 - 3 pi)`; chamfer `s^2 / 2` and `s / 3`. One
-/// fillet of the sweep is a pinned engine refusal with that flip value.
+/// `s (10 - 3 pi) / (12 - 3 pi)`; chamfer `s^2 / 2` and `s / 3`. In
+/// the last set the tangent circles of two corner tools' tori cross.
 #[test]
 fn smooth_edge_chains_are_blended() {
     for (l, w, t, r, s) in [
@@ -714,21 +676,7 @@ fn smooth_edge_chains_are_blended() {
         let filleted = rounded
             - fillet_area(s) * straight
             - 2.0 * PI * (r - fillet_offset(s)) * fillet_area(s);
-        if l == 0.08 {
-            // Pinned for this set only: a tangency where a straight tool
-            // hands over to a corner tool falls inside the engine's guard
-            // band.
-            pinned(
-                &doc,
-                loop_fillet,
-                |reason| {
-                    reason == BlendReason::EngineRefused(GeneralBooleanReason::AmbiguousGeometry)
-                },
-                filleted,
-            );
-        } else {
-            builds(&doc, loop_fillet, filleted);
-        }
+        builds(&doc, loop_fillet, filleted);
         doc.feature_mut(loop_fillet).expect("feature").kind =
             chamfer(BodyRef::first(round), chain, "s");
         let triangle = s * s / 2.0;
