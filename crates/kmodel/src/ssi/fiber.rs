@@ -21,7 +21,7 @@ use kcore::math;
 use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 
-use super::num::{Iv, JV, Jet, Num, jdot, jvec};
+use super::num::{Iv, JV, Jet, Num, jcross, jdot, jvec};
 use super::trig::Trig;
 use crate::brep::BrepSurface;
 
@@ -207,15 +207,11 @@ impl Quad {
     pub fn dist<T: Num, const N: usize>(&self, x: &JV<T, N>) -> Jet<T, N> {
         match *self {
             Quad::Plane { .. } => self.poly(x),
-            Quad::Cyl { o, w, r } => {
-                let y = sub_c(x, o);
-                let h = jdot(&y, &jvec(w));
-                (jdot(&y, &y) - h.sq()).sqrt().add_s(T::cst(-r))
-            }
+            Quad::Cyl { o, w, r } => radial(&sub_c(x, o), w).add_s(T::cst(-r)),
             Quad::Cone { k, w, sb, cb } => {
                 let y = sub_c(x, k);
                 let h = jdot(&y, &jvec(w));
-                let rho = (jdot(&y, &y) - h.sq()).sqrt();
+                let rho = radial(&y, w);
                 // |h|; an enclosure of h that straddles the apex plane goes
                 // through √(h²), whose derivative enclosure is unbounded:
                 // sound across the kink, and refined by subdivision.
@@ -235,7 +231,7 @@ impl Quad {
             Quad::Torus { o, w, big, small } => {
                 let y = sub_c(x, o);
                 let h = jdot(&y, &jvec(w));
-                let rho = (jdot(&y, &y) - h.sq()).sqrt();
+                let rho = radial(&y, w);
                 (rho.add_s(T::cst(-big)).sq() + h.sq())
                     .sqrt()
                     .add_s(T::cst(-small))
@@ -300,6 +296,14 @@ impl Quad {
             }
         }
     }
+}
+
+/// Distance `|y × w|` from the axis along the unit vector `w`. From the
+/// cross product and not from `|y|² − (y·w)²`, whose rounding grows with the
+/// square of the distance along the axis.
+fn radial<T: Num, const N: usize>(y: &JV<T, N>, w: [f64; 3]) -> Jet<T, N> {
+    let across = jcross(y, &jvec(w));
+    jdot(&across, &across).sqrt()
 }
 
 /// `x − c` for a jet vector and a constant.

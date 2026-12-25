@@ -21,31 +21,52 @@
 //! * torus `(|w|² + R² - r²)² - 4R²(|w|² - (w·z)²)`: distance
 //!   `≤ |f| / ((R² - r²) r)`.
 //!
-//! An arc of a general intersection curve has no such expansion; its bounds
-//! come from interval Taylor forms over parameter cells
-//! ([`crate::ssi::metric`]), certified at every parameter as well. An arc
-//! bounded against a surface that defines its curve needs none: every point
-//! of it is a root of both defining equations.
+//! The residuals are products of lengths, so their rounding grows with the
+//! square of a carrier's size (the fourth power for the torus) and, divided
+//! by the smallest gradient, can pass a modelling tolerance on a long
+//! carrier or a thin surface although every point is on the surface. When
+//! the expansion does not settle an incidence, the signed distance itself is
+//! enclosed instead, in Taylor models over parameter cells of the span
+//! ([`series`]). Its rounding grows with the coordinates only. The smaller
+//! of the two bounds holds.
+//!
+//! An arc of a general intersection curve has no polynomial expansion; its
+//! bounds come from interval Taylor forms ([`crate::ssi::metric`]), certified
+//! at every parameter as well. An arc bounded against a surface that defines
+//! its curve needs none: every point of it is a root of both defining
+//! equations.
 //!
 //! `None` means no finite bound could be formed; callers refuse.
 
 use kcore::interval::Interval;
 use kcore::math::{cos, sin, sincos};
 use kgeom::frame::Frame;
+use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::{Point3, Vec3};
 
 use crate::brep::{BrepCurve, BrepSurface};
 use crate::ssi::fiber::Quad;
-use crate::ssi::{Prepared, metric};
+use crate::ssi::metric::{self, Trace};
+use crate::ssi::num::{Iv, JV, Jet};
+use crate::ssi::{Prepared, num::Num};
+
+mod series;
 
 /// Absolute error of `kcore::math::{sin, cos, sincos}` (< 1 ulp of a value
 /// in `[-1, 1]`), with a safety factor.
 const TRIG_ERROR: f64 = 4.0 * f64::EPSILON;
 
 /// Highest harmonic or power an expression can hold: the torus residual is
-/// quartic, and products of rounding-widened zero coefficients may reach
-/// twice that.
-const DEGREE: usize = 8;
+/// quartic.
+const DEGREE: usize = 4;
+
+/// Coefficients of one kind.
+type Coefficients = [Interval; DEGREE + 1];
+
+/// An expansion's bound at or below this settles an incidence at every
+/// tolerance the kernel admits (`1e-8` and up); a larger one is worth
+/// refining.
+const SETTLED: f64 = 1.0e-10;
 
 /// Subintervals used for certified lower bounds over a span.
 const LOWER_BOUND_PIECES: usize = 64;
@@ -114,97 +135,75 @@ fn sin_range(lo: f64, hi: f64) -> Option<Interval> {
 /// (trigonometric). `degree` is the structural degree: coefficients above
 /// it are exactly zero and never touched, so rounding-widened zeros cannot
 /// grow the degree of products.
-#[derive(Debug, Clone, Copy)]
+///
+/// The coefficients live on the heap: an unoptimized build keeps a stack
+/// slot for every intermediate value of an expression.
+#[derive(Debug, Clone)]
 struct Expr {
     trig: bool,
     degree: usize,
-    a: [Interval; DEGREE + 1],
-    b: [Interval; DEGREE + 1],
-}
-
-fn zeros() -> [Interval; DEGREE + 1] {
-    [Interval::point(0.0); DEGREE + 1]
+    /// `[a, b]`.
+    c: Box<[Coefficients; 2]>,
 }
 
 impl Expr {
-    fn poly(a: [Interval; DEGREE + 1], degree: usize) -> Self {
+    fn zero(trig: bool, degree: usize) -> Self {
         Self {
-            trig: false,
+            trig,
             degree,
-            a,
-            b: zeros(),
+            c: Box::new([[Interval::point(0.0); DEGREE + 1]; 2]),
         }
     }
 
-    fn trig(a: [Interval; DEGREE + 1], b: [Interval; DEGREE + 1], degree: usize) -> Self {
-        Self {
-            trig: true,
-            degree,
-            a,
-            b,
-        }
+    fn constant(&self, value: Interval) -> Self {
+        let mut out = Self::zero(self.trig, 0);
+        out.c[0][0] = value;
+        out
     }
 
-    fn constant(self, value: Interval) -> Self {
-        let mut a = zeros();
-        a[0] = value;
-        Self {
-            trig: self.trig,
-            degree: 0,
-            a,
-            b: zeros(),
-        }
-    }
-
-    fn add(self, other: Self) -> Option<Self> {
+    fn add(mut self, other: &Self) -> Option<Self> {
         if self.trig != other.trig {
             return None;
         }
-        let degree = self.degree.max(other.degree);
-        let mut out = self;
-        out.degree = degree;
-        for k in 0..=degree {
-            out.a[k] = self.a[k] + other.a[k];
-            out.b[k] = self.b[k] + other.b[k];
+        self.degree = self.degree.max(other.degree);
+        for (row, more) in self.c.iter_mut().zip(other.c.iter()) {
+            for k in 0..=self.degree {
+                row[k] = row[k] + more[k];
+            }
         }
-        Some(out)
+        Some(self)
     }
 
-    fn sub(self, other: Self) -> Option<Self> {
-        self.add(other.scale(Interval::point(-1.0)))
+    fn sub(self, other: &Self) -> Option<Self> {
+        self.add(&other.scale(Interval::point(-1.0)))
     }
 
-    fn scale(self, factor: Interval) -> Self {
-        let mut out = self;
-        for k in 0..=self.degree {
-            out.a[k] = self.a[k] * factor;
-            out.b[k] = self.b[k] * factor;
+    fn scale(&self, factor: Interval) -> Self {
+        let mut out = self.clone();
+        for row in out.c.iter_mut() {
+            for value in &mut row[..=self.degree] {
+                *value = *value * factor;
+            }
         }
         out
     }
 
-    fn mul(self, other: Self) -> Option<Self> {
-        if self.trig != other.trig {
-            return None;
-        }
+    fn mul(&self, other: &Self) -> Option<Self> {
         let degree = self.degree + other.degree;
-        if degree > DEGREE {
+        if self.trig != other.trig || degree > DEGREE {
             return None;
         }
-        let mut a = zeros();
-        let mut b = zeros();
-        if !self.trig {
-            for i in 0..=self.degree {
-                for j in 0..=other.degree {
-                    a[i + j] = a[i + j] + self.a[i] * other.a[j];
-                }
-            }
-            return Some(Self::poly(a, degree));
-        }
+        let mut out = Self::zero(self.trig, degree);
+        let [a, b] = &mut *out.c;
         let half = Interval::point(0.5);
         for j in 0..=self.degree {
             for k in 0..=other.degree {
-                let (aj, bj, ck, dk) = (self.a[j], self.b[j], other.a[k], other.b[k]);
+                let (aj, bj) = (self.c[0][j], self.c[1][j]);
+                let (ck, dk) = (other.c[0][k], other.c[1][k]);
+                if !self.trig {
+                    a[j + k] = a[j + k] + aj * ck;
+                    continue;
+                }
                 let (sum, diff) = (j + k, j.abs_diff(k));
                 // cos j cos k = ½[cos(j+k) + cos(j-k)].
                 let term = aj * ck * half;
@@ -228,15 +227,15 @@ impl Expr {
         }
         // sin(0 t) vanishes identically.
         b[0] = Interval::point(0.0);
-        Some(Self::trig(a, b, degree))
+        Some(out)
     }
 
     /// `max |f(t)|` over every `t` (conics) or over `span` (lines).
-    fn sup_abs(self, span: Option<(f64, f64)>) -> Option<f64> {
+    fn sup_abs(&self, span: Option<(f64, f64)>) -> Option<f64> {
         if self.trig {
             let mut total = 0.0_f64;
             for k in 0..=self.degree {
-                total += magnitude(self.a[k])? + magnitude(self.b[k])?;
+                total += magnitude(self.c[0][k])? + magnitude(self.c[1][k])?;
             }
             let total = total * (1.0 + 4.0 * f64::EPSILON);
             total.is_finite().then_some(total)
@@ -247,30 +246,31 @@ impl Expr {
     }
 
     /// Enclosure over the parameter interval `[lo, hi]`.
-    fn over(self, lo: f64, hi: f64) -> Option<Interval> {
+    fn over(&self, lo: f64, hi: f64) -> Option<Interval> {
         if !(lo.is_finite() && hi.is_finite()) || lo > hi {
             return None;
         }
+        let [a, b] = &*self.c;
         if !self.trig {
             let t = Interval::new(lo, hi);
-            let mut value = self.a[self.degree];
-            for coefficient in self.a[..self.degree].iter().rev() {
+            let mut value = a[self.degree];
+            for coefficient in a[..self.degree].iter().rev() {
                 value = value * t + *coefficient;
             }
             return finite(value);
         }
-        let mut value = self.a[0];
+        let mut value = a[0];
         for k in 1..=self.degree {
             let scale = k as f64;
-            value = value + self.a[k] * cos_range(scale * lo, scale * hi)?;
-            value = value + self.b[k] * sin_range(scale * lo, scale * hi)?;
+            value = value + a[k] * cos_range(scale * lo, scale * hi)?;
+            value = value + b[k] * sin_range(scale * lo, scale * hi)?;
         }
         finite(value)
     }
 
     /// Certified lower bound of `f` over `span` (one full turn for a conic
     /// without span), by subdivision.
-    fn inf(self, span: (f64, f64)) -> Option<f64> {
+    fn inf(&self, span: (f64, f64)) -> Option<f64> {
         let (lo, hi) = span;
         let mut least = f64::INFINITY;
         for piece in 0..LOWER_BOUND_PIECES {
@@ -350,29 +350,23 @@ impl Carrier {
 
     /// World coordinates of `P(t) - origin` as expressions.
     fn offset(&self, origin: Point3) -> Option<[Expr; 3]> {
-        let mut out = [Expr::poly(zeros(), 0); 3];
+        let (start, origin) = match *self {
+            Carrier::Arc { .. } => return None,
+            Carrier::Line { origin: start, .. } => (start.to_array(), origin.to_array()),
+            Carrier::Conic { center, .. } => (center.to_array(), origin.to_array()),
+        };
+        let mut out = [0, 1, 2].map(|_| Expr::zero(matches!(self, Carrier::Conic { .. }), 1));
         for (axis, slot) in out.iter_mut().enumerate() {
-            let pick = |v: Vec3| v.to_array()[axis];
-            let base = |point: Point3| Some(exact(pick(point))? - exact(pick(origin))?);
-            *slot = match *self {
+            let [a, b] = &mut *slot.c;
+            a[0] = finite(exact(start[axis])? - exact(origin[axis])?)?;
+            match *self {
                 Carrier::Arc { .. } => return None,
-                Carrier::Line {
-                    origin: start, dir, ..
-                } => {
-                    let mut c = zeros();
-                    c[0] = finite(base(start)?)?;
-                    c[1] = exact(pick(dir))?;
-                    Expr::poly(c, 1)
+                Carrier::Line { dir, .. } => a[1] = exact(dir.to_array()[axis])?,
+                Carrier::Conic { p, q, .. } => {
+                    a[1] = exact(p.to_array()[axis])?;
+                    b[1] = exact(q.to_array()[axis])?;
                 }
-                Carrier::Conic { center, p, q, .. } => {
-                    let mut a = zeros();
-                    let mut b = zeros();
-                    a[0] = finite(base(center)?)?;
-                    a[1] = exact(pick(p))?;
-                    b[1] = exact(pick(q))?;
-                    Expr::trig(a, b, 1)
-                }
-            };
+            }
         }
         Some(out)
     }
@@ -407,13 +401,50 @@ impl Carrier {
     }
 }
 
+impl Trace for Carrier {
+    fn admits(&self, t: f64) -> bool {
+        match self {
+            Carrier::Arc { curve, .. } => curve.admits(t),
+            Carrier::Line { .. } | Carrier::Conic { .. } => t.is_finite(),
+        }
+    }
+
+    fn point(&self, t: f64) -> Point3 {
+        match *self {
+            Carrier::Line { origin, dir, .. } => origin + dir * t,
+            Carrier::Conic { center, p, q, .. } => {
+                let (s, c) = sincos(t);
+                center + p * c + q * s
+            }
+            Carrier::Arc { ref curve, .. } => curve.eval(t),
+        }
+    }
+
+    fn jets<const N: usize>(&self, t: Iv) -> JV<Iv, N> {
+        match *self {
+            Carrier::Line { origin, dir, .. } => {
+                let (o, d) = (origin.to_array(), dir.to_array());
+                [0, 1, 2].map(|i| Jet::var(t).scale(d[i]).add_s(Iv::cst(o[i])))
+            }
+            Carrier::Conic { center, p, q, .. } => {
+                let (o, p, q) = (center.to_array(), p.to_array(), q.to_array());
+                let (sin, cos) = Jet::<Iv, N>::var(t).sincos();
+                [0, 1, 2].map(|i| (cos.scale(p[i]) + sin.scale(q[i])).add_s(Iv::cst(o[i])))
+            }
+            Carrier::Arc { ref curve, .. } => curve.enclose(t),
+        }
+    }
+}
+
 fn dot(a: &[Expr; 3], b: &[Expr; 3]) -> Option<Expr> {
-    a[0].mul(b[0])?.add(a[1].mul(b[1])?)?.add(a[2].mul(b[2])?)
+    a[0].mul(&b[0])?
+        .add(&a[1].mul(&b[1])?)?
+        .add(&a[2].mul(&b[2])?)
 }
 
 fn along(w: &[Expr; 3], axis: Vec3) -> Option<Expr> {
     let [x, y, z] = [exact(axis.x)?, exact(axis.y)?, exact(axis.z)?];
-    w[0].scale(x).add(w[1].scale(y))?.add(w[2].scale(z))
+    w[0].scale(x).add(&w[1].scale(y))?.add(&w[2].scale(z))
 }
 
 /// `|axis|` enclosure of a frame axis (unit up to rounding).
@@ -421,26 +452,37 @@ fn axis_norm(axis: Vec3) -> Option<Interval> {
     (exact(axis.x)?.square() + exact(axis.y)?.square() + exact(axis.z)?.square()).sqrt()
 }
 
-/// Squared axial and squared radial expressions of `w` about a unit-ish
-/// `axis`: `(h², ρ²)` with `h = w·z / |z|` and `ρ² = |w × z|² / |z|²`.
-///
-/// The radial part comes from the cross product, not from `|w|² - h²`. For
-/// a carrier that runs far along the axis (the long ellipse cut by a plane
-/// nearly parallel to it) that difference cancels two large squares, and
-/// its enclosure grows with the square of the reach; the cross product's
-/// grows with the reach.
-fn axial(w: &[Expr; 3], axis: Vec3) -> Option<(Expr, Expr)> {
+/// `1 / |axis|²`.
+fn axis_inverse(axis: Vec3) -> Option<Interval> {
+    Interval::point(1.0).checked_div(axis_norm(axis)?.square())
+}
+
+/// Squared axial part `h² = (w·z)² / |z|²` of `w` along a unit-ish `axis`.
+fn axial_squared(w: &[Expr; 3], axis: Vec3) -> Option<Expr> {
     let h = along(w, axis)?;
-    let inverse = Interval::point(1.0).checked_div(axis_norm(axis)?.square())?;
-    let h2 = h.mul(h)?.scale(inverse);
-    let [x, y, z] = [exact(axis.x)?, exact(axis.y)?, exact(axis.z)?];
-    let cross = [
-        w[1].scale(z).sub(w[2].scale(y))?,
-        w[2].scale(x).sub(w[0].scale(z))?,
-        w[0].scale(y).sub(w[1].scale(x))?,
-    ];
-    let rho2 = dot(&cross, &cross)?.scale(inverse);
-    Some((h2, rho2))
+    Some(h.mul(&h)?.scale(axis_inverse(axis)?))
+}
+
+/// Squared radial part `ρ² = |w × z|² / |z|²` of `w` about a unit-ish
+/// `axis`.
+///
+/// It comes from the cross product, not from `|w|² - h²`. For a carrier that
+/// runs far along the axis (the long ellipse cut by a plane nearly parallel
+/// to it) that difference cancels two large squares, and its enclosure
+/// grows with the square of the reach; the cross product's grows with the
+/// reach.
+fn radial_squared(w: &[Expr; 3], axis: Vec3) -> Option<Expr> {
+    let axis_parts = [exact(axis.x)?, exact(axis.y)?, exact(axis.z)?];
+    let mut total: Option<Expr> = None;
+    for (i, j) in [(1, 2), (2, 0), (0, 1)] {
+        let part = w[i].scale(axis_parts[j]).sub(&w[j].scale(axis_parts[i]))?;
+        let square = part.mul(&part)?;
+        total = Some(match total {
+            None => square,
+            Some(sum) => sum.add(&square)?,
+        });
+    }
+    Some(total?.scale(axis_inverse(axis)?))
 }
 
 /// Certified bound on the largest distance from the carrier span to the
@@ -449,66 +491,110 @@ pub(crate) fn distance_bound(carrier: &Carrier, surface: &BrepSurface) -> Option
     if let Carrier::Arc { curve, range } = carrier {
         return arc_distance_bound(curve, *range, surface);
     }
-    let sup = |expr: Expr| expr.sup_abs(carrier.sup_span());
+    let expanded = expanded_bound(carrier, surface);
+    if expanded.is_some_and(|bound| bound <= SETTLED) {
+        return expanded;
+    }
+    match (expanded, enclosed_bound(carrier, surface)) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The bound from the implicit residual's expansion over the span.
+fn expanded_bound(carrier: &Carrier, surface: &BrepSurface) -> Option<f64> {
     let bound = match surface {
-        BrepSurface::Plane(plane) => {
-            let frame = plane.frame();
-            let w = carrier.offset(frame.origin())?;
-            let f = along(&w, frame.z())?;
-            let norm = axis_norm(frame.z())?;
-            magnitude(Interval::point(sup(f)?).checked_div(norm)?)?
-        }
-        BrepSurface::Cylinder(cylinder) => {
-            let frame = cylinder.frame();
-            let w = carrier.offset(frame.origin())?;
-            let (_, rho2) = axial(&w, frame.z())?;
-            let radius = exact(cylinder.radius())?;
-            let f = rho2.sub(rho2.constant(radius.square()))?;
-            magnitude(Interval::point(sup(f)?).checked_div(radius)?)?
-        }
-        BrepSurface::Sphere(sphere) => {
-            let frame = sphere.frame();
-            let w = carrier.offset(frame.origin())?;
-            let radius = exact(sphere.radius())?;
-            let ww = dot(&w, &w)?;
-            let f = ww.sub(ww.constant(radius.square()))?;
-            magnitude(Interval::point(sup(f)?).checked_div(radius)?)?
-        }
-        BrepSurface::Cone(cone) => {
-            let (apex, guard) = cone_apex(cone.frame(), cone.radius(), cone.half_angle())?;
-            let w = carrier.offset(apex)?;
-            let (sin_a, cos_a) = sincos(cone.half_angle());
-            let (sin_a, cos_a) = (rounded(sin_a)?, rounded(cos_a)?);
-            let (h2, rho2) = axial(&w, cone.frame().z())?;
-            let f = rho2.scale(cos_a.square()).sub(h2.scale(sin_a.square()))?;
-            let reach = dot(&w, &w)?.inf(carrier.span())?;
-            if reach <= 0.0 {
-                return None;
-            }
-            let least = Interval::point(reach).sqrt()?.lo().clamp(0.0, f64::MAX);
-            let factor = sin_a.lo().min(cos_a.lo()) * least;
-            if factor.is_nan() || factor <= 0.0 {
-                return None;
-            }
-            sup(f)? / factor * (1.0 + 8.0 * f64::EPSILON) + guard
-        }
-        BrepSurface::Torus(torus) => {
-            let frame = torus.frame();
-            let w = carrier.offset(frame.origin())?;
-            let (major, minor) = (exact(torus.major_radius())?, exact(torus.minor_radius())?);
-            let (_, rho2) = axial(&w, frame.z())?;
-            let ww = dot(&w, &w)?;
-            let s = ww.add(ww.constant(major.square() - minor.square()))?;
-            let f = s
-                .mul(s)?
-                .sub(rho2.scale(Interval::point(4.0) * major.square()))?;
-            let denominator = (major.square() - minor.square()) * minor;
-            magnitude(Interval::point(sup(f)?).checked_div(denominator)?)?
-        }
-    };
-    let guard = 64.0 * f64::EPSILON * carrier.scale().max(1.0);
-    let total = bound + guard;
+        BrepSurface::Plane(plane) => plane_residual(carrier, plane),
+        BrepSurface::Cylinder(cylinder) => cylinder_residual(carrier, cylinder),
+        BrepSurface::Sphere(sphere) => sphere_residual(carrier, sphere),
+        BrepSurface::Cone(cone) => cone_residual(carrier, cone),
+        BrepSurface::Torus(torus) => torus_residual(carrier, torus),
+    }?;
+    let total = bound + coordinate_guard(carrier);
     total.is_finite().then_some(total)
+}
+
+/// Rounding of the points of a carrier.
+fn coordinate_guard(carrier: &Carrier) -> f64 {
+    64.0 * f64::EPSILON * carrier.scale().max(1.0)
+}
+
+/// The bound from Taylor models of the signed distance.
+#[inline(never)]
+fn enclosed_bound(carrier: &Carrier, surface: &BrepSurface) -> Option<f64> {
+    let bound = series::largest_distance(carrier, surface)?;
+    // The distance to a cone is taken from its apex, whose rounding along
+    // the axis moves the surface by no more than the rounding of its radius.
+    let apex = match surface {
+        BrepSurface::Cone(cone) => {
+            let (apex, origin) = (cone.apex(), cone.frame().origin());
+            16.0 * f64::EPSILON * (origin.norm() + (apex - origin).norm())
+        }
+        _ => 0.0,
+    };
+    let total = bound + coordinate_guard(carrier) + apex;
+    total.is_finite().then_some(total)
+}
+
+/// `sup |f| / divisor` over the carrier's span.
+fn quotient(carrier: &Carrier, f: &Expr, divisor: Interval) -> Option<f64> {
+    let sup = f.sup_abs(carrier.sup_span())?;
+    magnitude(Interval::point(sup).checked_div(divisor)?)
+}
+
+fn plane_residual(carrier: &Carrier, plane: &Plane) -> Option<f64> {
+    let frame = plane.frame();
+    let w = carrier.offset(frame.origin())?;
+    quotient(carrier, &along(&w, frame.z())?, axis_norm(frame.z())?)
+}
+
+fn cylinder_residual(carrier: &Carrier, cylinder: &Cylinder) -> Option<f64> {
+    let frame = cylinder.frame();
+    let rho2 = radial_squared(&carrier.offset(frame.origin())?, frame.z())?;
+    let radius = exact(cylinder.radius())?;
+    let square = rho2.constant(radius.square());
+    quotient(carrier, &rho2.sub(&square)?, radius)
+}
+
+fn sphere_residual(carrier: &Carrier, sphere: &Sphere) -> Option<f64> {
+    let w = carrier.offset(sphere.frame().origin())?;
+    let radius = exact(sphere.radius())?;
+    let ww = dot(&w, &w)?;
+    let square = ww.constant(radius.square());
+    quotient(carrier, &ww.sub(&square)?, radius)
+}
+
+fn cone_residual(carrier: &Carrier, cone: &Cone) -> Option<f64> {
+    let (apex, guard) = cone_apex(cone.frame(), cone.radius(), cone.half_angle())?;
+    let w = carrier.offset(apex)?;
+    let (sin_a, cos_a) = sincos(cone.half_angle());
+    let (sin_a, cos_a) = (rounded(sin_a)?, rounded(cos_a)?);
+    let axis = cone.frame().z();
+    let h2 = axial_squared(&w, axis)?.scale(sin_a.square());
+    let f = radial_squared(&w, axis)?.scale(cos_a.square()).sub(&h2)?;
+    let reach = dot(&w, &w)?.inf(carrier.span())?;
+    if reach <= 0.0 {
+        return None;
+    }
+    let least = Interval::point(reach).sqrt()?.lo().clamp(0.0, f64::MAX);
+    let factor = sin_a.lo().min(cos_a.lo()) * least;
+    if factor.is_nan() || factor <= 0.0 {
+        return None;
+    }
+    let sup = f.sup_abs(carrier.sup_span())?;
+    Some(sup / factor * (1.0 + 8.0 * f64::EPSILON) + guard)
+}
+
+fn torus_residual(carrier: &Carrier, torus: &Torus) -> Option<f64> {
+    let frame = torus.frame();
+    let w = carrier.offset(frame.origin())?;
+    let (major, minor) = (exact(torus.major_radius())?, exact(torus.minor_radius())?);
+    let ww = dot(&w, &w)?;
+    let shift = ww.constant(major.square() - minor.square());
+    let s = ww.add(&shift)?;
+    let ring = radial_squared(&w, frame.z())?.scale(Interval::point(4.0) * major.square());
+    let f = s.mul(&s)?.sub(&ring)?;
+    quotient(carrier, &f, (major.square() - minor.square()) * minor)
 }
 
 /// Rounding of a point of an intersection curve against the surfaces that
@@ -516,14 +602,33 @@ pub(crate) fn distance_bound(carrier: &Carrier, surface: &BrepSurface) -> Option
 /// `7e-13` for curves through tangency nodes.
 const ROUNDING: f64 = 16_384.0;
 
+/// Rounding of world coordinates in the same place, in units of `ε`.
+const PLACEMENT: f64 = 64.0;
+
+/// Distance from a surface's reference point to `p`.
+fn quad_reach(quad: &Quad, p: Point3) -> f64 {
+    (p - Vec3::from_array(quad.point())).norm()
+}
+
 /// [`distance_bound`] of an intersection arc.
 fn arc_distance_bound(curve: &Prepared, range: (f64, f64), surface: &BrepSurface) -> Option<f64> {
     let own = curve.curve();
     let quad = Quad::of(surface);
     if quad == Quad::of(&own.host()) || quad == Quad::of(&own.cutter()) {
-        // The same implicit equation: on it by construction, up to rounding.
-        let bound = ROUNDING * f64::EPSILON * metric::extent(curve, range)?.max(1.0);
-        return bound.is_finite().then_some(bound);
+        // The same implicit equation: on it by construction, up to the
+        // rounding of the root (relative to the arc's size) and of its
+        // coordinates.
+        let middle = curve.eval(0.5 * (range.0 + range.1));
+        let size = metric::extent_about(curve, range, middle)?;
+        let placed = PLACEMENT * (middle.norm() + quad_reach(&quad, middle));
+        let bound = f64::EPSILON * (ROUNDING * size.max(1.0) + placed);
+        // A long arc's allowance outgrows the tolerance; certify it instead.
+        if bound <= SETTLED {
+            return Some(bound);
+        }
+        let certified = metric::surface_distance(curve, range, surface);
+        let least = certified.map_or(bound, |found| found.min(bound));
+        return least.is_finite().then_some(least);
     }
     metric::surface_distance(curve, range, surface)
 }
@@ -548,10 +653,21 @@ pub(crate) fn least_distance(carrier: &Carrier, point: Point3) -> Option<f64> {
     }
     let w = carrier.offset(point)?;
     let reach = dot(&w, &w)?.inf(carrier.span())?;
-    if reach <= 0.0 {
-        return Some(0.0);
+    let coarse = Interval::point(reach.max(0.0)).sqrt()?.lo();
+    // The fixed pieces are too long for a carrier that passes close by for
+    // its size.
+    let (lo, hi) = carrier.span();
+    let sampled = (0..=LOWER_BOUND_PIECES)
+        .map(|k| {
+            let t = lo + (hi - lo) * k as f64 / LOWER_BOUND_PIECES as f64;
+            (carrier.point(t) - point).norm()
+        })
+        .fold(f64::INFINITY, f64::min);
+    if coarse >= 0.5 * sampled {
+        return Some(coarse);
     }
-    Some(Interval::point(reach).sqrt()?.lo())
+    let graded = metric::least_distance(carrier, (lo, hi), point);
+    Some(graded.map_or(coarse, |bound| bound.max(coarse)))
 }
 
 /// Certified bound on the distance between `point` and the carrier at
@@ -578,135 +694,4 @@ pub(crate) fn vertex_bound(carrier: &Carrier, parameter: f64, point: Point3) -> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use kgeom::curve::{Circle, Ellipse, Line};
-    use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
-
-    fn tilted() -> Frame {
-        Frame::new(
-            Point3::new(0.3, -1.2, 2.5),
-            Vec3::new(0.2, -0.7, 0.4),
-            Vec3::new(1.0, 0.3, -0.1),
-        )
-        .unwrap()
-    }
-
-    fn ring(curve: BrepCurve) -> Carrier {
-        Carrier::of(&curve, None).unwrap()
-    }
-
-    #[test]
-    fn incident_carriers_bound_at_rounding_level_and_offsets_are_measured() {
-        let frame = tilted();
-        let (r, big) = (0.75, 3.0);
-        // Torus parallel at v = 0.6 and meridian circle at u = 0.4.
-        let torus = BrepSurface::Torus(Torus::new(frame, big, r).unwrap());
-        let (sv, cv) = sincos(0.6);
-        let parallel_frame = frame.with_origin(frame.point_at(0.0, 0.0, r * sv));
-        let parallel = Circle::new(parallel_frame, big + r * cv).unwrap();
-        let (su, cu) = sincos(0.4);
-        let radial = frame.x() * cu + frame.y() * su;
-        let tangent = frame.y() * cu - frame.x() * su;
-        let meridian_frame = Frame::new(frame.origin() + radial * big, tangent, radial).unwrap();
-        let meridian = Circle::new(meridian_frame, r).unwrap();
-        for circle in [parallel, meridian] {
-            let bound = distance_bound(&ring(BrepCurve::Circle(circle)), &torus).unwrap();
-            assert!(bound < 1.0e-12, "{bound}");
-        }
-        let lifted = Circle::new(
-            parallel_frame.with_origin(parallel_frame.point_at(0.0, 0.0, 1.0e-6)),
-            big + r * cv,
-        )
-        .unwrap();
-        let off = distance_bound(&ring(BrepCurve::Circle(lifted)), &torus).unwrap();
-        assert!(off > 1.0e-7 && off < 1.0e-4, "{off}");
-
-        // A plane section of a sphere, a cone ruling and parallel, and an
-        // oblique ellipse on a cylinder and its plane.
-        let sphere = BrepSurface::Sphere(Sphere::new(frame, 2.0).unwrap());
-        let section = Circle::new(frame.with_origin(frame.point_at(0.0, 0.0, 1.2)), 1.6).unwrap();
-        assert!(distance_bound(&ring(BrepCurve::Circle(section)), &sphere).unwrap() < 1.0e-12);
-        let cone = Cone::new(frame, 1.0, 0.5).unwrap();
-        let (sa, ca) = sincos(0.5);
-        let ruling_dir = frame.x() * sa + frame.z() * ca;
-        let ruling = Line::new(frame.point_at(1.0, 0.0, 0.0), ruling_dir).unwrap();
-        let carrier = Carrier::of(&BrepCurve::Line(ruling), Some((0.0, 2.0))).unwrap();
-        assert!(distance_bound(&carrier, &BrepSurface::Cone(cone)).unwrap() < 1.0e-12);
-        let rim = Circle::new(frame.with_origin(frame.point_at(0.0, 0.0, ca)), 1.0 + sa).unwrap();
-        assert!(
-            distance_bound(&ring(BrepCurve::Circle(rim)), &BrepSurface::Cone(cone)).unwrap()
-                < 1.0e-12
-        );
-        let (sin, cos_t) = (0.6, 0.8);
-        let top = Frame::new(
-            frame.point_at(0.0, 0.0, 4.0),
-            frame.z() * cos_t - frame.x() * sin,
-            frame.x() * cos_t + frame.z() * sin,
-        )
-        .unwrap();
-        let ellipse = BrepCurve::Ellipse(Ellipse::new(top, 2.5, 2.0).unwrap());
-        let cylinder = BrepSurface::Cylinder(Cylinder::new(frame, 2.0).unwrap());
-        assert!(distance_bound(&ring(ellipse), &cylinder).unwrap() < 1.0e-12);
-        assert!(
-            distance_bound(&ring(ellipse), &BrepSurface::Plane(Plane::new(top))).unwrap() < 1.0e-12
-        );
-        let stretched = BrepCurve::Ellipse(Ellipse::new(top, 2.5 + 1.0e-6, 2.0).unwrap());
-        let off = distance_bound(&ring(stretched), &cylinder).unwrap();
-        assert!(off > 1.0e-7, "{off}");
-    }
-
-    /// A plane nearly parallel to a cylinder's axis cuts it in an ellipse
-    /// hundreds of radii long. The bound on a short arc far out along it
-    /// stays at rounding level (it grew with the square of the reach when
-    /// the radial distance was a difference of squares), and an ellipse
-    /// that is really off the cylinder is still measured.
-    #[test]
-    fn a_long_ellipse_on_a_cylinder_is_bounded_along_its_whole_reach() {
-        let frame = tilted();
-        let radius = 0.7;
-        let cylinder = BrepSurface::Cylinder(Cylinder::new(frame, radius).unwrap());
-        for slope in [1.0e-1, 1.0e-2, 1.0e-3] {
-            // Major axis `radius (x + z / slope)`, minor axis `radius y`.
-            let major = frame.x() + frame.z() * (1.0 / slope);
-            let section = Frame::new(frame.origin(), major.cross(frame.y()), major).unwrap();
-            let reach = radius * major.norm();
-            let ellipse = Ellipse::new(section, reach, radius).unwrap();
-            for range in [(0.0, 3.0e-4), (1.3392, 1.3396), (2.65, 2.72), (0.0, 6.0)] {
-                let carrier = Carrier::of(&BrepCurve::Ellipse(ellipse), Some(range)).unwrap();
-                let bound = distance_bound(&carrier, &cylinder).unwrap();
-                assert!(bound < 1.0e-10 * reach, "{slope} {range:?}: {bound}");
-            }
-            let wide = Ellipse::new(section, reach, radius + 1.0e-6).unwrap();
-            let carrier = Carrier::of(&BrepCurve::Ellipse(wide), Some((1.3, 1.4))).unwrap();
-            let off = distance_bound(&carrier, &cylinder).unwrap();
-            assert!(off > 5.0e-7 && off < 1.0e-5, "{slope}: {off}");
-        }
-    }
-
-    #[test]
-    fn apex_distance_and_vertex_bounds_are_certified() {
-        let frame = tilted();
-        let (apex, _) = cone_apex(&frame, 1.0, 0.5).unwrap();
-        let cone = Cone::new(frame, 1.0, 0.5).unwrap();
-        assert!((apex - cone.apex()).norm() < 1.0e-12);
-        let circle = Circle::new(frame, 1.0).unwrap();
-        let reach = least_distance(&ring(BrepCurve::Circle(circle)), apex).unwrap();
-        let exact_reach = (apex - frame.point_at(1.0, 0.0, 0.0)).norm();
-        assert!(
-            reach <= exact_reach && reach > 0.99 * exact_reach,
-            "{reach}"
-        );
-        let point = circle.frame().point_at(0.0, 1.0, 0.0);
-        let bound = vertex_bound(
-            &ring(BrepCurve::Circle(circle)),
-            core::f64::consts::FRAC_PI_2,
-            point,
-        )
-        .unwrap();
-        assert!(bound < 1.0e-14, "{bound}");
-        assert!(cos_range(0.1, 0.2).unwrap().contains(cos(0.15)));
-        assert!(sin_range(3.0, 3.5).unwrap().contains(sin(3.25)));
-        assert_eq!(sin_range(1.0, 2.0).unwrap().hi(), 1.0);
-    }
-}
+mod tests;

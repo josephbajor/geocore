@@ -18,6 +18,10 @@
 //! * edges on general intersection curves by the same quadratures on every
 //!   carrier, the curve's own parametrization being analytic.
 //!
+//! The integrals are taken about a point near the form and in charts near
+//! each face ([`chart`]), so the measures do not lose digits with the
+//! distance from the world origin.
+//!
 //! Volume uses `V = ⅓∮ x·n dA`; the centroid uses `∫x_i dV = ½∮ x_i² n_i dA`;
 //! the second moments and the inertia tensor use cubic integrands (see
 //! [`inertia`]).
@@ -25,13 +29,18 @@
 //! The input is assumed to satisfy the neutral conventions
 //! ([`crate::check::check_brep`]); edges are taken to lie on their faces.
 
+mod chart;
 pub mod inertia;
 pub(crate) mod planar;
 pub(crate) mod quad;
 mod revolved;
+mod sphere;
+mod torus;
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_charts;
 #[cfg(test)]
 mod tests_inertia;
 
@@ -42,7 +51,6 @@ use crate::geom::Fr;
 use crate::ssi::Prepared;
 use kcore::math::{atan2, sincos};
 use kgeom::frame::Frame;
-use kgeom::surface::Cone;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 use revolved::Meridian;
@@ -80,27 +88,42 @@ enum Path {
         /// Minor radius.
         b: f64,
     },
-    /// A general intersection curve, prepared for repeated evaluation.
-    Section(Rc<Prepared>),
+    /// A general intersection curve, prepared for repeated evaluation, less
+    /// the reference point.
+    Section {
+        /// The curve in world coordinates.
+        curve: Rc<Prepared>,
+        /// The reference point.
+        about: Vec3,
+    },
 }
 
 impl Path {
-    fn of(c: &BrepCurve) -> Path {
+    /// The carrier in coordinates relative to `about`.
+    fn of(c: &BrepCurve, about: Vec3) -> Path {
+        let local = |frame: &Frame| {
+            let mut fr = Fr::of(frame);
+            fr.o -= about;
+            fr
+        };
         match c {
             BrepCurve::Line(l) => Path::Line {
-                o: l.origin(),
+                o: l.origin() - about,
                 d: l.dir(),
             },
             BrepCurve::Circle(c) => Path::Circle {
-                fr: Fr::of(c.frame()),
+                fr: local(c.frame()),
                 r: c.radius(),
             },
             BrepCurve::Ellipse(e) => Path::Ellipse {
-                fr: Fr::of(e.frame()),
+                fr: local(e.frame()),
                 a: e.major_radius(),
                 b: e.minor_radius(),
             },
-            BrepCurve::Intersection(c) => Path::Section(Rc::new(c.prepare())),
+            BrepCurve::Intersection(c) => Path::Section {
+                curve: Rc::new(c.prepare()),
+                about,
+            },
         }
     }
 
@@ -115,16 +138,16 @@ impl Path {
                 let (s, c) = sincos(t);
                 fr.o + fr.x * (a * c) + fr.y * (b * s)
             }
-            Path::Section(ref curve) => curve.eval(t),
+            Path::Section { ref curve, about } => curve.eval(t) - about,
         }
     }
 
     /// Point and derivative with respect to the parameter.
     fn at(&self, t: f64) -> (Vec3, Vec3) {
         match self {
-            Path::Section(curve) => {
+            Path::Section { curve, about } => {
                 let d = curve.derivs(t, 1).d;
-                (d[0], d[1])
+                (d[0] - *about, d[1])
             }
             _ => (self.eval(t), self.deriv(t)),
         }
@@ -142,7 +165,7 @@ impl Path {
                 let (s, c) = sincos(t);
                 fr.y * (b * c) - fr.x * (a * s)
             }
-            Path::Section(ref curve) => curve.derivs(t, 1).d[1],
+            Path::Section { ref curve, .. } => curve.derivs(t, 1).d[1],
         }
     }
 }
@@ -153,10 +176,10 @@ pub enum MeasureError {
     /// An index in the form is out of range.
     InvalidIndex,
     /// A face's boundary cannot be integrated on its surface: an edge that
-    /// does not lie in the face's plane, a boundary through the axis of a
-    /// cone or torus chart, torus loops winding both around the axis and
-    /// around the tube, a face area indistinguishable from zero or from the
-    /// whole closed surface, or a boundary integral that did not resolve.
+    /// does not lie on the face's surface, torus loops whose turns around
+    /// the torus do not cancel, a face area indistinguishable from zero or
+    /// from the whole closed surface, or a boundary integral that did not
+    /// resolve.
     UnsupportedEdge {
         /// Offending face.
         face: usize,
@@ -196,59 +219,50 @@ pub struct MassProperties {
     pub principal: PrincipalInertia,
 }
 
-/// Contributions of one face.
+/// Contributions of one face to the measures about the world origin.
+///
+/// Only their sums over closed shells are geometric; the volume and moments
+/// of a face far from the origin for its size are large and cancel in the
+/// sum. [`volume`], [`shell_volume`] and [`mass_properties`] measure from a
+/// point near the form instead.
 pub fn face_terms(b: &Brep, face: usize) -> Result<FaceTerms, MeasureError> {
-    let f = b.faces.get(face).ok_or(MeasureError::InvalidIndex)?;
-    let s = b
-        .surfaces
-        .get(f.surface.0)
-        .ok_or(MeasureError::InvalidIndex)?;
+    face_terms_about(b, face, Vec3::default())
+}
+
+/// [`face_terms`] in coordinates relative to `about`.
+pub(crate) fn face_terms_about(
+    b: &Brep,
+    face: usize,
+    about: Vec3,
+) -> Result<FaceTerms, MeasureError> {
+    let (f, s) = face_of(b, face)?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
-    let loops = use_loops(b, f, face)?;
-    match s {
-        BrepSurface::Plane(plane) => plane_terms(&loops, &Fr::of(plane.frame()), sign, face),
-        BrepSurface::Cylinder(cylinder) => {
-            let (fr, r) = (Fr::of(cylinder.frame()), cylinder.radius());
+    let loops = use_loops(b, f, face, about)?;
+    let (fr, meridian) = chart::chart(s, about, &loops);
+    match meridian {
+        None => plane_terms(&loops, &fr, sign, face),
+        Some(Meridian::Cylinder { radius: r })
             if loops
                 .iter()
                 .flatten()
-                .all(|(c, ..)| on_cylinder_exactly(c, &fr, r))
-            {
-                cyl_terms(&loops, &fr, r, sign)
-            } else {
-                revolved::terms(Meridian::Cylinder { radius: r }, &fr, sign, &loops, face)
-            }
+                .all(|(c, ts, te)| on_cylinder_exactly(c, &fr, r) && !shallow(c, *ts, *te)) =>
+        {
+            cyl_terms(&loops, &fr, r, sign)
         }
-        BrepSurface::Cone(cone) => {
-            let cone = near_nappe(cone, &loops);
-            revolved::terms(
-                cone_meridian(&cone),
-                &Fr::of(cone.frame()),
-                sign,
-                &loops,
-                face,
-            )
-        }
-        BrepSurface::Sphere(sphere) => revolved::terms(
-            Meridian::Sphere {
-                radius: sphere.radius(),
-            },
-            &Fr::of(sphere.frame()),
-            sign,
-            &loops,
-            face,
-        ),
-        BrepSurface::Torus(torus) => revolved::terms(
-            Meridian::Torus {
-                major: torus.major_radius(),
-                minor: torus.minor_radius(),
-            },
-            &Fr::of(torus.frame()),
-            sign,
-            &loops,
-            face,
-        ),
+        Some(meridian) => revolved::terms(meridian, &fr, sign, &loops, face),
     }
+}
+
+fn face_of(b: &Brep, face: usize) -> Result<(&BrepFace, &BrepSurface), MeasureError> {
+    let f = b.faces.get(face).ok_or(MeasureError::InvalidIndex)?;
+    let s = b.surfaces.get(f.surface.0);
+    Ok((f, s.ok_or(MeasureError::InvalidIndex)?))
+}
+
+/// A point near the form (or the world origin when that is near enough) to
+/// measure its faces about.
+pub(crate) fn reference(b: &Brep) -> Vec3 {
+    chart::reference(b, (0..b.faces.len()).map(FaceIx))
 }
 
 /// How one loop of a face lies on the face's carrier.
@@ -274,81 +288,48 @@ pub(crate) enum LoopShape {
 /// resolved, and for a sphere, where every loop bounds a disc on either
 /// side.
 pub(crate) fn loop_shapes(b: &Brep, face: usize) -> Option<Vec<LoopShape>> {
-    let f = b.faces.get(face)?;
+    let (f, s) = face_of(b, face).ok()?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
-    let loops = use_loops(b, f, face).ok()?;
-    let (meridian, fr) = match b.surfaces.get(f.surface.0)? {
-        BrepSurface::Plane(plane) => {
-            let fr = Fr::of(plane.frame());
-            return loops
-                .iter()
-                .map(|uses| {
-                    let terms = plane_terms(core::slice::from_ref(uses), &fr, sign, face).ok()?;
-                    Some(LoopShape::Closed { area: terms.area })
-                })
-                .collect();
+    let about = chart::reference(b, core::iter::once(FaceIx(face)));
+    let loops = use_loops(b, f, face, about).ok()?;
+    let (fr, meridian) = chart::chart(s, about, &loops);
+    let shape = |uses: &Vec<Use>| match meridian {
+        None => {
+            let terms = plane_terms(core::slice::from_ref(uses), &fr, sign, face).ok()?;
+            Some(LoopShape::Closed { area: terms.area })
         }
-        BrepSurface::Cylinder(cylinder) => (
-            Meridian::Cylinder {
-                radius: cylinder.radius(),
-            },
-            Fr::of(cylinder.frame()),
-        ),
-        BrepSurface::Cone(cone) => {
-            let cone = near_nappe(cone, &loops);
-            (cone_meridian(&cone), Fr::of(cone.frame()))
-        }
-        BrepSurface::Torus(torus) => (
-            Meridian::Torus {
-                major: torus.major_radius(),
-                minor: torus.minor_radius(),
-            },
-            Fr::of(torus.frame()),
-        ),
-        BrepSurface::Sphere(_) => return None,
+        Some(Meridian::Sphere { .. }) => None,
+        Some(meridian) => Some(match revolved::loop_shape(meridian, &fr, uses)? {
+            LoopShape::Closed { area } => LoopShape::Closed { area: sign * area },
+            winding => winding,
+        }),
     };
-    loops
-        .iter()
-        .map(|uses| {
-            Some(match revolved::loop_shape(meridian, &fr, uses)? {
-                LoopShape::Closed { area } => LoopShape::Closed { area: sign * area },
-                winding => winding,
-            })
-        })
-        .collect()
+    loops.iter().map(shape).collect()
 }
 
-fn cone_meridian(cone: &Cone) -> Meridian {
-    let (sin, cos) = sincos(cone.half_angle());
-    Meridian::Cone {
-        radius: cone.radius(),
-        sin,
-        cos,
-    }
-}
-
-/// The cone framed so that the face bounded by `loops` lies on the nappe
-/// its chart covers. A cone carrier is the whole double cone and a face may
-/// lie on either nappe; the natural normal points away from the axis on
-/// both, so the mirrored frame (origin reflected through the apex, axis
-/// reversed) keeps the face's sense.
-fn near_nappe(cone: &Cone, loops: &[Vec<Use>]) -> Cone {
-    let Some((path, start, _)) = loops.iter().flatten().next() else {
-        return *cone;
+/// The first loop of a spherical face that does not run around the face on
+/// its left, `Some(None)` when every loop does, `None` when that could not
+/// be decided or the face is not spherical (see [`sphere`]).
+pub(crate) fn misplaced_spherical_loop(b: &Brep, face: usize) -> Option<Option<usize>> {
+    let (f, s) = face_of(b, face).ok()?;
+    let BrepSurface::Sphere(sphere) = s else {
+        return None;
     };
-    let (apex, frame) = (cone.apex(), cone.frame());
-    if (path.eval(*start) - apex).dot(frame.z()) >= 0.0 {
-        return *cone;
-    }
-    let mirrored = apex + (apex - frame.origin());
-    Frame::new(mirrored, -frame.z(), frame.x())
-        .and_then(|flipped| Cone::new(flipped, cone.radius(), cone.half_angle()))
-        .unwrap_or(*cone)
+    let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
+    let about = sphere.frame().origin();
+    let loops = use_loops(b, f, face, about).ok()?;
+    let (fr, _) = chart::chart(s, about, &loops);
+    sphere::misplaced_loop(&fr, sphere.radius(), sign, &loops)
 }
 
 /// The face's loops as traversed edge uses: carrier and parameter path
-/// `t_s → t_e`.
-fn use_loops(b: &Brep, f: &BrepFace, face: usize) -> Result<Vec<Vec<Use>>, MeasureError> {
+/// `t_s → t_e`, in coordinates relative to `about`.
+fn use_loops(
+    b: &Brep,
+    f: &BrepFace,
+    face: usize,
+    about: Vec3,
+) -> Result<Vec<Vec<Use>>, MeasureError> {
     let mut out = Vec::new();
     for lp in &f.loops {
         let mut uses = Vec::new();
@@ -360,7 +341,7 @@ fn use_loops(b: &Brep, f: &BrepFace, face: usize) -> Result<Vec<Vec<Use>>, Measu
                 (EdgeSpan::Ring, Some(period)) => (0.0, period),
                 (EdgeSpan::Ring, None) => return Err(MeasureError::UnsupportedEdge { face }),
             };
-            let c = Path::of(c);
+            let c = Path::of(c, about);
             if u.sense == Sense::Forward {
                 uses.push((c, t0, t1));
             } else {
@@ -383,17 +364,27 @@ fn on_cylinder_exactly(c: &Path, fr: &Fr, r: f64) -> bool {
                 && (l.x * l.x + l.y * l.y).sqrt() <= 1e-6
                 && (rr - r).abs() <= 1e-6
         }
-        Path::Ellipse { .. } | Path::Section(_) => false,
+        Path::Ellipse { .. } | Path::Section { .. } => false,
     }
 }
 
-/// Largest chart coordinate over samples of a path (all of an ellipse), or
-/// `None` when a sample of an intersection curve lies off the chart plane.
+/// Whether an arc of a circle or ellipse spans so little of it that the
+/// closed forms, sums over the whole radius, would cancel: `arc³` against
+/// `radius³` and more. The quadratures only see the arc.
+fn shallow(path: &Path, ts: f64, te: f64) -> bool {
+    let radius = match *path {
+        Path::Circle { r, .. } => r,
+        Path::Ellipse { a, .. } => a,
+        Path::Line { .. } | Path::Section { .. } => return false,
+    };
+    let start = path.eval(ts);
+    let spread = [0.5 * (ts + te), te].map(|t| (path.eval(t) - start).norm());
+    (te - ts).abs() < 1.0 && 8.0 * spread[0].max(spread[1]) < radius
+}
+
+/// Largest chart coordinate over samples of a path, or `None` when a sample
+/// lies off the chart plane.
 fn plane_reach(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<f64> {
-    if let Path::Ellipse { fr: ef, a, .. } = path {
-        let centre = fr.local(ef.o);
-        return Some(centre.x.abs().max(centre.y.abs()) + a);
-    }
     let (mut reach, mut off) = (0.0_f64, 0.0_f64);
     for index in 0..=PLANE_SAMPLES {
         let t = ts + (te - ts) * (f64::from(index) / f64::from(PLANE_SAMPLES));
@@ -404,8 +395,8 @@ fn plane_reach(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<f64> {
     (reach.is_finite() && off <= 1e-6 * (1.0 + reach)).then_some(reach)
 }
 
-/// Green integrals of an elliptical or general intersection arc in the
-/// plane chart, by quadrature of the same six forms [`line_green`]
+/// Green integrals of an elliptical, general intersection or shallow
+/// circular arc in the plane chart, by quadrature of the same six forms [`line_green`]
 /// integrates exactly.
 fn curve_green(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<[f64; 6]> {
     let reach = plane_reach(path, fr, ts, te)?;
@@ -517,9 +508,13 @@ fn plane_terms(
                 if cf.z.cross(fr.z).norm() > 1e-6 {
                     return Err(MeasureError::UnsupportedEdge { face });
                 }
-                let sg = if cf.z.dot(fr.z) > 0.0 { 1.0 } else { -1.0 };
-                let ax = atan2(cf.x.dot(fr.y), cf.x.dot(fr.x));
-                arc_green(chart(cf.o), r, ax + sg * ts, ax + sg * te)
+                if shallow(c, ts, te) {
+                    curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
+                } else {
+                    let sg = if cf.z.dot(fr.z) > 0.0 { 1.0 } else { -1.0 };
+                    let ax = atan2(cf.x.dot(fr.y), cf.x.dot(fr.x));
+                    arc_green(chart(cf.o), r, ax + sg * ts, ax + sg * te)
+                }
             }
             Path::Ellipse { fr: ef, .. } => {
                 if ef.z.cross(fr.z).norm() > 1e-6 {
@@ -527,7 +522,7 @@ fn plane_terms(
                 }
                 curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
             }
-            Path::Section(_) => {
+            Path::Section { .. } => {
                 curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
             }
         };
@@ -573,7 +568,7 @@ fn trig_powers(p: f64, q: f64, ts: f64, te: f64) -> [f64; 3] {
 }
 
 /// Closed-form terms of a cylindrical face bounded by rulings and coaxial
-/// circles (see [`on_cylinder_exactly`]).
+/// circles (see [`on_cylinder_exactly`]), none of them [`shallow`].
 fn cyl_terms(loops: &[Vec<Use>], fr: &Fr, r: f64, sign: f64) -> Result<FaceTerms, MeasureError> {
     let o = fr.o.to_array();
     let x = fr.x.to_array();
@@ -587,7 +582,7 @@ fn cyl_terms(loops: &[Vec<Use>], fr: &Fr, r: f64, sign: f64) -> Result<FaceTerms
         let (ts, te) = (*ts, *te);
         match *c {
             // `dθ = 0` on a ruling; the caller admitted nothing else.
-            Path::Line { .. } | Path::Ellipse { .. } | Path::Section(_) => {}
+            Path::Line { .. } | Path::Ellipse { .. } | Path::Section { .. } => {}
             Path::Circle { fr: cf, .. } => {
                 let h = fr.local(cf.o).z;
                 let sg = if cf.z.dot(fr.z) > 0.0 { 1.0 } else { -1.0 };
@@ -618,20 +613,23 @@ fn cyl_terms(loops: &[Vec<Use>], fr: &Fr, r: f64, sign: f64) -> Result<FaceTerms
 }
 
 /// Signed volume enclosed by a set of faces (positive for outward-oriented
-/// closed shells, negative for cavity shells).
+/// closed shells, negative for cavity shells). The faces must form closed
+/// shells: the sum over an open set of faces has no meaning of its own.
 pub fn shell_volume(b: &Brep, faces: &[FaceIx]) -> Result<f64, MeasureError> {
+    let about = chart::reference(b, faces.iter().copied());
     let mut v = 0.0;
     for f in faces {
-        v += face_terms(b, f.0)?.volume;
+        v += face_terms_about(b, f.0, about)?.volume;
     }
     Ok(v)
 }
 
 /// Total enclosed volume of every solid in `b`.
 pub fn volume(b: &Brep) -> Result<f64, MeasureError> {
+    let about = reference(b);
     let mut v = 0.0;
     for f in 0..b.faces.len() {
-        v += face_terms(b, f)?.volume;
+        v += face_terms_about(b, f, about)?.volume;
     }
     Ok(v)
 }
@@ -648,9 +646,27 @@ pub fn area(b: &Brep) -> Result<f64, MeasureError> {
 /// Second moments `[S_xx, S_yy, S_zz, S_xy, S_yz, S_zx]` of the volume
 /// enclosed by every solid in `b`, about the world origin.
 pub fn second_moments(b: &Brep) -> Result<[f64; 6], MeasureError> {
+    let about = reference(b);
+    let s = second_moments_about(b, about)?;
+    if about == Vec3::default() {
+        return Ok(s);
+    }
+    let (v, m) = first_moments_about(b, about)?;
+    let moved = shifted(&inertia::symmetric(s), v, m, about);
+    Ok([
+        moved[0][0],
+        moved[1][1],
+        moved[2][2],
+        moved[0][1],
+        moved[1][2],
+        moved[2][0],
+    ])
+}
+
+fn second_moments_about(b: &Brep, about: Vec3) -> Result<[f64; 6], MeasureError> {
     let mut s = [0.0; 6];
     for f in 0..b.faces.len() {
-        let t = face_second_moments(b, f)?;
+        let t = inertia::face_second_moments_about(b, f, about)?;
         for (total, term) in s.iter_mut().zip(t) {
             *total += term;
         }
@@ -658,37 +674,65 @@ pub fn second_moments(b: &Brep) -> Result<[f64; 6], MeasureError> {
     Ok(s)
 }
 
+/// Volume and first moments about `about`.
+fn first_moments_about(b: &Brep, about: Vec3) -> Result<(f64, [f64; 3]), MeasureError> {
+    let (mut v, mut m) = (0.0, [0.0; 3]);
+    for f in 0..b.faces.len() {
+        let t = face_terms_about(b, f, about)?;
+        v += t.volume;
+        for (total, term) in m.iter_mut().zip(t.moment) {
+            *total += term;
+        }
+    }
+    Ok((v, m))
+}
+
+/// Second moments about the world origin from volume, first and second
+/// moments about `about`: `S + o mᵀ + m oᵀ + v o oᵀ`.
+fn shifted(s: &[[f64; 3]; 3], v: f64, m: [f64; 3], about: Vec3) -> [[f64; 3]; 3] {
+    let o = about.to_array();
+    core::array::from_fn(|i| {
+        core::array::from_fn(|j| s[i][j] + o[i] * m[j] + m[i] * o[j] + v * o[i] * o[j])
+    })
+}
+
 /// Volume, area, centroid, and inertia of `b`.
-#[allow(clippy::needless_range_loop)]
 pub fn mass_properties(b: &Brep) -> Result<MassProperties, MeasureError> {
+    let about = reference(b);
     let mut v = 0.0;
     let mut a = 0.0;
     let mut m = [0.0; 3];
     for f in 0..b.faces.len() {
-        let t = face_terms(b, f)?;
+        let t = face_terms_about(b, f, about)?;
         v += t.volume;
         a += t.area;
-        for i in 0..3 {
-            m[i] += t.moment[i];
+        for (total, term) in m.iter_mut().zip(t.moment) {
+            *total += term;
         }
     }
     if v.abs() <= f64::MIN_POSITIVE || !v.is_finite() {
         return Err(MeasureError::ZeroVolume);
     }
-    let centroid = Vec3::new(m[0] / v, m[1] / v, m[2] / v);
-    let second = inertia::symmetric(second_moments(b)?);
-    let c = centroid.to_array();
-    let mut central = second;
+    let near = inertia::symmetric(second_moments_about(b, about)?);
+    // About the centroid, from the moments about the near point; carrying
+    // them to the world origin first would cancel twice.
+    let c = m.map(|moment| moment / v);
+    let mut central = near;
     for i in 0..3 {
         for j in 0..3 {
             central[i][j] -= v * c[i] * c[j];
         }
     }
+    let second = if about == Vec3::default() {
+        near
+    } else {
+        shifted(&near, v, m, about)
+    };
     let inertia_centroid = inertia::inertia_of(&central);
     Ok(MassProperties {
         volume: v,
         area: a,
-        centroid,
+        centroid: Vec3::from_array(c) + about,
         second_moments: second,
         inertia_origin: inertia::inertia_of(&second),
         inertia_centroid,

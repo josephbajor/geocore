@@ -13,12 +13,19 @@
 //!
 //! * `P(u, v) = ∫_{v₀}^{v} F dv'`, then `∬F = ∮ −P du`. `P` depends on `u`
 //!   only through `cos u` and `sin u`, so loops may wind around the axis;
-//! * `Q(u, v) = ∫_{u₀}^{u} F du'`, then `∬F = ∮ Q dv`, for torus faces whose
-//!   loops wind around the tube instead.
+//! * on a torus, whose loops may wind around the axis, around the tube or
+//!   both, periodic potentials and the face's area in the chart
+//!   ([`super::torus`]).
 //!
-//! The potentials are evaluated by Gauss–Legendre quadrature (exact for the
-//! cylinder and the cone, whose densities are cubic in `v`), the boundary
-//! integrals adaptively.
+//! The potentials in `v` are evaluated by Gauss–Legendre quadrature (exact
+//! for the cylinder and the cone, whose densities are cubic in `v`), the
+//! boundary integrals adaptively.
+//!
+//! A boundary may pass through a cone's apex, where the chart collapses:
+//! the potential taken from the apex vanishes there with the square of the
+//! distance, so the point contributes nothing and `u` may jump across it. A
+//! sphere's chart is turned until its poles are clear of the boundary
+//! ([`super::sphere`]).
 //!
 //! On a closed surface a potential is defined only up to the surface's
 //! total: a sphere's `P` is anchored at the chart's north pole and misses
@@ -28,7 +35,8 @@
 //! is fixed by the face area lying in `(0, total area]`.
 
 use super::quad::{adaptive, composite};
-use super::{FaceTerms, LoopShape, MeasureError, Path, Use};
+use super::sphere::sphere_chart;
+use super::{FaceTerms, LoopShape, MeasureError, Path, Use, torus};
 use crate::geom::Fr;
 use crate::ssi::metric::{self, Angle};
 use kcore::math::{atan2, sincos};
@@ -47,8 +55,12 @@ const RESOLUTION: f64 = 1e-10;
 /// Halvings allowed when cutting an intersection arc (see [`pieces`]).
 const MAX_CUTS: u32 = 16;
 /// A face area this close to zero or to the closed surface's total, as a
-/// fraction of the total, cannot be told apart from the other.
-const AREA_AMBIGUITY: f64 = 1e-11;
+/// fraction of the total and per edge use, cannot be told apart from the
+/// other: some fifty times the rounding of the boundary integral.
+const AREA_AMBIGUITY: f64 = 1e-14;
+/// A point of a cone nearer to the axis than this, over its distance from
+/// the chart origin, is the apex.
+const APEX: f64 = 1e-9;
 /// A sampled boundary point farther than this from the surface, relative to
 /// `1 + reach`, is not a boundary of a face on that surface. Far looser
 /// than any modelling tolerance: it only keeps an edge that is plainly
@@ -211,7 +223,7 @@ impl Meridian {
 }
 
 /// A vector of densities `F(cos u, sin u, v)` per unit `du dv`.
-type Density<const K: usize> = fn(&Meridian, &Fr, f64, f64, f64) -> [f64; K];
+pub(super) type Density<const K: usize> = fn(&Meridian, &Fr, f64, f64, f64) -> [f64; K];
 
 /// Surface point and natural normal `N` (with `|N| du dv = dA`).
 fn point_normal(m: &Meridian, fr: &Fr, cu: f64, su: f64, v: f64) -> (Vec3, Vec3, f64) {
@@ -273,37 +285,19 @@ fn potential_v<const K: usize>(
     composite(&mut |w| Some(f(m, fr, cu, su, w)), v0, v, panels)
 }
 
-/// `Q(u, v) = ∫_{u₀}^{u} F(u', v) du'`.
-fn potential_u<const K: usize>(
-    f: Density<K>,
-    m: &Meridian,
-    fr: &Fr,
-    u0: f64,
-    u: f64,
-    v: f64,
-) -> Option<[f64; K]> {
-    let panels = ((u - u0).abs() / POTENTIAL_PANEL) as usize + 1;
-    composite(
-        &mut |w| {
-            let (s, c) = sincos(w);
-            Some(f(m, fr, c, s, v))
-        },
-        u0,
-        u,
-        panels,
-    )
-}
-
 /// Chart data of one boundary point and the rates along its curve.
-struct ChartPoint {
-    cu: f64,
-    su: f64,
+pub(super) struct ChartPoint {
+    pub(super) cu: f64,
+    pub(super) su: f64,
     /// Principal longitude.
-    u: f64,
+    pub(super) u: f64,
     /// Principal meridian parameter.
-    v: f64,
-    du: f64,
-    dv: f64,
+    pub(super) v: f64,
+    pub(super) du: f64,
+    pub(super) dv: f64,
+    /// Whether this is a cone's apex, where `u` is undefined and `du`
+    /// stands at zero.
+    apex: bool,
     /// Distance from the chart origin.
     reach: f64,
     /// Distance-like residual from the surface.
@@ -311,12 +305,25 @@ struct ChartPoint {
 }
 
 /// `None` when the point lies on the chart axis, where the chart is
-/// singular.
-fn chart_point(m: &Meridian, fr: &Fr, path: &Path, t: f64) -> Option<ChartPoint> {
+/// singular, anywhere but at a cone's apex.
+pub(super) fn chart_point(m: &Meridian, fr: &Fr, path: &Path, t: f64) -> Option<ChartPoint> {
     let (point, d) = path.at(t);
     let local = fr.local(point);
     let reach = local.norm();
     let rho = (local.x * local.x + local.y * local.y).sqrt();
+    if matches!(m, Meridian::Cone { .. }) && rho <= APEX * reach {
+        return Some(ChartPoint {
+            cu: 1.0,
+            su: 0.0,
+            u: 0.0,
+            v: m.parameter(rho, local.z),
+            du: 0.0,
+            dv: 0.0,
+            apex: true,
+            reach,
+            residual: m.residual(rho, local.z),
+        });
+    }
     if !(rho > 1e-12 * reach && rho.is_finite()) {
         return None;
     }
@@ -330,26 +337,27 @@ fn chart_point(m: &Meridian, fr: &Fr, path: &Path, t: f64) -> Option<ChartPoint>
         v: m.parameter(rho, local.z),
         du: (cu * dy - su * dx) / rho,
         dv: m.parameter_rate(rho, local.z, drho, dz),
+        apex: false,
         reach,
         residual: m.residual(rho, local.z),
     })
 }
 
 /// One traversed edge with continuous lifts of its chart angles.
-struct Lifted {
-    path: Path,
-    ts: f64,
-    te: f64,
+pub(super) struct Lifted {
+    pub(super) path: Path,
+    pub(super) ts: f64,
+    pub(super) te: f64,
     /// Longitude and meridian parameter at `TABLE + 1` even steps, each
     /// continued from the sample before it.
-    u: [f64; TABLE + 1],
-    v: [f64; TABLE + 1],
+    pub(super) u: [f64; TABLE + 1],
+    pub(super) v: [f64; TABLE + 1],
 }
 
 impl Lifted {
     /// The representative of principal angle `value` nearest to the lifted
     /// table at `t`.
-    fn lift(&self, table: &[f64; TABLE + 1], value: f64, t: f64) -> f64 {
+    pub(super) fn lift(&self, table: &[f64; TABLE + 1], value: f64, t: f64) -> f64 {
         let s = ((t - self.ts) / (self.te - self.ts) * TABLE as f64).clamp(0.0, TABLE as f64);
         let index = (s as usize).min(TABLE - 1);
         let near = table[index] + (table[index + 1] - table[index]) * (s - index as f64);
@@ -364,9 +372,14 @@ fn continue_from(previous: f64, value: f64) -> f64 {
 
 /// A face's loops with lifted angles, and each loop's winding numbers
 /// `(around the axis, around the meridian)`.
-struct Boundary {
-    uses: Vec<Lifted>,
-    windings: Vec<(i64, i64)>,
+pub(super) struct Boundary {
+    pub(super) uses: Vec<Lifted>,
+    pub(super) windings: Vec<(i64, i64)>,
+    /// Lifted chart angles `(u, v)` at which each loop starts.
+    pub(super) starts: Vec<(f64, f64)>,
+    /// Whether the boundary passes through a cone's apex; the windings then
+    /// say nothing.
+    apex: bool,
     /// Largest distance of a boundary point from the chart origin.
     reach: f64,
 }
@@ -375,26 +388,24 @@ struct Boundary {
 /// angles turn, certifiably, by less than a radian between table samples:
 /// continuing the samples then cannot lose a revolution. (A conic's angles
 /// are resolved by the table itself.) `None` when no cut achieves it, as
-/// for an arc through the chart axis.
+/// for an arc through the chart axis; a last piece that ends at a cone's
+/// apex is kept, since the windings do not count there.
 fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
-    let longitude = Angle::Longitude {
-        o: fr.o,
-        x: fr.x,
-        y: fr.y,
-    };
-    let tube = match *m {
-        Meridian::Torus { major, .. } => Some(Angle::Tube {
-            o: fr.o,
-            z: fr.z,
-            major,
-        }),
-        _ => None,
-    };
     let mut out = Vec::with_capacity(uses.len());
     for (path, ts, te) in uses {
-        let Path::Section(curve) = path else {
+        let Path::Section { curve, about } = path else {
             out.push((path.clone(), *ts, *te));
             continue;
+        };
+        let o = fr.o + *about;
+        let longitude = Angle::Longitude {
+            o,
+            x: fr.x,
+            y: fr.y,
+        };
+        let tube = match *m {
+            Meridian::Torus { major, .. } => Some(Angle::Tube { o, z: fr.z, major }),
+            _ => None,
         };
         let mut stack = vec![(*ts, *te, 0)];
         while let Some((a, b, depth)) = stack.pop() {
@@ -406,7 +417,10 @@ fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
                     Some(steady && variation < 1.0)
                 })
             };
-            if steady(longitude)? && tube.map_or(Some(true), steady)? {
+            let settled = steady(longitude).unwrap_or(false)
+                && tube.is_none_or(|tube| steady(tube).unwrap_or(false));
+            let at_apex = |t: f64| chart_point(m, fr, path, t).is_some_and(|point| point.apex);
+            if settled || (depth == MAX_CUTS && (at_apex(a) || at_apex(b))) {
                 out.push((path.clone(), a, b));
             } else if depth == MAX_CUTS {
                 return None;
@@ -420,12 +434,15 @@ fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
     Some(out)
 }
 
-/// `None` when a sampled point is on the chart axis or off the surface.
-fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
+/// `None` when a sampled point is on the chart axis (other than at a cone's
+/// apex) or off the surface.
+pub(super) fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
     let lift_v = matches!(m, Meridian::Torus { .. });
     let mut out = Boundary {
         uses: Vec::new(),
         windings: Vec::new(),
+        starts: Vec::new(),
+        apex: false,
         reach: 0.0,
     };
     let mut residual: f64 = 0.0;
@@ -445,6 +462,7 @@ fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
                 let point = chart_point(m, fr, &path, t)?;
                 out.reach = out.reach.max(point.reach);
                 residual = residual.max(point.residual);
+                out.apex |= point.apex;
                 let (u, v) = match previous {
                     None => {
                         first = (point.u, point.v);
@@ -466,68 +484,13 @@ fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
             out.uses.push(lifted);
         }
         let (last_u, last_v) = previous?;
+        out.starts.push(first);
         out.windings.push((
             ((last_u - first.0) / TAU).round() as i64,
             ((last_v - first.1) / TAU).round() as i64,
         ));
     }
     (residual <= OFF_SURFACE * (1.0 + out.reach)).then_some(out)
-}
-
-/// A chart frame for a sphere whose poles stay clear of the face boundary.
-///
-/// A sphere is the same surface about any axis through its centre; its
-/// stored frame carries no topology. Among seven fixed axes of the stored
-/// frame, take the one whose poles are farthest from the sampled boundary.
-fn sphere_chart(fr: &Fr, loops: &[Vec<Use>]) -> Option<Fr> {
-    let mut directions = Vec::new();
-    for uses in loops {
-        for (path, ts, te) in uses {
-            for index in 0..=TABLE {
-                let t = ts + (te - ts) * (index as f64 / TABLE as f64);
-                let radial = path.eval(t) - fr.o;
-                let length = radial.norm();
-                if !(length > 0.0 && length.is_finite()) {
-                    return None;
-                }
-                directions.push(radial / length);
-            }
-        }
-    }
-    let s = 1.0 / 3.0_f64.sqrt();
-    let candidates = [
-        fr.z,
-        fr.x,
-        fr.y,
-        (fr.x + fr.y + fr.z) * s,
-        (fr.x + fr.y - fr.z) * s,
-        (fr.x - fr.y + fr.z) * s,
-        (fr.y + fr.z - fr.x) * s,
-    ];
-    let mut best: Option<(f64, Vec3)> = None;
-    for axis in candidates {
-        // Smallest sine of the polar angle to either pole.
-        let clearance = directions
-            .iter()
-            .map(|d| axis.cross(*d).norm())
-            .fold(f64::INFINITY, f64::min);
-        if best.is_none_or(|(value, _)| clearance > value) {
-            best = Some((clearance, axis));
-        }
-    }
-    let (clearance, z) = best?;
-    if clearance < 1e-3 {
-        return None;
-    }
-    // Complete the axis with the stored axis least aligned with it.
-    let hint = if z.dot(fr.x).abs() < 0.6 { fr.x } else { fr.y };
-    let x = (hint - z * hint.dot(z)).normalized()?;
-    Some(Fr {
-        o: fr.o,
-        x,
-        y: z.cross(x),
-        z,
-    })
 }
 
 /// Terms of one face on a surface of revolution.
@@ -596,7 +559,7 @@ fn integrate<const K: usize>(
         return Ok(out);
     }
     let chart = match m {
-        Meridian::Sphere { .. } => sphere_chart(fr, loops).ok_or(refuse)?,
+        Meridian::Sphere { radius } => sphere_chart(fr, radius, loops).ok_or(refuse)?,
         _ => *fr,
     };
     let fr = &chart;
@@ -614,53 +577,25 @@ fn integrate<const K: usize>(
         t
     });
 
-    let around_tube = edge.windings.iter().any(|&(_, v)| v != 0);
-    let around_axis = edge.windings.iter().any(|&(u, _)| u != 0);
-    if around_tube && around_axis {
-        // Loops of both kinds cannot bound one region with these potentials.
-        return Err(refuse);
-    }
-
-    let mut raw = [0.0; K];
-    if around_tube {
-        // Potential in `u`, anchored at the first boundary sample.
-        let u0 = edge.uses[0].u[0];
-        for lifted in &edge.uses {
-            let panels = panels_of(&lifted.path, lifted.ts, lifted.te);
-            let part = adaptive(
-                &mut |t| {
-                    let point = chart_point(&m, fr, &lifted.path, t)?;
-                    let u = lifted.lift(&lifted.u, point.u, t);
-                    let q = potential_u(f, &m, fr, u0, u, point.v)?;
-                    Some(q.map(|value| value * point.dv))
-                },
-                lifted.ts,
-                lifted.te,
-                panels,
-                tolerance,
-            )
-            .ok_or(refuse)?;
-            for k in 0..K {
-                raw[k] += part[k];
-            }
-        }
+    let raw = if let Meridian::Torus { .. } = m {
+        torus::integral(f, &m, fr, &edge, tolerance).ok_or(refuse)?
     } else {
-        // Potential in `v`. A point where the surface meets the chart axis
-        // is a whole edge `u ∈ [0, 2π)` of the chart region that no loop
-        // traverses; anchoring the potential there makes that edge
-        // contribute nothing. A sphere's north pole always serves (a face
-        // containing the south pole is resolved by the area below). A cone
-        // face reaches its apex exactly when its loops wind a net number of
-        // times around the axis; only then is the potential anchored at the
+        // A point where the surface meets the chart axis is a whole edge
+        // `u ∈ [0, 2π)` of the chart region that no loop traverses;
+        // anchoring the potential there makes that edge contribute nothing.
+        // A sphere's north pole always serves (a face containing the south
+        // pole is resolved by the area below). A cone face reaches its apex
+        // exactly when its loops wind a net number of times around the axis
+        // or pass through it; only then is the potential anchored at the
         // apex, which may otherwise be arbitrarily far from the face.
         let net_winding: i64 = edge.windings.iter().map(|&(u, _)| u).sum();
         let v0 = match (m, m.apex()) {
             (Meridian::Sphere { .. }, _) => 0.5 * PI,
-            (_, Some(apex)) if net_winding != 0 => apex,
+            (_, Some(apex)) if net_winding != 0 || edge.apex => apex,
             _ => edge.uses[0].v[0],
         };
-        raw = meridian_integral(f, &m, fr, &edge.uses, v0, tolerance).ok_or(refuse)?;
-    }
+        meridian_integral(f, &m, fr, &edge.uses, v0, tolerance).ok_or(refuse)?
+    };
 
     // `raw = sign · (∬F − k · totals)` for an integer `k` on a closed
     // surface; the area fixes `k`.
@@ -669,7 +604,8 @@ fn integrate<const K: usize>(
         let ratio = sign * raw[0] / t[0];
         let whole = ratio.floor();
         let fraction = ratio - whole;
-        if !(AREA_AMBIGUITY..=1.0 - AREA_AMBIGUITY).contains(&fraction) {
+        let doubt = AREA_AMBIGUITY * edge.uses.len() as f64;
+        if !(doubt..=1.0 - doubt).contains(&fraction) {
             return Err(refuse);
         }
         shift = -whole;
@@ -729,11 +665,14 @@ pub(super) fn loop_shape(m: Meridian, fr: &Fr, uses: &Vec<Use>) -> Option<LoopSh
     let &[(axis, tube)] = &edge.windings[..] else {
         return None;
     };
-    if (axis, tube) != (0, 0) {
+    if !edge.apex && (axis, tube) != (0, 0) {
         return Some(LoopShape::Winding { axis, tube });
     }
     let area: Density<1> = |m, fr, cu, su, v| [point_normal(m, fr, cu, su, v).2];
-    let v0 = edge.uses.first()?.v[0];
+    let v0 = match m.apex() {
+        Some(apex) if edge.apex => apex,
+        _ => edge.uses.first()?.v[0],
+    };
     let tolerance = [RESOLUTION * edge.reach * edge.reach];
     let [area] = meridian_integral(area, &m, fr, &edge.uses, v0, tolerance)?;
     Some(LoopShape::Closed { area })

@@ -22,12 +22,12 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use super::chart::chart;
 use super::planar::{DEGREE, Moments, Piece2, affine_product, moments};
-use super::revolved::{self, Meridian};
-use super::{MeasureError, Path, Use, near_nappe, plane_reach, quad, use_loops};
-use crate::brep::{Brep, BrepSurface};
+use super::revolved;
+use super::{MeasureError, Path, Use, face_of, plane_reach, quad, shallow, use_loops};
+use crate::brep::Brep;
 use crate::geom::Fr;
-use kcore::math::sincos;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
@@ -50,41 +50,23 @@ pub struct PrincipalInertia {
 /// second moments `S_ij = ∫ x_i x_j dV` of the enclosed volume about the
 /// world origin.
 pub fn face_second_moments(b: &Brep, face: usize) -> Result<[f64; 6], MeasureError> {
-    let f = b.faces.get(face).ok_or(MeasureError::InvalidIndex)?;
-    let s = b
-        .surfaces
-        .get(f.surface.0)
-        .ok_or(MeasureError::InvalidIndex)?;
+    face_second_moments_about(b, face, Vec3::default())
+}
+
+/// [`face_second_moments`] about `about`.
+pub(super) fn face_second_moments_about(
+    b: &Brep,
+    face: usize,
+    about: Vec3,
+) -> Result<[f64; 6], MeasureError> {
+    let (f, s) = face_of(b, face)?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
-    let loops = use_loops(b, f, face)?;
-    let (meridian, frame) = match s {
-        BrepSurface::Plane(plane) => return plane_second(&loops, &Fr::of(plane.frame()), face),
-        BrepSurface::Cylinder(c) => (Meridian::Cylinder { radius: c.radius() }, c.frame()),
-        BrepSurface::Cone(c) => {
-            let c = near_nappe(c, &loops);
-            let (sin, cos) = sincos(c.half_angle());
-            let meridian = Meridian::Cone {
-                radius: c.radius(),
-                sin,
-                cos,
-            };
-            return revolved::second_terms(meridian, &Fr::of(c.frame()), sign, &loops, face);
-        }
-        BrepSurface::Sphere(sp) => (
-            Meridian::Sphere {
-                radius: sp.radius(),
-            },
-            sp.frame(),
-        ),
-        BrepSurface::Torus(t) => (
-            Meridian::Torus {
-                major: t.major_radius(),
-                minor: t.minor_radius(),
-            },
-            t.frame(),
-        ),
-    };
-    revolved::second_terms(meridian, &Fr::of(frame), sign, &loops, face)
+    let loops = use_loops(b, f, face, about)?;
+    let (fr, meridian) = chart(s, about, &loops);
+    match meridian {
+        None => plane_second(&loops, &fr, face),
+        Some(meridian) => revolved::second_terms(meridian, &fr, sign, &loops, face),
+    }
 }
 
 /// The face's boundary as pieces in the plane chart, or `None` when a conic
@@ -102,15 +84,18 @@ fn chart_pieces(loops: &[Vec<Use>], fr: &Fr) -> Option<Vec<Piece2>> {
                 a: chart(c.eval(ts)),
                 b: chart(c.eval(te)),
             },
+            Path::Circle { .. } | Path::Ellipse { .. } if shallow(c, ts, te) => {
+                Piece2::Integrated(section_moments(c, fr, ts, te)?)
+            }
             Path::Circle { fr: cf, r } => conic_piece(fr, &cf, r, r, ts, te)?,
             Path::Ellipse { fr: ef, a, b } => conic_piece(fr, &ef, a, b, ts, te)?,
-            Path::Section(_) => Piece2::Integrated(section_moments(c, fr, ts, te)?),
+            Path::Section { .. } => Piece2::Integrated(section_moments(c, fr, ts, te)?),
         });
     }
     Some(pieces)
 }
 
-/// Region moments contributed by an intersection arc, by adaptive
+/// Region moments contributed by an intersection or shallow arc, by adaptive
 /// quadrature of the forms the other pieces integrate exactly.
 fn section_moments(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<Moments> {
     let reach = plane_reach(path, fr, ts, te)?;

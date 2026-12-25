@@ -11,9 +11,10 @@
 //! itself cannot admit an incidence that exact arithmetic would refuse by
 //! more than the guard. Line/Circle × Plane/Cylinder use closed-form bounds.
 //! Every other pair uses the certified whole-span bounds of [`bounds`]
-//! (implicit residuals expanded symbolically in interval arithmetic), so an
-//! admitted edge lies within tolerance of the surface at every parameter,
-//! not only at samples.
+//! (implicit residuals expanded symbolically in interval arithmetic, then
+//! Taylor models of the distance itself where those are too coarse for a
+//! long carrier or a thin surface), so an admitted edge lies within
+//! tolerance of the surface at every parameter, not only at samples.
 //!
 //! A cone face must not contain or touch its apex: every edge it uses keeps
 //! a certified distance above the tolerance from the apex, all its edges lie
@@ -40,6 +41,8 @@ pub(crate) mod bounds;
 mod orientation;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_placement;
 
 /// One full turn of a circle parameter.
 pub(crate) const FULL_TURN: f64 = core::f64::consts::TAU;
@@ -669,11 +672,6 @@ pub(crate) fn edge_on_surface(
     }
 }
 
-/// Most samples one edge may take when measuring its winding about a cone
-/// axis; a span needing more is refused rather than guessed (intersection
-/// arcs are cut adaptively instead, see [`metric::turning`]).
-const WINDING_SAMPLE_LIMIT: usize = 1 << 16;
-
 fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
     for (index, face) in brep.faces.iter().enumerate() {
         let BrepSurface::Cone(cone) = brep.surfaces[face.surface.0] else {
@@ -720,8 +718,14 @@ fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> 
                 {
                     return Err(refused);
                 }
-                let advance = angular_advance(curve, (lo, hi), apex, cone.frame(), radius_floor)
-                    .ok_or(refused)?;
+                // No revolution can be missed: every step between compared
+                // angles is certified to turn by less than a radian.
+                let about = Angle::Longitude {
+                    o: apex,
+                    x: cone.frame().x(),
+                    y: cone.frame().y(),
+                };
+                let (advance, _) = metric::turning(&carrier, (lo, hi), about).ok_or(refused)?;
                 total += match use_.sense {
                     Sense::Forward => advance,
                     Sense::Reversed => -advance,
@@ -734,56 +738,6 @@ fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> 
         }
     }
     Ok(())
-}
-
-/// Continuous change of the angle about the cone axis along a span whose
-/// distance from the axis stays above `radius_floor`. The span is sampled
-/// finely enough that consecutive samples turn by less than an eighth of a
-/// turn, so unwrapping cannot skip a revolution.
-fn angular_advance(
-    curve: &BrepCurve,
-    (lo, hi): (f64, f64),
-    apex: Point3,
-    frame: &kgeom::frame::Frame,
-    radius_floor: f64,
-) -> Option<f64> {
-    let speed = match curve {
-        BrepCurve::Line(line) => line.dir().norm(),
-        BrepCurve::Circle(circle) => circle.radius(),
-        BrepCurve::Ellipse(ellipse) => ellipse.major_radius(),
-        BrepCurve::Intersection(arc) => {
-            let longitude = Angle::Longitude {
-                o: apex,
-                x: frame.x(),
-                y: frame.y(),
-            };
-            return metric::turning(&arc.prepare(), (lo, hi), longitude).map(|(change, _)| change);
-        }
-    };
-    let length = speed * (hi - lo);
-    let needed = (length / (radius_floor * 0.25 * core::f64::consts::PI)).ceil();
-    if !needed.is_finite() || needed > WINDING_SAMPLE_LIMIT as f64 {
-        return None;
-    }
-    let samples = (needed as usize).max(8);
-    let angle = |t: f64| {
-        let offset = eval_curve(curve, t) - apex;
-        kcore::math::atan2(offset.dot(frame.y()), offset.dot(frame.x()))
-    };
-    let mut previous = angle(lo);
-    let mut total = 0.0;
-    for step in 1..=samples {
-        let current = angle(lo + (hi - lo) * step as f64 / samples as f64);
-        let mut delta = current - previous;
-        if delta > core::f64::consts::PI {
-            delta -= FULL_TURN;
-        } else if delta < -core::f64::consts::PI {
-            delta += FULL_TURN;
-        }
-        total += delta;
-        previous = current;
-    }
-    total.is_finite().then_some(total)
 }
 
 /// A segment lies on a plane iff both ends do: distance is affine along it.

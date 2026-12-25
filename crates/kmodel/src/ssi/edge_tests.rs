@@ -592,7 +592,7 @@ const REFUSALS: [&str; 38] = [
     "hole: arc on the wrong branch: VertexOffCarrier",
     "ball: ring on the wrong branch: FaceAreaNotPositive",
     "ball: 1 ring uses flipped: EdgeUsesNotOpposed",
-    "ball: 2 ring uses flipped: FaceNotMeasurable",
+    "ball: 2 ring uses flipped: LoopOrientation",
     "ball: arc on the wrong branch: VertexOffCarrier",
     "torus: ring on the wrong branch: LoopOrientation",
     "torus: 1 ring uses flipped: EdgeUsesNotOpposed",

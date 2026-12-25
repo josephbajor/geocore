@@ -20,6 +20,8 @@ use crate::brep::BrepSurface;
 /// Orders of the Taylor form of a distance: seven at the cell middle and the
 /// remainder.
 const ORDER: usize = 8;
+/// Largest remainder accepted in a distance bound, whatever the arc's size.
+const LARGEST_GOAL: f64 = 1.0e-11;
 /// Cells any one bound may use.
 const BUDGET: usize = 20_000;
 /// Intervals of the point sampling that starts a distance bound.
@@ -27,10 +29,74 @@ const SAMPLES: u32 = 64;
 /// Starting cells of a sweep over a whole arc.
 const CELLS: u32 = 8;
 
+/// A parametric curve these bounds can follow: evaluated in floating point
+/// and enclosed, with its derivatives, in interval arithmetic.
+pub trait Trace {
+    /// Whether the curve is defined at `t`.
+    fn admits(&self, t: f64) -> bool;
+    /// Position at `t`.
+    fn point(&self, t: f64) -> Point3;
+    /// Enclosure over a cell of the position (as [`Trace::point`] computes
+    /// it) and of its Taylor coefficients up to order `N − 1`.
+    fn jets<const N: usize>(&self, t: Iv) -> JV<Iv, N>;
+    /// Box enclosing the curve over a cell.
+    fn cell(&self, t: Iv) -> [Iv; 3] {
+        let (over, m) = (self.jets::<2>(t), Iv::pt(t.mid()));
+        let at = self.jets::<1>(m);
+        [0, 1, 2].map(|i| {
+            let direct = over[i].c[0];
+            let centred = at[i].c[0] + over[i].c[1] * (t - m);
+            direct.meet(centred).unwrap_or(direct)
+        })
+    }
+}
+
+impl Trace for Prepared {
+    fn admits(&self, t: f64) -> bool {
+        in_domain(self.curve(), t)
+    }
+
+    fn point(&self, t: f64) -> Point3 {
+        self.eval(t)
+    }
+
+    fn jets<const N: usize>(&self, t: Iv) -> JV<Iv, N> {
+        self.enclose::<N>(t)
+    }
+
+    fn cell(&self, t: Iv) -> [Iv; 3] {
+        self.cell_box(t)
+    }
+}
+
+/// A shared or boxed curve is followed as the curve it holds.
+macro_rules! trace_through {
+    ($($pointer:ty),*) => {$(
+        impl<C: Trace> Trace for $pointer {
+            fn admits(&self, t: f64) -> bool {
+                (**self).admits(t)
+            }
+
+            fn point(&self, t: f64) -> Point3 {
+                (**self).point(t)
+            }
+
+            fn jets<const N: usize>(&self, t: Iv) -> JV<Iv, N> {
+                (**self).jets(t)
+            }
+
+            fn cell(&self, t: Iv) -> [Iv; 3] {
+                (**self).cell(t)
+            }
+        }
+    )*};
+}
+trace_through!(Box<C>, std::rc::Rc<C>);
+
 /// The `count` starting cells of `[t0, t1]`, last first; `None` for an interval
 /// that is not finite and increasing or leaves an open domain.
-fn cells(c: &SsiCurve, (t0, t1): (f64, f64), count: u32) -> Option<Vec<(f64, f64)>> {
-    if !(t0.is_finite() && t1.is_finite() && t0 <= t1 && in_domain(c, t0) && in_domain(c, t1)) {
+fn cells(c: &impl Trace, (t0, t1): (f64, f64), count: u32) -> Option<Vec<(f64, f64)>> {
+    if !(t0.is_finite() && t1.is_finite() && t0 <= t1 && c.admits(t0) && c.admits(t1)) {
         return None;
     }
     let at = |i: u32| {
@@ -53,12 +119,12 @@ fn in_domain(c: &SsiCurve, t: f64) -> bool {
 /// Sweep the cells of an arc: `visit` accepts a cell (`Some(true)`), asks
 /// for its halves (`Some(false)`) or gives up (`None`).
 fn sweep(
-    prep: &Prepared,
+    prep: &impl Trace,
     range: (f64, f64),
     count: u32,
     mut visit: impl FnMut(f64, f64) -> Option<bool>,
 ) -> Option<()> {
-    let mut stack = cells(prep.curve(), range, count)?;
+    let mut stack = cells(prep, range, count)?;
     let mut budget = BUDGET;
     while let Some((a, b)) = stack.pop() {
         budget = budget.checked_sub(1)?;
@@ -80,12 +146,14 @@ fn sweep(
 /// touching the axis or apex where the distance is not smooth).
 ///
 /// The bound exceeds the true largest distance by at most a quarter of it
-/// plus about `1e-11` of the arc's extent, so it settles any incidence at
-/// modelling tolerance.
+/// plus `1e-11` of the arc's own size (`1e-9` at most) and the rounding of
+/// its coordinates, so it settles any incidence at modelling tolerance wherever
+/// the arc is placed.
 pub fn surface_distance(prep: &Prepared, range: (f64, f64), surface: &BrepSurface) -> Option<f64> {
     let quad = Quad::of(surface);
-    let scale = extent(prep, range)?.max(1.0);
-    let goal = 1.0e-13 * scale;
+    let middle = prep.eval(0.5 * (range.0 + range.1));
+    let size = extent_about(prep, range, middle)?.max(1.0);
+    let goal = (1.0e-13 * size).min(LARGEST_GOAL);
     // The largest distance is at least this; cells are cut until their
     // bounds are close to it.
     let least = (0..=SAMPLES)
@@ -113,7 +181,9 @@ pub fn surface_distance(prep: &Prepared, range: (f64, f64), surface: &BrepSurfac
             series = series * h + coefficient.mag();
         }
         let bound = (series + remainder) * (1.0 + 32.0 * f64::EPSILON);
-        if bound > 1.25 * least + 100.0 * goal {
+        // Halving a cell removes everything but the rounding of the distance
+        // itself.
+        if bound > 1.25 * least + 100.0 * goal + 4.0 * at.v().width() {
             return Some(false);
         }
         worst = worst.max(bound);
@@ -135,10 +205,10 @@ pub fn point_distance(prep: &Prepared, t: f64, point: Point3) -> Option<f64> {
 /// Certified lower bound on the distance from `point` to the arc, within
 /// a tenth of the true distance; `None` when the arc passes through the
 /// point or no bound resolves.
-pub fn least_distance(prep: &Prepared, range: (f64, f64), point: Point3) -> Option<f64> {
+pub fn least_distance(prep: &impl Trace, range: (f64, f64), point: Point3) -> Option<f64> {
     let mut least = f64::INFINITY;
     sweep(prep, range, CELLS, |a, b| {
-        let x = prep.cell_box(Iv::new(a, b));
+        let x = prep.cell(Iv::new(a, b));
         let p = point.to_array();
         let square = (0..3)
             .map(|i| (x[i] - Iv::pt(p[i])).sqr())
@@ -155,19 +225,24 @@ pub fn least_distance(prep: &Prepared, range: (f64, f64), point: Point3) -> Opti
 
 /// Certified upper bound on the distance of the arc's points from the
 /// world origin.
-pub fn extent(prep: &Prepared, range: (f64, f64)) -> Option<f64> {
+pub fn extent(prep: &impl Trace, range: (f64, f64)) -> Option<f64> {
+    extent_about(prep, range, Vec3::default())
+}
+
+/// Certified upper bound on the distance of the arc's points from `centre`.
+pub fn extent_about(prep: &impl Trace, range: (f64, f64), centre: Point3) -> Option<f64> {
+    let c = centre.to_array();
     // The bound, and the largest value seen at a cell middle.
     let (mut most, mut seen) = (0.0_f64, 0.0_f64);
     sweep(prep, range, CELLS, |a, b| {
-        let x = prep.cell_box(Iv::new(a, b));
-        let reach = x
-            .iter()
-            .map(|v| v.sqr())
+        let x = prep.cell(Iv::new(a, b));
+        let reach = (0..3)
+            .map(|i| (x[i] - Iv::pt(c[i])).sqr())
             .fold(Iv::pt(0.0), |acc, v| acc + v)
             .sqrt()
             .hi();
         // Any finite bound serves; only an unresolved cell is cut.
-        seen = seen.max(prep.eval(0.5 * (a + b)).norm());
+        seen = seen.max((prep.point(0.5 * (a + b)) - centre).norm());
         if reach.is_finite() && reach <= 2.0 * seen.max(1.0) {
             most = most.max(reach);
             return Some(true);
@@ -278,15 +353,15 @@ impl Angle {
 /// Every cell's variation is certified below a radian before its two ends'
 /// principal angles are compared, so no revolution can be missed. `None`
 /// when the arc meets the axis (or spine) within rounding.
-pub fn turning(prep: &Prepared, range: (f64, f64), angle: Angle) -> Option<(f64, f64)> {
+pub fn turning(prep: &impl Trace, range: (f64, f64), angle: Angle) -> Option<(f64, f64)> {
     let (mut change, mut variation) = (0.0, 0.0);
-    let mut last = angle.at(prep.eval(range.0));
+    let mut last = angle.at(prep.point(range.0));
     sweep(prep, range, 1, |a, b| {
-        let bound = angle.rate(&prep.enclose::<2>(Iv::new(a, b))) * (b - a);
+        let bound = angle.rate(&prep.jets::<2>(Iv::new(a, b))) * (b - a);
         if bound.is_nan() || bound > 1.0 {
             return Some(false);
         }
-        let next = angle.at(prep.eval(b));
+        let next = angle.at(prep.point(b));
         let step = next - last;
         let tau = core::f64::consts::TAU;
         change += step - tau * (step / tau).round();
@@ -321,7 +396,7 @@ pub struct Bend {
 /// unevenly the parameter runs along the curve. An arc whose ends coincide
 /// within rounding has no chord direction and gets that weaker bound.
 pub fn bend(prep: &Prepared, range: (f64, f64), slack: (f64, f64)) -> Option<Bend> {
-    cells(prep.curve(), range, 1)?;
+    cells(prep, range, 1)?;
     let (p, q) = (
         prep.enclose::<1>(Iv::pt(range.0)),
         prep.enclose::<1>(Iv::pt(range.1)),

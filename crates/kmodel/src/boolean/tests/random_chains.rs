@@ -278,8 +278,9 @@ fn random_chains_from_spheres_and_tori() {
 
 /// Chains that were once refused as slivers though nothing in them is
 /// thin: planes nearly along a cylinder's axis, whose section ellipses are
-/// thousands of times longer than the faces, and spheres whose chart pole
-/// was located outside the face containing it.
+/// thousands of times longer than the faces, spheres whose chart pole was
+/// located outside the face containing it, and a cone cut in an ellipse of
+/// semi-axes 138.9 and 5.75.
 #[test]
 fn long_ellipses_and_chart_poles_are_not_slivers() {
     let mut seen = Seen::default();
@@ -292,6 +293,7 @@ fn long_ellipses_and_chart_poles_are_not_slivers() {
         (300_000_001, 10, 18),
         (400_000_001, 31, 18),
         (500_000_001, 11, 18),
+        (100_000_001, 35, 17),
     ] {
         chain(seed, round, pair, &mut seen);
     }
