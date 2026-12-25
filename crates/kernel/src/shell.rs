@@ -5,9 +5,11 @@
 //! ([`kmodel::offset::shell`], which subtracts an offset inner solid with
 //! the general Boolean engine, or sews the wall where that engine refuses),
 //! and the result is lowered and committed as a new body; the source stays
-//! live. Faces and edges the move uses up are missing from the result.
-//! Facade faces are matched to neutral faces through the lineage extraction
-//! records. Full reports of the result are returned as evidence and may be indeterminate; when a Full
+//! live. Open faces stay where they are. Faces and edges the move uses up
+//! are missing from the result, and a fillet nobody listed rolls along the
+//! faces it blends. Facade faces are matched to neutral faces through the
+//! lineage extraction records. Full reports of the
+//! result are returned as evidence and may be indeterminate; when a Full
 //! proof exhausts the work budget the result rests on its Fast check.
 //! An offset that would pass through itself is refused
 //! ([`ShellRefusal::NotEmbedded`]).
@@ -189,7 +191,8 @@ pub enum ShellRefusal {
         /// The face.
         face: FaceId,
     },
-    /// Moved faces meet in a curve outside lines, circles and ellipses.
+    /// Moved faces meet in a curve that is not resolved or, for a closed
+    /// edge, not closed.
     NonRepresentableMeeting {
         /// A point on the source edge.
         at: Point3,

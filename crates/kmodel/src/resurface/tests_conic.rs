@@ -1,7 +1,7 @@
 //! Offsets and shells whose edges the carrier-pair solver newly reaches:
 //! ellipses on cones and tube circles of tori.
 
-use kcore::math::{atan, sin};
+use kcore::math::{atan, sin, sincos};
 use kgeom::vec::{Point2, Vec3};
 
 use super::tests::{PI, assert_result, close, cut, faces_where, facing, frames, plane_normal};
@@ -87,15 +87,41 @@ fn offset_tube_of_a_partial_torus_keeps_its_end_circles() {
                     "thicker bend",
                 );
             }
-            // An end moved off the axis cuts the tube in a spiric curve.
+            // An end moved off the axis cuts the tube in a spiric curve and
+            // adds the part of the tube between two parallel planes.
             let end = (0..bend.faces.len())
                 .map(FaceIx)
                 .find(|&f| plane_normal(&bend, f).is_some())
                 .unwrap();
-            assert!(matches!(
-                offset_faces(&bend, &[(end, 0.1)]),
-                Err(ResurfaceError::NonRepresentableMeeting { .. })
-            ));
+            let longer = offset_faces(&bend, &[(end, 0.1)]).unwrap();
+            check_orientation(&longer, Tolerances::default()).unwrap();
+            // The section at depth y, over rho = R + r sin s, by the
+            // periodic trapezoid rule; the depths by Simpson's rule.
+            let section = |y: f64| -> f64 {
+                let n = 64;
+                let each = |k: i32| {
+                    let (sin, cos) = sincos(2.0 * PI * f64::from(k) / f64::from(n));
+                    let rho: f64 = major + minor * sin;
+                    minor * minor * cos * cos * rho / (rho * rho - y * y).sqrt()
+                };
+                (0..n).map(each).sum::<f64>() * 2.0 * PI / f64::from(n)
+            };
+            let h = 0.1 / 16.0;
+            let weight = |k: i32| match k {
+                0 | 16 => 1.0,
+                k if k % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let slab = (0..=16)
+                .map(|k| weight(k) * section(f64::from(k) * h))
+                .sum::<f64>()
+                * h
+                / 3.0;
+            close(
+                measure::volume(&longer).unwrap(),
+                sweep * major * PI * minor * minor + slab,
+                "longer bend",
+            );
         }
     }
 }

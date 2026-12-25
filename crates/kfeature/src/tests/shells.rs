@@ -458,7 +458,8 @@ fn shell_and_offset_failures_are_typed() {
         (ShellReason::SurfaceCollapses, Some(side))
     );
 
-    // One face of a tangent junction cannot move without the other.
+    // A wall beside a fillet moves and the fillet, of constant radius, rolls
+    // along: the corner it leaves out keeps its size.
     let mut smooth = doc.clone();
     let rounded = smooth.add_feature(
         "fillet",
@@ -472,10 +473,9 @@ fn shell_and_offset_failures_are_typed() {
         "offset",
         offsets(rounded, vec![(f(BlockSide::NegX), "0.1")]),
     );
-    assert_eq!(
-        shell_reason(&smooth, id).0,
-        ShellReason::UnequalTangentOffsets
-    );
+    let model = clean(&smooth);
+    let corner = 0.25 * (1.0 - core::f64::consts::FRAC_PI_4) * 2.0;
+    assert_volume(&model, BodyRef::first(id), 4.1 * 3.0 * 2.0 - corner);
 }
 
 /// Every facade refusal kind that carries plain data maps to its own

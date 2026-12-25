@@ -28,12 +28,12 @@ use crate::{
 use kgeom::curve::{Circle, Line};
 use kgeom::surface::{Cone, Cylinder, Plane};
 
-const PI: f64 = core::f64::consts::PI;
-const TAU: f64 = core::f64::consts::TAU;
+pub(crate) const PI: f64 = core::f64::consts::PI;
+pub(crate) const TAU: f64 = core::f64::consts::TAU;
 
 /// What the integrals and the dimensions of a solid say about it.
 #[derive(Debug, Clone, Copy)]
-struct Mass {
+pub(crate) struct Mass {
     volume: f64,
     area: f64,
     centroid: Point3,
@@ -225,13 +225,13 @@ fn curves(a: &BrepSurface, b: &BrepSurface) -> Vec<SsiCurve> {
 }
 
 /// `∫ f` over a period by the trapezoid rule (spectral for these).
-fn periodic(f: impl Fn(f64) -> f64) -> f64 {
+pub(crate) fn periodic(f: impl Fn(f64) -> f64) -> f64 {
     const N: usize = 256;
     (0..N).map(|k| f(TAU * k as f64 / N as f64)).sum::<f64>() * TAU / N as f64
 }
 
 /// `∫ f` over `[0, h]` by Simpson's rule.
-fn simpson(h: f64, f: impl Fn(f64) -> f64) -> f64 {
+pub(crate) fn simpson(h: f64, f: impl Fn(f64) -> f64) -> f64 {
     const N: usize = 4_000;
     let step = h / N as f64;
     (0..=N)
@@ -254,7 +254,7 @@ const X: [f64; 3] = [1.0, 0.0, 0.0];
 const Y: [f64; 3] = [0.0, 1.0, 0.0];
 
 /// Shaft of radius 1 and height 4 with a bore of radius 0.5 across it.
-fn bored_shaft(place: Frame) -> (Brep, Mass) {
+pub(crate) fn bored_shaft(place: Frame) -> (Brep, Mass) {
     let (r, h) = (0.5, 4.0);
     let mut b = Builder::new(place);
     let shaft = BrepSurface::Cylinder(Cylinder::new(b.frame([0.0; 3], UP, X), 1.0).unwrap());
@@ -301,7 +301,7 @@ fn bored_shaft(place: Frame) -> (Brep, Mass) {
 }
 
 /// Frustum of radii 1.5 and 1 and height 2, kept where `x ≤ 0.6`.
-fn cut_cone(place: Frame) -> (Brep, Mass) {
+pub(crate) fn cut_cone(place: Frame) -> (Brep, Mass) {
     let (r0, r1, h, d) = (1.5_f64, 1.0_f64, 2.0_f64, 0.6_f64);
     let mut b = Builder::new(place);
     let slope = (r0 - r1) / h;
@@ -386,7 +386,7 @@ fn cut_cone(place: Frame) -> (Brep, Mass) {
     (brep, mass)
 }
 
-fn places() -> [Frame; 2] {
+pub(crate) fn places() -> [Frame; 2] {
     [
         Frame::world(),
         Frame::new(
@@ -399,9 +399,9 @@ fn places() -> [Frame; 2] {
 }
 
 /// One session with one part.
-struct Bench {
-    session: Session,
-    part: PartId,
+pub(crate) struct Bench {
+    pub(crate) session: Session,
+    pub(crate) part: PartId,
 }
 
 macro_rules! edit {
@@ -420,14 +420,14 @@ macro_rules! read {
 }
 
 impl Bench {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut session = Kernel::new().create_session();
         let part = session.create_part();
         Self { session, part }
     }
 
     /// Commit and require the Full attempt to have ended open, not faulted.
-    fn commit(&mut self, brep: &Brep) -> (BodyId, ktopo::transaction::Journal) {
+    pub(crate) fn commit(&mut self, brep: &Brep) -> (BodyId, ktopo::transaction::Journal) {
         match commit_neutral(&mut self.session, &self.part, brep).unwrap() {
             Lowered::Committed {
                 bodies,

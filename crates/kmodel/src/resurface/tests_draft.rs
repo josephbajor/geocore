@@ -190,16 +190,32 @@ fn drafted_rounded_prism_keeps_its_tangent_corners() {
                 assert_eq!(cones.len(), 4);
             }
         }
-        // The flat walls alone would leave their fillets.
+        // The flat walls alone: each fillet keeps its radius and rolls along
+        // the walls' new corner. Across that corner's direction (its cosine
+        // with the pull is c / √(1 + s²)) the corner lies outside the fillet
+        // by r² (tan ψ/2 − ψ/2), with cos ψ = s² between the walls' normals.
         let flat: Vec<FaceIx> = sides
             .iter()
             .copied()
             .filter(|&f| plane_normal(&prism, f).is_some())
             .collect();
-        assert!(matches!(
-            draft_faces(&prism, &flat, frame.z(), &level(&frame, 0.0), 0.1),
-            Err(ResurfaceError::TangencyLost { .. })
-        ));
+        for angle in [0.1, -0.1] {
+            let out = draft_faces(&prism, &flat, frame.z(), &level(&frame, 0.0), angle).unwrap();
+            check_orientation(&out, Tolerances::default()).unwrap();
+            let (s, c) = sincos(angle);
+            let psi = kcore::math::atan2((1.0 - s.powi(4)).sqrt(), s * s);
+            let lost = r * r * (tan(0.5 * psi) - 0.5 * psi) * (1.0 + s * s).sqrt() / c;
+            let t = |z: f64| z * tan(angle);
+            let section = |z: f64| 4.0 * (a - t(z)) * (b - t(z)) - 4.0 * lost;
+            let volume = crate::measure::volume(&out).unwrap();
+            close(
+                volume,
+                prismatoid(section, 0.0, h),
+                "drafted between fillets",
+            );
+            let round = faces_where(&out, |s| matches!(s, BrepSurface::Cylinder(_)));
+            assert_eq!((out.faces.len(), round.len()), (10, 4));
+        }
         // At t = r the corner cones reach their apex on the top face.
         let steep = kcore::math::atan(r / h);
         for angle in [steep, steep + 0.1] {
@@ -338,11 +354,12 @@ fn a_drafted_rod_cut_obliquely_ends_in_an_ellipse_or_refuses() {
                 "drafted cut rod",
             );
         }
-        // sin 1.0 > 0.8: the cut plane is shallower than the rulings.
+        // sin 1.0 > 0.8: the cut plane is shallower than the rulings, and no
+        // closed edge runs along a hyperbola.
         assert!(matches!(
             draft_faces(&rod, &side, frame.z(), &level(&frame, 0.0), -1.0),
             Err(ResurfaceError::NonRepresentableMeeting {
-                what: "a plane shallower than the rulings cuts a hyperbola",
+                what: "a closed edge would lie on an open curve",
                 ..
             })
         ));

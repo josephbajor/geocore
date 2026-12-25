@@ -113,8 +113,8 @@ pub(crate) fn curve_eval(curve: &BrepCurve, t: f64) -> (Vec3, Vec3) {
 }
 
 /// Parameter of the point of `curve` nearest `p` (for an ellipse, a local
-/// minimum reached from the point's parametric angle; NaN, which every
-/// decision reads as ambiguous, for a point off an intersection curve).
+/// minimum reached from the point's parametric angle; for an intersection
+/// curve, the nearest that sampling and refinement find).
 pub(crate) fn project(curve: &BrepCurve, p: Vec3) -> f64 {
     match curve {
         BrepCurve::Line(line) => (p - line.origin()).dot(line.dir()),
@@ -147,7 +147,7 @@ pub(crate) fn project(curve: &BrepCurve, p: Vec3) -> f64 {
             }
             t
         }
-        BrepCurve::Intersection(curve) => crate::ssi::query::param_of(curve, p).unwrap_or(f64::NAN),
+        BrepCurve::Intersection(curve) => super::general::foot(curve, p).0,
     }
 }
 
@@ -157,8 +157,22 @@ pub(crate) fn curve_radius(curve: &BrepCurve) -> f64 {
         BrepCurve::Line(_) => 1.0,
         BrepCurve::Circle(circle) => circle.radius(),
         BrepCurve::Ellipse(ellipse) => ellipse.minor_radius(),
-        // No radius; `substitute` refuses such edges before asking.
+        // No radius: `advance` measures along such a curve.
         BrepCurve::Intersection(_) => f64::NAN,
+    }
+}
+
+/// Signed length standing for the way along `curve` from parameter `from` to
+/// `to`: exact on a line, `radius · angle` on a circle, a value of the same
+/// size on an ellipse, and the chord on an intersection curve. It vanishes
+/// exactly where the way does, which is what it is compared with.
+pub(crate) fn advance(curve: &BrepCurve, from: f64, to: f64) -> f64 {
+    match curve {
+        BrepCurve::Intersection(_) => {
+            let chord = curve_eval(curve, from).0.dist(curve_eval(curve, to).0);
+            chord.copysign(to - from)
+        }
+        _ => (to - from) * curve_radius(curve),
     }
 }
 

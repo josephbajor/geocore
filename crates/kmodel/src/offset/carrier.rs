@@ -8,7 +8,7 @@ use crate::numeric::Side;
 use crate::resurface::carrier::decide;
 
 /// Result of moving one carrier surface.
-pub(super) enum Moved {
+pub(crate) enum Moved {
     /// The moved surface.
     Surface(BrepSurface),
     /// The surface shrank onto its spine: a radius (of a torus, the
@@ -34,7 +34,7 @@ fn positive(value: f64, scale: f64) -> Option<bool> {
 /// tube radius grow by `delta`; a cone keeps its half-angle and axis, and
 /// the apex of the face's nappe (`+1` along the frame's `z` from the apex,
 /// `-1` against it) moves by `∓delta / sin α` along the axis.
-pub(super) fn move_surface(surface: &BrepSurface, delta: f64, nappe: f64, scale: f64) -> Moved {
+pub(crate) fn move_surface(surface: &BrepSurface, delta: f64, nappe: f64, scale: f64) -> Moved {
     let radius = |r: f64| match positive(r + delta, scale) {
         Some(true) => Ok(r + delta),
         Some(false) => Err(Moved::Collapsed),

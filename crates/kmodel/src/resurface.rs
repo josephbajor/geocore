@@ -31,12 +31,19 @@
 //! new carriers nearest (the image of) the old edge, decided from the new
 //! carriers alone (see `meet` for the configurations and what they
 //! return): a transversal meeting curve where the carriers cross, the
-//! contact curve where they touch. The old junction is classified from the
+//! contact curve where they touch. Carriers that meet in no line, circle or
+//! ellipse meet in the components of [`crate::ssi`], and the edge takes the
+//! one certified nearest (see `general`); an edge that was such a curve and
+//! whose new carriers meet in a conic takes the conic. The old junction is classified from the
 //! old carriers' normals along the old edge; a junction that was tangent
 //! and whose new carriers cross or miss is refused
 //! ([`ResurfaceError::TangencyLost`]), and one that was transversal and
 //! whose new carriers touch is refused ([`ResurfaceError::TangencyGained`]).
 //! A closed edge must stay on a closed curve.
+//!
+//! A fillet beside a changed face is not left behind: a face on a pipe that
+//! was tangent to two others and that nobody listed is put where a ball of
+//! its radius rolls between their new carriers (see `rolling`).
 //!
 //! # Vertices
 //!
@@ -52,7 +59,9 @@
 //! to have vanished is taken out and the geometry solved again (see
 //! `vanish` for the predicates and `weave` for the topology): a carrier
 //! shrunk onto its spine, a face or band turned inside out, two faces that
-//! met back to back, an edge whose ends met or passed each other. The
+//! met back to back, an edge whose ends met or passed each other, closed
+//! edges that ran together or came apart, a hole its solid was cut back
+//! past (see `rings`). The
 //! neighbours are joined along the meeting curves of their new carriers,
 //! shells that come apart are regrouped by containment and sign, and every
 //! gate below applies to the result. When no such step applies the refusal
@@ -74,7 +83,8 @@
 //!
 //! # Self-intersection
 //!
-//! Reversal, collapse, splitting and planar loops that cross are refused
+//! Reversal, collapse, splitting, loops that cross and loops that leave
+//! each other (`embed` on planes, `sides` on the other carriers) are refused
 //! where they show, each with its own variant. The finished boundary is then
 //! certified as a whole by [`crate::embed`]: faces that pass through or touch
 //! each other (a wall moved through an opposite one, a boss grown into a
@@ -102,17 +112,23 @@ use crate::transform::{Transform, TransformError};
 pub(crate) mod carrier;
 mod draft;
 mod embed;
+mod general;
 mod meet;
 mod motion;
 mod pipes;
+mod rings;
+pub(crate) mod rolling;
 mod roots;
 mod section;
+mod sides;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_conic;
 #[cfg(test)]
 mod tests_draft;
+#[cfg(test)]
+mod tests_general;
 #[cfg(test)]
 mod tests_motion;
 mod vanish;
@@ -197,8 +213,10 @@ pub enum ResurfaceError {
         /// The edge.
         edge: EdgeIx,
     },
-    /// The new carriers of an edge meet in a curve outside lines, circles
-    /// and ellipses, or coincide.
+    /// The new carriers of an edge coincide, or meet in a way no edge of the
+    /// source topology follows: a torus in general position against a
+    /// cylinder, cone or torus, a closed edge whose curve opened, meeting
+    /// curves that ran together.
     NonRepresentableMeeting {
         /// The edge.
         edge: EdgeIx,
@@ -292,6 +310,25 @@ pub(crate) struct FaceChange {
     pub(crate) sign: f64,
     /// Whether the carrier was substituted.
     pub(crate) changed: bool,
+    /// The nappe of a new cone (`±1` along its frame's `z`) the face must
+    /// stay on: that of the old cone, where the new one is the same cone
+    /// moved.
+    pub(crate) nappe: Option<f64>,
+    /// Whether the new carrier is where a ball rolled ([`rolling`]).
+    pub(crate) rolled: bool,
+}
+
+impl FaceChange {
+    /// Height of `p` above the apex on the side of the face's nappe;
+    /// `None` when the face is bound to none.
+    fn nappe_height(&self, p: Vec3) -> Option<f64> {
+        match (&self.new, self.nappe) {
+            (BrepSurface::Cone(cone), Some(nappe)) => {
+                Some((p - cone.apex()).dot(cone.frame().z()) * nappe)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Where the old geometry next to changed faces is expected to go: the
@@ -306,6 +343,17 @@ impl Hint {
 
     pub(crate) fn vector(&self, v: Vec3) -> Vec3 {
         self.0.as_ref().map_or(v, |t| t.vector(v))
+    }
+
+    /// Where a point of the given faces is expected: carried along by the
+    /// ball where one of them rolled.
+    fn carried<'a>(&self, p: Vec3, faces: impl IntoIterator<Item = &'a FaceChange>) -> Vec3 {
+        let shifts = faces.into_iter().filter(|c| c.rolled);
+        let shifts = shifts.filter_map(|c| rolling::shift(c, self, p));
+        // Along a pipe only the shift across it is known; the ball at a
+        // corner has one place, and its shift is the longer one.
+        let shift = shifts.max_by(|a, b| a.norm().total_cmp(&b.norm()));
+        self.point(p) + shift.unwrap_or_default()
     }
 }
 
@@ -359,11 +407,11 @@ pub(crate) fn edge_users(brep: &Brep) -> Vec<[FaceIx; 2]> {
 }
 
 /// Edge parameters to sample: its ends and middle, or a ring's thirds.
-fn sample_parameters(edge: &BrepEdge) -> [f64; 3] {
+fn sample_parameters(curve: &BrepCurve, edge: &BrepEdge) -> [f64; 3] {
     match edge.span {
         EdgeSpan::Bounded { range, .. } => [range.0, 0.5 * (range.0 + range.1), range.1],
         EdgeSpan::Ring => {
-            let third = core::f64::consts::TAU / 3.0;
+            let third = curve.period().unwrap_or(core::f64::consts::TAU) / 3.0;
             [0.0, third, 2.0 * third]
         }
     }
@@ -372,7 +420,7 @@ fn sample_parameters(edge: &BrepEdge) -> [f64; 3] {
 /// Three points along an old edge: its ends and middle, or a ring's thirds.
 pub(crate) fn edge_samples(brep: &Brep, edge: &BrepEdge) -> [Vec3; 3] {
     let curve = &brep.curves[edge.curve.0];
-    sample_parameters(edge).map(|t| curve_eval(curve, t).0)
+    sample_parameters(curve, edge).map(|t| curve_eval(curve, t).0)
 }
 
 /// Outward normal of a face at `p` on its old carrier.
@@ -421,18 +469,47 @@ pub(crate) fn tangent_junction(
     }
 }
 
+/// The nappe of `new` that carries on the old face's, when `new` is the
+/// cone `old` moved along its axis or by the motion.
+fn moved_nappe(
+    brep: &Brep,
+    face: FaceIx,
+    (old, new): (&BrepSurface, &BrepSurface),
+    hint: &Hint,
+) -> Option<f64> {
+    let (BrepSurface::Cone(old), BrepSurface::Cone(new)) = (old, new) else {
+        return None;
+    };
+    let cosine = hint.vector(old.frame().z()).dot(new.frame().z());
+    if (old.half_angle() - new.half_angle()).abs() > ANGLE_TIE || cosine.abs() < 1.0 - ANGLE_TIE {
+        return None;
+    }
+    let nappe = cone_nappe(brep, face, model_scale(brep)).ok()??;
+    Some(nappe * cosine.signum())
+}
+
 /// The old faces' carriers and the new ones for every face.
-pub(crate) fn face_changes(brep: &Brep, new: &[Option<BrepSurface>]) -> Vec<FaceChange> {
+pub(crate) fn face_changes(
+    brep: &Brep,
+    new: &[Option<BrepSurface>],
+    motion: Option<&Transform>,
+) -> Vec<FaceChange> {
+    let hint = Hint(motion.copied());
     brep.faces
         .iter()
         .zip(new)
-        .map(|(face, new)| {
+        .enumerate()
+        .map(|(index, (face, new))| {
             let old = brep.surfaces[face.surface.0];
+            let still = Hint(None);
+            let way = if new.is_some() { &hint } else { &still };
             FaceChange {
+                nappe: moved_nappe(brep, FaceIx(index), (&old, &new.unwrap_or(old)), way),
                 old,
                 new: new.unwrap_or(old),
                 sign: sense_sign(face.sense),
                 changed: new.is_some(),
+                rolled: false,
             }
         })
         .collect()
@@ -469,18 +546,15 @@ pub(crate) fn substitute(
 /// (`None` for one that vanished or was absorbed by a coincident one).
 pub(crate) fn substitute_tracked(
     brep: &Brep,
-    new: &[Option<BrepSurface>],
+    asked: &[Option<BrepSurface>],
     collapsed: &[FaceIx],
     motion: Option<&Transform>,
 ) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
-    if let Some(index) = brep
-        .edges
-        .iter()
-        .position(|edge| matches!(brep.curves[edge.curve.0], BrepCurve::Intersection(_)))
-    {
-        return Err(not_resolved(EdgeIx(index)));
+    let new = &rolling::follow(brep, asked, collapsed, motion)[..];
+    let mut changes = face_changes(brep, new, motion);
+    for (change, listed) in changes.iter_mut().zip(asked) {
+        change.rolled = change.changed && listed.is_none();
     }
-    let changes = face_changes(brep, new);
     let extents = changes.iter().map(|c| carrier::surface_extent(&c.new));
     let scale = extents.fold(model_scale(brep), f64::max);
     let hint = Hint(motion.copied());
@@ -560,25 +634,33 @@ fn assemble(
     apex_clear(&out, scale)?;
     check_brep(&out, tolerances).map_err(ResurfaceError::InvalidResult)?;
     orientation(&out, scale)?;
-    let solved: Vec<bool> = (0..source.edges.len())
+    // Slots beyond the source's hold edges the weave made.
+    let solved: Vec<bool> = (0..weave.edges.len())
         .filter(|&e| weave.edges[e])
         .map(|e| {
             weave.edge_touched[e]
                 || settled.users[e].iter().any(|f| changes[f.0].changed)
-                || source.edges[e].span != settled.spans[e]
+                || source.edges.get(e).map(|edge| edge.span) != Some(settled.spans[e])
         })
         .collect();
     embed::planar_faces(&out, &solved, scale)?;
+    embed::general_edges(&out, &solved)?;
+    sides::curved_faces(&out, &solved)?;
+    for (index, edge) in out.edges.iter().enumerate() {
+        if let (BrepCurve::Intersection(curve), EdgeSpan::Bounded { range, .. }) =
+            (&out.curves[edge.curve.0], edge.span)
+            && general::passes_node(curve, range)
+        {
+            let slot = (0..weave.edges.len())
+                .filter(|&e| weave.edges[e])
+                .nth(index);
+            return Err(ResurfaceError::TangencyGained {
+                edge: EdgeIx(slot.unwrap_or(index)),
+            });
+        }
+    }
     check_orientation(&out, tolerances).map_err(ResurfaceError::InvalidResult)?;
     Ok(out)
-}
-
-/// Refusal for a form with an edge on a general intersection curve.
-pub(crate) fn not_resolved(edge: EdgeIx) -> ResurfaceError {
-    ResurfaceError::NonRepresentableMeeting {
-        edge,
-        what: "intersection-curve edges are not re-solved",
-    }
 }
 
 /// The carrier of `edge` after its faces' carriers changed.
@@ -594,21 +676,19 @@ fn edge_curve(
     let faces = users.map(|(_, change)| change);
     let samples = edge_samples(brep, edge);
     let was_tangent = tangent_junction(edge_ix, &samples, faces)?;
-    let (old_point, old_tangent) = curve_eval(old, sample_parameters(edge)[1]);
-    let at = hint.point(old_point);
-    let found = meet::candidates(edge_ix, &faces[0].new, &faces[1].new, scale, at)?;
+    let (old_point, old_tangent) = curve_eval(old, sample_parameters(old, edge)[1]);
+    let at = hint.carried(old_point, faces);
+    let found = meet::on_faces(edge_ix, users, scale, at)?;
     let chosen = meet::choose(edge_ix, found, scale, at)?;
     match (was_tangent, chosen.touching) {
         (true, false) => return Err(ResurfaceError::TangencyLost { edge: edge_ix }),
         (false, true) => return Err(ResurfaceError::TangencyGained { edge: edge_ix }),
         _ => {}
     }
+    let crossed = chosen.crossed;
     let curve = chosen.curve?;
-    if edge.span == EdgeSpan::Ring && matches!(curve, BrepCurve::Line(_)) {
-        return Err(ResurfaceError::NonRepresentableMeeting {
-            edge: edge_ix,
-            what: "a closed edge would lie on a line",
-        });
+    if edge.span == EdgeSpan::Ring {
+        ring_carrier(edge_ix, &curve, crossed)?;
     }
     let near = curve_eval(&curve, project(&curve, at)).0;
     for (face, change) in users {
@@ -621,7 +701,65 @@ fn edge_curve(
             }
         }
     }
-    orient(edge_ix, curve, hint.vector(old_tangent), at)
+    if !matches!(curve, BrepCurve::Intersection(_)) {
+        let curve = in_phase(curve, old, hint);
+        return orient(edge_ix, curve, hint.vector(old_tangent), at);
+    }
+    // The old edge and its new curve may point far apart where they are
+    // nearest, but the solid stays on the same side of both faces: the edge
+    // keeps running along or against the product of the outward normals.
+    let along = |t: Vec3, a: Vec3, b: Vec3| t.dot(a.cross(b));
+    let before = along(
+        old_tangent.normalized().unwrap_or_default(),
+        outward(faces[0], old_point)?,
+        outward(faces[1], old_point)?,
+    );
+    let tangent = curve_eval(&curve, project(&curve, near)).1;
+    let after = along(
+        tangent.normalized().unwrap_or_default(),
+        outward_new(faces[0], near)?,
+        outward_new(faces[1], near)?,
+    );
+    if before.abs() < ANGLE_DISTINCT || after.abs() < ANGLE_DISTINCT {
+        return Err(ambiguous("direction of a re-solved edge", at));
+    }
+    match curve {
+        BrepCurve::Intersection(c) if before * after < 0.0 => {
+            Ok(BrepCurve::Intersection(c.reversed()))
+        }
+        _ => Ok(curve),
+    }
+}
+
+/// Whether a closed edge can lie on `curve`: a closed one that crosses none
+/// of the other meeting curves of its faces.
+fn ring_carrier(edge: EdgeIx, curve: &BrepCurve, crossed: bool) -> Result<(), ResurfaceError> {
+    if curve.period().is_none() {
+        return Err(ResurfaceError::NonRepresentableMeeting {
+            edge,
+            what: "a closed edge would lie on an open curve",
+        });
+    }
+    if crossed {
+        return Err(ResurfaceError::TangencyGained { edge });
+    }
+    Ok(())
+}
+
+/// A circle that takes the place of a parallel one starts at the same angle:
+/// the rims of a cylinder keep their starts on one ruling when one of them
+/// moves.
+fn in_phase(curve: BrepCurve, old: &BrepCurve, hint: &Hint) -> BrepCurve {
+    let (BrepCurve::Circle(new), BrepCurve::Circle(old)) = (&curve, old) else {
+        return curve;
+    };
+    let (z, x) = (new.frame().z(), hint.vector(old.frame().x()));
+    if hint.vector(old.frame().z()).cross(z).norm() > ANGLE_TIE {
+        return curve;
+    }
+    kgeom::frame::Frame::new(new.frame().origin(), z, x)
+        .and_then(|frame| kgeom::curve::Circle::new(frame, new.radius()))
+        .map_or(curve, BrepCurve::Circle)
 }
 
 /// `curve`, reversed if needed so that it runs along `tangent` near `at`.
@@ -662,7 +800,7 @@ fn orient(
             )
             .map_err(collapsed)?,
         ),
-        BrepCurve::Intersection(_) => return Err(not_resolved(edge)),
+        BrepCurve::Intersection(curve) => BrepCurve::Intersection(curve.reversed()),
     })
 }
 
@@ -674,7 +812,7 @@ fn boundary_points(brep: &Brep, face: &BrepFace) -> Vec<Vec3> {
         for edge_use in &boundary.uses {
             let edge = &brep.edges[edge_use.edge.0];
             let curve = &brep.curves[edge.curve.0];
-            points.push(curve_eval(curve, sample_parameters(edge)[1]).0);
+            points.push(curve_eval(curve, sample_parameters(curve, edge)[1]).0);
             if let EdgeSpan::Bounded { vertices, .. } = edge.span {
                 points.push(brep.vertices[vertices[0].0].point);
             }

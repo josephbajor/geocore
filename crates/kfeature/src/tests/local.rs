@@ -162,12 +162,10 @@ fn local_operations_have_their_closed_forms() {
     }
 }
 
-/// The top raised by 3 mm, moved or put on another plane. On the bored
-/// block both are refused by lowering: the bore's new rim starts at another
-/// angle than its old one, and the window of the cylinder's face then spans
-/// more than a turn (`kmodel::materialize`, certified tier).
+/// The top raised by 3 mm, moved or put on another plane, with and without
+/// a bore ending in it.
 #[test]
-fn a_cap_moves_unless_a_bore_ends_in_it() {
+fn a_cap_moves_with_and_without_a_bore_ending_in_it() {
     for (place, up, _) in places() {
         let (doc, base, hole) = bored(&place);
         let top = FaceName::new(base, FaceRole::CapEnd);
@@ -200,13 +198,9 @@ fn a_cap_moves_unless_a_bore_ends_in_it() {
         for kind in kinds(BodyRef::first(hole)) {
             let mut doc = doc.clone();
             let id = doc.add_feature("raised", kind);
-            assert!(matches!(
-                doc.regenerate().status(id),
-                Some(FeatureStatus::Failed(FeatureFailure::LocalOpRefused {
-                    reason: LocalOpReason::LoweringRejected,
-                    ..
-                }))
-            ));
+            let model = doc.regenerate();
+            assert!(model.is_clean(), "{:?}", model.status(id));
+            assert_volume(&model, BodyRef::first(id), (A * B - PI * R * R) * C * 1.15);
         }
     }
 }

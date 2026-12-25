@@ -105,6 +105,8 @@ pub(super) fn pipes(
             Err(_) => f64::INFINITY,
         };
         Candidate {
+            // The two mitre ellipses cross each other.
+            crossed: !touching,
             curve,
             touching,
             distance,

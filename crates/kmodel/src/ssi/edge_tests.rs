@@ -823,7 +823,7 @@ fn normalize_refuses_inconsistent_arcs() {
 fn other_operations_refuse_with_their_own_errors() {
     use crate::boolean::{BoolOp, BooleanError, boolean};
     use crate::query::QueryError;
-    use crate::resurface::{ResurfaceError, resurface};
+    use crate::resurface::resurface;
     let world = Frame::world();
     let hole = fixture("cross hole, off axis", &world);
     let cone = fixture("cone cut parallel to its axis", &world);
@@ -839,10 +839,10 @@ fn other_operations_refuse_with_their_own_errors() {
             "{result:?}"
         );
         let face = FaceIx(0);
-        let result = resurface(brep, &[(face, brep.surfaces[brep.faces[0].surface.0])]);
-        assert!(
-            matches!(result, Err(ResurfaceError::NonRepresentableMeeting { .. })),
-            "{result:?}"
-        );
+        // A substitution takes them: the same carrier gives the same solid.
+        let same = resurface(brep, &[(face, brep.surfaces[brep.faces[0].surface.0])]).unwrap();
+        let volume = |b: &Brep| crate::measure::volume(b).unwrap();
+        assert!((volume(&same) - volume(brep)).abs() < 1e-12);
+        assert_eq!(same.edges.len(), brep.edges.len());
     }
 }

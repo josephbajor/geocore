@@ -142,4 +142,4 @@ pub(crate) fn commit_neutral(
 
 #[cfg(test)]
 #[path = "lower_tests.rs"]
-mod tests;
+pub(crate) mod tests;

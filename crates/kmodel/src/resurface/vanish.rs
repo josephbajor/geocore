@@ -27,6 +27,9 @@
 //!   become one vertex, certified on every face around it. When its ends
 //!   have passed each other, the edge is replaced by one between the two
 //!   faces at its ends, provided that cuts every edge ending there short.
+//! * **Closed edges that ran together or came apart, a face whose carrier
+//!   left those it was cut from, an edge passed by the face it ended on**:
+//!   see [`super::rings`].
 //!
 //! # What takes its place
 //!
@@ -40,11 +43,13 @@
 use kgeom::curve::{Curve, Line};
 use kgeom::vec::Vec3;
 
-use super::carrier::{ambiguous, curve_eval, curve_radius, decide, is_zero, perp, project};
+use super::carrier::{advance, ambiguous, curve_eval, decide, is_zero, perp, project};
+use super::rings::Rings;
 use super::vertex::{self, Extent, Solving};
 use super::weave::{Shortened, Weave};
 use super::{
-    FaceChange, Hint, ResurfaceError, edge_curve, meet, orient, outward_new, sample_parameters,
+    FaceChange, Hint, ResurfaceError, edge_curve, meet, orient, outward_new, ring_carrier,
+    sample_parameters,
 };
 use crate::brep::{Brep, BrepCurve, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::numeric::{ANGLE_DISTINCT, Side};
@@ -62,7 +67,7 @@ pub(super) struct Settled {
 }
 
 /// What the new carriers make of one edge.
-enum Meeting {
+pub(super) enum Meeting {
     Curve(Box<BrepCurve>),
     /// Both faces lie on one carrier, facing the same way.
     Coincide,
@@ -72,14 +77,16 @@ enum Meeting {
 }
 
 /// One attempt at the geometry of the current topology.
-struct Attempt {
-    users: Vec<[FaceIx; 2]>,
-    meetings: Vec<Option<Meeting>>,
-    curves: Vec<Option<BrepCurve>>,
-    vertices: Vec<Option<Result<BrepVertex, ResurfaceError>>>,
+pub(super) struct Attempt {
+    pub(super) users: Vec<[FaceIx; 2]>,
+    pub(super) meetings: Vec<Option<Meeting>>,
+    pub(super) curves: Vec<Option<BrepCurve>>,
+    pub(super) vertices: Vec<Option<Result<BrepVertex, ResurfaceError>>>,
     extents: Vec<Option<Extent>>,
     /// Bands whose rings met or passed each other.
     bands: Vec<FaceIx>,
+    /// Pairs of faces whose closed edges change in number.
+    rings: Vec<Rings>,
 }
 
 impl Attempt {
@@ -123,10 +130,10 @@ impl Attempt {
 }
 
 /// Inputs shared by every attempt.
-struct Settling<'a> {
-    changes: &'a [FaceChange],
-    hint: &'a Hint,
-    scale: f64,
+pub(super) struct Settling<'a> {
+    pub(super) changes: &'a [FaceChange],
+    pub(super) hint: &'a Hint,
+    pub(super) scale: f64,
 }
 
 /// Solve the substitution, removing what vanishes. `collapsed` lists the
@@ -151,8 +158,8 @@ pub(super) fn settle(
         s.shrink(&mut weave, collapsed, &refusal)?;
         first = Some(refusal);
     }
-    // Every round removes a face or an edge or flips an edge that was not
-    // flipped before.
+    // Every round removes a face or an edge, flips an edge that was not
+    // flipped before, or regroups the closed edges of a pair of faces once.
     let mut cuts: Vec<(Shortened, Vec3)> = Vec::new();
     for _ in 0..=2 * source.edges.len() + source.faces.len() {
         let attempt = s.attempt(&weave)?;
@@ -213,6 +220,7 @@ impl Settling<'_> {
                 None
             });
         }
+        let rings = self.regroup(weave, &users, &mut meetings);
         let mut curves: Vec<Option<BrepCurve>> = meetings
             .iter()
             .map(|m| match m {
@@ -264,6 +272,7 @@ impl Settling<'_> {
             vertices,
             extents,
             bands,
+            rings,
         })
     }
 
@@ -290,8 +299,16 @@ impl Settling<'_> {
             let curve = edge_curve(edge, &weave.brep, record, pair, self.hint, self.scale);
             return decided(curve.map(|c| Meeting::Curve(Box::new(c))));
         }
-        let (old_point, old_tangent) = curve_eval(&old, sample_parameters(record)[1]);
-        let at = self.hint.point(old_point);
+        let (old_point, old_tangent) = curve_eval(&old, sample_parameters(&old, record)[1]);
+        // The expected place, and the direction there.
+        let (at, old_tangent) = if weave.placed[edge.0] {
+            (old_point, old_tangent)
+        } else {
+            (
+                self.hint.carried(old_point, changes),
+                self.hint.vector(old_tangent),
+            )
+        };
         if let Some(gap) = layer(&changes[0].new, &changes[1].new, self.scale, at)? {
             let alike = changes[0].sign * changes[1].sign * gap.agree > 0.0;
             let side = decide(gap.distance, self.scale);
@@ -315,7 +332,8 @@ impl Settling<'_> {
                 }
             };
         }
-        decided(self.fresh_curve(weave, edge, changes, at, old_tangent))
+        let pair = [(faces[0], changes[0]), (faces[1], changes[1])];
+        decided(self.fresh_curve(weave, edge, pair, at, old_tangent))
     }
 
     /// The meeting curve of two faces that became neighbours, running the
@@ -324,12 +342,15 @@ impl Settling<'_> {
         &self,
         weave: &Weave,
         edge: EdgeIx,
-        changes: [&FaceChange; 2],
+        faces: [(FaceIx, &FaceChange); 2],
         at: Vec3,
         old_tangent: Vec3,
     ) -> Result<Meeting, ResurfaceError> {
-        let found = meet::candidates(edge, &changes[0].new, &changes[1].new, self.scale, at)?;
-        let curve = meet::choose(edge, found, self.scale, at)?.curve?;
+        let changes = faces.map(|(_, change)| change);
+        let found = meet::on_faces(edge, faces, self.scale, at)?;
+        let chosen = meet::choose(edge, found, self.scale, at)?;
+        let crossed = chosen.crossed;
+        let curve = chosen.curve?;
         let near = curve_eval(&curve, project(&curve, at)).0;
         let normals = (
             outward_new(changes[0], near)?,
@@ -341,12 +362,8 @@ impl Settling<'_> {
                 what: "the faces fold back onto each other",
             });
         }
-        let ring = weave.brep.edges[edge.0].span == EdgeSpan::Ring;
-        if ring && matches!(curve, BrepCurve::Line(_)) {
-            return Err(ResurfaceError::NonRepresentableMeeting {
-                edge,
-                what: "a closed edge would lie on a line",
-            });
+        if weave.brep.edges[edge.0].span == EdgeSpan::Ring {
+            ring_carrier(edge, &curve, crossed)?;
         }
         if weave.flipped[edge.0] {
             // Its direction is read off its ends, which only a line allows.
@@ -355,7 +372,7 @@ impl Settling<'_> {
                 _ => Err(ResurfaceError::EdgeReverses { edge }),
             };
         }
-        orient(edge, curve, self.hint.vector(old_tangent), at).map(|c| Meeting::Curve(Box::new(c)))
+        orient(edge, curve, old_tangent, at).map(|c| Meeting::Curve(Box::new(c)))
     }
 
     /// Whether a face between two rings about one axis has lost its width:
@@ -436,11 +453,12 @@ impl Settling<'_> {
             } else {
                 (range.1, -1.0)
             };
-            let mut gain = (now - project(curve, *was)) * inward;
-            if !matches!(curve, BrepCurve::Line(_)) {
-                let turn = core::f64::consts::TAU;
-                gain = (gain - turn * (gain / turn).round()) * curve_radius(curve);
+            let was_at = project(curve, *was);
+            let mut from = was_at;
+            if let Some(turn) = curve.period() {
+                from += turn * ((now - was_at) / turn).round();
             }
+            let gain = advance(curve, from, now) * inward;
             match decide(gain, self.scale) {
                 Side::Pos => {}
                 Side::Ambiguous => return Err(ambiguous("place of a new vertex", *was)),
@@ -474,6 +492,16 @@ impl Settling<'_> {
             weave.tidy().ok()?;
             return done;
         }
+        if let Some(rings) = attempt.rings.first() {
+            weave
+                .regroup(rings.faces, &rings.edges, &rings.curves)
+                .ok()?;
+            return done;
+        }
+        if let Some(out) = self.dissolved(weave, attempt) {
+            *weave = out;
+            return done;
+        }
         let (gone, shrunk) = self.empty_faces(weave, attempt);
         if gone.contains(&true) {
             let mut poles = Vec::new();
@@ -488,6 +516,10 @@ impl Settling<'_> {
         if let Some(edge) = attempt.extents.iter().position(|x| lost(x, Extent::Zero)) {
             weave.contract(EdgeIx(edge));
             weave.tidy().ok()?;
+            return done;
+        }
+        if let Some(out) = self.pinched(weave, attempt) {
+            *weave = out;
             return done;
         }
         for (index, extent) in attempt.extents.iter().enumerate() {
@@ -580,7 +612,7 @@ impl Settling<'_> {
 
 /// Whether an edge of a face runs along the spine its carrier shrinks onto
 /// (and so stays a side of the face) rather than across it.
-fn along_spine(
+pub(super) fn along_spine(
     surface: &BrepSurface,
     curve: &BrepCurve,
     scale: f64,

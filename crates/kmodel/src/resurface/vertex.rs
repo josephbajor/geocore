@@ -14,12 +14,10 @@ use kgeom::frame::Frame;
 use kgeom::surface::Plane;
 use kgeom::vec::Vec3;
 
-use super::carrier::{
-    ambiguous, curve_distance, curve_eval, curve_radius, decide, distance, project,
-};
+use super::carrier::{advance, ambiguous, curve_distance, curve_eval, decide, distance, project};
 use super::roots::continuation;
 use super::weave::Weave;
-use super::{FaceChange, Hint, ResurfaceError, not_resolved};
+use super::{FaceChange, Hint, ResurfaceError};
 use crate::brep::{
     BrepCurve, BrepEdge, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx,
 };
@@ -29,8 +27,13 @@ const TAU: f64 = core::f64::consts::TAU;
 
 /// `a` reduced into `[0, 2π)`.
 pub(super) fn turn(a: f64) -> f64 {
-    let r = a - TAU * (a / TAU).floor();
-    if (0.0..TAU).contains(&r) { r } else { 0.0 }
+    reduced(a, TAU)
+}
+
+/// `a` reduced into `[0, period)`.
+pub(super) fn reduced(a: f64, period: f64) -> f64 {
+    let r = a - period * (a / period).floor();
+    if (0.0..period).contains(&r) { r } else { 0.0 }
 }
 
 /// Inputs shared by the vertex and span passes.
@@ -127,7 +130,7 @@ fn solve(
     touched: bool,
 ) -> Result<Vec3, ResurfaceError> {
     let unresolved = ResurfaceError::VertexUnresolved { vertex };
-    let start = m.hint.point(old);
+    let start = m.hint.carried(old, faces.iter().map(|f| &m.changes[f.0]));
     let new_curve = |edge: EdgeIx| m.curves[edge.0].ok_or_else(|| unresolved.clone());
     // Tangent of an edge at the vertex: the old one while the vertex keeps
     // its faces, otherwise that of the new curve near the expected place.
@@ -308,17 +311,24 @@ pub(super) fn span(
     };
     let t0 = project(curve, p0);
     let t1 = project(curve, p1);
-    let new_range = match curve {
-        BrepCurve::Line(_) => match sign(t1 - t0, p0)? {
+    let new_range = match (curve, curve.period()) {
+        (BrepCurve::Line(_), _) => match sign(t1 - t0, p0)? {
             Side::Pos => (t0, t1),
             Side::On => return Ok(Some(Extent::Zero)),
             _ => return Ok(Some(Extent::Reversed)),
         },
-        BrepCurve::Circle(_) | BrepCurve::Ellipse(_) => {
+        // An open branch: one way between two points.
+        (_, None) => match sign(p0.dist(p1), p0)? {
+            Side::On => return Ok(Some(Extent::Zero)),
+            _ if t0 < t1 => (t0, t1),
+            _ => return Ok(Some(Extent::Reversed)),
+        },
+        (_, Some(period)) => {
             if start == end || sign(p0.dist(p1), p0)? == Side::On {
                 // An arc of at most half a turn has shrunk; a longer one
                 // may as well have closed up.
-                return if range.1 - range.0 <= core::f64::consts::PI && start != end {
+                let turn = old_curve.period().unwrap_or(f64::INFINITY);
+                return if range.1 - range.0 <= 0.5 * turn && start != end {
                     Ok(Some(Extent::Zero))
                 } else {
                     Err(ResurfaceError::EdgeCollapses {
@@ -326,24 +336,23 @@ pub(super) fn span(
                     })
                 };
             }
-            let t0 = turn(t0);
-            let sweep = turn(t1 - t0);
+            let t0 = reduced(t0, period);
+            let sweep = reduced(t1 - t0, period);
             // The old midpoint must stay inside the new arc: an arc whose
             // ends overtook each other would contain its complement.
-            let middle = m
-                .hint
-                .point(curve_eval(old_curve, 0.5 * (range.0 + range.1)).0);
-            let inside = turn(project(curve, middle) - t0);
-            let radius = curve_radius(curve);
-            for rest in [sweep - inside, inside] {
-                match sign(rest * radius, middle)? {
+            let middle = m.hint.carried(
+                curve_eval(old_curve, 0.5 * (range.0 + range.1)).0,
+                m.users[index].iter().map(|f| &m.changes[f.0]),
+            );
+            let inside = reduced(project(curve, middle) - t0, period);
+            for rest in [(t0 + inside, t0 + sweep), (t0, t0 + inside)] {
+                match sign(advance(curve, rest.0, rest.1), middle)? {
                     Side::Pos => {}
                     _ => return Ok(Some(Extent::Reversed)),
                 }
             }
             (t0, t0 + sweep)
         }
-        BrepCurve::Intersection(_) => return Err(not_resolved(EdgeIx(index))),
     };
     Ok(Some(Extent::Span(EdgeSpan::Bounded {
         range: new_range,

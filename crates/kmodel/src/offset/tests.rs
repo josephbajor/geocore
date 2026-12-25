@@ -517,9 +517,13 @@ fn cut_faces_and_their_conic_edges_follow_the_offset() {
                 "sliced torus",
             );
         }
-        // Lifting the slice off the tube: the faces no longer meet.
+        // Lifting the slice off the tube leaves the whole torus; sinking it
+        // below the tube leaves nothing.
+        let whole = offset_faces(&sliced, &[(lid, 0.8)]).unwrap();
+        let (volume, area) = (2.0 * PI * PI * major, 4.0 * PI * PI * major);
+        assert_measures(&whole, volume, area, "whole torus");
         assert!(matches!(
-            offset_faces(&sliced, &[(lid, 0.8)]),
+            offset_faces(&sliced, &[(lid, -1.4)]),
             Err(OffsetError::FacesNoLongerMeet { .. })
         ));
     }

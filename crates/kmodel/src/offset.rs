@@ -15,13 +15,16 @@
 //!   meeting curve of its two new carriers nearest the old edge (coaxial
 //!   surfaces of revolution meet in circles, prismatic surfaces in lines, a
 //!   plane oblique to a cylinder or a cone in an ellipse, a plane through a
-//!   torus's axis in its tube circles), or, across a tangent junction, their
-//!   contact curve; both faces of a tangent junction must move by the same
-//!   distance. Every vertex is solved again on its new carriers.
+//!   torus's axis in its tube circles, everything else in an intersection
+//!   curve), or, across a tangent junction, their contact curve; both faces
+//!   of a tangent junction must move by the same distance, except that a
+//!   fillet nobody listed rolls along the faces it blends, with its radius.
+//!   Every vertex is solved again on its new carriers.
 //!
 //! [`shell`] hollows a solid: the inner solid is the same solid with every
-//! kept face moved inward by the wall thickness and every open face moved
-//! outward by it, so that the cavity breaks through the open faces; the
+//! kept face moved inward by the wall thickness and every open face where it
+//! is, so that the cavity ends in the open faces and nowhere past them (a
+//! pocket's floor or a step's tread has walls standing beyond it); the
 //! result is the general Boolean difference of the solid and the inner
 //! solid. [`shell_outward`] adds the walls outside instead. Where the
 //! Boolean refuses, the two boundaries are sewn along the rims of the open
@@ -58,15 +61,17 @@ use crate::brep::{Brep, EdgeIx, FaceIx};
 use crate::check::check_brep;
 use crate::resurface::carrier::surface_origin;
 use crate::resurface::{
-    cone_nappe, edge_samples, edge_users, face_changes, listed, model_scale, substitute_tracked,
-    tangent_junction,
+    cone_nappe, edge_samples, edge_users, face_changes, listed, model_scale, rolling,
+    substitute_tracked, tangent_junction,
 };
 
-mod carrier;
+pub(crate) mod carrier;
 mod clear;
 mod sew;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_campaign;
 #[cfg(test)]
 mod tests_shell;
 #[cfg(test)]
@@ -129,18 +134,26 @@ fn offset_tracked(
             },
         );
     }
-    // A tangent junction stays tangent only when both faces move alike.
-    let changes = face_changes(brep, &new);
+    // A fillet nobody listed follows the faces it blends. Any other tangent
+    // junction stays tangent only when both faces move alike.
+    let listed = new.clone();
+    let new = rolling::follow(brep, &new, &collapsed, None);
+    let rolled = |f: FaceIx| new[f.0].is_some() && listed[f.0].is_none();
+    let changes = face_changes(brep, &new, None);
     for (index, (edge, [a, b])) in brep.edges.iter().zip(edge_users(brep)).enumerate() {
         let (da, db) = (distances[a.0].unwrap_or(0.0), distances[b.0].unwrap_or(0.0));
         let faces = [&changes[a.0], &changes[b.0]];
-        if da != db && tangent_junction(EdgeIx(index), &edge_samples(brep, edge), faces)? {
+        if da != db
+            && !rolled(a)
+            && !rolled(b)
+            && tangent_junction(EdgeIx(index), &edge_samples(brep, edge), faces)?
+        {
             return Err(OffsetError::UnequalTangentOffsets {
                 edge: EdgeIx(index),
             });
         }
     }
-    substitute_tracked(brep, &new, &collapsed, None)
+    substitute_tracked(brep, &listed, &collapsed, None)
 }
 
 /// Validated shell inputs: the per-face open flags.
@@ -172,24 +185,19 @@ fn kept(flags: &[bool], distance: f64) -> Vec<(FaceIx, f64)> {
 /// removing the `open` faces; with no open face the cavity is closed.
 ///
 /// The inner solid is [`offset_faces`] with every kept face moved inward
-/// by `thickness` and every open face outward by it, and the wall is the
-/// general Boolean difference of `brep` and the inner solid. Where the
+/// by `thickness` and every open face in place, and the wall is the general
+/// Boolean difference of `brep` and the inner solid. Where the
 /// engine refuses, because carriers of the two sides meet in curves it does
 /// not represent although the faces keep the wall's distance, the wall is
 /// sewn along the open faces instead, if the two sides are certified clear
 /// of each other.
 pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, OffsetError> {
     let flags = shell_faces(brep, open, thickness)?;
-    let mut offsets = kept(&flags, -thickness);
-    let sides = offsets.clone();
-    offsets.extend(open.iter().map(|&face| (face, thickness)));
-    let inner = offset_faces(brep, &offsets)?;
+    let (inner, to) = offset_tracked(brep, &kept(&flags, -thickness))?;
     boolean(brep, &inner, BoolOp::Subtract).or_else(|refusal| {
-        let sewn = offset_tracked(brep, &sides).ok().and_then(|(inner, to)| {
-            let lids: Option<Vec<_>> = open.iter().map(|&f| Some((f, to[f.0]?))).collect();
-            sew::sew(brep, &inner, &lids?)
-        });
-        sewn.ok_or(OffsetError::Boolean(refusal))
+        let lids: Option<Vec<_>> = open.iter().map(|&f| Some((f, to[f.0]?))).collect();
+        lids.and_then(|lids| sew::sew(brep, &inner, &lids))
+            .ok_or(OffsetError::Boolean(refusal))
     })
 }
 
@@ -197,15 +205,13 @@ pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, Offse
 /// with the `open` faces removed and the solid itself the cavity.
 ///
 /// The outer solid is [`offset_faces`] with every kept face moved outward
-/// by `thickness`; the subtracted solid is `brep` with every open face
-/// moved outward by it, so the cavity breaks through the open faces. Where
-/// the engine refuses, the wall is sewn as in [`shell`].
+/// by `thickness` and every open face in place; the subtracted solid is
+/// `brep` itself, which reaches the open faces and ends there. Where the
+/// engine refuses, the wall is sewn as in [`shell`].
 pub fn shell_outward(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, OffsetError> {
     let flags = shell_faces(brep, open, thickness)?;
-    let breach: Vec<(FaceIx, f64)> = open.iter().map(|&face| (face, thickness)).collect();
     let (outer, to) = offset_tracked(brep, &kept(&flags, thickness))?;
-    let inner = offset_faces(brep, &breach)?;
-    boolean(&outer, &inner, BoolOp::Subtract).or_else(|refusal| {
+    boolean(&outer, brep, BoolOp::Subtract).or_else(|refusal| {
         let lids: Option<Vec<_>> = open.iter().map(|&f| Some((to[f.0]?, f))).collect();
         lids.and_then(|lids| sew::sew(&outer, brep, &lids))
             .ok_or(OffsetError::Boolean(refusal))

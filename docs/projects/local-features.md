@@ -96,8 +96,9 @@ the facade's lowering path, like the general Boolean.
   carrier-substitution core below, which takes out faces and edges
   certified to have vanished on the new carriers and joins their
   neighbours; sizes within the guard band of vanishing are refused, exact
-  equality is not. Across a tangent junction the edge is the contact curve
-  (equal distances required). `shell` is the Boolean difference of the
+  equality is not. Across a tangent junction the edge is the contact
+  curve; a constant-radius fillet nobody listed rolls along the faces it
+  blends. Open faces of a shell stay in place. `shell` is the Boolean difference of the
   solid and its inner offset; where the engine refuses, the wall is sewn
   along planar open faces once outer and inner faces are certified clear
   of each other. Typed `OffsetError`. Facade: `PartEdit::{offset_faces,
@@ -107,11 +108,12 @@ the facade's lowering path, like the general Boolean.
   closed forms in two frames, worst relative error `2.3e-15`, meshes),
   `resurface::{roots,pipes}::tests::*`; kernel `shell::tests::*` (Fast
   check, STEP round trip).
-- Open: vertex splits (every edge of a face reversed, sides not
-  concurrent), bosses pushed below their base, cone apexes, loopless
-  spheres and tori, unequal offsets across tangent edges, flips on curved
-  edges, sewing along curved or adjacent open faces, and meeting curves
-  beyond conics are refused.
+- Open: shells of bodies with intersection-curve edges (the engine
+  refuses such operands); vertex splits (every edge of a face reversed,
+  sides not concurrent), bosses pushed below their base, a cone past its
+  apex (`ApexInFace`), loopless spheres and tori, a listed fillet offset
+  alone, flips on curved edges, sewing along curved or adjacent open
+  faces, and holes that cross their face's outline are refused.
 
 ## Carrier substitution: draft, move, replace
 
@@ -120,7 +122,14 @@ the facade's lowering path, like the general Boolean.
   re-solves every affected edge and vertex from the new carriers alone
   (transversal meetings and tangential contacts); a moved vertex is the
   nearest crossing that passes the face as the old one did, certified
-  nearer than the next; what is certified to have vanished is taken out. `draft_faces` tilts walls
+  nearer than the next; what is certified to have vanished is taken out.
+  Where two new carriers meet in no line, circle or ellipse the edge takes
+  the `ssi` component nearest the old edge, every other component
+  certified farther away; existing intersection-curve edges are re-solved
+  and become conics where the new meeting is one. Closed edges may merge,
+  split or vanish (a cross hole breaks out into a groove and closes
+  again). On curved faces a ruling or circle through the face must enter
+  and leave it in turn (`resurface::sides`). `draft_faces` tilts walls
   about their line on a neutral plane (planes stay planes, cylinders along
   the pull become cones, corner fillets stay tangent); `move_faces` applies
   one rigid motion to holes, bosses and pockets; `replace_face` takes any
@@ -132,9 +141,13 @@ the facade's lowering path, like the general Boolean.
 - Evidence: `resurface::tests*::*` (prismatoids, frusta, rounded prisms
   with quarter-cone corners, wedges, domes against closed forms in world
   and tilted frames, Boolean identities, a 26-pair carrier table, STEP
-  round trips); kernel `localop::tests::*`.
-- Open: intersection-curve edges are not re-solved; no draft of faces on
-  spheres or tori; no parting-line draft.
+  round trips); `resurface::tests_general` (13 intersection-edge fixtures
+  in 3 placements against rebuilt solids, `1e-10`), `offset::tests_campaign`;
+  kernel `localop::{tests, section_tests}::*`.
+- Open: a torus against a cylinder, cone or torus in general position;
+  edges that must split (`BoundaryCrosses`); fillets with a non-circular
+  spine; conic crossings on curved faces; no draft of faces on spheres or
+  tori; no parting-line draft.
 
 ## Sweep along a line and arc path
 

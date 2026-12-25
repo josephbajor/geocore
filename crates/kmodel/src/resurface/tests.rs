@@ -150,6 +150,7 @@ enum Got {
     Line,
     Circle,
     Ellipse,
+    General,
     Refused(&'static str),
 }
 
@@ -173,7 +174,13 @@ fn solve(a: BrepSurface, b: BrepSurface, at: Vec3) -> (Got, bool, usize) {
         };
         // Exact invariant: points along the curve lie on both carriers.
         for k in 0..8 {
-            let t = k as f64 * 0.7 - 2.0;
+            let t = match curve {
+                BrepCurve::Intersection(c) => {
+                    let range = c.param_range();
+                    range.lo + (range.hi - range.lo) * (0.1 + 0.1 * k as f64)
+                }
+                _ => k as f64 * 0.7 - 2.0,
+            };
             let p = match curve {
                 BrepCurve::Line(l) => l.eval(t),
                 BrepCurve::Circle(c) => c.eval(t),
@@ -195,7 +202,7 @@ fn solve(a: BrepSurface, b: BrepSurface, at: Vec3) -> (Got, bool, usize) {
         BrepCurve::Line(_) => Got::Line,
         BrepCurve::Circle(_) => Got::Circle,
         BrepCurve::Ellipse(_) => Got::Ellipse,
-        BrepCurve::Intersection(_) => panic!("outside the solver's classes"),
+        BrepCurve::Intersection(_) => Got::General,
     };
     (kind, chosen.touching, count)
 }
@@ -318,18 +325,18 @@ fn meeting_curves_by_carrier_pair() {
                 plane(at(0.0, 0.0, 2.0), dir(1.0, 0.0, 0.2)),
                 apex_cone,
                 at(0.0, 0.0, 2.0),
-                Got::Refused("a plane shallower than the rulings cuts a hyperbola"),
+                Got::General,
                 false,
-                0,
+                2,
             ),
             (
                 "plane parallel to a ruling",
                 plane(at(0.0, 0.0, 2.0), dir(c30, 0.0, -s30)),
                 apex_cone,
                 at(0.0, 0.0, 2.0),
-                Got::Refused("a plane parallel to a ruling cuts a parabola"),
+                Got::General,
                 false,
-                0,
+                1,
             ),
             (
                 "plane through the apex",
@@ -389,8 +396,17 @@ fn meeting_curves_by_carrier_pair() {
                 "plane oblique to a torus",
                 plane(origin, dir(0.0, 0.3, 1.0)),
                 torus,
-                at(3.0, 0.0, 1.0),
-                Got::Refused("the faces meet in a curve outside lines, circles and ellipses"),
+                at(4.0, 0.0, 0.0),
+                Got::General,
+                false,
+                2,
+            ),
+            (
+                "torus and a tilted cylinder",
+                cylinder(origin, dir(1.0, 0.0, 0.1), 0.5),
+                torus,
+                at(4.0, 0.5, 0.0),
+                Got::Refused("torus against a cylinder or cone in general position"),
                 false,
                 0,
             ),
@@ -443,10 +459,10 @@ fn meeting_curves_by_carrier_pair() {
                 "skew cylinders",
                 cylinder(origin, z, 1.0),
                 cylinder(at(0.0, 0.0, 0.0), dir(1.0, 0.0, 0.0), 0.5),
-                at(0.0, 0.5, 0.0),
-                Got::Refused("the faces meet in a curve outside lines, circles and ellipses"),
+                at(0.8, 0.5, 0.0),
+                Got::General,
                 false,
-                0,
+                2,
             ),
             (
                 "sphere on a cylinder's axis",

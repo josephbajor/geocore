@@ -101,6 +101,7 @@ KERNEL_PACKAGE_FILES = {
     "src/lower_tests.rs",
     "src/measure.rs",
     "src/localop.rs",
+    "src/localop_section_tests.rs",
     "src/shell.rs",
     "src/query.rs",
     "src/inquiry.rs",

@@ -24,7 +24,7 @@ const SHRINK: f64 = 2.0 - core::f64::consts::SQRT_2;
 
 /// A valid form of the given volume, and a mesh of it that agrees within
 /// what its chords cut off.
-fn assert_solid(brep: &Brep, volume: f64, what: &str) {
+pub(super) fn assert_solid(brep: &Brep, volume: f64, what: &str) {
     check_brep(brep, Tolerances::default()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
     check_orientation(brep, Tolerances::default()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
     close(measure::volume(brep).unwrap(), volume, what);
@@ -40,7 +40,11 @@ fn assert_solid(brep: &Brep, volume: f64, what: &str) {
 
 /// Edges with a point satisfying `keep`, in `frame`'s coordinates: the
 /// middle of the edge and its unit tangent there.
-fn edges_where(brep: &Brep, frame: &Frame, keep: impl Fn(Vec3, Vec3) -> bool) -> Vec<EdgeIx> {
+pub(super) fn edges_where(
+    brep: &Brep,
+    frame: &Frame,
+    keep: impl Fn(Vec3, Vec3) -> bool,
+) -> Vec<EdgeIx> {
     let local = |v: Vec3| Vec3::new(v.dot(frame.x()), v.dot(frame.y()), v.dot(frame.z()));
     (0..brep.edges.len())
         .filter(|&e| {
@@ -58,7 +62,7 @@ fn edges_where(brep: &Brep, frame: &Frame, keep: impl Fn(Vec3, Vec3) -> bool) ->
 
 /// The uprights of a block centred on `frame`, or those and the bottom
 /// edges, or all.
-fn block_edges(brep: &Brep, frame: &Frame, which: &str) -> Vec<EdgeIx> {
+pub(super) fn block_edges(brep: &Brep, frame: &Frame, which: &str) -> Vec<EdgeIx> {
     edges_where(brep, frame, |p, d| match which {
         "uprights" => d.z.abs() > 0.5,
         "all but top" => d.z.abs() > 0.5 || p.z < 0.0,
@@ -74,7 +78,7 @@ fn round_moments(r: f64) -> (f64, f64) {
 
 /// A box with the given edges rounded by `r` (sphere corners where three
 /// meet); sharp for `r <= 0`.
-fn rounded_box([l, w, h]: [f64; 3], which: &str, r: f64) -> f64 {
+pub(super) fn rounded_box([l, w, h]: [f64; 3], which: &str, r: f64) -> f64 {
     let r = r.max(0.0);
     let (runs, corners) = match which {
         "uprights" => (4.0 * h, 0.0),
@@ -181,7 +185,7 @@ fn extruded(
     build::extrude_profile(frame, &Profile { outer, holes }, h).unwrap()
 }
 
-fn block_at(frame: &Frame, lo: [f64; 3], hi: [f64; 3]) -> Brep {
+pub(super) fn block_at(frame: &Frame, lo: [f64; 3], hi: [f64; 3]) -> Brep {
     let mid = [0, 1, 2].map(|i| 0.5 * (lo[i] + hi[i]));
     let center = frame.point_at(mid[0], mid[1], mid[2]);
     let size = [0, 1, 2].map(|i| hi[i] - lo[i]);
@@ -190,7 +194,7 @@ fn block_at(frame: &Frame, lo: [f64; 3], hi: [f64; 3]) -> Brep {
 
 /// The planar face with outward normal `n` whose plane is `at` along it
 /// from `frame`'s origin.
-fn wall(brep: &Brep, frame: &Frame, n: Vec3, at: f64) -> FaceIx {
+pub(super) fn wall(brep: &Brep, frame: &Frame, n: Vec3, at: f64) -> FaceIx {
     *faces_where(brep, |s| matches!(s, BrepSurface::Plane(_)))
         .iter()
         .find(|&&f| {

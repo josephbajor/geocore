@@ -1,4 +1,4 @@
-//! Embedding of a planar face's boundary in its plane.
+//! Embedding of a face's boundary in its carrier.
 //!
 //! A substitution can carry one loop of a planar face through another — a
 //! hole moved over the edge of its plate, a boss moved off its block —
@@ -18,28 +18,45 @@
 //! region. Elliptical edges take part in the second condition only, from
 //! one point per edge, so an ellipse that grazes another edge between those
 //! points is not detected; nor are two edges that share a vertex and meet
-//! again, or crossings on faces that are not planar.
+//! again.
+//!
+//! An edge on an intersection curve is held against the other edges of its
+//! faces whatever their carrier ([`general_edges`]): both edges lie on the
+//! face, so they cross exactly where the first meets the second's *other*
+//! carrier on the second edge. Crossings of lines and conics on faces that
+//! are not planar are not detected.
 
 use kcore::math::{atan2, sincos};
 use kgeom::surface::Plane;
 use kgeom::vec::{Vec2, Vec3};
 
-use super::carrier::{ambiguous, decide};
+use super::carrier::{ambiguous, curve_eval, decide, project};
 use super::section::{self, Meets, Shape};
 use super::vertex::turn;
-use super::{ResurfaceError, not_resolved, sense_sign};
-use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan, EdgeUse, FaceIx};
+use super::{ResurfaceError, edge_users, sense_sign};
+use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, EdgeUse, FaceIx};
 use crate::numeric::{EPS_OFF, Side};
+use crate::ssi::metric::{Angle, turning};
+use crate::ssi::{SsiCurve, SsiError, query, reach};
 
 const TAU: f64 = core::f64::consts::TAU;
 
 /// The carrier of an edge in the chart.
+// Short-lived values, one per edge use of a face.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 enum Flat {
     /// `p + d t`.
     Line { p: Vec2, d: Vec2 },
     /// `c + x cos t + y sin t`, with `x`, `y` the scaled semi-axes.
     Conic { c: Vec2, x: Vec2, y: Vec2 },
+    /// An intersection curve, with the chart's origin and axes.
+    General {
+        curve: SsiCurve,
+        o: Vec3,
+        x: Vec3,
+        y: Vec3,
+    },
 }
 
 /// One edge use in the chart, with its edge's parameter range.
@@ -64,6 +81,10 @@ impl Piece {
                 let (sin, cos) = sincos(t);
                 c + x * cos + y * sin
             }
+            Flat::General { curve, o, x, y } => {
+                let p = curve.eval(t) - o;
+                Vec2::new(p.dot(x), p.dot(y))
+            }
         }
     }
 
@@ -87,11 +108,29 @@ impl Piece {
         match self.flat {
             Flat::Line { .. } => from.cross(to),
             Flat::Conic { c, x, y } => c.cross(to - from) + x.cross(y) * (e - s),
+            Flat::General { curve, o, x, y } => {
+                // Midpoint rule; only the sign of a loop's sum is read.
+                let prep = curve.prepare();
+                let steps = 128;
+                let h = (e - s) / f64::from(steps);
+                let each = |k: i32| {
+                    let d = prep.derivs(s + h * (f64::from(k) + 0.5), 1).d;
+                    let flat = |v: Vec3| Vec2::new(v.dot(x), v.dot(y));
+                    flat(d[0] - o).cross(flat(d[1])) * h
+                };
+                (0..steps).map(each).sum()
+            }
         }
     }
 
     /// The angle this piece subtends at `p`, signed counter-clockwise.
     fn angle(&self, p: Vec2) -> f64 {
+        if let Flat::General { curve, o, x, y } = self.flat {
+            let o = o + x * p.x + y * p.y;
+            let turned = turning(&curve.prepare(), self.range, Angle::Longitude { o, x, y });
+            let way = if self.forward { 1.0 } else { -1.0 };
+            return turned.map_or(f64::NAN, |(angle, _)| way * angle);
+        }
         let (s, e) = self.ends();
         let (from, to) = (self.eval(s) - p, self.eval(e) - p);
         let chord = atan2(from.cross(to), from.dot(to));
@@ -157,13 +196,17 @@ impl Piece {
                 self.ring
                     || turn(t - self.range.0 + slack) <= self.range.1 - self.range.0 + 2.0 * slack
             }
+            // Never asked: such pieces are not `exact`.
+            Flat::General { .. } => true,
         }
     }
 
-    fn shape(&self) -> Shape {
+    /// The carrier of an `exact` piece.
+    fn shape(&self) -> Option<Shape> {
         match self.flat {
-            Flat::Line { p, d } => Shape::Line { p, d },
-            Flat::Conic { c, x, .. } => Shape::Circle { c, r: x.norm() },
+            Flat::Line { p, d } => Some(Shape::Line { p, d }),
+            Flat::Conic { c, x, .. } => Some(Shape::Circle { c, r: x.norm() }),
+            Flat::General { .. } => None,
         }
     }
 }
@@ -178,7 +221,10 @@ fn may_meet(a: &Piece, b: &Piece, scale: f64, at: Vec3) -> Result<bool, Resurfac
     if decide(gap, scale) == Side::Pos {
         return Ok(false);
     }
-    Ok(match section::meet(a.shape(), b.shape(), scale, at)? {
+    let (Some(one), Some(two)) = (a.shape(), b.shape()) else {
+        return Ok(false);
+    };
+    Ok(match section::meet(one, two, scale, at)? {
         Meets::Points(points) => points
             .iter()
             .any(|c| a.may_hold(c.point) && b.may_hold(c.point)),
@@ -192,7 +238,7 @@ fn may_meet(a: &Piece, b: &Piece, scale: f64, at: Vec3) -> Result<bool, Resurfac
 }
 
 /// One edge use of a planar face in its chart, seen from outside.
-fn piece(brep: &Brep, plane: &Plane, sign: f64, u: &EdgeUse, changed: bool) -> Option<Piece> {
+fn piece(brep: &Brep, plane: &Plane, sign: f64, u: &EdgeUse, changed: bool) -> Piece {
     let frame = plane.frame();
     // `x`, and `y` turned over with the normal.
     let vector = |v: Vec3| Vec2::new(v.dot(frame.x()), v.dot(frame.y()) * sign);
@@ -211,27 +257,32 @@ fn piece(brep: &Brep, plane: &Plane, sign: f64, u: &EdgeUse, changed: bool) -> O
         },
         BrepCurve::Circle(c) => conic(c.frame(), c.radius(), c.radius()),
         BrepCurve::Ellipse(e) => conic(e.frame(), e.major_radius(), e.minor_radius()),
-        BrepCurve::Intersection(_) => return None,
+        BrepCurve::Intersection(c) => Flat::General {
+            curve: *c,
+            o: frame.origin(),
+            x: frame.x(),
+            y: frame.y() * sign,
+        },
     };
     let (range, vertices) = match edge.span {
         EdgeSpan::Bounded { range, vertices } => (range, Some(vertices.map(|v| v.0))),
-        EdgeSpan::Ring => ((0.0, TAU), None),
+        EdgeSpan::Ring => ((0.0, curve.period().unwrap_or(TAU)), None),
     };
-    Some(Piece {
+    Piece {
         flat,
         range,
         ring: vertices.is_none(),
         forward: sense_sign(u.sense) > 0.0,
         vertices,
         changed,
-        exact: !matches!(curve, BrepCurve::Ellipse(_)),
-    })
+        exact: matches!(curve, BrepCurve::Line(_) | BrepCurve::Circle(_)),
+    }
 }
 
 /// How often the boundary of a planar face winds around a point of its
 /// plane, seen from outside: 1 on the face, 0 off it. `None` for other
-/// carriers and for a face with an intersection-curve edge. The point must
-/// lie clear of every edge.
+/// carriers, and where an edge's angle does not resolve. The point must lie
+/// clear of every edge.
 pub(super) fn winding(brep: &Brep, face: FaceIx, p: Vec3) -> Option<f64> {
     let record = &brep.faces[face.0];
     let BrepSurface::Plane(plane) = brep.surfaces[record.surface.0] else {
@@ -243,9 +294,9 @@ pub(super) fn winding(brep: &Brep, face: FaceIx, p: Vec3) -> Option<f64> {
     let uses = record.loops.iter().flat_map(|l| &l.uses);
     let mut angle = 0.0;
     for u in uses {
-        angle += piece(brep, &plane, sign, u, false)?.angle(q);
+        angle += piece(brep, &plane, sign, u, false).angle(q);
     }
-    Some((angle / TAU).round())
+    angle.is_finite().then(|| (angle / TAU).round())
 }
 
 /// Check every planar face with a re-solved edge (`changed[e]`).
@@ -263,15 +314,12 @@ pub(super) fn planar_faces(
             continue;
         }
         let frame = plane.frame();
-        let piece = |u: &EdgeUse| {
-            piece(brep, &plane, sense_sign(face.sense), u, changed[u.edge.0])
-                .ok_or_else(|| not_resolved(u.edge))
-        };
+        let piece = |u: &EdgeUse| piece(brep, &plane, sense_sign(face.sense), u, changed[u.edge.0]);
         let loops: Vec<Vec<Piece>> = face
             .loops
             .iter()
             .map(|l| l.uses.iter().map(piece).collect())
-            .collect::<Result<_, _>>()?;
+            .collect();
         let crosses = ResurfaceError::BoundaryCrosses {
             face: FaceIx(index),
         };
@@ -308,6 +356,121 @@ pub(super) fn planar_faces(
                 }
                 if turns.round() != if hole { 1.0 } else { 0.0 } {
                     return Err(crosses);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether point `p` of an edge's carrier lies on the edge, up to the guard
+/// band.
+fn holds(curve: &BrepCurve, span: &EdgeSpan, p: Vec3) -> bool {
+    let t = project(curve, p);
+    if curve_eval(curve, t).0.dist(p) > EPS_OFF {
+        return false;
+    }
+    let EdgeSpan::Bounded { range, .. } = *span else {
+        return true;
+    };
+    let ends = [range.0, range.1].map(|t| curve_eval(curve, t).0.dist(p));
+    let t = match curve.period() {
+        Some(period) => t + period * ((range.0 - t) / period).ceil(),
+        None => t,
+    };
+    (range.0..=range.1).contains(&t) || ends.into_iter().any(|d| d <= EPS_OFF)
+}
+
+/// Check every edge on an intersection curve against the other edges of its
+/// two faces, where either was solved again (`changed[e]`).
+pub(super) fn general_edges(brep: &Brep, changed: &[bool]) -> Result<(), ResurfaceError> {
+    let users = edge_users(brep);
+    let surface = |f: FaceIx| &brep.surfaces[brep.faces[f.0].surface.0];
+    let range = |e: EdgeIx| match brep.edges[e.0].span {
+        EdgeSpan::Bounded { range, .. } => range,
+        EdgeSpan::Ring => (
+            0.0,
+            brep.curves[brep.edges[e.0].curve.0].period().unwrap_or(TAU),
+        ),
+    };
+    let general = |e: EdgeIx| match &brep.curves[brep.edges[e.0].curve.0] {
+        BrepCurve::Intersection(curve) => Some(curve),
+        _ => None,
+    };
+    let bounds = |e: EdgeIx| {
+        let (lo, hi) = range(e);
+        let whole = kgeom::param::ParamRange::new(lo, hi);
+        use kgeom::curve::Curve;
+        match &brep.curves[brep.edges[e.0].curve.0] {
+            BrepCurve::Line(c) => Some(c.bounding_box(whole)).map(|b| (b.min, b.max)),
+            BrepCurve::Circle(c) => Some(c.bounding_box(whole)).map(|b| (b.min, b.max)),
+            BrepCurve::Ellipse(c) => Some(c.bounding_box(whole)).map(|b| (b.min, b.max)),
+            BrepCurve::Intersection(c) => reach::coarse_box(c, lo, hi),
+        }
+    };
+    for (index, face) in brep.faces.iter().enumerate() {
+        let face_ix = FaceIx(index);
+        let mut edges: Vec<EdgeIx> = face
+            .loops
+            .iter()
+            .flat_map(|l| &l.uses)
+            .map(|u| u.edge)
+            .collect();
+        edges.sort();
+        edges.dedup();
+        if !edges.iter().any(|&e| general(e).is_some()) {
+            continue;
+        }
+        let boxes: Vec<_> = edges.iter().map(|&e| bounds(e)).collect();
+        for (i, &one) in edges.iter().enumerate() {
+            for (j, &two) in edges.iter().enumerate().skip(i + 1) {
+                if !(changed[one.0] || changed[two.0]) {
+                    continue;
+                }
+                let (e, g, curve) = match (general(one), general(two)) {
+                    (Some(curve), _) => (one, two, curve),
+                    (None, Some(curve)) => (two, one, curve),
+                    (None, None) => continue,
+                };
+                let joined = match (brep.edges[e.0].span, brep.edges[g.0].span) {
+                    (
+                        EdgeSpan::Bounded { vertices: a, .. },
+                        EdgeSpan::Bounded { vertices: b, .. },
+                    ) => a.iter().any(|v| b.contains(v)),
+                    _ => false,
+                };
+                let apart = match (&boxes[i], &boxes[j]) {
+                    (Some(a), Some(b)) => {
+                        let gap = |k: fn(Vec3) -> f64| (k(b.0) - k(a.1)).max(k(a.0) - k(b.1));
+                        gap(|p| p.x).max(gap(|p| p.y)).max(gap(|p| p.z)) > EPS_OFF
+                    }
+                    _ => false,
+                };
+                let beyond = |e: EdgeIx| users[e.0].into_iter().find(|&f| f != face_ix);
+                let (Some(over), Some(under)) = (beyond(g), beyond(e)) else {
+                    continue;
+                };
+                // Meeting curves of one pair of carriers cross only at
+                // their nodes.
+                if joined
+                    || apart
+                    || surface(over) == surface(under)
+                    || surface(over) == surface(face_ix)
+                {
+                    continue;
+                }
+                let (lo, hi) = range(e);
+                let found = query::meet_surface(curve, lo, hi, surface(over)).map_err(|e| {
+                    let near = match e {
+                        SsiError::Ambiguous { near: Some(p), .. } => p,
+                        _ => curve.eval(lo),
+                    };
+                    ambiguous("contact of two edges of one face", near)
+                })?;
+                let other = &brep.edges[g.0];
+                let on = |p: Vec3| holds(&brep.curves[other.curve.0], &other.span, p);
+                if found.iter().any(|m| on(m.point)) {
+                    return Err(ResurfaceError::BoundaryCrosses { face: face_ix });
                 }
             }
         }

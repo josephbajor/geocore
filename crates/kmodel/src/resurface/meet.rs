@@ -21,11 +21,12 @@
 //!   [`super::pipes`]);
 //! * **plane section** — a plane oblique to a cylinder meets it in an
 //!   ellipse, and a plane oblique to a cone not through its apex in an
-//!   ellipse when it is steeper than the rulings (`|n·z| > sin α`); the
-//!   parabola (`=`) and the hyperbola (`<`) are refused.
+//!   ellipse when it is steeper than the rulings (`|n·z| > sin α`).
 //!
-//! Any other pair (cylinders with skew axes or unequal radii, a plane
-//! oblique to a torus, a cylinder off a sphere's centre, …) is refused as
+//! Any other pair (cylinders with skew axes or unequal radii, a plane that
+//! cuts a cone in a hyperbola or a torus obliquely, a cylinder off a
+//! sphere's centre, …) meets in the components of [`super::general`]. A
+//! torus against a cylinder, cone or torus in general position is refused as
 //! [`ResurfaceError::NonRepresentableMeeting`].
 //!
 //! Each meeting point in the reduced configuration is decided by a guarded
@@ -33,18 +34,19 @@
 //! meeting curve, touching carriers (a plane tangent to a cylinder or a
 //! cone along a ruling, a cylinder tangent to a torus along a circle) the
 //! tangential contact curve. Of all candidate curves the one nearest the
-//! old edge is taken, and it must be certified nearer than every other.
+//! old edge is taken, and it must be certified nearer than every other. A
+//! cone is met on the nappe its face lies on ([`on_faces`]).
 
 use kcore::math::sincos;
 use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
 use kgeom::vec::{Vec2, Vec3};
 
-use super::ResurfaceError;
-use super::carrier::{ambiguous, curve_distance, decide, is_zero, perp};
+use super::carrier::{ambiguous, curve_distance, curve_eval, decide, is_zero, perp, project};
 use super::pipes::pipes;
 use super::section::{self, Meets, Shape};
-use crate::brep::{BrepCurve, BrepSurface, EdgeIx};
+use super::{FaceChange, ResurfaceError, general};
+use crate::brep::{BrepCurve, BrepSurface, EdgeIx, FaceIx};
 use crate::numeric::Side;
 
 /// One candidate meeting curve.
@@ -54,8 +56,12 @@ pub(super) struct Candidate {
     pub(super) curve: Result<BrepCurve, ResurfaceError>,
     /// Whether the carriers touch along it rather than cross.
     pub(super) touching: bool,
-    /// Distance from the reference point.
+    /// Distance from the reference point (for a general component an upper
+    /// bound of it).
     pub(super) distance: f64,
+    /// Whether the curve passes a point where the carriers touch and it
+    /// crosses another of their meeting curves.
+    pub(super) crossed: bool,
 }
 
 fn coincident(edge: EdgeIx) -> ResurfaceError {
@@ -97,7 +103,38 @@ pub(super) fn candidates(
     if let Some(curves) = pipes(a, b, scale, at)? {
         return Ok(curves);
     }
-    plane_section(edge, a, b, scale, at).map(|candidate| vec![candidate])
+    if let Some(ellipse) = plane_section(edge, a, b, scale, at)? {
+        return Ok(vec![ellipse]);
+    }
+    general::candidates(edge, a, b, at)
+}
+
+/// The [`candidates`] of two faces' new carriers that lie, next to `at`, on
+/// the nappes the faces are on. Carriers that meet beyond a cone's apex only
+/// leave nothing of the face there.
+pub(super) fn on_faces(
+    edge: EdgeIx,
+    faces: [(FaceIx, &FaceChange); 2],
+    scale: f64,
+    at: Vec3,
+) -> Result<Vec<Candidate>, ResurfaceError> {
+    let mut found = candidates(edge, &faces[0].1.new, &faces[1].1.new, scale, at)?;
+    for (face, change) in faces {
+        let before = found.len();
+        found.retain(|candidate| {
+            let Ok(curve) = &candidate.curve else {
+                return true;
+            };
+            let near = curve_eval(curve, project(curve, at)).0;
+            change
+                .nappe_height(near)
+                .is_none_or(|height| decide(height, scale) != Side::Neg)
+        });
+        if before > 0 && found.is_empty() {
+            return Err(ResurfaceError::ApexInFace { face });
+        }
+    }
+    Ok(found)
 }
 
 /// The candidate nearest `at`, certified nearer than every other.
@@ -112,10 +149,14 @@ pub(super) fn choose(
     let Some(best) = ranked.next() else {
         return Err(ResurfaceError::FacesNoLongerMeet { edge });
     };
-    if let Some(second) = ranked.next()
-        && decide(second.distance - best.distance, scale) != Side::Pos
-    {
-        return Err(ambiguous("choice among meeting curves", at));
+    for other in ranked {
+        let farther = match &other.curve {
+            Ok(BrepCurve::Intersection(curve)) => general::beyond(curve, at, best.distance),
+            _ => decide(other.distance - best.distance, scale) == Side::Pos,
+        };
+        if !farther {
+            return Err(ambiguous("choice among meeting curves", at));
+        }
     }
     Ok(best)
 }
@@ -268,6 +309,7 @@ fn coaxial(
                 curve,
                 touching: contact.touching,
                 distance: contact.point.dist(target),
+                crossed: false,
             }
         })
         .collect())
@@ -369,6 +411,7 @@ fn prismatic(
                 .map_err(collapsed),
             touching: contact.touching,
             distance: contact.point.norm(),
+            crossed: false,
         })
         .collect())
 }
@@ -466,6 +509,7 @@ fn rulings(
                 curve: Line::new(foot, u).map(BrepCurve::Line).map_err(collapsed),
                 touching,
                 distance: foot.dist(at),
+                crossed: false,
             }
         })
         .collect())
@@ -509,29 +553,26 @@ fn meridian_plane(
                     curve,
                     touching: false,
                     distance,
+                    crossed: false,
                 }
             })
             .collect(),
     ))
 }
 
-/// The ellipse in which a plane cuts a cylinder or a cone obliquely.
+/// The ellipse in which a plane cuts a cylinder or a cone obliquely; `None`
+/// for a plane that cuts a cone in another conic, and for any other pair.
 fn plane_section(
     edge: EdgeIx,
     a: &BrepSurface,
     b: &BrepSurface,
     scale: f64,
     at: Vec3,
-) -> Result<Candidate, ResurfaceError> {
-    let unsupported = |what| ResurfaceError::NonRepresentableMeeting { edge, what };
+) -> Result<Option<Candidate>, ResurfaceError> {
     let collapsed = |_| ResurfaceError::EdgeCollapses { edge };
     let (plane, other) = match (a, b) {
         (BrepSurface::Plane(p), other) | (other, BrepSurface::Plane(p)) => (p, other),
-        _ => {
-            return Err(unsupported(
-                "the faces meet in a curve outside lines, circles and ellipses",
-            ));
-        }
+        _ => return Ok(None),
     };
     let (n, p0) = (plane.frame().z(), plane.frame().origin());
     let ellipse = |center: Vec3, major: Vec3, r1: f64, r2: f64| {
@@ -561,14 +602,7 @@ fn plane_section(
             let cosine = n.dot(z);
             match decide((cosine.abs() - sin_a) * scale, scale) {
                 Side::Pos => {}
-                Side::On => {
-                    return Err(unsupported("a plane parallel to a ruling cuts a parabola"));
-                }
-                Side::Neg => {
-                    return Err(unsupported(
-                        "a plane shallower than the rulings cuts a hyperbola",
-                    ));
-                }
+                Side::On | Side::Neg => return Ok(None),
                 Side::Ambiguous => return Err(ambiguous("obliquity of a plane to a cone", at)),
             }
             // In the plane, with `u` along the projection of the axis and
@@ -590,15 +624,12 @@ fn plane_section(
                 d.abs() * sin_a / a2.sqrt(),
             )
         }
-        _ => {
-            return Err(unsupported(
-                "the faces meet in a curve outside lines, circles and ellipses",
-            ));
-        }
+        _ => return Ok(None),
     };
-    Ok(Candidate {
+    Ok(Some(Candidate {
         curve,
         touching: false,
         distance: 0.0,
-    })
+        crossed: false,
+    }))
 }

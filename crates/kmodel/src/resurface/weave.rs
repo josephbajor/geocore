@@ -16,6 +16,12 @@
 //! * [`Weave::fuse`] deletes an edge between two faces on one carrier;
 //! * [`Weave::flip`] replaces an edge between two faces by one between the
 //!   two faces at its ends;
+//! * [`Weave::regroup`] exchanges the closed edges between two faces for
+//!   others, fewer or more;
+//! * [`Weave::drop_faces`] removes faces together with the closed edges around
+//!   them;
+//! * [`Weave::pinch`] removes an edge and joins the edges on either side of
+//!   it past its two ends;
 //! * [`Weave::tidy`] drops faces left without boundary and joins edges
 //!   across vertices that lost their third face.
 
@@ -45,6 +51,8 @@ pub(super) struct Weave {
     /// Edges made by [`Weave::flip`]: their direction is read off their
     /// ends.
     pub(super) flipped: Vec<bool>,
+    /// Edges whose curve is already the new geometry, not the source's.
+    pub(super) placed: Vec<bool>,
     /// Edges whose ends changed.
     pub(super) edge_touched: Vec<bool>,
     /// Vertices whose faces changed.
@@ -95,6 +103,7 @@ impl Weave {
             faces: vec![true; brep.faces.len()],
             fresh: vec![false; edges],
             flipped: vec![false; edges],
+            placed: vec![false; edges],
             edge_touched: vec![false; edges],
             vertex_touched: vec![false; vertices],
             mass: vec![1.0; vertices],
@@ -182,6 +191,165 @@ impl Weave {
                 Some(a)
             }
         }
+    }
+
+    /// Exchange all closed edges between two faces for edges on the given
+    /// curves, which are already the new geometry and run the way the first
+    /// edge does along both faces. The first slots are kept; more curves
+    /// than edges open new ones.
+    pub(super) fn regroup(
+        &mut self,
+        faces: [FaceIx; 2],
+        edges: &[EdgeIx],
+        curves: &[BrepCurve],
+    ) -> Result<(), Tangled> {
+        let first = *edges.first().ok_or(Tangled)?;
+        let users = self.users()[first.0];
+        if !(users == faces || users == [faces[1], faces[0]]) {
+            return Err(Tangled);
+        }
+        let mut sources = Vec::new();
+        for &edge in edges {
+            self.unlink(edge);
+            for source in &self.brep.edges[edge.0].sources {
+                if !sources.contains(source) {
+                    sources.push(*source);
+                }
+            }
+        }
+        for (index, curve) in curves.iter().enumerate() {
+            let edge = edges.get(index).copied().unwrap_or_else(|| {
+                let slot = EdgeIx(self.brep.edges.len());
+                self.brep.edges.push(BrepEdge {
+                    curve: CurveIx(slot.0),
+                    span: EdgeSpan::Ring,
+                    sources: Vec::new(),
+                });
+                self.brep.curves.push(*curve);
+                for flags in [
+                    &mut self.edges,
+                    &mut self.fresh,
+                    &mut self.flipped,
+                    &mut self.placed,
+                    &mut self.edge_touched,
+                ] {
+                    flags.push(false);
+                }
+                slot
+            });
+            self.brep.curves[edge.0] = *curve;
+            self.brep.edges[edge.0].sources.clone_from(&sources);
+            self.edges[edge.0] = true;
+            self.fresh[edge.0] = true;
+            self.placed[edge.0] = true;
+            self.edge_touched[edge.0] = true;
+            for (face, sense) in users.into_iter().zip([Sense::Forward, Sense::Reversed]) {
+                self.brep.faces[face.0].loops.push(BrepLoop {
+                    uses: vec![EdgeUse { edge, sense }],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove faces and the closed edges around them. A face left without
+    /// boundary stays whole when its carrier is closed; on an open one
+    /// nothing could bound it.
+    pub(super) fn drop_faces(&mut self, gone: &[FaceIx], edges: &[EdgeIx]) -> Result<(), Tangled> {
+        for &edge in edges {
+            self.unlink(edge);
+        }
+        for face in gone {
+            self.faces[face.0] = false;
+            self.brep.faces[face.0].loops.clear();
+        }
+        for (f, face) in self.brep.faces.iter().enumerate() {
+            if self.faces[f] && face.loops.is_empty() && !self.boundless[f] {
+                match self.brep.surfaces[face.surface.0] {
+                    BrepSurface::Sphere(_) | BrepSurface::Torus(_) => self.boundless[f] = true,
+                    _ => return Err(Tangled),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove an edge between `faces` whose ends lie on one third face, and
+    /// join what it kept apart: the two edges of the third face with one of
+    /// `faces`, and the two with the other. Each end carries three edges.
+    pub(super) fn pinch(&mut self, edge: EdgeIx, faces: [FaceIx; 2]) -> Result<(), Tangled> {
+        let EdgeSpan::Bounded {
+            vertices: [x, y], ..
+        } = self.brep.edges[edge.0].span
+        else {
+            return Err(Tangled);
+        };
+        if x == y || self.degree(x) != 3 || self.degree(y) != 3 {
+            return Err(Tangled);
+        }
+        self.unlink(edge);
+        // `x` takes the edges of the first face, `y` those of the second.
+        let users = self.users();
+        for (e, record) in self.brep.edges.iter_mut().enumerate() {
+            let EdgeSpan::Bounded { vertices, .. } = &mut record.span else {
+                continue;
+            };
+            if !self.edges[e] || !vertices.iter().any(|v| *v == x || *v == y) {
+                continue;
+            }
+            let to = match faces.map(|f| users[e].contains(&f)) {
+                [true, false] => x,
+                [false, true] => y,
+                _ => return Err(Tangled),
+            };
+            for v in vertices.iter_mut().filter(|v| **v == x || **v == y) {
+                *v = to;
+            }
+            self.edge_touched[e] = true;
+        }
+        self.vertex_touched[x.0] = true;
+        self.vertex_touched[y.0] = true;
+        self.part()?;
+        self.tidy()
+    }
+
+    /// Part loops that no longer run from vertex to vertex: an edge that
+    /// kept two stretches of a boundary together is gone, and each closes on
+    /// itself.
+    fn part(&mut self) -> Result<(), Tangled> {
+        for f in 0..self.brep.faces.len() {
+            if !self.faces[f] {
+                continue;
+            }
+            let mut loops = Vec::new();
+            for boundary in &self.brep.faces[f].loops {
+                let uses = &boundary.uses;
+                let joined =
+                    |a: EdgeUse, b: EdgeUse| match (ends(&self.brep, a), ends(&self.brep, b)) {
+                        (Some(a), Some(b)) => a[1] == b[0],
+                        _ => true,
+                    };
+                let count = uses.len();
+                let breaks: Vec<usize> = (0..count)
+                    .filter(|&i| !joined(uses[(i + count - 1) % count], uses[i]))
+                    .collect();
+                if breaks.is_empty() {
+                    loops.push(boundary.clone());
+                }
+                for (k, &from) in breaks.iter().enumerate() {
+                    let to = breaks[(k + 1) % breaks.len()];
+                    let length = (to + count - from - 1) % count + 1;
+                    let part: Vec<EdgeUse> =
+                        (0..length).map(|i| uses[(from + i) % count]).collect();
+                    if !joined(part[length - 1], part[0]) {
+                        return Err(Tangled);
+                    }
+                    loops.push(BrepLoop { uses: part });
+                }
+            }
+            self.brep.faces[f].loops = loops;
+        }
+        Ok(())
     }
 
     /// Delete an edge whose two faces lie on one carrier: the faces become

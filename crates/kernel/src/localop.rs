@@ -260,8 +260,8 @@ pub enum LocalOpRefusal {
         /// A point on the source edge.
         at: Point3,
     },
-    /// New faces meet in a curve outside lines, circles and ellipses, or
-    /// coincide.
+    /// New faces coincide, or meet in a curve that is not resolved or, for a
+    /// closed edge, not closed.
     NonRepresentableMeeting {
         /// A point on the source edge.
         at: Point3,
@@ -398,6 +398,7 @@ impl Located<'_> {
                 BrepCurve::Line(line) => Some(line.eval(0.0)),
                 BrepCurve::Circle(circle) => Some(circle.eval(0.0)),
                 BrepCurve::Ellipse(ellipse) => Some(ellipse.eval(0.0)),
+                BrepCurve::Intersection(curve) => Some(curve.eval(0.0)),
                 _ => None,
             }
         });
@@ -633,9 +634,10 @@ impl PartEdit<'_> {
     /// [`DraftFacesRequest::new`] for the sign convention).
     ///
     /// Every edge and vertex next to a drafted face is solved again, and
-    /// faces and edges that vanish are missing from the result. The source body is left unchanged. Wrong-part and
-    /// stale identities are errors; every other failure is a refusal value
-    /// that leaves the part unchanged.
+    /// faces and edges that vanish are missing from the result; a fillet
+    /// nobody listed rolls along the faces it blends. The source body is left
+    /// unchanged. Wrong-part and stale identities are errors; every other
+    /// failure is a refusal value that leaves the part unchanged.
     pub fn draft_faces(
         &mut self,
         request: DraftFacesRequest,
@@ -697,6 +699,9 @@ impl PartEdit<'_> {
     }
 }
 
+#[cfg(test)]
+#[path = "localop_section_tests.rs"]
+mod section_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -52,6 +52,9 @@ pub(super) fn continuation(
     way: Option<f64>,
     scale: f64,
 ) -> Result<Option<Vec3>, ResurfaceError> {
+    if let BrepCurve::Intersection(curve) = curve {
+        return super::general::continuation(curve, surface, start, way, scale);
+    }
     let from = project(curve, start);
     let newton = refine(curve, surface, from, scale);
     if let (BrepCurve::Line(_), BrepSurface::Plane(_)) = (curve, surface) {

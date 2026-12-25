@@ -639,6 +639,12 @@ fn cut_cone_mass(place: &Frame, cut: CutCone, nodes: usize) -> Mass {
     kept.placed(area, place)
 }
 
+/// The measures alone of a cut frustum, for planes of any obliquity: also
+/// those steeper than the rulings, whose section is an ellipse.
+pub(crate) fn cut_cone_measures(place: &Frame, cut: CutCone) -> Mass {
+    cut_cone_mass(place, cut, NODES)
+}
+
 /// The ball `|p| ≤ ball` minus the cylinder of radius `radius` about the
 /// line `x = offset, y = 0`: two closed intersection edges when the cylinder
 /// passes inside the ball (`offset + radius < ball`), one when it breaks out
