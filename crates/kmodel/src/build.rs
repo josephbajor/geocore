@@ -11,6 +11,10 @@
 //! [`revolve_profile`] turns the same kind of profile about an axis in its
 //! plane, through a whole or a partial turn, into faces on planes,
 //! cylinders, cones, spheres and tori.
+//!
+//! [`sweep_profile`] carries the profile along a tangent-continuous path of
+//! lines and circular arcs, one extrusion or partial revolve per piece,
+//! assembled into one solid.
 
 use core::fmt;
 
@@ -28,13 +32,17 @@ use crate::brep::{
 mod profile;
 mod revolve;
 mod revolved;
+mod sweep;
 
 pub use revolve::{RevolveAxis, RevolveSweep, revolve_profile};
 pub use revolved::{cone, sphere, torus};
+pub use sweep::{PathPiece, sweep_profile};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_revolve;
+#[cfg(test)]
+mod tests_sweep;
 
 pub(crate) use profile::Seg;
 
@@ -189,6 +197,42 @@ pub enum BuildError {
         /// Offending loop.
         loop_index: usize,
     },
+    /// A sweep path has no piece.
+    EmptyPath,
+    /// A sweep path piece has a non-finite length, radius, angle, or
+    /// direction.
+    PathNonFinite {
+        /// Offending path piece.
+        piece: usize,
+    },
+    /// A sweep path piece has (near) zero length, radius, or angle, a
+    /// negative angle, or a zero direction.
+    DegeneratePathPiece {
+        /// Offending path piece.
+        piece: usize,
+    },
+    /// A sweep path arc, alone or merged with the arcs about the same axis
+    /// that it continues, turns a full turn or more.
+    FullTurnArc {
+        /// Path piece completing the turn.
+        piece: usize,
+    },
+    /// The swept profile reaches or crosses the axis of a path arc: the
+    /// arc's radius is too small for the profile.
+    ProfileReachesAxis {
+        /// Offending path piece.
+        piece: usize,
+    },
+    /// Two pieces of a sweep certifiably overlap in volume.
+    SweepSelfIntersection {
+        /// First path piece.
+        first: usize,
+        /// Second path piece.
+        second: usize,
+    },
+    /// A sweep path returns to its start without matching the start frame,
+    /// so its end would meet its start.
+    ClosureMismatch,
 }
 
 impl fmt::Display for BuildError {

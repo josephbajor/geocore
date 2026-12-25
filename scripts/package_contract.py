@@ -101,6 +101,7 @@ KERNEL_PACKAGE_FILES = {
     "src/shell.rs",
     "src/solid.rs",
     "src/step.rs",
+    "src/sweep.rs",
     "src/tessellation.rs",
     "src/transform.rs",
     "src/view/body.rs",

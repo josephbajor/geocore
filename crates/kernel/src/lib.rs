@@ -281,6 +281,7 @@ mod session;
 mod shell;
 mod solid;
 mod step;
+mod sweep;
 mod tessellation;
 mod transform;
 mod view;
@@ -384,6 +385,9 @@ pub use solid::{
 pub use step::{
     ExportStepRequest, ExportStepResult, ImportStepRequest, ImportStepResult, StepExportOutcome,
     StepExportRefusal, StepIgnoredEntity, StepImportOutcome, StepImportRefusal, StepLengthUnit,
+};
+pub use sweep::{
+    SweepOutcome, SweepPathFaultKind, SweepPathSegment, SweepRefusal, SweepRegionRequest,
 };
 pub use tessellation::{BodyMesh, EdgePolyline, FaceTriangleRange, TessellateBodyRequest};
 pub use transform::{

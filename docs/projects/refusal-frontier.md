@@ -250,6 +250,13 @@ Pin: `crates/kernel/src/shell.rs` owner tests and `crates/kmodel/src/offset/` te
 - [open] <!-- frontier-key: variant::ShellRefusal::OutsideDomain --> `variant::ShellRefusal::OutsideDomain` @ `crates/kernel/src/shell.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::ShellRefusal::SurfaceCollapses --> `variant::ShellRefusal::SurfaceCollapses` @ `crates/kernel/src/shell.rs`; [open] <!-- frontier-key: variant::ShellRefusal::UnequalTangentOffsets --> `variant::ShellRefusal::UnequalTangentOffsets` @ `crates/kernel/src/shell.rs`
 - [open] <!-- frontier-key: variant::ShellRefusal::VertexUnresolved --> `variant::ShellRefusal::VertexUnresolved` @ `crates/kernel/src/shell.rs`
 
+### SWEEP
+
+Pin: `crates/kernel/src/sweep.rs` and `crates/kmodel/src/build/tests_sweep.rs` owner tests. Missing: lowering of every valid swept solid; global self-intersection beyond carried interior probes. Dependencies: the general materialization path in `crates/kmodel`.
+- [open] <!-- frontier-key: variant::SweepRefusal::AssemblyRejected --> `variant::SweepRefusal::AssemblyRejected` @ `crates/kernel/src/sweep.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SweepRefusal::CandidateTopologyInvalid --> `variant::SweepRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/sweep.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SweepRefusal::ClosureMismatch --> `variant::SweepRefusal::ClosureMismatch` @ `crates/kernel/src/sweep.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SweepRefusal::InvalidPath --> `variant::SweepRefusal::InvalidPath` @ `crates/kernel/src/sweep.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SweepRefusal::InvalidRegion --> `variant::SweepRefusal::InvalidRegion` @ `crates/kernel/src/sweep.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SweepRefusal::RegionReachesAxis --> `variant::SweepRefusal::RegionReachesAxis` @ `crates/kernel/src/sweep.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SweepRefusal::SelfIntersection --> `variant::SweepRefusal::SelfIntersection` @ `crates/kernel/src/sweep.rs`
+
 ## Audited exclusions
 
 These are generic status/cause/error wrappers whose concrete producers are entries above, or ledger rows outside the implemented-path campaign. They are inventoried so a concrete boundary cannot hide behind them.
