@@ -302,19 +302,24 @@ fn a_deterministic_corruption_sweep_never_commits_a_faulty_body() {
     }
     // Committed bodies are corruptions below tolerance (or that leave a valid
     // form, such as a full-turn re-ranging); pinned for determinism.
-    assert_eq!(committed, 64, "committed corrupted forms");
+    // Flipped face senses on curved faces committed before the orientation
+    // gate (`check_orientation`) and are refused now (64 before it).
+    assert_eq!(committed, 49, "committed corrupted forms");
 }
 
-/// A face whose sense contradicts its loops passes the neutral check and the
-/// certified assembler's preflight; the Fast gate refuses it with a typed
-/// error in both tiers.
+/// A face whose sense contradicts its loops passes the structural check;
+/// the orientation gate refuses it before tier selection, and the general
+/// tier's own Fast rehearsal (entered directly, without the gate) refuses
+/// it too, before the caller's transaction is touched.
 #[test]
-fn a_flipped_face_sense_is_refused_by_the_fast_gate() {
+fn a_flipped_face_sense_is_refused_before_allocation() {
     let mut brep = block(&Frame::world(), [2.0, 3.0, 4.0]).unwrap();
     brep.faces[5].sense = flip(brep.faces[5].sense);
     assert!(matches!(
         lower(&brep),
-        Err(MaterializeError::FastFaults { solid: 0, .. })
+        Err(MaterializeError::Check(
+            BrepCheckError::FaceAreaNotPositive(FaceIx(5))
+        ))
     ));
     assert!(matches!(
         lower_general(&brep),

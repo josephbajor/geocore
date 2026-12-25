@@ -34,6 +34,7 @@ use crate::brep::{
 };
 
 pub(crate) mod bounds;
+mod orientation;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -180,6 +181,27 @@ pub enum BrepCheckError {
     /// its loops' windings about the axis do not cancel), or this could not
     /// be ruled out.
     ConeFaceApex(FaceIx),
+    /// A face's boundary integrals could not be evaluated, so its
+    /// orientation cannot be decided ([`check_orientation`]).
+    FaceNotMeasurable(FaceIx),
+    /// A face's area, integrated over its loops with the face on their
+    /// left, is not certifiably positive: its sense contradicts its loops.
+    FaceAreaNotPositive(FaceIx),
+    /// Two faces on one carrier surface share this edge with opposite
+    /// senses, so they overlap on one side of it.
+    FoldedFaces(EdgeIx),
+    /// The faces of one sense on one sphere or torus have more total area
+    /// than the carrier (one is read as its complement); the last face of
+    /// the group is named.
+    CarrierOvercovered(FaceIx),
+    /// A shell's enclosed volume does not have the sign of its role
+    /// (positive for the exterior shell, negative for a cavity).
+    ShellVolumeSign {
+        /// Solid owning the shell.
+        solid: usize,
+        /// `0` for the outer shell, `1 + k` for cavity `k`.
+        shell: usize,
+    },
 }
 
 impl fmt::Display for BrepCheckError {
@@ -189,6 +211,8 @@ impl fmt::Display for BrepCheckError {
 }
 
 impl std::error::Error for BrepCheckError {}
+
+pub use orientation::check_orientation;
 
 /// Verify every documented [`crate::brep`] convention on `brep`.
 ///

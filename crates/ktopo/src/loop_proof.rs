@@ -103,7 +103,8 @@ pub(crate) struct PlanarLoopLayout {
 /// chart.
 ///
 /// Polygonal plane loops use exact projected predicates. A single-fin circle
-/// on a plane and a full-period constant-height line on a cylinder use the
+/// on a plane and a full-period constant-height line on a cylinder, cone,
+/// sphere, or torus use the
 /// exact sign of their stored pcurve parameter correspondence and fin sense,
 /// after topology-owned whole-fin incidence succeeds. Periodic chart closure
 /// is therefore proven without sampling or inventing a duplicate seam
@@ -167,11 +168,19 @@ pub(crate) fn certify_loop_orientation(
         {
             traversal_orientation([use_.edge_to_pcurve().scale(), 1.0], fin.sense)
         }
-        (SurfaceGeom::Cylinder(_), Curve2dGeom::Line(line))
-            if line.dir().y == 0.0
-                && line.dir().x != 0.0
-                && (matches!(use_.closure_winding(), Some([1 | -1, 0]))
-                    || bounded_full_period && use_.closure_winding().is_none()) =>
+        // A whole-period horizontal line on any surface whose `u` is the
+        // angle about an axis (cylinder, cone, sphere, torus): its chart
+        // traversal direction is the sign of its `u` rate.
+        (
+            SurfaceGeom::Cylinder(_)
+            | SurfaceGeom::Cone(_)
+            | SurfaceGeom::Sphere(_)
+            | SurfaceGeom::Torus(_),
+            Curve2dGeom::Line(line),
+        ) if line.dir().y == 0.0
+            && line.dir().x != 0.0
+            && (matches!(use_.closure_winding(), Some([1 | -1, 0]))
+                || bounded_full_period && use_.closure_winding().is_none()) =>
         {
             traversal_orientation([line.dir().x, use_.edge_to_pcurve().scale()], fin.sense)
         }
