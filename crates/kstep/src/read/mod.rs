@@ -1,0 +1,218 @@
+//! STEP import of analytic solids.
+//!
+//! [`read_step`] parses the exchange structure, finds every
+//! `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS` (whether or not product
+//! structure reaches it), interprets the length unit and uncertainty of the
+//! representation context that holds it, places it through assembly
+//! transforms (`REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION` with
+//! `ITEM_DEFINED_TRANSFORMATION`; one output solid per placement), builds the
+//! raw neutral form, verifies vertices on curves and curves on surfaces, and
+//! normalizes it with [`kmodel::normalize`]. Everything outside the subset
+//! that belongs to a returned solid is a typed refusal.
+
+mod geom;
+mod model;
+mod orient;
+mod placement;
+mod topo;
+mod units;
+
+use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
+use kmodel::brep::Brep;
+use kmodel::normalize::normalize;
+
+use crate::error::StepReadError;
+use crate::part21::{self, Param};
+use model::Model;
+use placement::Rigid;
+use topo::SolidBuilder;
+
+/// Largest accepted [`ReadOptions::max_nesting`].
+pub const MAX_NESTING_CAP: usize = 256;
+
+/// Reader limits and tolerances.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadOptions {
+    /// Lower bound of the verification tolerance in metres. The tolerance is
+    /// the larger of this and the file's stated length uncertainty.
+    pub min_tolerance: f64,
+    /// Bound on aggregate nesting in the exchange structure (capped at
+    /// [`MAX_NESTING_CAP`] so parsing never exhausts the stack).
+    pub max_nesting: usize,
+    /// Bound on the number of placed solids produced from one file.
+    pub max_solids: usize,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            min_tolerance: LINEAR_RESOLUTION,
+            max_nesting: 64,
+            max_solids: 4096,
+        }
+    }
+}
+
+/// A non-fatal observation about an imported file.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum StepNote {
+    /// Schema identifiers declared in `FILE_SCHEMA`.
+    Schema(Vec<String>),
+    /// Instances of this entity type were not needed for any solid
+    /// (product structure, presentation, pcurve-free parameter data, ...).
+    IgnoredEntities {
+        /// Entity name (complex instances: partial names joined by `+`).
+        entity: String,
+        /// Number of instances.
+        count: usize,
+    },
+    /// A solid outside any representation context was read in metres with
+    /// the minimum tolerance.
+    AssumedUnits {
+        /// The solid instance name.
+        solid: u64,
+    },
+    /// A solid is instanced more than once by assembly placements.
+    Instanced {
+        /// The solid instance name.
+        solid: u64,
+        /// Number of placements.
+        placements: usize,
+    },
+}
+
+/// One imported solid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedSolid {
+    /// The solid in the neutral form (normalized, in metres, placed).
+    pub brep: Brep,
+    /// Instance name of the `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS`.
+    pub entity: u64,
+    /// Verification tolerance used, in metres.
+    pub tolerance: f64,
+}
+
+/// The result of [`read_step`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StepImport {
+    /// Solids in instance-name order, each once per placement.
+    pub solids: Vec<ImportedSolid>,
+    /// Non-fatal notes.
+    pub notes: Vec<StepNote>,
+}
+
+/// Read raw bytes; they must be UTF-8 (ASCII is the Part 21 alphabet).
+pub fn read_step_bytes(bytes: &[u8], options: &ReadOptions) -> Result<StepImport, StepReadError> {
+    let text = core::str::from_utf8(bytes).map_err(|e| StepReadError::NotText {
+        offset: e.valid_up_to(),
+    })?;
+    read_step(text, options)
+}
+
+/// Read the solids of a STEP file (see the module docs).
+pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepReadError> {
+    let ex = part21::parse(text, options.max_nesting.min(MAX_NESTING_CAP))?;
+    let m = Model::new(&ex);
+    let mut notes = Vec::new();
+    let schemas = schema_names(&ex);
+    if !schemas.is_empty() {
+        notes.push(StepNote::Schema(schemas));
+    }
+    let index = placement::Index::build(&m)?;
+    let mut out = Vec::new();
+    for (&solid, reps) in &index.solids {
+        let at = m.at(solid);
+        let (units, rep) = match reps.as_slice() {
+            [] => match units::file_units(&m)? {
+                Some(u) => (u, None),
+                None => {
+                    notes.push(StepNote::AssumedUnits { solid });
+                    (units::Units::METRE, None)
+                }
+            },
+            [rep, rest @ ..] => {
+                let u = index.rep_units(&m, *rep)?;
+                for r in rest {
+                    if index.group(*r) != index.group(*rep) || index.rep_units(&m, *r)? != u {
+                        return Err(StepReadError::Placement {
+                            at,
+                            reason: "solid belongs to several unrelated representations",
+                        });
+                    }
+                }
+                (u, Some(*rep))
+            }
+        };
+        let tolerance = units
+            .uncertainty
+            .unwrap_or(0.0)
+            .max(options.min_tolerance)
+            .max(LINEAR_RESOLUTION);
+        let mut builder = SolidBuilder::new(&m, units.length, tolerance);
+        builder.solid(solid, at)?;
+        let tols = Tolerances::with_linear(tolerance).map_err(|_| StepReadError::Units {
+            at,
+            reason: "tolerance is not finite",
+        })?;
+        let local = normalize(&builder.brep, tols)
+            .map_err(|error| StepReadError::Normalize { solid: at, error })?;
+        // `normalize` keeps faces in order.
+        for (f, &id) in local.faces.iter().zip(&builder.face_ids) {
+            let area = orient::face_area(&local, f).unwrap_or(f64::NAN);
+            if area.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                return Err(StepReadError::InconsistentOrientation {
+                    face: m.at(id),
+                    area,
+                });
+            }
+        }
+        let placements = match rep {
+            Some(rep) => index.placements(&m, rep, options.max_solids)?,
+            None => vec![Rigid::IDENTITY],
+        };
+        if placements.len() > 1 {
+            notes.push(StepNote::Instanced {
+                solid,
+                placements: placements.len(),
+            });
+        }
+        for p in placements {
+            if out.len() >= options.max_solids {
+                return Err(StepReadError::LimitExceeded {
+                    what: "placed solids",
+                    limit: options.max_solids,
+                });
+            }
+            let brep = p
+                .apply(&local)
+                .map_err(|reason| StepReadError::Placement { at, reason })?;
+            out.push(ImportedSolid {
+                brep,
+                entity: solid,
+                tolerance,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(StepReadError::NoSolids);
+    }
+    for (entity, count) in m.unvisited() {
+        notes.push(StepNote::IgnoredEntities { entity, count });
+    }
+    Ok(StepImport { solids: out, notes })
+}
+
+fn schema_names(ex: &part21::Exchange) -> Vec<String> {
+    let mut names = Vec::new();
+    for rec in ex.header.iter().filter(|r| r.name == "FILE_SCHEMA") {
+        if let Some(Param::List(items)) = rec.params.first() {
+            for item in items {
+                if let Param::Str(s) = item {
+                    names.push(s.clone());
+                }
+            }
+        }
+    }
+    names
+}

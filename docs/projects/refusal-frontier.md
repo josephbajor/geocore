@@ -115,6 +115,11 @@ Pin: `crates/kops/tests/*` and owner tests. Missing: exact intersection carrier 
 - [open] <!-- frontier-key: variant::IntersectionError::UnsupportedCurveSurfacePair --> `variant::IntersectionError::UnsupportedCurveSurfacePair` @ `crates/kops/src/intersect/error.rs`; [open] <!-- frontier-key: variant::IntersectionError::UnsupportedSurfacePair --> `variant::IntersectionError::UnsupportedSurfacePair` @ `crates/kops/src/intersect/error.rs`
 - [open] <!-- frontier-key: variant::ProofCoverage::Incomplete --> `variant::ProofCoverage::Incomplete` @ `crates/kops/src/intersect/nurbs_surface_march.rs`
 
+### KSTEP
+
+Pin: `crates/kstep/src/tests/robustness.rs` (`malformed_inputs_yield_specific_errors`). Missing: STEP entity classes and neutral-form carriers beyond Plane/Cylinder faces and Line/Circle edges. Dependencies: critical-path rung 6 carrier breadth.
+- [open] <!-- frontier-key: variant::StepReadError::Unsupported --> `variant::StepReadError::Unsupported` @ `crates/kstep/src/error.rs`; [open] <!-- frontier-key: variant::StepWriteError::UnsupportedCarrier --> `variant::StepWriteError::UnsupportedCarrier` @ `crates/kstep/src/error.rs`
+
 ### KTOPO
 
 Pin: owner tests and `crates/ktopo/tests/*`. Missing: a stated obligation in an existing topology theorem. Dependencies: exact carriers and incidence evidence.

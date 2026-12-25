@@ -4,3 +4,27 @@
 //! exchange files. It works purely on the plain-value [`kmodel::brep::Brep`]
 //! form: export consumes a `Brep`, import produces one, and the store boundary
 //! stays in `kmodel`.
+//!
+//! * [`write_step`] writes an AP214 (`AUTOMOTIVE_DESIGN`) file with product
+//!   structure, SI (or millimetre) units, and one `MANIFOLD_SOLID_BREP` /
+//!   `BREP_WITH_VOIDS` per solid; output is byte-deterministic.
+//! * [`read_step`] parses any Part 21 file, resolves the solids of the
+//!   supported analytic subset (plane and cylinder faces, line and circle
+//!   edges), scales them to metres, places them through assembly transforms,
+//!   verifies the geometry against the file's uncertainty, and normalizes
+//!   them with [`kmodel::normalize`]. Anything else inside a solid is a typed
+//!   [`StepReadError`].
+
+mod error;
+mod part21;
+mod read;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+pub use error::{At, StepReadError, StepWriteError};
+pub use read::{
+    ImportedSolid, MAX_NESTING_CAP, ReadOptions, StepImport, StepNote, read_step, read_step_bytes,
+};
+pub use write::{LengthUnit, WriteOptions, format_real, format_string, write_step};
