@@ -10,9 +10,15 @@
 //! after adding a scale-aware floating-point guard, so rounding in the bound
 //! itself cannot admit an incidence that exact arithmetic would refuse by
 //! more than the guard. Line/Circle × Plane/Cylinder use closed-form bounds.
-//! Every other admitted pair samples the edge span: a line or conic that
-//! meets an algebraic surface of degree `d` in more than `2d` points lies on
-//! it, so nine samples decide incidence on quadrics and on the torus.
+//! Every other pair uses the certified whole-span bounds of [`bounds`]
+//! (implicit residuals expanded symbolically in interval arithmetic), so an
+//! admitted edge lies within tolerance of the surface at every parameter,
+//! not only at samples.
+//!
+//! A cone face must not contain or touch its apex: every edge it uses keeps
+//! a certified distance above the tolerance from the apex, all its edges lie
+//! on one nappe, and the angular windings of its loops about the axis sum to
+//! zero (a single loop winding once would bound the apex disc).
 
 use core::fmt;
 
@@ -27,6 +33,7 @@ use crate::brep::{
     Brep, BrepCurve, BrepShell, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx, VertexIx,
 };
 
+pub(crate) mod bounds;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -168,6 +175,11 @@ pub enum BrepCheckError {
     },
     /// The form contains no solid.
     NoSolid,
+    /// A cone face contains or touches its carrier's apex (an edge passes
+    /// within tolerance of the apex, the face's edges lie on both nappes, or
+    /// its loops' windings about the axis do not cancel), or this could not
+    /// be ruled out.
+    ConeFaceApex(FaceIx),
 }
 
 impl fmt::Display for BrepCheckError {
@@ -191,7 +203,8 @@ pub fn check_brep(brep: &Brep, tolerances: Tolerances) -> Result<(), BrepCheckEr
     let shell_of_face = check_shells(brep)?;
     check_uses(brep, &shell_of_face)?;
     check_connectivity(brep)?;
-    check_incidence(brep, tolerance)
+    check_incidence(brep, tolerance)?;
+    check_cone_apices(brep, tolerance)
 }
 
 fn check_indices(brep: &Brep) -> Result<(), BrepCheckError> {
@@ -594,74 +607,114 @@ pub(crate) fn edge_on_surface(
         (BrepCurve::Line(_), _, None) => false,
         // No straight line lies on a sphere or a ring torus.
         (BrepCurve::Line(_), BrepSurface::Sphere(_) | BrepSurface::Torus(_), _) => false,
-        _ => sampled_on_surface(curve, range, surface, tolerance),
+        _ => bounds::Carrier::of(curve, range)
+            .and_then(|carrier| bounds::distance_bound(&carrier, surface))
+            .is_some_and(|bound| bound <= tolerance),
     }
 }
 
-/// Samples deciding incidence of a line or conic on a surface of degree at
-/// most four (more than twice the degree).
-const INCIDENCE_SAMPLES: usize = 9;
+/// Most samples one edge may take when measuring its winding about a cone
+/// axis; a span needing more is refused rather than guessed.
+const WINDING_SAMPLE_LIMIT: usize = 1 << 16;
 
-/// Whether evenly spaced points of the span (or of one full turn for `None`)
-/// all lie on `surface` within tolerance.
-fn sampled_on_surface(
+fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
+    for (index, face) in brep.faces.iter().enumerate() {
+        let BrepSurface::Cone(cone) = brep.surfaces[face.surface.0] else {
+            continue;
+        };
+        let refused = BrepCheckError::ConeFaceApex(FaceIx(index));
+        let (apex, guard) =
+            bounds::cone_apex(cone.frame(), cone.radius(), cone.half_angle()).ok_or(refused)?;
+        let axis = cone.frame().z();
+        let (sin_a, cos_a) = sincos(cone.half_angle());
+        let mut nappe: Option<bool> = None;
+        let mut total = 0.0_f64;
+        for loop_ in &face.loops {
+            for use_ in &loop_.uses {
+                let edge = &brep.edges[use_.edge.0];
+                let curve = &brep.curves[edge.curve.0];
+                let range = match edge.span {
+                    EdgeSpan::Bounded { range, .. } => Some(range),
+                    EdgeSpan::Ring => None,
+                };
+                let carrier = bounds::Carrier::of(curve, range).ok_or(refused)?;
+                let reach = bounds::least_distance(&carrier, apex).ok_or(refused)? - guard;
+                // On the cone within tolerance, |h| ≥ reach cos α - tol and
+                // ρ ≥ reach sin α - tol; both must stay clear of zero.
+                let height_floor = reach * cos_a - tolerance;
+                let radius_floor = reach * sin_a - tolerance;
+                if reach.is_nan()
+                    || reach <= tolerance
+                    || height_floor <= 0.0
+                    || radius_floor <= 0.0
+                {
+                    return Err(refused);
+                }
+                let (lo, hi) = range.unwrap_or((0.0, FULL_TURN));
+                let start = eval_curve(curve, lo);
+                let upper = (start - apex).dot(axis) > 0.0;
+                if nappe
+                    .replace(upper)
+                    .is_some_and(|previous| previous != upper)
+                {
+                    return Err(refused);
+                }
+                let advance = angular_advance(curve, (lo, hi), apex, cone.frame(), radius_floor)
+                    .ok_or(refused)?;
+                total += match use_.sense {
+                    Sense::Forward => advance,
+                    Sense::Reversed => -advance,
+                };
+            }
+        }
+        let turns = (total / FULL_TURN).round();
+        if turns != 0.0 || (total - turns * FULL_TURN).abs() > 0.25 * FULL_TURN {
+            return Err(refused);
+        }
+    }
+    Ok(())
+}
+
+/// Continuous change of the angle about the cone axis along a span whose
+/// distance from the axis stays above `radius_floor`. The span is sampled
+/// finely enough that consecutive samples turn by less than an eighth of a
+/// turn, so unwrapping cannot skip a revolution.
+fn angular_advance(
     curve: &BrepCurve,
-    range: Option<(f64, f64)>,
-    surface: &BrepSurface,
-    tolerance: f64,
-) -> bool {
-    let (lo, hi, steps) = match range {
-        Some((lo, hi)) => (lo, hi, INCIDENCE_SAMPLES - 1),
-        // The last sample of a full turn would repeat the first.
-        None => (0.0, FULL_TURN, INCIDENCE_SAMPLES),
+    (lo, hi): (f64, f64),
+    apex: Point3,
+    frame: &kgeom::frame::Frame,
+    radius_floor: f64,
+) -> Option<f64> {
+    let speed = match curve {
+        BrepCurve::Line(line) => line.dir().norm(),
+        BrepCurve::Circle(circle) => circle.radius(),
+        BrepCurve::Ellipse(ellipse) => ellipse.major_radius(),
     };
-    (0..INCIDENCE_SAMPLES).all(|sample| {
-        let point = eval_curve(curve, lo + (hi - lo) * sample as f64 / steps as f64);
-        let (distance, scale) = distance_to_surface(surface, point);
-        within(distance, scale, tolerance)
-    })
-}
-
-/// Distance from `point` to `surface` and the coordinate scale of the
-/// computation. For a cone the value is exact away from the apex, where
-/// regular faces lie.
-fn distance_to_surface(surface: &BrepSurface, point: Point3) -> (f64, f64) {
-    let axial = |frame: &kgeom::frame::Frame| {
-        let offset = point - frame.origin();
-        let height = offset.dot(frame.z());
-        (radial(offset, frame.z()).norm(), height)
-    };
-    match surface {
-        BrepSurface::Plane(plane) => {
-            let frame = plane.frame();
-            let distance = (point - frame.origin()).dot(frame.z()).abs();
-            (distance, magnitude(&[point, frame.origin()]))
-        }
-        BrepSurface::Cylinder(cylinder) => {
-            let (rho, _) = axial(cylinder.frame());
-            let scale = magnitude(&[point, cylinder.frame().origin()]).max(cylinder.radius());
-            ((rho - cylinder.radius()).abs(), scale)
-        }
-        BrepSurface::Cone(cone) => {
-            let (rho, height) = axial(cone.frame());
-            let (sin, cos) = sincos(cone.half_angle());
-            // In the meridian half-plane the cone is `rho = |r + h tan a|`.
-            let radius = (cone.radius() + height * sin / cos).abs();
-            let scale = magnitude(&[point, cone.frame().origin()]).max(radius);
-            ((rho - radius).abs() * cos, scale)
-        }
-        BrepSurface::Sphere(sphere) => {
-            let center = sphere.frame().origin();
-            let scale = magnitude(&[point, center]).max(sphere.radius());
-            (((point - center).norm() - sphere.radius()).abs(), scale)
-        }
-        BrepSurface::Torus(torus) => {
-            let (rho, height) = axial(torus.frame());
-            let tube = Vec3::new(rho - torus.major_radius(), height, 0.0).norm();
-            let scale = magnitude(&[point, torus.frame().origin()]).max(torus.major_radius());
-            ((tube - torus.minor_radius()).abs(), scale)
-        }
+    let length = speed * (hi - lo);
+    let needed = (length / (radius_floor * 0.25 * core::f64::consts::PI)).ceil();
+    if !needed.is_finite() || needed > WINDING_SAMPLE_LIMIT as f64 {
+        return None;
     }
+    let samples = (needed as usize).max(8);
+    let angle = |t: f64| {
+        let offset = eval_curve(curve, t) - apex;
+        kcore::math::atan2(offset.dot(frame.y()), offset.dot(frame.x()))
+    };
+    let mut previous = angle(lo);
+    let mut total = 0.0;
+    for step in 1..=samples {
+        let current = angle(lo + (hi - lo) * step as f64 / samples as f64);
+        let mut delta = current - previous;
+        if delta > core::f64::consts::PI {
+            delta -= FULL_TURN;
+        } else if delta < -core::f64::consts::PI {
+            delta += FULL_TURN;
+        }
+        total += delta;
+        previous = current;
+    }
+    total.is_finite().then_some(total)
 }
 
 /// A segment lies on a plane iff both ends do: distance is affine along it.

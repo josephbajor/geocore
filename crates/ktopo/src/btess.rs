@@ -75,6 +75,7 @@ use kgeom::vec::{Point3, Vec2};
 use kgraph::{EvalContext, EvalResult};
 use std::collections::HashSet;
 use std::hash::Hash;
+mod band;
 mod error;
 mod offset;
 mod policy;
@@ -1217,6 +1218,9 @@ struct UvChain {
     close_uv: Vec2,
     winding: [i64; 2],
     source_v: LoopSourceVerticalRange,
+    /// Certified `[u, v]` ranges in the pcurves' charts, chart shifts
+    /// included (see [`band`]).
+    chart_range: [LoopSourceVerticalRange; 2],
 }
 
 /// Source-proof status for one loop's complete vertical coordinate range.
@@ -1490,6 +1494,7 @@ struct RawUvChain {
     close: RawUvSample,
     declared_winding: Option<[i64; 2]>,
     source_v: LoopSourceVerticalRange,
+    chart_range: [LoopSourceVerticalRange; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -1558,11 +1563,8 @@ fn loop_source_vertical_range(
         if use_.chart().period_shifts()[1] != 0 {
             return Ok(LoopSourceVerticalRange::Unavailable);
         }
-        let Some(range) = store.get(use_.curve())?.as_curve().source_affine_range(
-            use_.range(),
-            Vec2::new(0.0, 1.0),
-            0.0,
-        ) else {
+        let Some(range) = band::source_coordinate_range(store.get(use_.curve())?, use_.range(), 1)
+        else {
             return Ok(LoopSourceVerticalRange::Unavailable);
         };
         result = Some(match result {
@@ -1616,6 +1618,10 @@ fn loop_chain(
         None
     };
     let source_v = loop_source_vertical_range(store, fins, chart.periods[1])?;
+    let chart_range = [
+        band::loop_chart_range(store, fins, 0, chart.periods[0])?,
+        band::loop_chart_range(store, fins, 1, chart.periods[1])?,
+    ];
     let fin_at = |index: usize| {
         if reverse {
             fins[fins.len() - 1 - index]
@@ -1727,6 +1733,7 @@ fn loop_chain(
         close,
         declared_winding,
         source_v,
+        chart_range,
     })
 }
 
@@ -1771,6 +1778,7 @@ fn chain_uv(
         close_uv,
         winding,
         source_v: raw.source_v,
+        chart_range: raw.chart_range,
     })
 }
 
@@ -2276,6 +2284,30 @@ fn face_case_b(
     work: &mut BodyTessellationWork<'_, '_, '_>,
 ) -> Result<Vec<[u32; 3]>> {
     let s = require_leaf_surface(sg)?;
+    if band::winds_in_v_only(&chains) {
+        // A band winding in `v`: tessellate in the transposed chart.
+        let transposed = band::Transposed::new(sg).ok_or(TessellationError::Unsupported {
+            capability: PROCEDURAL_LEAF_ALGORITHM,
+        })?;
+        let chains = band::transpose_chains(chains);
+        return face_band(&transposed, None, chains, !flip, acc, opts, ctx, work);
+    }
+    face_band(s, Some(sg), chains, flip, acc, opts, ctx, work)
+}
+
+/// The seam-cut band of [`face_case_b`] on `s`; `cap_surface` is the store
+/// surface when a single winding loop may bound a spherical cap.
+#[allow(clippy::too_many_arguments)]
+fn face_band(
+    s: &dyn Surface,
+    cap_surface: Option<&SurfaceGeom>,
+    chains: Vec<UvChain>,
+    flip: bool,
+    acc: &mut MeshAcc,
+    opts: &TessOptions,
+    ctx: Ctx,
+    work: &mut BodyTessellationWork<'_, '_, '_>,
+) -> Result<Vec<[u32; 3]>> {
     let pu = s.periodicity()[0].ok_or(Error::InvalidGeometry {
         reason: "winding loop on a non-periodic surface direction",
     })?;
@@ -2299,6 +2331,12 @@ fn face_case_b(
         // A single winding loop bounds a polar cap: the missing second
         // boundary is the pole contained in the face.
         (Some(c), None) | (None, Some(c)) => {
+            let Some(sg) = cap_surface else {
+                return Err(Error::InvalidGeometry {
+                    reason: "single-winding loop is only supported as a spherical polar cap",
+                }
+                .into());
+            };
             return face_case_cap(sg, c, holes, acc, FaceRun { flip, opts, ctx }, work);
         }
         (None, None) => {
@@ -2308,7 +2346,21 @@ fn face_case_b(
             .into());
         }
     };
-    certify_periodic_loop_vertical_order(&bottom, &top)?;
+    let pv = s.periodicity()[1];
+    let mut top = top;
+    match pv {
+        Some(period) => {
+            let lift = band::periodic_band_shift(&bottom, &top, period)?;
+            for uv in &mut top.uvs {
+                uv.y += lift;
+            }
+            top.close_uv.y += lift;
+        }
+        None => certify_periodic_loop_vertical_order(&bottom, &top)?,
+    }
+
+    let (mut bottom, mut top) = (bottom, top);
+    band::clear_seam(&mut bottom, &mut top, &holes, pu);
 
     // Anchor the top chain so its end (low-u side) sits on the bottom
     // chain's branch; the seams connect chain endpoints.
@@ -2380,12 +2432,18 @@ fn face_case_b(
     for h in holes {
         let hu = h.uvs.iter().map(|p| p.x).sum::<f64>() / h.uvs.len() as f64;
         let hs = pu * ((bu - hu) / pu).round();
+        // Across a periodic `v` the hole goes to the copy nearest the band.
+        let vs = pv.map_or(0.0, |period| {
+            let mean = |c: &UvChain| c.uvs.iter().map(|p| p.y).sum::<f64>() / c.uvs.len() as f64;
+            let middle = 0.5 * (mean(&bottom) + mean(&top));
+            period * ((middle - mean(&h)) / period).round()
+        });
         let (points, ids) = collect_prepared_pairs(
             h.uvs.len(),
             h.uvs
                 .into_iter()
                 .zip(h.ids.into_iter())
-                .map(|(uv, id)| (uv + Vec2::new(hs, 0.0), id)),
+                .map(|(uv, id)| (uv + Vec2::new(hs, vs), id)),
             work,
         )?;
         loops_pts.push(points);
@@ -4478,6 +4536,7 @@ mod tests {
                 ids,
                 winding: [0, 0],
                 source_v: LoopSourceVerticalRange::Pcurveless,
+                chart_range: [LoopSourceVerticalRange::Pcurveless; 2],
             });
         }
 
@@ -4522,6 +4581,7 @@ mod tests {
             uvs: points,
             winding: [0, 0],
             source_v: LoopSourceVerticalRange::Pcurveless,
+            chart_range: [LoopSourceVerticalRange::Pcurveless; 2],
         }
     }
 

@@ -66,6 +66,7 @@ use crate::brep::{
 use crate::check::{BrepCheckError, FULL_TURN, check_brep};
 
 pub(crate) mod charts;
+mod curved;
 pub(crate) mod general;
 mod incidence;
 mod lineage;
@@ -73,11 +74,19 @@ mod seam;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
+mod tests_curved;
+#[cfg(test)]
+mod tests_ellipse;
+#[cfg(test)]
 mod tests_general;
 #[cfg(test)]
 mod tests_lineage;
 #[cfg(test)]
 mod tests_negative;
+#[cfg(test)]
+mod tests_negative_curved;
+#[cfg(test)]
+mod tests_sphere_arcs;
 #[cfg(test)]
 mod tests_winding;
 
@@ -103,13 +112,34 @@ pub enum MaterializeError {
         /// Face whose surface the span leaves.
         face: FaceIx,
     },
-    /// The form uses a carrier class this lowering does not build yet: a
-    /// cone, sphere, or torus surface, or an ellipse curve.
+    /// The certified tier's analytic shell input has no slot for a carrier
+    /// class (cone, sphere, torus, ellipse); such forms go to the general
+    /// tier, so this is internal to tier selection.
     CarrierClass {
         /// First such surface, if any.
         surface: Option<SurfaceIx>,
         /// First such curve, if any.
         curve: Option<CurveIx>,
+    },
+    /// A face's loops do not form a layout the store can chart and
+    /// tessellate on its surface (see the `curved` planner): for example two
+    /// sphere poles inside one face, a loop winding twice, or band loops in
+    /// the order opposite to the face sense.
+    ChartLayout {
+        /// Offending face.
+        face: FaceIx,
+        /// What is missing.
+        reason: &'static str,
+    },
+    /// A face's sense contradicts its shell role where that is decidable
+    /// from the face alone: a face without loops covers its whole closed
+    /// surface, whose natural normal points out of the enclosed region, so
+    /// it must be `Forward` as an exterior shell and `Reversed` as a cavity.
+    FaceSense {
+        /// Offending face.
+        face: FaceIx,
+        /// The contradiction.
+        reason: &'static str,
     },
     /// A pcurve, carrier, or face domain could not be constructed.
     Geometry {
@@ -202,20 +232,6 @@ pub fn materialize_with_report(
     tolerances: Tolerances,
 ) -> Result<Vec<MaterializedBody>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
-    let surface = brep
-        .surfaces
-        .iter()
-        .position(|surface| !matches!(surface, BrepSurface::Plane(_) | BrepSurface::Cylinder(_)));
-    let curve = brep
-        .curves
-        .iter()
-        .position(|curve| !matches!(curve, BrepCurve::Line(_) | BrepCurve::Circle(_)));
-    if surface.is_some() || curve.is_some() {
-        return Err(MaterializeError::CarrierClass {
-            surface: surface.map(SurfaceIx),
-            curve: curve.map(CurveIx),
-        });
-    }
     let tolerance = tolerances.linear();
     let tier = match certified_plan(transaction, brep, tolerance) {
         Some(plan) => {

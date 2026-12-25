@@ -43,8 +43,9 @@ pub(super) struct FinPlan {
     pub(super) edge: EdgeIx,
     /// Traversal sense.
     pub(super) sense: Sense,
-    /// Parameter-space curve on the authored chart.
-    pub(super) curve: Curve2dGeom,
+    /// Parameter-space curve on the authored chart; `None` lowers the fin
+    /// without a pcurve (the store inverts the surface along the edge).
+    pub(super) curve: Option<Curve2dGeom>,
     /// Edge-to-pcurve affine map `(scale, offset)`.
     pub(super) map: (f64, f64),
     /// Active pcurve parameter range.
@@ -62,6 +63,9 @@ pub(super) struct FacePlan {
     pub(super) domain: Option<FaceDomain>,
     /// Planned fins per loop, in loop and use order.
     pub(super) loops: Vec<Vec<FinPlan>>,
+    /// Store surface replacing the neutral carrier's descriptor (a re-framed
+    /// sphere or cone); `None` lowers the neutral descriptor unchanged.
+    pub(super) surface: Option<ktopo::geom::SurfaceGeom>,
 }
 
 struct Use {
@@ -86,7 +90,14 @@ fn geometry(face: FaceIx, edge: Option<EdgeIx>, reason: &'static str) -> Materia
 }
 
 /// Plan every loop of `face`.
-pub(super) fn plan_face(brep: &Brep, face: FaceIx) -> Result<FacePlan, MaterializeError> {
+pub(super) fn plan_face(
+    brep: &Brep,
+    face: FaceIx,
+    tolerance: f64,
+) -> Result<FacePlan, MaterializeError> {
+    if super::curved::applies(brep, face) {
+        return super::curved::plan_face(brep, face, tolerance);
+    }
     let record =
         brep.faces
             .get(face.0)
@@ -187,6 +198,7 @@ pub(super) fn plan_face(brep: &Brep, face: FaceIx) -> Result<FacePlan, Materiali
     Ok(FacePlan {
         domain,
         loops: planned,
+        surface: None,
     })
 }
 
@@ -218,7 +230,7 @@ fn fin_plan(face: FaceIx, use_: Use, shift: i32) -> Result<FinPlan, MaterializeE
     Ok(FinPlan {
         edge: use_.edge,
         sense: use_.sense,
-        curve,
+        curve: Some(curve),
         map: (map.scale(), map.offset()),
         range: ParamRange::new(q0.min(q1), q0.max(q1)),
         chart: if shift == 0 {
@@ -312,7 +324,10 @@ pub(super) fn snap_rulings(face: FaceIx, uses: &mut [Snap<'_>]) -> Result<(), Ma
 /// bit-equal circle pcurves that meet across a period shift (it widens the
 /// shift and reports the shared endpoint as an overlap); distinct carriers
 /// are reported as a coincident-carrier proof gap instead.
-fn decorrelate_circles(face: FaceIx, fins: &mut [FinPlan]) -> Result<(), MaterializeError> {
+pub(super) fn decorrelate_circles(
+    face: FaceIx,
+    fins: &mut [FinPlan],
+) -> Result<(), MaterializeError> {
     const TURNS: [f64; 4] = [
         0.0,
         core::f64::consts::PI,
@@ -322,7 +337,7 @@ fn decorrelate_circles(face: FaceIx, fins: &mut [FinPlan]) -> Result<(), Materia
     let circles: Vec<Option<kgeom::curve2d::Circle2d>> = fins
         .iter()
         .map(|fin| match fin.curve {
-            Curve2dGeom::Circle(circle) => Some(circle),
+            Some(Curve2dGeom::Circle(circle)) => Some(circle),
             _ => None,
         })
         .collect();
@@ -351,7 +366,7 @@ fn decorrelate_circles(face: FaceIx, fins: &mut [FinPlan]) -> Result<(), Materia
         let fin = &mut fins[index];
         let repeated = kgeom::curve2d::Circle2d::new(circle.center(), circle.radius(), rotated)
             .map_err(|_| geometry(face, Some(fin.edge), "repeated circle pcurve is degenerate"))?;
-        fin.curve = Curve2dGeom::Circle(repeated);
+        fin.curve = Some(Curve2dGeom::Circle(repeated));
         fin.map.1 -= turn;
         fin.range = ParamRange::new(fin.range.lo - turn, fin.range.hi - turn);
     }

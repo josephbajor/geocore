@@ -1,11 +1,30 @@
 //! Reading committed `ktopo` solids into the neutral [`Brep`] form.
 //!
-//! [`extract_solid`] admits one solid body whose faces lie on planes and
-//! cylinders and whose edges have an exact line or circle carrier, whatever
-//! the stored descriptor class (plain `Line`/`Circle` or a graph-verified
-//! intersection whose retained carrier is a line or circle). Store order is
-//! preserved for faces, loops, and uses; geometry handles shared in the store
-//! are shared as indices. Everything else is a typed refusal.
+//! [`extract_solid`] admits one solid body whose faces lie on planes,
+//! cylinders, cones, spheres, and tori and whose edges have an exact line,
+//! circle, or ellipse carrier, whatever the stored descriptor class (plain
+//! descriptors or a graph-verified intersection whose retained carrier is a
+//! line or circle). Store order is preserved for faces, loops, and uses;
+//! geometry handles shared in the store are shared as indices. Everything
+//! else is a typed refusal.
+//!
+//! The store's own forms are normalized to the neutral conventions:
+//!
+//! * a face with no loop is admitted on a sphere or torus (the whole
+//!   closed surface);
+//! * a cone face on the store cone's `v < apex` nappe (whose store normal
+//!   points toward the axis) is read onto the same cone re-framed about its
+//!   apex (`origin' = 2·apex − origin`, `z' = −z`), on whose main nappe the
+//!   store normal is the neutral natural normal, so the face sense carries
+//!   over unchanged;
+//! * a seam (an edge one face of a periodic surface uses twice, once in
+//!   each direction) is removed: both uses are dropped and the remaining
+//!   use runs are re-chained into closed loops by shared vertices (a loop
+//!   left empty, as around a sphere pole, disappears);
+//! * a closed bounded edge (one vertex at both ends of a full turn of a
+//!   circle or ellipse) becomes a ring when no other edge uses its vertex,
+//!   and is otherwise split at its mid-parameter by a new vertex;
+//! * entities used only by removed seams are dropped.
 
 use core::fmt;
 use std::collections::HashMap;
@@ -21,7 +40,11 @@ use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
-use crate::check::{BrepCheckError, FULL_TURN, check_brep};
+use crate::check::{BrepCheckError, FULL_TURN, check_brep, eval_curve};
+use kgeom::frame::Frame;
+use kgeom::surface::Cone;
+use kgeom::vec::Point3;
+use ktopo::entity::Sense;
 
 #[cfg(test)]
 mod tests;
@@ -38,20 +61,23 @@ pub enum ExtractError {
     NoSolidRegion,
     /// A solid region has no shell.
     EmptyRegion,
-    /// A face lies on a surface outside the Plane/Cylinder classes.
+    /// A face lies on a surface outside the plane, cylinder, cone, sphere,
+    /// and torus classes.
     UnsupportedSurface(FaceId),
-    /// A face has no loop (a closed-surface face).
+    /// A face has no loop but its surface is not a sphere or torus.
     FaceWithoutLoop(FaceId),
     /// An edge has no curve or carries a tolerance.
     TolerantEdge(EdgeId),
     /// A vertex carries a tolerance.
     TolerantVertex(VertexId),
-    /// An edge's exact carrier is neither a line nor a circle.
+    /// An edge's exact carrier is not a line, circle, or ellipse.
     UnsupportedCurve(EdgeId),
     /// An edge's bounds and vertices are not one of the bounded or ring forms,
     /// or a closed edge has a vertex.
     UnsupportedEdgeForm(EdgeId),
-    /// An edge is used twice by the same face.
+    /// An edge is used twice by the same face and is not a removable seam
+    /// (a non-periodic surface, equal senses, or the remaining uses do not
+    /// re-chain into closed loops).
     SeamEdge(EdgeId),
     /// An edge is not used by exactly two fins.
     NonManifoldEdge(EdgeId),
@@ -91,6 +117,7 @@ pub fn extract_solid(store: &Store, body: BodyId) -> Result<Brep, ExtractError> 
         curves: HashMap::new(),
         vertices: HashMap::new(),
         edges: HashMap::new(),
+        far_nappes: HashMap::new(),
     };
     for &region in &body_entity.regions {
         let region = store.get(region)?;
@@ -111,6 +138,12 @@ pub fn extract_solid(store: &Store, body: BodyId) -> Result<Brep, ExtractError> 
     if reader.brep.solids.is_empty() {
         return Err(ExtractError::NoSolidRegion);
     }
+    reader.remove_seams()?;
+    // Drop what only seams used before deciding whether a closed edge's
+    // vertex is shared.
+    reader.compact();
+    reader.close_rings();
+    reader.compact();
     reader.refuse_seams_and_open_edges()?;
     check_brep(&reader.brep, Tolerances::default()).map_err(ExtractError::Convention)?;
     Ok(reader.brep)
@@ -125,6 +158,8 @@ struct Reader<'a> {
     curves: HashMap<CurveId, CurveIx>,
     vertices: HashMap<VertexId, VertexIx>,
     edges: HashMap<EdgeId, EdgeIx>,
+    /// Apex-re-framed cones, by the store surface they re-frame.
+    far_nappes: HashMap<SurfaceId, SurfaceIx>,
 }
 
 impl Reader<'_> {
@@ -139,8 +174,13 @@ impl Reader<'_> {
 
     fn face(&mut self, face_id: FaceId) -> Result<FaceIx, ExtractError> {
         let face = self.store.get(face_id)?;
-        let surface = self.surface(face_id, face.surface)?;
-        if face.loops.is_empty() {
+        let mut surface = self.surface(face_id, face.surface)?;
+        if face.loops.is_empty()
+            && !matches!(
+                self.brep.surfaces.get(surface.0),
+                Some(BrepSurface::Sphere(_) | BrepSurface::Torus(_))
+            )
+        {
             return Err(ExtractError::FaceWithoutLoop(face_id));
         }
         let mut loops = Vec::with_capacity(face.loops.len());
@@ -155,6 +195,15 @@ impl Reader<'_> {
                 });
             }
             loops.push(BrepLoop { uses });
+        }
+        if let Some(BrepSurface::Cone(cone)) = self.brep.surfaces.get(surface.0).copied()
+            && let Some(point) = loops
+                .iter()
+                .flat_map(|loop_| &loop_.uses)
+                .find_map(|use_| self.edge_point(use_.edge))
+            && (point - cone.apex()).dot(cone.frame().z()) < 0.0
+        {
+            surface = self.far_nappe(face.surface, &cone)?;
         }
         self.brep.faces.push(BrepFace {
             surface,
@@ -172,6 +221,9 @@ impl Reader<'_> {
         let surface = match self.store.surface(handle)? {
             SurfaceGeom::Plane(plane) => BrepSurface::Plane(*plane),
             SurfaceGeom::Cylinder(cylinder) => BrepSurface::Cylinder(*cylinder),
+            SurfaceGeom::Cone(cone) => BrepSurface::Cone(*cone),
+            SurfaceGeom::Sphere(sphere) => BrepSurface::Sphere(*sphere),
+            SurfaceGeom::Torus(torus) => BrepSurface::Torus(*torus),
             _ => return Err(ExtractError::UnsupportedSurface(face)),
         };
         self.brep.surfaces.push(surface);
@@ -187,6 +239,7 @@ impl Reader<'_> {
         let curve = match self.store.curve(handle)? {
             CurveGeom::Line(line) => BrepCurve::Line(*line),
             CurveGeom::Circle(circle) => BrepCurve::Circle(*circle),
+            CurveGeom::Ellipse(ellipse) => BrepCurve::Ellipse(*ellipse),
             CurveGeom::Intersection(intersection) => {
                 let carrier = intersection.carrier();
                 match (carrier.as_line(), carrier.as_circle()) {
@@ -230,9 +283,22 @@ impl Reader<'_> {
             return Err(ExtractError::TolerantEdge(handle));
         };
         let curve = self.curve(handle, curve_handle)?;
-        let is_circle = matches!(self.brep.curves.get(curve.0), Some(BrepCurve::Circle(_)));
+        let is_circle = matches!(
+            self.brep.curves.get(curve.0),
+            Some(BrepCurve::Circle(_) | BrepCurve::Ellipse(_))
+        );
         let span = match (edge.bounds, edge.vertices) {
             (None, [None, None]) if is_circle => EdgeSpan::Ring,
+            (Some((lo, hi)), [Some(start), Some(end)])
+                if start == end && is_circle && full_turn(lo, hi) =>
+            {
+                // Normalized to a ring or split by `close_rings`.
+                let vertex = self.vertex(start)?;
+                EdgeSpan::Bounded {
+                    range: (lo, hi),
+                    vertices: [vertex, vertex],
+                }
+            }
             (Some((lo, hi)), [Some(start), Some(end)]) if start != end => {
                 let range = if is_circle {
                     normalize_arc(lo, hi).ok_or(ExtractError::UnsupportedEdgeForm(handle))?
@@ -256,6 +322,281 @@ impl Reader<'_> {
         Ok(index)
     }
 
+    /// A point on an edge: its start vertex, or a ring's parameter-zero point.
+    fn edge_point(&self, edge: EdgeIx) -> Option<Point3> {
+        let record = self.brep.edges.get(edge.0)?;
+        match record.span {
+            EdgeSpan::Bounded { vertices, .. } => {
+                self.brep.vertices.get(vertices[0].0).map(|v| v.point)
+            }
+            EdgeSpan::Ring => Some(eval_curve(self.brep.curves.get(record.curve.0)?, 0.0)),
+        }
+    }
+
+    /// The cone re-framed about its apex, so the far nappe becomes the main
+    /// one (shared per store surface).
+    fn far_nappe(&mut self, handle: SurfaceId, cone: &Cone) -> Result<SurfaceIx, ExtractError> {
+        if let Some(index) = self.far_nappes.get(&handle) {
+            return Ok(*index);
+        }
+        let apex = cone.apex();
+        let frame = cone.frame();
+        let geometry = |_| ExtractError::Store("cone re-framing failed".to_owned());
+        let flipped =
+            Frame::new(apex + (apex - frame.origin()), -frame.z(), frame.x()).map_err(geometry)?;
+        let mirrored = Cone::new(flipped, cone.radius(), cone.half_angle()).map_err(geometry)?;
+        self.brep.surfaces.push(BrepSurface::Cone(mirrored));
+        let index = SurfaceIx(self.brep.surfaces.len() - 1);
+        self.far_nappes.insert(handle, index);
+        Ok(index)
+    }
+
+    fn use_ends(&self, use_: EdgeUse) -> Option<[Option<VertexIx>; 2]> {
+        match self.brep.edges.get(use_.edge.0)?.span {
+            EdgeSpan::Ring => Some([None, None]),
+            EdgeSpan::Bounded { vertices, .. } => Some(match use_.sense {
+                Sense::Forward => [Some(vertices[0]), Some(vertices[1])],
+                Sense::Reversed => [Some(vertices[1]), Some(vertices[0])],
+            }),
+        }
+    }
+
+    /// Drop every seam (an edge a face of a periodic surface uses exactly
+    /// twice, in opposite directions) and re-chain the remaining use runs
+    /// into closed loops by shared vertices, in store order.
+    fn remove_seams(&mut self) -> Result<(), ExtractError> {
+        for face_index in 0..self.brep.faces.len() {
+            let face = &self.brep.faces[face_index];
+            let periodic = matches!(
+                self.brep.surfaces.get(face.surface.0),
+                Some(
+                    BrepSurface::Cylinder(_)
+                        | BrepSurface::Cone(_)
+                        | BrepSurface::Sphere(_)
+                        | BrepSurface::Torus(_)
+                )
+            );
+            if !periodic {
+                continue;
+            }
+            let mut tally: Vec<(EdgeIx, Vec<Sense>)> = Vec::new();
+            for use_ in face.loops.iter().flat_map(|loop_| &loop_.uses) {
+                match tally.iter_mut().find(|(edge, _)| *edge == use_.edge) {
+                    Some((_, senses)) => senses.push(use_.sense),
+                    None => tally.push((use_.edge, vec![use_.sense])),
+                }
+            }
+            let seams: Vec<EdgeIx> = tally
+                .iter()
+                .filter(|(_, senses)| matches!(senses[..], [a, b] if a != b))
+                .map(|(edge, _)| *edge)
+                .collect();
+            let Some(&first_seam) = seams.first() else {
+                continue;
+            };
+            let refusal = || {
+                let source = self.brep.edges[first_seam.0].sources.first().copied();
+                source.map_or(
+                    ExtractError::Store("seam edge has no source".to_owned()),
+                    ExtractError::SeamEdge,
+                )
+            };
+            let mut kept: Vec<BrepLoop> = Vec::new();
+            let mut runs: Vec<Vec<EdgeUse>> = Vec::new();
+            for loop_ in &face.loops {
+                let Some(cut) = loop_.uses.iter().position(|u| seams.contains(&u.edge)) else {
+                    kept.push(loop_.clone());
+                    continue;
+                };
+                let count = loop_.uses.len();
+                let mut run = Vec::new();
+                for step in 1..=count {
+                    let use_ = loop_.uses[(cut + step) % count];
+                    if seams.contains(&use_.edge) {
+                        if !run.is_empty() {
+                            runs.push(core::mem::take(&mut run));
+                        }
+                    } else {
+                        run.push(use_);
+                    }
+                }
+            }
+            let ends = |run: &[EdgeUse]| -> Option<(VertexIx, VertexIx)> {
+                let first = self.use_ends(*run.first()?)?[0]?;
+                let last = self.use_ends(*run.last()?)?[1]?;
+                Some((first, last))
+            };
+            let mut used = vec![false; runs.len()];
+            for start in 0..runs.len() {
+                if used[start] {
+                    continue;
+                }
+                used[start] = true;
+                let mut uses = runs[start].clone();
+                let (origin, mut end) = ends(&uses).ok_or_else(refusal)?;
+                while end != origin {
+                    let next = (0..runs.len())
+                        .find(|&k| !used[k] && ends(&runs[k]).is_some_and(|(s, _)| s == end))
+                        .ok_or_else(refusal)?;
+                    used[next] = true;
+                    uses.extend_from_slice(&runs[next]);
+                    end = ends(&runs[next]).ok_or_else(refusal)?.1;
+                }
+                kept.push(BrepLoop { uses });
+            }
+            self.brep.faces[face_index].loops = kept;
+        }
+        Ok(())
+    }
+
+    /// Turn each closed bounded edge into a ring, or split it at its
+    /// mid-parameter when another edge uses its vertex.
+    fn close_rings(&mut self) {
+        for index in 0..self.brep.edges.len() {
+            let EdgeSpan::Bounded { range, vertices } = self.brep.edges[index].span else {
+                continue;
+            };
+            if vertices[0] != vertices[1] {
+                continue;
+            }
+            let shared = self.brep.edges.iter().enumerate().any(|(other, edge)| {
+                other != index
+                    && matches!(edge.span, EdgeSpan::Bounded { vertices: ends, .. }
+                        if ends.contains(&vertices[0]))
+            });
+            if !shared {
+                self.brep.edges[index].span = EdgeSpan::Ring;
+                continue;
+            }
+            let middle = 0.5 * range.0 + 0.5 * range.1;
+            let curve = self.brep.edges[index].curve;
+            let point = eval_curve(&self.brep.curves[curve.0], middle);
+            self.brep.vertices.push(BrepVertex {
+                point,
+                source: None,
+            });
+            let split = VertexIx(self.brep.vertices.len() - 1);
+            let first = normalize_arc(range.0, middle).unwrap_or((range.0, middle));
+            let second = normalize_arc(middle, range.1).unwrap_or((middle, range.1));
+            self.brep.edges[index].span = EdgeSpan::Bounded {
+                range: first,
+                vertices: [vertices[0], split],
+            };
+            let sources = self.brep.edges[index].sources.clone();
+            self.brep.edges.push(BrepEdge {
+                curve,
+                span: EdgeSpan::Bounded {
+                    range: second,
+                    vertices: [split, vertices[0]],
+                },
+                sources,
+            });
+            let (a, b) = (EdgeIx(index), EdgeIx(self.brep.edges.len() - 1));
+            for face in &mut self.brep.faces {
+                for loop_ in &mut face.loops {
+                    let mut uses = Vec::with_capacity(loop_.uses.len() + 1);
+                    for use_ in &loop_.uses {
+                        match (use_.edge == a, use_.sense) {
+                            (false, _) => uses.push(*use_),
+                            (true, Sense::Forward) => uses.extend([
+                                EdgeUse {
+                                    edge: a,
+                                    sense: Sense::Forward,
+                                },
+                                EdgeUse {
+                                    edge: b,
+                                    sense: Sense::Forward,
+                                },
+                            ]),
+                            (true, Sense::Reversed) => uses.extend([
+                                EdgeUse {
+                                    edge: b,
+                                    sense: Sense::Reversed,
+                                },
+                                EdgeUse {
+                                    edge: a,
+                                    sense: Sense::Reversed,
+                                },
+                            ]),
+                        }
+                    }
+                    loop_.uses = uses;
+                }
+            }
+        }
+    }
+
+    /// Drop surfaces, edges, curves, and vertices no face uses any longer,
+    /// keeping the order of the rest.
+    fn compact(&mut self) {
+        let brep = &mut self.brep;
+        let mut surface_used = vec![false; brep.surfaces.len()];
+        let mut edge_used = vec![false; brep.edges.len()];
+        for face in &brep.faces {
+            if let Some(slot) = surface_used.get_mut(face.surface.0) {
+                *slot = true;
+            }
+            for use_ in face.loops.iter().flat_map(|loop_| &loop_.uses) {
+                if let Some(slot) = edge_used.get_mut(use_.edge.0) {
+                    *slot = true;
+                }
+            }
+        }
+        let mut curve_used = vec![false; brep.curves.len()];
+        let mut vertex_used = vec![false; brep.vertices.len()];
+        for (edge, _) in brep.edges.iter().zip(&edge_used).filter(|(_, used)| **used) {
+            if let Some(slot) = curve_used.get_mut(edge.curve.0) {
+                *slot = true;
+            }
+            if let EdgeSpan::Bounded { vertices, .. } = edge.span {
+                for vertex in vertices {
+                    if let Some(slot) = vertex_used.get_mut(vertex.0) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        let remap = |used: &[bool]| -> Vec<usize> {
+            let mut next = 0;
+            used.iter()
+                .map(|&keep| {
+                    let index = next;
+                    next += usize::from(keep);
+                    index
+                })
+                .collect()
+        };
+        let (surfaces, edges, curves, vertices) = (
+            remap(&surface_used),
+            remap(&edge_used),
+            remap(&curve_used),
+            remap(&vertex_used),
+        );
+        let keep = |used: &[bool]| used.to_vec();
+        let mut flags = keep(&surface_used).into_iter();
+        brep.surfaces.retain(|_| flags.next().unwrap_or(false));
+        let mut flags = keep(&curve_used).into_iter();
+        brep.curves.retain(|_| flags.next().unwrap_or(false));
+        let mut flags = keep(&vertex_used).into_iter();
+        brep.vertices.retain(|_| flags.next().unwrap_or(false));
+        let mut flags = keep(&edge_used).into_iter();
+        brep.edges.retain(|_| flags.next().unwrap_or(false));
+        for edge in &mut brep.edges {
+            edge.curve = CurveIx(curves.get(edge.curve.0).copied().unwrap_or(edge.curve.0));
+            if let EdgeSpan::Bounded { vertices: ends, .. } = &mut edge.span {
+                for vertex in ends {
+                    *vertex = VertexIx(vertices.get(vertex.0).copied().unwrap_or(vertex.0));
+                }
+            }
+        }
+        for face in &mut brep.faces {
+            face.surface = SurfaceIx(surfaces.get(face.surface.0).copied().unwrap_or(0));
+            for use_ in face.loops.iter_mut().flat_map(|loop_| &mut loop_.uses) {
+                use_.edge = EdgeIx(edges.get(use_.edge.0).copied().unwrap_or(use_.edge.0));
+            }
+        }
+    }
+
     /// Refuse seams and non-manifold edges with store identities before the
     /// generic convention check reports them by index.
     fn refuse_seams_and_open_edges(&self) -> Result<(), ExtractError> {
@@ -271,6 +612,11 @@ impl Reader<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether an increasing window is one full turn (within rounding).
+fn full_turn(lo: f64, hi: f64) -> bool {
+    lo.is_finite() && hi.is_finite() && ((hi - lo) - FULL_TURN).abs() <= 1.0e-9 * FULL_TURN
 }
 
 /// Shift an increasing arc window so it starts in `[0, 2π)`; refuse a window

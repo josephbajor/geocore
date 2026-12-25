@@ -8,9 +8,10 @@
 //! neutral solid with regions `[void, solid]`, the exterior shell first in
 //! the solid region, and each cavity shell appended to the solid region with
 //! one matching empty void region appended to the body. Within a body one
-//! surface node is shared per [`crate::brep::SurfaceIx`] and one curve node
-//! per [`crate::brep::CurveIx`]; each vertex has its own point and each fin
-//! its own pcurve node. Lineage is recorded after allocation through
+//! surface node is shared per distinct store descriptor (faces of one
+//! neutral surface share it unless the planner re-framed the carrier for a
+//! face) and one curve node per [`crate::brep::CurveIx`]; each vertex has
+//! its own point and each fin with a pcurve its own pcurve node. Lineage is recorded after allocation through
 //! [`Transaction::record_assembly_lineage`].
 
 use std::collections::BTreeMap;
@@ -18,7 +19,7 @@ use std::collections::BTreeMap;
 use kcore::error::Error;
 use ktopo::entity::{
     Body, BodyId, BodyKind, CurveId, Edge, EdgeId, Face, FaceId, Fin, FinPcurve, Loop, ParamMap1d,
-    Region, RegionKind, Shell, ShellId, SurfaceId, Vertex, VertexId,
+    Region, RegionKind, Sense, Shell, ShellId, SurfaceId, Vertex, VertexId,
 };
 use ktopo::geom::{CurveGeom, SurfaceGeom};
 use ktopo::transaction::{AssemblyStore, Transaction};
@@ -46,8 +47,9 @@ pub(super) fn assemble(
     tolerance: f64,
 ) -> Result<Vec<BodyId>, MaterializeError> {
     certify(brep, tolerance)?;
+    closed_face_senses(brep)?;
     let plans = (0..brep.faces.len())
-        .map(|face| plan_face(brep, FaceIx(face)))
+        .map(|face| plan_face(brep, FaceIx(face), tolerance))
         .collect::<Result<Vec<_>, _>>()?;
     rehearse(brep, &plans)?;
     let mut handles = Handles {
@@ -111,6 +113,35 @@ fn rehearse(brep: &Brep, plans: &[FacePlan]) -> Result<(), MaterializeError> {
     Ok(())
 }
 
+/// A face without loops is its whole closed surface (sphere or torus),
+/// whose natural normal points out of the region it encloses: it must be
+/// `Forward` in an exterior shell and `Reversed` in a cavity.
+fn closed_face_senses(brep: &Brep) -> Result<(), MaterializeError> {
+    for solid in &brep.solids {
+        let shells = core::iter::once((&solid.outer, Sense::Forward))
+            .chain(solid.cavities.iter().map(|shell| (shell, Sense::Reversed)));
+        for (shell, required) in shells {
+            for &face in &shell.faces {
+                let Some(record) = brep.faces.get(face.0) else {
+                    continue;
+                };
+                if record.loops.is_empty() && record.sense != required {
+                    return Err(MaterializeError::FaceSense {
+                        face,
+                        reason: match required {
+                            Sense::Forward => "a closed exterior face must face its natural normal",
+                            Sense::Reversed => {
+                                "a closed cavity face must face against its natural normal"
+                            }
+                        },
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Certified tolerant incidence of every vertex on its carriers and every
 /// edge span on both using surfaces.
 fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
@@ -158,7 +189,8 @@ fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
 /// Geometry nodes shared within one body.
 #[derive(Default)]
 struct BodyGeometry {
-    surfaces: BTreeMap<SurfaceIx, SurfaceId>,
+    /// Surface nodes by exact descriptor, in insertion order.
+    surfaces: Vec<(SurfaceGeom, SurfaceId)>,
     curves: BTreeMap<CurveIx, CurveId>,
 }
 
@@ -269,7 +301,7 @@ fn allocate_shell(
     for &face in &shell.faces {
         let record = brep.faces.get(face.0).ok_or(missing("face index"))?;
         let plan = plans.get(face.0).ok_or(missing("face plan"))?;
-        let surface = surface_node(store, brep, record.surface, geometry)?;
+        let surface = surface_node(store, brep, record.surface, plan, geometry)?;
         let handle = store.add(Face {
             shell: shell_id,
             loops: Vec::new(),
@@ -343,18 +375,27 @@ fn allocate_loops(
                 .copied()
                 .flatten()
                 .ok_or(missing("fin edge was not allocated"))?;
-            let curve = store.insert_pcurve(fin.curve.clone())?;
-            let mut use_ =
-                FinPcurve::new(curve, fin.range, ParamMap1d::affine(fin.map.0, fin.map.1)?)?
+            let pcurve = match &fin.curve {
+                Some(geometry) => {
+                    let curve = store.insert_pcurve(geometry.clone())?;
+                    let mut use_ = FinPcurve::new(
+                        curve,
+                        fin.range,
+                        ParamMap1d::affine(fin.map.0, fin.map.1)?,
+                    )?
                     .with_chart(fin.chart);
-            if let Some(winding) = fin.closure {
-                use_ = use_.with_closure_winding(winding);
-            }
+                    if let Some(winding) = fin.closure {
+                        use_ = use_.with_closure_winding(winding);
+                    }
+                    Some(use_)
+                }
+                None => None,
+            };
             let fin_id = store.add(Fin {
                 parent: loop_id,
                 edge,
                 sense: fin.sense,
-                pcurve: Some(use_),
+                pcurve,
             });
             store.get_mut(edge)?.fins.push(fin_id);
             fin_ids.push(fin_id);
@@ -364,25 +405,35 @@ fn allocate_loops(
     Ok(())
 }
 
+/// The face's surface node: the neutral carrier's node shared per
+/// [`SurfaceIx`], or, for a face planned on a re-framed carrier, a node
+/// shared with every other face of the body re-framed to the same
+/// descriptor.
 fn surface_node(
     store: &mut AssemblyStore<'_>,
     brep: &Brep,
     surface: SurfaceIx,
+    plan: &FacePlan,
     geometry: &mut BodyGeometry,
 ) -> Result<SurfaceId, Error> {
-    if let Some(handle) = geometry.surfaces.get(&surface) {
-        return Ok(*handle);
-    }
-    let descriptor = match brep.surfaces.get(surface.0) {
+    let natural = match brep.surfaces.get(surface.0) {
         Some(BrepSurface::Plane(plane)) => SurfaceGeom::Plane(*plane),
         Some(BrepSurface::Cylinder(cylinder)) => SurfaceGeom::Cylinder(*cylinder),
-        Some(BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_)) => {
-            return Err(missing("surface class is not lowered"));
-        }
+        Some(BrepSurface::Cone(cone)) => SurfaceGeom::Cone(*cone),
+        Some(BrepSurface::Sphere(sphere)) => SurfaceGeom::Sphere(*sphere),
+        Some(BrepSurface::Torus(torus)) => SurfaceGeom::Torus(*torus),
         None => return Err(missing("surface index")),
     };
-    let handle = store.insert_surface(descriptor)?;
-    geometry.surfaces.insert(surface, handle);
+    let descriptor = plan.surface.clone().unwrap_or(natural);
+    if let Some((_, handle)) = geometry
+        .surfaces
+        .iter()
+        .find(|(known, _)| *known == descriptor)
+    {
+        return Ok(*handle);
+    }
+    let handle = store.insert_surface(descriptor.clone())?;
+    geometry.surfaces.push((descriptor, handle));
     Ok(handle)
 }
 
@@ -398,7 +449,7 @@ fn curve_node(
     let descriptor = match brep.curves.get(curve.0) {
         Some(BrepCurve::Line(line)) => CurveGeom::Line(*line),
         Some(BrepCurve::Circle(circle)) => CurveGeom::Circle(*circle),
-        Some(BrepCurve::Ellipse(_)) => return Err(missing("curve class is not lowered")),
+        Some(BrepCurve::Ellipse(ellipse)) => CurveGeom::Ellipse(*ellipse),
         None => return Err(missing("curve index")),
     };
     let handle = store.insert_curve(descriptor)?;

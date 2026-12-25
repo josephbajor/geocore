@@ -95,8 +95,13 @@ pub(super) fn edge_surface_bound(
         (BrepCurve::Circle(circle), BrepSurface::Cylinder(cylinder)) => {
             circle_cylinder(circle, cylinder)
         }
-        // No certified bound yet for cones, spheres, tori, or ellipses.
-        _ => None,
+        // No straight line lies on a sphere or a ring torus.
+        (BrepCurve::Line(_), BrepSurface::Sphere(_) | BrepSurface::Torus(_)) => None,
+        // Every other pair: the symbolic implicit-residual bound.
+        _ => crate::check::bounds::distance_bound(
+            &crate::check::bounds::Carrier::of(curve, range)?,
+            surface,
+        ),
     }
 }
 
@@ -160,8 +165,10 @@ fn circle_cylinder(circle: &Circle, cylinder: &Cylinder) -> Option<f64> {
 pub(super) fn vertex_curve_bound(curve: &BrepCurve, parameter: f64, point: Point3) -> Option<f64> {
     let t = exact(parameter)?;
     let on_curve = match curve {
-        // No certified bound yet.
-        BrepCurve::Ellipse(_) => return None,
+        BrepCurve::Ellipse(_) => {
+            let carrier = crate::check::bounds::Carrier::of(curve, Some((parameter, parameter)))?;
+            return crate::check::bounds::vertex_bound(&carrier, parameter, point);
+        }
         BrepCurve::Line(line) => Box3::of(line.origin())?.add(Box3::of(line.dir())?.scale(t)),
         BrepCurve::Circle(circle) => {
             let (sin, cos) = kcore::math::sincos(parameter);

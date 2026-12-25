@@ -25,7 +25,7 @@ use crate::check::FULL_TURN;
 
 /// Charted traversal endpoints of one planned fin.
 fn ends(fin: &FinPlan) -> Option<(Point2, Point2)> {
-    let Curve2dGeom::Line(line) = &fin.curve else {
+    let Some(Curve2dGeom::Line(line)) = &fin.curve else {
         return None;
     };
     let ascending = (fin.map.0 > 0.0) == (fin.sense == Sense::Forward);

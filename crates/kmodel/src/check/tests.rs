@@ -486,3 +486,190 @@ fn arbitrary_nonsense_never_panics() {
         let _ = check_brep(&brep, Tolerances::default());
     }
 }
+
+/// Cone faces: frustums pass; a face containing, touching, or straddling
+/// the apex is refused.
+#[test]
+fn cone_faces_must_stay_clear_of_the_apex() {
+    use kgeom::curve::Circle;
+    use kgeom::surface::Cone;
+    let tolerances = Tolerances::default();
+    for (base, top) in [(2.0, 0.5), (0.5, 2.0)] {
+        let frustum = crate::build::cone(&world(), base, top, 3.0).unwrap();
+        check_brep(&frustum, tolerances).unwrap();
+    }
+    // A top ring within the linear tolerance of the apex.
+    let pinched = crate::build::cone(&world(), 1.0, 5.0e-9, 1.0).unwrap();
+    assert!(matches!(
+        check_brep(&pinched, tolerances),
+        Err(E::ConeFaceApex(_))
+    ));
+    let ring_solid = |rings: &[(f64, f64, Sense)], cone: Cone| {
+        // Discs at the given heights closing a single cone face.
+        let mut brep = Brep::default();
+        brep.surfaces.push(BrepSurface::Cone(cone));
+        let mut cone_loops = Vec::new();
+        let mut faces = vec![crate::brep::BrepFace {
+            surface: SurfaceIx(0),
+            sense: Sense::Forward,
+            loops: Vec::new(),
+            sources: Vec::new(),
+        }];
+        for (index, &(height, radius, sense)) in rings.iter().enumerate() {
+            let frame = Frame::new(
+                Point3::new(0.0, 0.0, height),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap();
+            brep.curves
+                .push(BrepCurve::Circle(Circle::new(frame, radius).unwrap()));
+            brep.edges.push(crate::brep::BrepEdge {
+                curve: CurveIx(index),
+                span: EdgeSpan::Ring,
+                sources: Vec::new(),
+            });
+            brep.surfaces.push(BrepSurface::Plane(Plane::new(frame)));
+            cone_loops.push(crate::brep::BrepLoop {
+                uses: vec![EdgeUse {
+                    edge: EdgeIx(index),
+                    sense,
+                }],
+            });
+            let flipped = match sense {
+                Sense::Forward => Sense::Reversed,
+                Sense::Reversed => Sense::Forward,
+            };
+            faces.push(crate::brep::BrepFace {
+                surface: SurfaceIx(index + 1),
+                sense: flipped,
+                loops: vec![crate::brep::BrepLoop {
+                    uses: vec![EdgeUse {
+                        edge: EdgeIx(index),
+                        sense: flipped,
+                    }],
+                }],
+                sources: Vec::new(),
+            });
+        }
+        faces[0].loops = cone_loops;
+        brep.faces = faces;
+        brep.solids.push(BrepSolid {
+            outer: BrepShell {
+                faces: (0..rings.len() + 1).map(FaceIx).collect(),
+            },
+            cavities: Vec::new(),
+        });
+        brep
+    };
+    // Apex at the origin, half angle 45°: radius |z| at height z.
+    let cone = Cone::new(
+        Frame::new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap(),
+        1.0,
+        core::f64::consts::FRAC_PI_4,
+    )
+    .unwrap();
+    // A pointed cone: one ring, the face contains the apex.
+    let tip = ring_solid(&[(1.0, 1.0, Sense::Forward)], cone);
+    assert_eq!(
+        check_brep(&tip, tolerances),
+        Err(E::ConeFaceApex(FaceIx(0)))
+    );
+    // An hourglass: rings on both nappes bound one face through the apex.
+    let hourglass = ring_solid(
+        &[(-1.0, 1.0, Sense::Forward), (1.0, 1.0, Sense::Reversed)],
+        cone,
+    );
+    assert_eq!(
+        check_brep(&hourglass, tolerances),
+        Err(E::ConeFaceApex(FaceIx(0)))
+    );
+    // The same two rings on one nappe form a valid frustum band.
+    let band = ring_solid(
+        &[(1.0, 1.0, Sense::Forward), (2.0, 2.0, Sense::Reversed)],
+        cone,
+    );
+    check_brep(&band, tolerances).unwrap();
+}
+
+/// Ellipse and curved-surface incidence is certified over the whole span:
+/// exact carriers pass and a micrometre offset is refused.
+#[test]
+fn curved_incidence_is_certified_over_whole_spans() {
+    use kgeom::curve::{Circle, Ellipse};
+    use kgeom::surface::Cylinder;
+    let tolerances = Tolerances::default();
+    let build = |grow: f64| {
+        let (radius, height, tilt) = (0.9_f64, 2.4, 0.5_f64);
+        let (s, c) = kcore::math::sincos(tilt);
+        let bottom = Frame::world();
+        let top = Frame::new(
+            Point3::new(0.0, 0.0, height),
+            Vec3::new(-s, 0.0, c),
+            Vec3::new(c, 0.0, s),
+        )
+        .unwrap();
+        let mut brep = Brep {
+            surfaces: vec![
+                BrepSurface::Cylinder(Cylinder::new(bottom, radius).unwrap()),
+                BrepSurface::Plane(Plane::new(bottom)),
+                BrepSurface::Plane(Plane::new(top)),
+            ],
+            curves: vec![
+                BrepCurve::Circle(Circle::new(bottom, radius).unwrap()),
+                BrepCurve::Ellipse(Ellipse::new(top, radius / c + grow, radius).unwrap()),
+            ],
+            ..Brep::default()
+        };
+        for curve in 0..2 {
+            brep.edges.push(crate::brep::BrepEdge {
+                curve: CurveIx(curve),
+                span: EdgeSpan::Ring,
+                sources: Vec::new(),
+            });
+        }
+        let face = |surface: usize, sense: Sense, uses: &[(usize, Sense)]| crate::brep::BrepFace {
+            surface: SurfaceIx(surface),
+            sense,
+            loops: uses
+                .iter()
+                .map(|&(edge, sense)| crate::brep::BrepLoop {
+                    uses: vec![EdgeUse {
+                        edge: EdgeIx(edge),
+                        sense,
+                    }],
+                })
+                .collect(),
+            sources: Vec::new(),
+        };
+        brep.faces = vec![
+            face(
+                0,
+                Sense::Forward,
+                &[(0, Sense::Forward), (1, Sense::Reversed)],
+            ),
+            face(1, Sense::Reversed, &[(0, Sense::Reversed)]),
+            face(2, Sense::Forward, &[(1, Sense::Forward)]),
+        ];
+        brep.solids.push(BrepSolid {
+            outer: BrepShell {
+                faces: vec![FaceIx(0), FaceIx(1), FaceIx(2)],
+            },
+            cavities: Vec::new(),
+        });
+        brep
+    };
+    check_brep(&build(0.0), tolerances).unwrap();
+    assert!(matches!(
+        check_brep(&build(1.0e-6), tolerances),
+        Err(E::EdgeOffSurface {
+            face: FaceIx(0),
+            edge: EdgeIx(1)
+        })
+    ));
+}
