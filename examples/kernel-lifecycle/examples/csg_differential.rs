@@ -8,11 +8,16 @@
 //! Each result body is measured by the strongest available means: certified
 //! property enclosures, then closed-form boundary integrals (bodies without
 //! a Full proof), then the faceted volume. The first two are compared at
-//! `1e-7` relative, the faceted volume at `2e-3`.
+//! `--tolerance` relative (default `1e-7`), the faceted volume at `2e-3`.
 //!
 //! ```text
-//! csg_differential CASES REFERENCE [--strategy=certified|general|fallback] [--verbose]
+//! csg_differential CASES REFERENCE [--strategy=certified|general|fallback]
+//!                  [--tolerance=RELATIVE] [--verbose]
 //! ```
+//!
+//! The reference for the revolved set (`cases_revolved.txt`) is accurate to
+//! about `3e-8` relative (see the fixture README); run it with
+//! `--tolerance=1e-6`.
 //!
 //! `--strategy` selects the facade's Boolean algorithm: the certified
 //! pipelines (the default), the general engine, or the certified pipelines
@@ -25,8 +30,9 @@ use std::collections::BTreeMap;
 
 use kernel::{
     BlockRequest, BodyId, BodyPropertiesRequest, BooleanBodiesRequest, BooleanOperation,
-    BooleanOutcome, BooleanResult, BooleanStrategy, CylinderRequest, Frame, Kernel,
-    MeasureBodyRequest, PartId, Point3, Session, TessOptions, TessellateBodyRequest, Vec3,
+    BooleanOutcome, BooleanResult, BooleanStrategy, ConeRequest, CylinderRequest, Frame, Kernel,
+    MeasureBodyRequest, PartId, Point3, Session, SphereRequest, TessOptions, TessellateBodyRequest,
+    TorusRequest, Vec3,
 };
 
 type AnyError = Box<dyn std::error::Error>;
@@ -35,6 +41,11 @@ type AnyError = Box<dyn std::error::Error>;
 enum Step {
     Block(Frame, [f64; 3]),
     Cylinder(Frame, f64, f64),
+    /// Frustum: base radius, top radius, height.
+    Cone(Frame, f64, f64, f64),
+    Sphere(Frame, f64),
+    /// Major and minor radius.
+    Torus(Frame, f64, f64),
     Operation(BooleanOperation),
 }
 
@@ -111,6 +122,18 @@ fn parse_cases(text: &str) -> Result<Vec<Case>, AnyError> {
             "cylinder" => {
                 let values = numbers(words, 11)?;
                 Step::Cylinder(parse_frame(&values)?, values[9], values[10])
+            }
+            "cone" => {
+                let values = numbers(words, 12)?;
+                Step::Cone(parse_frame(&values)?, values[9], values[10], values[11])
+            }
+            "sphere" => {
+                let values = numbers(words, 10)?;
+                Step::Sphere(parse_frame(&values)?, values[9])
+            }
+            "torus" => {
+                let values = numbers(words, 11)?;
+                Step::Torus(parse_frame(&values)?, values[9], values[10])
             }
             "unite" => Step::Operation(BooleanOperation::Unite),
             "subtract" => Step::Operation(BooleanOperation::Subtract),
@@ -291,6 +314,30 @@ fn evaluate(
                     .body();
                 stack.push(vec![body]);
             }
+            Step::Cone(frame, base, top, height) => {
+                let body = session
+                    .edit_part(part.clone())?
+                    .create_cone(ConeRequest::new(*frame, *base, *top, *height))?
+                    .into_result()?
+                    .body();
+                stack.push(vec![body]);
+            }
+            Step::Sphere(frame, radius) => {
+                let body = session
+                    .edit_part(part.clone())?
+                    .create_sphere(SphereRequest::new(*frame, *radius))?
+                    .into_result()?
+                    .body();
+                stack.push(vec![body]);
+            }
+            Step::Torus(frame, major, minor) => {
+                let body = session
+                    .edit_part(part.clone())?
+                    .create_torus(TorusRequest::new(*frame, *major, *minor))?
+                    .into_result()?
+                    .body();
+                stack.push(vec![body]);
+            }
             Step::Operation(operation) => {
                 let right = stack.pop().ok_or("stack underflow")?;
                 let left = stack.pop().ok_or("stack underflow")?;
@@ -366,12 +413,19 @@ fn main() -> Result<(), AnyError> {
         .filter(|argument| !argument.starts_with("--"))
         .collect();
     let usage = "usage: csg_differential CASES REFERENCE \
-                 [--strategy=certified|general|fallback] [--verbose]";
+                 [--strategy=certified|general|fallback] [--tolerance=RELATIVE] [--verbose]";
     let [cases_path, reference_path] = paths.as_slice() else {
         return Err(usage.into());
     };
     let mut strategy = BooleanStrategy::Certified;
+    let mut tolerance = 1.0e-7_f64;
     for argument in &arguments {
+        if let Some(value) = argument.strip_prefix("--tolerance=") {
+            tolerance = value.parse().map_err(|_| usage)?;
+            if !(tolerance > 0.0 && tolerance < 1.0) {
+                return Err(usage.into());
+            }
+        }
         match argument.strip_prefix("--strategy=") {
             Some("certified") => strategy = BooleanStrategy::Certified,
             Some("general") => strategy = BooleanStrategy::General,
@@ -405,7 +459,7 @@ fn main() -> Result<(), AnyError> {
                 // A faceted fallback is only an estimate of the true volume.
                 let relative = match measured.tier {
                     Tier::Faceted => 2.0e-3,
-                    _ => 1.0e-7,
+                    _ => tolerance,
                 };
                 let matches = measured.solids == expected.solids
                     && close(measured.volume, expected.volume, relative)

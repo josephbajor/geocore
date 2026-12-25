@@ -4024,3 +4024,239 @@ fn surface_surface_dispatches_sphere_sphere() {
     assert!(swapped.is_complete());
     assert!(swapped.incomplete_evidence().is_empty());
 }
+
+// --- Sections constructed in a plane are never a proven miss ---------------
+//
+// A conic section is constructed in the cutting plane and then clipped to
+// both surface windows. Its derived frame is re-normalized, so it need not
+// reproduce the plane bit for bit; the clip must not read that as a parallel
+// miss. These sweeps place every solid in general frames, where the stored
+// normals are not round numbers.
+
+/// Deterministic generator for the sweeps below.
+struct SweepRng(u64);
+
+impl SweepRng {
+    fn unit(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn between(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.unit()
+    }
+
+    /// A rigid frame in general position.
+    fn frame(&mut self) -> Frame {
+        loop {
+            let z = Vec3::new(
+                self.between(-1.0, 1.0),
+                self.between(-1.0, 1.0),
+                self.between(-1.0, 1.0),
+            );
+            let x = Vec3::new(
+                self.between(-1.0, 1.0),
+                self.between(-1.0, 1.0),
+                self.between(-1.0, 1.0),
+            );
+            if z.norm() < 0.3 || x.norm() < 0.3 || z.cross(x).norm() < 0.3 * z.norm() * x.norm() {
+                continue;
+            }
+            let origin = Point3::new(
+                self.between(-2.0, 2.0),
+                self.between(-2.0, 2.0),
+                self.between(-2.0, 2.0),
+            );
+            return Frame::new(origin, z, x).unwrap();
+        }
+    }
+}
+
+/// A plane through the point at `height` on `frame`'s axis, its normal
+/// `tilt` radians away from the axis toward `azimuth`, with its own origin
+/// displaced inside the plane.
+fn tilted_plane(rng: &mut SweepRng, frame: &Frame, height: f64, tilt: f64, azimuth: f64) -> Plane {
+    let (sin_t, cos_t) = math::sincos(tilt);
+    let (sin_a, cos_a) = math::sincos(azimuth);
+    let sign = if rng.unit() < 0.5 { -1.0 } else { 1.0 };
+    let normal = (frame.z() * cos_t + (frame.x() * cos_a + frame.y() * sin_a) * sin_t) * sign;
+    let through = frame.origin() + frame.z() * height;
+    let hint = if normal.cross(frame.x()).norm() > 0.5 {
+        frame.x()
+    } else {
+        frame.y()
+    };
+    let centred = Frame::new(through, normal, hint).unwrap();
+    let origin = centred.point_at(rng.between(-1.0, 1.0), rng.between(-1.0, 1.0), 0.0);
+    Plane::new(Frame::new(origin, normal, hint).unwrap())
+}
+
+fn sweep_plane_window() -> [ParamRange; 2] {
+    [ParamRange::new(-9.0, 9.0), ParamRange::new(-9.0, 9.0)]
+}
+
+#[test]
+fn plane_cylinder_oblique_section_inside_both_windows_is_one_whole_ellipse() {
+    // The inputs of the first observed failure: the bottom face of a slab
+    // tilted 25 degrees against a radius-1.1 cylinder on the world axis.
+    let observed = Plane::new(
+        Frame::new(
+            Point3::new(-0.253_570_957_044_419_7, 0.0, 1.456_215_327_778_009_9),
+            Vec3::new(-0.422_618_261_740_699_44, 0.0, -0.906_307_787_036_65),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap(),
+    );
+    let cylinder = Cylinder::new(Frame::world(), 1.1).unwrap();
+    let window = [
+        ParamRange::new(0.0, core::f64::consts::TAU),
+        ParamRange::new(0.0, 4.0),
+    ];
+    let mut cases = vec![(observed, cylinder, window)];
+
+    let mut rng = SweepRng(0x0B11_90E5);
+    for _ in 0..400 {
+        let frame = rng.frame();
+        let radius = rng.between(0.2, 2.0);
+        let tilt = rng.between(0.05, 1.1);
+        let height = rng_height(&mut rng);
+        let plane = tilted_plane(&mut rng, &frame, height, tilt, 0.0);
+        let azimuth_plane = tilted_plane(
+            &mut rng,
+            &frame,
+            0.3,
+            tilt,
+            core::f64::consts::TAU * 0.137 * (1.0 + radius),
+        );
+        let cylinder = Cylinder::new(frame, radius).unwrap();
+        let window = [
+            ParamRange::new(0.0, core::f64::consts::TAU),
+            ParamRange::new(-8.0, 8.0),
+        ];
+        cases.push((plane, cylinder, window));
+        cases.push((azimuth_plane, cylinder, window));
+    }
+
+    for (index, (plane, cylinder, window)) in cases.iter().enumerate() {
+        let hit = intersect_bounded_plane_cylinder(
+            plane,
+            sweep_plane_window(),
+            cylinder,
+            *window,
+            Tolerances::default(),
+        )
+        .unwrap();
+        assert!(hit.is_complete(), "case {index}: incomplete");
+        assert!(
+            !hit.is_proven_empty(),
+            "case {index}: section reported as a miss"
+        );
+        assert!(hit.points.is_empty(), "case {index}: stray points");
+        assert!(
+            (total_curve_width(&hit) - core::f64::consts::TAU).abs() < 1e-9,
+            "case {index}: the section does not cover the whole ellipse"
+        );
+        assert_plane_cylinder_branch_endpoints(&hit, plane, cylinder);
+        for branch in &hit.curves {
+            let SurfaceIntersectionCurve::Ellipse(ellipse) = &branch.curve else {
+                panic!("case {index}: an oblique plane/cylinder section is an ellipse");
+            };
+            assert!((ellipse.minor_radius() - cylinder.radius()).abs() < 1e-12);
+        }
+    }
+}
+
+fn rng_height(rng: &mut SweepRng) -> f64 {
+    rng.between(-1.0, 1.0)
+}
+
+#[test]
+fn plane_cone_sections_in_general_frames_are_never_a_proven_miss() {
+    let mut rng = SweepRng(0xC0_4E5E);
+    let window = [
+        ParamRange::new(0.0, core::f64::consts::TAU),
+        ParamRange::new(-40.0, 40.0),
+    ];
+    for index in 0..300 {
+        let frame = rng.frame();
+        let radius = rng.between(0.8, 2.0);
+        let half_angle = rng.between(0.1, 0.6);
+        let cone = Cone::new(frame, radius, half_angle).unwrap();
+        // Tilts well below `pi/2 - half_angle` cut a closed section; a zero
+        // tilt cuts a circle.
+        let tilt = if index % 3 == 0 {
+            0.0
+        } else {
+            rng.between(0.05, 0.6)
+        };
+        let azimuth = rng.between(0.0, core::f64::consts::TAU);
+        let height = rng_height(&mut rng) * 0.4;
+        let plane = tilted_plane(&mut rng, &frame, height, tilt, azimuth);
+        let hit = intersect_bounded_plane_cone(
+            &plane,
+            sweep_plane_window(),
+            &cone,
+            window,
+            Tolerances::default(),
+        )
+        .unwrap();
+        assert!(hit.is_complete(), "case {index}: incomplete");
+        assert!(
+            !hit.is_proven_empty(),
+            "case {index}: section reported as a miss"
+        );
+        assert!(
+            (total_curve_width(&hit) - core::f64::consts::TAU).abs() < 1e-9,
+            "case {index}: the section does not cover the whole conic (tilt {tilt})"
+        );
+        assert_plane_cone_branch_endpoints(&hit, &plane, &cone);
+    }
+}
+
+#[test]
+fn plane_torus_sections_in_general_frames_are_never_a_proven_miss() {
+    let mut rng = SweepRng(0x70_4505);
+    for index in 0..300 {
+        let frame = rng.frame();
+        let major = rng.between(1.2, 2.5);
+        let minor = rng.between(0.2, 0.9);
+        let torus = Torus::new(frame, major, minor).unwrap();
+        let height = rng_height(&mut rng);
+        let plane = if index % 2 == 0 {
+            // Perpendicular to the axis, strictly inside the tube height.
+            tilted_plane(&mut rng, &frame, height * 0.8 * minor, 0.0, 0.0)
+        } else {
+            // Containing the axis.
+            let azimuth = rng.between(0.0, core::f64::consts::TAU);
+            tilted_plane(
+                &mut rng,
+                &frame,
+                height,
+                core::f64::consts::FRAC_PI_2,
+                azimuth,
+            )
+        };
+        let hit = intersect_bounded_plane_torus(
+            &plane,
+            sweep_plane_window(),
+            &torus,
+            torus_window(),
+            Tolerances::default(),
+        )
+        .unwrap();
+        assert!(hit.is_complete(), "case {index}: incomplete");
+        assert!(
+            !hit.is_proven_empty(),
+            "case {index}: section reported as a miss"
+        );
+        // Either orientation cuts two whole circles.
+        assert!(
+            (total_curve_width(&hit) - 2.0 * core::f64::consts::TAU).abs() < 1e-9,
+            "case {index}: the section does not cover both circles"
+        );
+        assert_plane_torus_branch_endpoints(&hit, &plane, &torus);
+    }
+}

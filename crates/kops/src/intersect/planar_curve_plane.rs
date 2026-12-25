@@ -62,6 +62,40 @@ pub(super) fn clip_bounded_circle_on_plane(
     )
 }
 
+/// Clip an ellipse that its caller has already constructed in `plane`.
+///
+/// The same construction-proof seam as [`clip_bounded_circle_on_plane`]. A
+/// derived ellipse frame is re-normalized, so its stored normal and centre
+/// need not reproduce the plane bit for bit; the exact classification of
+/// [`intersect_bounded_ellipse_plane`] would then read a rounding-sized
+/// offset as a parallel miss and report a complete empty result.
+pub(super) fn clip_bounded_ellipse_on_plane(
+    ellipse: &Ellipse,
+    ellipse_range: ParamRange,
+    plane: &Plane,
+    plane_range: [ParamRange; 2],
+    tolerances: Tolerances,
+) -> Result<CurveSurfaceIntersections> {
+    validate_ranges(
+        ellipse_range,
+        ellipse.minor_radius(),
+        plane_range,
+        tolerances,
+    )?;
+    contained_planar_conic(
+        PlanarConic {
+            curve: ellipse,
+            frame: ellipse.frame(),
+            radius_x: ellipse.major_radius(),
+            radius_y: ellipse.minor_radius(),
+        },
+        ellipse_range,
+        plane,
+        plane_range,
+        tolerances,
+    )
+}
+
 /// Intersect an ellipse restricted to a finite range with a finite plane
 /// parameter window.
 pub fn intersect_bounded_ellipse_plane(

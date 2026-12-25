@@ -1,6 +1,6 @@
 use super::circle_torus::intersect_bounded_circle_torus;
 use super::conic::{fit_periodic_parameter, parameter_tolerance};
-use super::planar_curve_plane::intersect_bounded_circle_plane;
+use super::planar_curve_plane::clip_bounded_circle_on_plane;
 use super::result::{
     ContactKind, CurveSurfaceIntersections, CurveSurfaceOverlap, CurveSurfacePoint,
     SurfaceIntersectionCurve, SurfaceSurfaceCurve, SurfaceSurfaceIntersections,
@@ -168,7 +168,9 @@ fn add_circle_branch(
     torus_range: [ParamRange; 2],
     tolerances: Tolerances,
 ) -> Result<()> {
-    let plane_hit = intersect_bounded_circle_plane(
+    // Every caller constructed `circle` as a section of `plane`: clip it
+    // there rather than re-deriving containment from a derived frame.
+    let plane_hit = clip_bounded_circle_on_plane(
         &circle,
         circle.param_range(),
         plane,

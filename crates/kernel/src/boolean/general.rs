@@ -553,4 +553,95 @@ mod tests {
         );
         assert!(matches!(stale, Err(Error::StaleEntity { .. })), "{stale:?}");
     }
+
+    /// A cylinder cut by planes oblique to its axis: the sections are whole
+    /// ellipses strictly inside every face involved, so no face boundary is
+    /// crossed. The certified section stage once reported such pairs as a
+    /// complete, empty intersection (a rounding-sized offset of the derived
+    /// ellipse frame read as a parallel miss), and the Boolean then returned
+    /// the operands as if they were disjoint. Whatever a strategy answers
+    /// here, it must not be a wrong solid.
+    #[test]
+    fn no_strategy_reports_an_oblique_cut_as_disjoint() {
+        let (radius, height, thickness) = (1.1, 4.0, 1.2);
+        let (sin, cos) = kcore::math::sincos(25.0_f64.to_radians());
+        let (sin_a, cos_a) = kcore::math::sincos(40.0_f64.to_radians());
+        let normal = [sin * cos_a, sin * sin_a, cos];
+        let in_plane = [cos * cos_a, cos * sin_a, -sin];
+        // The slab's volume inside the cylinder: an oblique slice of
+        // thickness `t` has axial length `t / cos`.
+        let wedge = PI * radius * radius * thickness / cos;
+        let cylinder_volume = PI * radius * radius * height;
+        let slab_volume = 12.0 * 12.0 * thickness;
+        let placements = [
+            at([0.0, 0.0, 0.0]),
+            frame([0.3, -0.2, 0.1], [0.36, 0.48, 0.8], [0.8, -0.6, 0.0]),
+        ];
+        for placement in placements {
+            let slab_frame = Frame::new(
+                placement.point_at(0.0, 0.0, 2.0),
+                placement.x() * normal[0] + placement.y() * normal[1] + placement.z() * normal[2],
+                placement.x() * in_plane[0]
+                    + placement.y() * in_plane[1]
+                    + placement.z() * in_plane[2],
+            )
+            .unwrap();
+            // The section is evidence or an admitted gap, never a proven miss.
+            {
+                let mut session = Kernel::new().create_session();
+                let part = session.create_part();
+                let shaft = cylinder(&mut session, &part, placement, radius, height);
+                let slab = block(&mut session, &part, slab_frame, [12.0, 12.0, thickness]);
+                let graph = session
+                    .part(part.clone())
+                    .unwrap()
+                    .section_bodies(crate::SectionBodiesRequest::new(shaft, slab))
+                    .unwrap()
+                    .into_result()
+                    .unwrap();
+                assert!(
+                    graph.completion() == crate::SectionCompletion::Indeterminate
+                        || !graph.edges().is_empty(),
+                    "an oblique section was reported complete and empty"
+                );
+            }
+            let expectations = [
+                (BooleanOperation::Intersect, wedge, 1),
+                (
+                    BooleanOperation::Unite,
+                    cylinder_volume + slab_volume - wedge,
+                    1,
+                ),
+                (BooleanOperation::Subtract, cylinder_volume - wedge, 2),
+            ];
+            for strategy in [
+                BooleanStrategy::Certified,
+                BooleanStrategy::General,
+                BooleanStrategy::CertifiedThenGeneral,
+            ] {
+                for (operation, expected, bodies) in expectations {
+                    let mut session = Kernel::new().create_session();
+                    let part = session.create_part();
+                    let shaft = cylinder(&mut session, &part, placement, radius, height);
+                    let slab = block(&mut session, &part, slab_frame, [12.0, 12.0, thickness]);
+                    match run(&mut session, &part, strategy, operation, &shaft, &slab) {
+                        BooleanOutcome::Refused(_) => {}
+                        BooleanOutcome::Success(BooleanResult::Created(result)) => {
+                            assert_eq!(result.bodies().len(), bodies, "{strategy:?} {operation:?}");
+                            let total: f64 = result
+                                .bodies()
+                                .iter()
+                                .map(|body| volume(&session, &part, body))
+                                .sum();
+                            assert!(
+                                (total - expected).abs() <= 1e-9 * expected,
+                                "{strategy:?} {operation:?}: volume {total} vs {expected}"
+                            );
+                        }
+                        other => panic!("{strategy:?} {operation:?}: wrong answer {other:?}"),
+                    }
+                }
+            }
+        }
+    }
 }

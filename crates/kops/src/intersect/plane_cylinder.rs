@@ -2,7 +2,7 @@ use super::circle_cylinder::intersect_bounded_circle_cylinder;
 use super::ellipse_cylinder::intersect_bounded_ellipse_cylinder;
 use super::line_cylinder::intersect_bounded_line_cylinder;
 use super::line_plane::intersect_bounded_line_plane;
-use super::planar_curve_plane::{clip_bounded_circle_on_plane, intersect_bounded_ellipse_plane};
+use super::planar_curve_plane::{clip_bounded_circle_on_plane, clip_bounded_ellipse_on_plane};
 use super::result::{
     ContactKind, CurveSurfaceIntersections, CurveSurfaceOverlap, CurveSurfacePoint,
     SurfaceIntersectionCurve, SurfaceSurfaceCurve, SurfaceSurfaceIntersections,
@@ -259,7 +259,9 @@ fn clip_ellipse_branch(
     cylinder_range: [ParamRange; 2],
     tolerances: Tolerances,
 ) -> Result<SurfaceSurfaceIntersections> {
-    let plane_hit = intersect_bounded_ellipse_plane(
+    // The ellipse was constructed in `plane`: clip it there rather than
+    // re-deriving containment from a re-normalized frame.
+    let plane_hit = clip_bounded_ellipse_on_plane(
         &ellipse,
         ellipse.param_range(),
         plane,
