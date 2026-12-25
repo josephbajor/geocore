@@ -192,10 +192,11 @@ impl Part<'_> {
             let Ok(brep) = kmodel::extract::extract_solid(&self.state.store, body.raw()) else {
                 return Ok(refused);
             };
-            let mut volume = 0.0;
-            let mut surface_area = 0.0;
-            let mut moment = [0.0; 3];
-            let mut second = [0.0; 6];
+            // Face areas do not depend on where the form lies; the totals
+            // are integrated about a point near it, since sums about the
+            // world origin cancel away the digits of a small body far out.
+            let mut far_volume = 0.0;
+            let mut far_area = 0.0;
             let mut face_areas = Vec::with_capacity(brep.faces.len());
             for (index, face) in brep.faces.iter().enumerate() {
                 let (Ok(terms), [source]) =
@@ -203,22 +204,33 @@ impl Part<'_> {
                 else {
                     return Ok(refused);
                 };
-                volume += terms.volume;
-                surface_area += terms.area;
-                for (total, term) in moment.iter_mut().zip(terms.moment) {
-                    *total += term;
-                }
-                let Ok(second_terms) = kmodel::measure::face_second_moments(&brep, index) else {
-                    return Ok(refused);
-                };
-                for (total, term) in second.iter_mut().zip(second_terms) {
-                    *total += term;
-                }
+                far_volume += terms.volume;
+                far_area += terms.area;
                 face_areas.push((FaceId::new(self.id.clone(), *source), terms.area));
             }
-            let centroid = (volume > 0.0)
-                .then(|| Point3::new(moment[0] / volume, moment[1] / volume, moment[2] / volume));
-            let inertia = centroid.map(|c| Box::new(inertia_of(volume, c, second)));
+            let (volume, surface_area, centroid, inertia) =
+                match kmodel::measure::mass_properties(&brep) {
+                    Ok(total) if total.volume > 0.0 => {
+                        let c = total.centroid;
+                        let inertia = BodyInertia {
+                            about_origin: total.inertia_origin,
+                            about_centroid: total.inertia_centroid,
+                            principal_moments: total.principal.moments,
+                            principal_axes: total.principal.axes,
+                        };
+                        (
+                            total.volume,
+                            total.area,
+                            Some(Point3::new(c.x, c.y, c.z)),
+                            Some(Box::new(inertia)),
+                        )
+                    }
+                    Ok(total) => (total.volume, total.area, None, None),
+                    Err(kmodel::measure::MeasureError::ZeroVolume) => {
+                        (far_volume, far_area, None, None)
+                    }
+                    Err(_) => return Ok(refused),
+                };
             Ok(BodyMeasureOutcome::Measured(BodyMeasure {
                 body,
                 volume,
@@ -229,37 +241,6 @@ impl Part<'_> {
             }))
         })();
         Ok(scope.finish_typed(result))
-    }
-}
-
-/// Tensors about the origin and the centroid from the second moments
-/// `[xx, yy, zz, xy, yz, zx]`.
-fn inertia_of(volume: f64, centroid: Point3, s: [f64; 6]) -> BodyInertia {
-    let about = |m: [[f64; 3]; 3]| {
-        let trace = m[0][0] + m[1][1] + m[2][2];
-        let mut out = [[0.0; 3]; 3];
-        for (i, row) in out.iter_mut().enumerate() {
-            for (j, value) in row.iter_mut().enumerate() {
-                *value = if i == j { trace } else { 0.0 } - m[i][j];
-            }
-        }
-        out
-    };
-    let second = [[s[0], s[3], s[5]], [s[3], s[1], s[4]], [s[5], s[4], s[2]]];
-    let c = centroid.to_array();
-    let mut central = second;
-    for (i, row) in central.iter_mut().enumerate() {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value -= volume * c[i] * c[j];
-        }
-    }
-    let about_centroid = about(central);
-    let principal = kmodel::measure::principal_inertia(&about_centroid);
-    BodyInertia {
-        about_origin: about(second),
-        about_centroid,
-        principal_moments: principal.moments,
-        principal_axes: principal.axes,
     }
 }
 
@@ -361,6 +342,61 @@ mod tests {
                 (certified.centroid().value() - at).norm()
                     <= slack(certified.centroid().error_bound())
             );
+        }
+    }
+
+    /// A 20 x 30 x 50 mm block measured near the origin and some 730 m
+    /// away, inside the size box: the same volume, the centroid moved by the
+    /// same vector and the same inertia about the centroid. Summed about the
+    /// world origin the second moments are some 1e9 times the central ones
+    /// and the far block's inertia kept seven digits.
+    #[test]
+    fn a_small_body_far_from_the_origin_keeps_its_digits() {
+        let measured = |origin: Point3| {
+            let mut session = Kernel::new().create_session();
+            let part_id = session.create_part();
+            let frame =
+                Frame::new(origin, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+            let block = session
+                .edit_part(part_id.clone())
+                .unwrap()
+                .create_block(BlockRequest::new(frame, [0.02, 0.03, 0.05]))
+                .unwrap()
+                .into_result()
+                .unwrap()
+                .body();
+            let part = session.part(part_id).unwrap();
+            let outcome = part
+                .measure_body(MeasureBodyRequest::new(block))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let measure = outcome.measure().expect("measured");
+            (
+                measure.volume(),
+                measure.centroid().unwrap(),
+                measure.inertia().unwrap().principal_moments(),
+            )
+        };
+        let near_origin = Point3::new(0.1, 0.2, 0.3);
+        let far_origin = Point3::new(377.0, -421.0, 466.0);
+        let (near_volume, near_centroid, near_moments) = measured(near_origin);
+        let (far_volume, far_centroid, far_moments) = measured(far_origin);
+        let mass = 0.02 * 0.03 * 0.05;
+        assert!((near_volume - mass).abs() <= 1e-12 * mass);
+        assert!((far_volume - mass).abs() <= 1e-9 * mass, "{far_volume}");
+        let moved = (far_centroid - near_centroid) - (far_origin - near_origin);
+        assert!(moved.norm() <= 1e-9, "{moved:?}");
+        // Principal moments of a block, ascending: m (a² + b²) / 12 over
+        // the pairs of its two smaller, outer and two larger sides.
+        let exact = [
+            mass * (0.02 * 0.02 + 0.03 * 0.03) / 12.0,
+            mass * (0.02 * 0.02 + 0.05 * 0.05) / 12.0,
+            mass * (0.03 * 0.03 + 0.05 * 0.05) / 12.0,
+        ];
+        for ((near, far), exact) in near_moments.iter().zip(far_moments).zip(exact) {
+            assert!((near - exact).abs() <= 1e-10 * exact, "{near} {exact}");
+            assert!((far - exact).abs() <= 1e-9 * exact, "{far} {exact}");
         }
     }
 
