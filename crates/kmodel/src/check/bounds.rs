@@ -396,12 +396,24 @@ fn axis_norm(axis: Vec3) -> Option<Interval> {
 }
 
 /// Squared axial and squared radial expressions of `w` about a unit-ish
-/// `axis`: `(h², ρ²)` with `h = w·z / |z|` and `ρ² = |w|² - h²`.
+/// `axis`: `(h², ρ²)` with `h = w·z / |z|` and `ρ² = |w × z|² / |z|²`.
+///
+/// The radial part comes from the cross product, not from `|w|² - h²`. For
+/// a carrier that runs far along the axis (the long ellipse cut by a plane
+/// nearly parallel to it) that difference cancels two large squares, and
+/// its enclosure grows with the square of the reach; the cross product's
+/// grows with the reach.
 fn axial(w: &[Expr; 3], axis: Vec3) -> Option<(Expr, Expr)> {
     let h = along(w, axis)?;
-    let z2 = axis_norm(axis)?.square();
-    let h2 = h.mul(h)?.scale(Interval::point(1.0).checked_div(z2)?);
-    let rho2 = dot(w, w)?.sub(h2)?;
+    let inverse = Interval::point(1.0).checked_div(axis_norm(axis)?.square())?;
+    let h2 = h.mul(h)?.scale(inverse);
+    let [x, y, z] = [exact(axis.x)?, exact(axis.y)?, exact(axis.z)?];
+    let cross = [
+        w[1].scale(z).sub(w[2].scale(y))?,
+        w[2].scale(x).sub(w[0].scale(z))?,
+        w[0].scale(y).sub(w[1].scale(x))?,
+    ];
+    let rho2 = dot(&cross, &cross)?.scale(inverse);
     Some((h2, rho2))
 }
 
@@ -589,6 +601,34 @@ mod tests {
         let stretched = BrepCurve::Ellipse(Ellipse::new(top, 2.5 + 1.0e-6, 2.0).unwrap());
         let off = distance_bound(&ring(stretched), &cylinder).unwrap();
         assert!(off > 1.0e-7, "{off}");
+    }
+
+    /// A plane nearly parallel to a cylinder's axis cuts it in an ellipse
+    /// hundreds of radii long. The bound on a short arc far out along it
+    /// stays at rounding level (it grew with the square of the reach when
+    /// the radial distance was a difference of squares), and an ellipse
+    /// that is really off the cylinder is still measured.
+    #[test]
+    fn a_long_ellipse_on_a_cylinder_is_bounded_along_its_whole_reach() {
+        let frame = tilted();
+        let radius = 0.7;
+        let cylinder = BrepSurface::Cylinder(Cylinder::new(frame, radius).unwrap());
+        for slope in [1.0e-1, 1.0e-2, 1.0e-3] {
+            // Major axis `radius (x + z / slope)`, minor axis `radius y`.
+            let major = frame.x() + frame.z() * (1.0 / slope);
+            let section = Frame::new(frame.origin(), major.cross(frame.y()), major).unwrap();
+            let reach = radius * major.norm();
+            let ellipse = Ellipse::new(section, reach, radius).unwrap();
+            for range in [(0.0, 3.0e-4), (1.3392, 1.3396), (2.65, 2.72), (0.0, 6.0)] {
+                let carrier = Carrier::of(&BrepCurve::Ellipse(ellipse), Some(range)).unwrap();
+                let bound = distance_bound(&carrier, &cylinder).unwrap();
+                assert!(bound < 1.0e-10 * reach, "{slope} {range:?}: {bound}");
+            }
+            let wide = Ellipse::new(section, reach, radius + 1.0e-6).unwrap();
+            let carrier = Carrier::of(&BrepCurve::Ellipse(wide), Some((1.3, 1.4))).unwrap();
+            let off = distance_bound(&carrier, &cylinder).unwrap();
+            assert!(off > 5.0e-7 && off < 1.0e-5, "{slope}: {off}");
+        }
     }
 
     #[test]

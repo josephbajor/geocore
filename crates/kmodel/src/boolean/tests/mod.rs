@@ -5,6 +5,7 @@
 mod blends;
 mod corner;
 mod fixtures;
+mod general_position;
 mod matrix;
 mod monge;
 mod occt;
