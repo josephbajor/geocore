@@ -529,3 +529,45 @@ fn sweep_failures_are_typed() {
         assert_eq!(R::of(&refusal), (reason, [None; 2]));
     }
 }
+
+/// A round bar with a jog: two straight legs on one line. A circle has no
+/// corners to say which leg is which, so documents know them as two pieces
+/// of the first leg's face, and the generator's own account must not rename
+/// them.
+#[test]
+fn legs_on_one_line_keep_their_names() {
+    for placement in [Placement::world(), tilted()] {
+        let mut doc = Document::new();
+        params(&mut doc, &[("L", 2.0)]);
+        let mut sketch = Sketcher::new(&doc);
+        sketch.circle("0", "0", "0.5");
+        let sketch = doc.add_feature(
+            "section",
+            FeatureKind::Sketch(Box::new(sketch.finish(placement))),
+        );
+        let profile = Profile::Sketch(SketchProfile {
+            sketch,
+            selection: ProfileSelection::All,
+        });
+        let path = vec![
+            line("L"),
+            arc("2", "60 deg", "1"),
+            arc("2", "120 deg", "-1"),
+            arc("2", "60 deg", "1"),
+            line("L"),
+        ];
+        let bar = doc.add_feature("bar", sweep(Placement::world(), profile, path));
+        let model = clean(&doc);
+        let length = 4.0 + 2.0 * 4.0 * PI / 3.0;
+        assert_volume(&model, BodyRef::first(bar), PI * 0.0625 * length);
+        let mut steps: Vec<String> = (model.face_names(BodyRef::first(bar)).expect("live"))
+            .entries()
+            .iter()
+            .map(|(_, name)| name.as_ref().expect("named").to_string())
+            .filter_map(|name| Some(name.split_once('/')?.1.to_owned()))
+            .collect();
+        steps.sort();
+        let legs = ["piece0/split0", "piece0/split1"];
+        assert_eq!(steps, [&legs[..], &["piece1", "piece2", "piece3"]].concat());
+    }
+}

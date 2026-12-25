@@ -6,9 +6,11 @@
 //! - A face created by a feature is named by the creating feature, the
 //!   pattern instance, and a geometric [`FaceRole`] assigned by
 //!   [`classify`] from the feature's own construction geometry (the facade's
-//!   primitive constructors journal creations but no lineage). Faces swept
-//!   from a sketch are named by the sketch entity that generated them
-//!   ([`FaceRole::SketchSide`]) plus the two caps.
+//!   primitive constructors journal creations but no lineage). Faces of
+//!   extruded, revolved and swept profiles are named by the segment, cap and
+//!   path piece the facade says it made them from (`generated`): the
+//!   sketch entity ([`FaceRole::SketchSide`]) or polygon edge, plus the two
+//!   caps.
 //! - Through a Boolean, each result face inherits the name of the operand
 //!   face it derives from, using the facade journal's `DerivedFrom`,
 //!   `Split`, `Merge`, and `Replaced` face lineage. Several result faces
@@ -18,22 +20,15 @@
 //!   surface); see [`propagate`].
 //! - Through a rigid copy, faces follow the copy's exact `DerivedFrom`
 //!   lineage; a copy that keeps its original appends [`NameStep::Copy`].
-//! - Faces of a revolved profile are classified in the meridian half plane
-//!   of the axis: each face's carrier (plane, cylinder, cone, sphere,
-//!   torus) is matched to the profile segment that sweeps it
-//!   ([`revolve`]), so they get the same roles as extrusion sides.
 //! - A chamfer or fillet keeps the names of the faces it trims (lineage,
 //!   else the geometric fallback) and names each blend face
-//!   [`FaceRole::Blend`]`(i)` after the edge reference it replaced
-//!   ([`blend`]).
+//!   [`FaceRole::Blend`]`(i)` after the edge reference the facade made it
+//!   from ([`blend`]).
 //! - A shell keeps the names of the faces it keeps (exact `Split`
 //!   lineage) and names each wall face offset from a source face by that
 //!   face's name plus [`NameStep::Shell`] ([`shell`]); offsets, mirrors,
 //!   scales and body patterns follow exact `DerivedFrom` lineage, images
 //!   and copies adding [`NameStep::Mirror`] or [`NameStep::Instance`].
-//! - Faces of a path sweep are classified geometrically ([`sweep`]): caps
-//!   by the start and end frames, sides by profile segment role plus
-//!   [`NameStep::Piece`].
 //! - Edges and vertices are named by the sorted names of their adjacent
 //!   faces plus a deterministic ordinal ([`topology`]); blend features
 //!   reference edges by the two faces they separate ([`edges::EdgeRef`]).
@@ -41,13 +36,14 @@
 pub mod blend;
 pub mod classify;
 pub mod edges;
+pub(crate) mod generated;
 pub mod propagate;
-pub mod revolve;
 pub mod shell;
-pub mod sweep;
 pub mod topology;
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 use kernel::FaceId;
 
@@ -165,6 +161,15 @@ pub enum NameStep {
         /// Instance index; instance 0 is the patterned body itself.
         instance: u32,
     },
+    /// The face is a side of a thin-wall extrusion, parallel to the outline
+    /// feature the rest of the name designates.
+    Wall {
+        /// On the side reached inward from the outline.
+        inner: bool,
+    },
+    /// The face goes round a corner: of a wall, at the start of the segment
+    /// the rest of the name designates; of a blend, at an end of the edge.
+    Corner,
 }
 
 /// Persistent face name.
@@ -202,7 +207,9 @@ impl FaceName {
     /// whose copies of it the path goes through.
     pub fn features(&self) -> impl Iterator<Item = FeatureId> {
         let steps = self.path.iter().filter_map(|step| match step {
-            NameStep::Split(_) | NameStep::Piece(_) => None,
+            NameStep::Split(_) | NameStep::Piece(_) | NameStep::Wall { .. } | NameStep::Corner => {
+                None
+            }
             NameStep::Copy(id) | NameStep::Mirror(id) | NameStep::Shell(id) => Some(*id),
             NameStep::Instance { feature, .. } => Some(*feature),
         });
@@ -248,6 +255,9 @@ impl fmt::Display for FaceName {
                 NameStep::Instance { feature, instance } => {
                     write!(f, "/instance{}.{instance}", feature.get())?;
                 }
+                NameStep::Wall { inner: false } => f.write_str("/wall-out")?,
+                NameStep::Wall { inner: true } => f.write_str("/wall-in")?,
+                NameStep::Corner => f.write_str("/corner")?,
             }
         }
         Ok(())
@@ -299,31 +309,56 @@ impl std::error::Error for NameError {}
 /// body's face order.
 #[derive(Debug, Clone, Default)]
 pub struct FaceNames {
+    /// Shared, so that a named body is cheap to hand on.
+    inner: Arc<Entries>,
+}
+
+#[derive(Debug, Default)]
+struct Entries {
     entries: Vec<(FaceId, Option<FaceName>)>,
+    /// Position of every face. Lookup only.
+    index: HashMap<FaceId, usize>,
 }
 
 impl FaceNames {
     /// Build from entries in body face order.
     pub fn new(entries: Vec<(FaceId, Option<FaceName>)>) -> FaceNames {
-        FaceNames { entries }
+        let index = (entries.iter().enumerate().rev())
+            .map(|(at, (face, _))| (face.clone(), at))
+            .collect();
+        FaceNames {
+            inner: Arc::new(Entries { entries, index }),
+        }
     }
 
     /// Entries in body face order.
     pub fn entries(&self) -> &[(FaceId, Option<FaceName>)] {
-        &self.entries
+        &self.inner.entries
     }
 
     /// Name of one face.
     pub fn name_of(&self, face: &FaceId) -> Option<&FaceName> {
-        self.entries
-            .iter()
-            .find(|(id, _)| id == face)
-            .and_then(|(_, name)| name.as_ref())
+        let at = *self.inner.index.get(face)?;
+        self.entries().get(at)?.1.as_ref()
+    }
+
+    /// The same names with the sides of every wall exchanged.
+    pub(crate) fn with_wall_sides_exchanged(&self) -> FaceNames {
+        let exchanged = self.entries().iter().map(|(face, name)| {
+            let mut name = name.clone();
+            for step in name.iter_mut().flat_map(|name| &mut name.path) {
+                if let NameStep::Wall { inner } = step {
+                    *inner = !*inner;
+                }
+            }
+            (face.clone(), name)
+        });
+        FaceNames::new(exchanged.collect())
     }
 
     /// Number of faces without a name.
     pub fn unnamed_count(&self) -> usize {
-        self.entries
+        self.entries()
             .iter()
             .filter(|(_, name)| name.is_none())
             .count()
@@ -332,7 +367,7 @@ impl FaceNames {
     /// Resolve a name to the unique face carrying it.
     pub fn resolve(&self, name: &FaceName) -> Result<FaceId, NameError> {
         let mut found = self
-            .entries
+            .entries()
             .iter()
             .filter(|(_, carried)| carried.as_ref() == Some(name));
         match (found.next(), found.count()) {
@@ -349,7 +384,7 @@ impl FaceNames {
     /// [`NameStep::Split`] steps, in body face order: the pieces a face was
     /// split into.
     pub fn resolve_pieces(&self, name: &FaceName) -> Vec<FaceId> {
-        self.entries
+        self.entries()
             .iter()
             .filter(|(_, carried)| {
                 carried.as_ref().is_some_and(|carried| {
@@ -372,7 +407,7 @@ impl FaceNames {
     /// Sorted names carried by more than one face.
     pub fn duplicated(&self) -> Vec<FaceName> {
         let mut names: Vec<&FaceName> = self
-            .entries
+            .entries()
             .iter()
             .filter_map(|(_, n)| n.as_ref())
             .collect();

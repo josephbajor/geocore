@@ -38,6 +38,7 @@
 //!         }),
 //!         distance: e("T"),
 //!         mode: CombineMode::NewBody,
+//!         options: Box::default(),
 //!     },
 //! );
 //! let hole = doc.add_feature(
@@ -62,6 +63,7 @@
 //! assert!(model.resolve_face(*result, &top).is_ok());
 //! ```
 
+mod compare;
 mod configuration;
 pub mod document;
 mod exec;
@@ -74,6 +76,7 @@ pub mod incremental;
 mod inquiry;
 pub mod naming;
 pub mod params;
+mod probe;
 pub mod regen;
 pub mod serialize;
 pub mod sketch;
@@ -90,10 +93,10 @@ pub use failure::{
     ShellReason, SweepReason, TransformReason,
 };
 pub use feature::{
-    BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, FaceSurface, Feature, FeatureId,
-    FeatureKind, HoleDepth, MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase,
-    PolygonProfile, Profile, REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis, RevolveExtent, RigidMotion,
-    ShellSide,
+    BodyRef, BodyUse, BooleanOp, ChamferShape, CombineMode, ExtrudeDraft, ExtrudeExtent,
+    ExtrudeOptions, ExtrudeWall, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind, HoleDepth,
+    MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile,
+    REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
 };
 pub use incremental::{RegenReport, Regenerator};
 pub use naming::edges::{EdgeRef, EdgeRefError};
@@ -101,6 +104,7 @@ pub use naming::{
     BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, VertexName,
 };
 pub use params::{ParamError, Parameter, ParameterTable};
+pub use probe::{BodyProbe, EmbeddingCheck, EntityName, Named, NamedClearance, NamedLocation};
 pub use regen::{FeatureRecord, FeatureStatus, Measurement, QueryError, RegenResult};
 pub use serialize::{ParseError, ParseErrorKind, parse_document, write_document};
 pub use sketch::{

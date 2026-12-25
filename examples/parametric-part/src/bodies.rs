@@ -218,6 +218,7 @@ pub(crate) fn elbow() -> Document {
                 profile: section(ring),
                 distance: e("flange_t"),
                 mode: CombineMode::Add(BodyRef::first(body)),
+                options: Box::default(),
             },
         );
         let hole = doc.add_feature(
@@ -286,6 +287,7 @@ pub(crate) fn mirrored() -> Document {
             ]),
             distance: e("width / 2"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let side = |i| FaceName::new(half, FaceRole::Side(i));
@@ -329,6 +331,7 @@ pub(crate) fn mirrored() -> Document {
                 EdgeRef::between(side(4), end),
             ],
             distance: e("corner"),
+            shape: kfeature::ChamferShape::Equal,
         },
     );
     let whole = doc.add_feature(
@@ -348,6 +351,7 @@ pub(crate) fn mirrored() -> Document {
             target: BodyRef::first(whole),
             edges: vec![EdgeRef::between(side(0), side(5))],
             distance: e("edge"),
+            shape: kfeature::ChamferShape::Equal,
         },
     );
     doc.add_feature(

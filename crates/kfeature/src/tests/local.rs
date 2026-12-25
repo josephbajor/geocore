@@ -29,6 +29,7 @@ fn bored(place: &Placement) -> (Document, FeatureId, FeatureId) {
             profile: rect("0", "0", "40 mm", "30 mm"),
             distance: e("20 mm"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let bore = doc.add_feature(

@@ -5,9 +5,10 @@ use super::{MAGIC, OLDEST_VERSION, ParseError, ParseErrorKind, VERSION};
 use crate::document::{CombineStrategy, Document};
 use crate::expr::Expr;
 use crate::feature::{
-    BodyRef, BooleanOp, CombineMode, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind,
-    HoleDepth, MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile,
-    Profile, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
+    BodyRef, BooleanOp, ChamferShape, CombineMode, ExtrudeDraft, ExtrudeExtent, ExtrudeOptions,
+    ExtrudeWall, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind, HoleDepth, MirrorMode,
+    PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RevolveAxis,
+    RevolveExtent, RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
@@ -203,6 +204,10 @@ fn face_name(node: &SExpr) -> R<FaceName> {
             "mirror" => NameStep::Mirror(feature_id(&mut step_items)?),
             "shell" => NameStep::Shell(feature_id(&mut step_items)?),
             "piece" => NameStep::Piece(small(step_items.next("piece")?, "piece")?),
+            "wall" => NameStep::Wall {
+                inner: wall_side(step_items.next("wall side")?)?,
+            },
+            "corner" => NameStep::Corner,
             "instance" => NameStep::Instance {
                 feature: feature_id(&mut step_items)?,
                 instance: small(step_items.next("instance")?, "instance")?,
@@ -217,6 +222,15 @@ fn face_name(node: &SExpr) -> R<FaceName> {
         role,
         path,
     })
+}
+
+/// Whether a wall face is on the inner side.
+fn wall_side(node: &SExpr) -> R<bool> {
+    match node {
+        SExpr::Symbol(text, _) if text == "inner" => Ok(true),
+        SExpr::Symbol(text, _) if text == "outer" => Ok(false),
+        _ => Err(expected("wall side", node)),
+    }
 }
 
 pub(super) fn placement(node: &SExpr) -> R<Placement> {
@@ -406,6 +420,7 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 profile: profile(items.next("profile")?)?,
                 distance: expr(items.next("distance")?)?,
                 mode: mode(items.next("combine mode")?)?,
+                options: Box::new(extrude_options(items.rest())?),
             })
         }),
         "hole" => apart(|| {
@@ -455,6 +470,10 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 target: body(items.next("target")?)?,
                 edges: edge_refs(items.next("edge list")?)?,
                 distance: expr(items.next("chamfer distance")?)?,
+                shape: match items.remaining() {
+                    [] => ChamferShape::Equal,
+                    _ => chamfer_shape(items.next("chamfer shape")?)?,
+                },
             })
         }),
         "fillet" => apart(|| {
@@ -595,6 +614,73 @@ fn face_surface(node: &SExpr) -> R<FaceSurface> {
     };
     items.finish()?;
     Ok(surface)
+}
+
+/// The options after an extrusion's combine mode, each at most once and in
+/// the writer's order.
+fn extrude_options(nodes: &[SExpr]) -> R<ExtrudeOptions> {
+    let mut options = ExtrudeOptions::default();
+    let mut last = 0;
+    for node in nodes {
+        let (head, mut items) = tagged(node, "extrude option")?;
+        let place = match head {
+            "symmetric" => {
+                options.extent = ExtrudeExtent::Symmetric;
+                1
+            }
+            "backward" => {
+                let backward = expr(items.next("backward distance")?)?;
+                options.extent = ExtrudeExtent::TwoSided { backward };
+                1
+            }
+            "draft" => {
+                let angle = expr(items.next("draft angle")?)?;
+                let plane = items.next("draft plane")?;
+                let folded = match plane {
+                    SExpr::Symbol(text, _) if text == "folded" => true,
+                    SExpr::Symbol(text, _) if text == "through" => false,
+                    _ => return Err(expected("draft plane", plane)),
+                };
+                options.draft = Some(ExtrudeDraft { angle, folded });
+                2
+            }
+            "offset" => {
+                options.offset = Some(expr(items.next("profile offset")?)?);
+                3
+            }
+            "wall" => {
+                options.wall = Some(ExtrudeWall {
+                    outward: expr(items.next("outward thickness")?)?,
+                    inward: expr(items.next("inward thickness")?)?,
+                });
+                4
+            }
+            _ => return Err(expected("extrude option", node)),
+        };
+        items.finish()?;
+        if place <= last {
+            return Err(expected("extrude options once each, in order", node));
+        }
+        last = place;
+    }
+    Ok(options)
+}
+
+fn chamfer_shape(node: &SExpr) -> R<ChamferShape> {
+    let (head, mut items) = tagged(node, "chamfer shape")?;
+    let shape = match head {
+        "other-distance" => ChamferShape::Distances {
+            other: expr(items.next("other distance")?)?,
+            reference: face_name(items.next("reference face")?)?,
+        },
+        "angle" => ChamferShape::Angle {
+            angle: expr(items.next("chamfer angle")?)?,
+            reference: face_name(items.next("reference face")?)?,
+        },
+        _ => return Err(expected("chamfer shape", node)),
+    };
+    items.finish()?;
+    Ok(shape)
 }
 
 fn path_piece(node: &SExpr) -> R<PathSegment> {

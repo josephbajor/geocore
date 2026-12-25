@@ -7,6 +7,7 @@
 //! edges) sort last and ties keep the facade's deterministic body order.
 //! An entity touching an unnamed face is itself unnamed.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use kernel::{BodyId, EdgeId, Part, Point3, VertexId};
@@ -42,35 +43,33 @@ impl fmt::Display for VertexName {
 
 type Keyed<T> = (T, Option<Vec<FaceName>>, Option<[f64; 3]>);
 
-fn assign<T: Clone, N>(
+fn assign<T, N>(
     items: Vec<Keyed<T>>,
     make: impl Fn(Vec<FaceName>, u32) -> N,
 ) -> Vec<(T, Option<N>)> {
-    let mut out: Vec<(T, Option<N>)> = Vec::with_capacity(items.len());
-    for (index, (id, faces, key)) in items.iter().enumerate() {
-        let Some(faces) = faces else {
-            out.push((id.clone(), None));
-            continue;
-        };
-        let rank = items
-            .iter()
-            .enumerate()
-            .filter(|(other_index, (_, other, other_key))| {
-                other.as_ref() == Some(faces)
-                    && match (other_key, key) {
-                        (Some(a), Some(b)) => {
-                            lexicographic(a, b).then(other_index.cmp(&index)).is_lt()
-                        }
-                        (Some(_), None) => true,
-                        (None, Some(_)) => false,
-                        (None, None) => *other_index < index,
-                    }
-            })
-            .count();
-        let ordinal = u32::try_from(rank).unwrap_or(u32::MAX);
-        out.push((id.clone(), Some(make(faces.clone(), ordinal))));
+    // Lookup only: carriers of each face set, in body order.
+    let mut groups: HashMap<&[FaceName], Vec<usize>> = HashMap::new();
+    for (index, (_, faces, _)) in items.iter().enumerate() {
+        if let Some(faces) = faces {
+            groups.entry(faces).or_default().push(index);
+        }
     }
-    out
+    let mut ordinals = vec![0; items.len()];
+    for mut group in groups.into_values() {
+        let key = |&index: &usize| items.get(index).and_then(|item| item.2);
+        group.sort_by(|a, b| match (key(a), key(b)) {
+            (Some(a), Some(b)) => lexicographic(&a, &b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        });
+        for (ordinal, index) in (0..).zip(group) {
+            if let Some(slot) = ordinals.get_mut(index) {
+                *slot = ordinal;
+            }
+        }
+    }
+    (items.into_iter().zip(ordinals))
+        .map(|((id, faces, _), ordinal)| (id, faces.map(|faces| make(faces, ordinal))))
+        .collect()
 }
 
 fn min_position(positions: &[Point3]) -> Option<[f64; 3]> {
@@ -128,10 +127,15 @@ pub fn vertex_names(
         .vertices()?
         .map(|vertex| (vertex, Some(Vec::new())))
         .collect();
+    // Lookup only.
+    let place: HashMap<VertexId, usize> = (incident.iter().enumerate())
+        .map(|(at, (vertex, _))| (vertex.clone(), at))
+        .collect();
     for edge in part.body(body.clone())?.edges()? {
         let faces = edge_faces(part, &edge, names)?;
         for vertex in part.edge(edge.clone())?.vertices().into_iter().flatten() {
-            let Some((_, slot)) = incident.iter_mut().find(|(id, _)| *id == vertex) else {
+            let slot = place.get(&vertex).and_then(|&at| incident.get_mut(at));
+            let Some((_, slot)) = slot else {
                 continue;
             };
             match (&faces, slot.as_mut()) {

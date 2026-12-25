@@ -61,6 +61,19 @@
 //!   (plane) | (cylinder "R") | (sphere "R"))
 //! ```
 //!
+//! Version 6 adds the options of an extrusion, any of them in this order
+//! after its combine mode, and the unequal chamfers:
+//!
+//! ```text
+//! (extrude (placement ...) <profile> "d" <combine mode>
+//!   (symmetric) | (backward "d2")
+//!   (draft "3 deg" through|folded) (offset "o") (wall "out" "in"))
+//! (chamfer (body f o) (edges <edge> ...) "d"
+//!   (other-distance "d2" <face name>) | (angle "30 deg" <face name>))
+//! ```
+//!
+//! and the name steps `(wall outer|inner)` and `(corner)`.
+//!
 //! Each construct is accepted only under a header of the version that
 //! introduced it or later ([`ParseErrorKind::NewerConstruct`]); older
 //! texts parse unchanged. Version 1 texts have no settings and regenerate
@@ -80,6 +93,8 @@ pub(crate) mod tests;
 mod tests_v4;
 #[cfg(test)]
 pub(crate) mod tests_v5;
+#[cfg(test)]
+pub(crate) mod tests_v6;
 mod version;
 
 use std::fmt;
@@ -93,7 +108,7 @@ use crate::params::ParamError;
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Version a new document is written in while it uses nothing newer.
 pub const BASE_VERSION: u32 = 4;
 /// Oldest version this reader accepts.

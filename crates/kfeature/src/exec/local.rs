@@ -10,7 +10,7 @@ use kernel::{
 };
 
 use super::shell::resolve_all;
-use super::{BuiltBody, Context, body_key};
+use super::{BuiltBody, Context};
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, LocalOpReason, kernel};
 use crate::feature::{BodyRef, FaceSurface, Placement, RigidMotion};
@@ -50,14 +50,12 @@ fn apply(
     let mut out = Vec::with_capacity(created.bodies().len());
     for body in created.bodies() {
         let named = propagate(&part, body, created.journal(), &[&target.names], None)?;
-        let built = BuiltBody {
+        out.push(BuiltBody {
             body: body.clone(),
             names: named.names,
-        };
-        out.push((body_key(&part, body)?, built));
+        });
     }
-    out.sort_by(|a, b| crate::geom::lexicographic(&a.0, &b.0));
-    Ok(out.into_iter().map(|(_, body)| body).collect())
+    super::in_output_order(&part, out)
 }
 
 fn resolve(target: &BuiltBody, faces: &[FaceName]) -> Result<Vec<FaceId>, FeatureFailure> {

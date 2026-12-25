@@ -155,6 +155,7 @@ fn bracket() -> Document {
             ]),
             distance: e("width"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     // Through the leg along x: drilled from its upper face, downward.
@@ -281,6 +282,7 @@ fn shaft() -> Document {
             ]),
             distance: e("flat_l"),
             mode: CombineMode::Cut(BodyRef::first(turned)),
+            options: Box::default(),
         },
     );
     doc
@@ -611,6 +613,34 @@ mod tests {
             assert_eq!(fingerprint(kept.regenerate(&last_document)), fresh);
             assert!(kept.report().built.len() < last_document.features().len());
         }
+    }
+
+    /// Applying the tools of a feature together gives the model that applying
+    /// them one after the other gives: statuses, names, measures and STEP
+    /// entities.
+    fn check_sequence(names: &[&str]) {
+        for name in names {
+            let part = catalogue().into_iter().find(|part| part.name == *name);
+            for edit in edits(name) {
+                let mut document = (part.as_ref().unwrap().document)();
+                for (name, value) in &edit {
+                    document.set_parameter(name, value).unwrap();
+                }
+                let sequence = document.regenerate_one_by_one();
+                let difference = document.regenerate().difference(&sequence);
+                assert_eq!(difference, None, "{name} {edit:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_enclosure_equals_its_sequence() {
+        check_sequence(&["enclosure"]);
+    }
+
+    #[test]
+    fn the_other_parts_equal_their_sequences() {
+        check_sequence(&["flange", "bracket", "shaft", "elbow", "mirrored"]);
     }
 
     #[test]

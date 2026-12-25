@@ -10,13 +10,13 @@ use kernel::{BlendEdgesRequest, BlendOutcome, EdgeBlendShape, EdgeId};
 
 use super::{BuiltBody, Context};
 use crate::failure::{BlendReason, FeatureFailure, kernel};
-use crate::feature::{BodyRef, FeatureId};
-use crate::naming::blend::{BlendedEdge, EdgeShape, name_blend};
+use crate::feature::{BodyRef, ChamferShape, FeatureId};
+use crate::naming::blend::name_blend;
 use crate::naming::edges::{EdgeRef, resolve_edge_ref};
 
 /// Which blend, with its evaluated size.
 pub(super) enum Shape {
-    Chamfer(f64),
+    Chamfer(f64, ChamferShape),
     Fillet(f64),
 }
 
@@ -29,7 +29,6 @@ pub(super) fn blend(
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     let target = ctx.input(target)?.clone();
     let mut ids: Vec<EdgeId> = Vec::with_capacity(edges.len());
-    let mut blended: Vec<BlendedEdge> = Vec::with_capacity(edges.len());
     {
         let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
         for (index, reference) in edges.iter().enumerate() {
@@ -40,27 +39,45 @@ pub(super) fn blend(
                     error: Box::new(error),
                 },
             )?;
-            blended.push(BlendedEdge {
-                faces: reference.faces.clone(),
-                shape: EdgeShape::of(&part, &edge)?,
-            });
             ids.push(edge);
         }
     }
+    let mut request_face = None;
     let shape = match shape {
-        Shape::Chamfer(distance) => EdgeBlendShape::Chamfer { distance },
         Shape::Fillet(radius) => EdgeBlendShape::Fillet { radius },
+        Shape::Chamfer(distance, shape) => {
+            if let Some(name) = shape.reference() {
+                let face = target.names.resolve(name).map_err(|error| {
+                    FeatureFailure::ReferenceFaceUnresolved {
+                        face: Box::new(name.clone()),
+                        error,
+                    }
+                })?;
+                request_face = Some(face);
+            }
+            match shape {
+                ChamferShape::Equal => EdgeBlendShape::Chamfer { distance },
+                ChamferShape::Distances { other, .. } => EdgeBlendShape::ChamferDistances {
+                    on_reference: distance,
+                    on_other: ctx.positive(&other, "other chamfer distance")?,
+                },
+                ChamferShape::Angle { angle, .. } => EdgeBlendShape::ChamferAngle {
+                    distance,
+                    angle: ctx.positive(&angle, "chamfer angle")?,
+                },
+            }
+        }
     };
+    let mut request = BlendEdgesRequest::new(target.body.clone(), ids.clone(), shape);
+    if let Some(face) = request_face {
+        request = request.with_reference_face(face);
+    }
     let mut edit = ctx
         .session
         .edit_part(ctx.part.clone())
         .map_err(kernel("edit_part"))?;
     let outcome = edit
-        .blend_edges(BlendEdgesRequest::new(
-            target.body.clone(),
-            ids.clone(),
-            shape,
-        ))
+        .blend_edges(request)
         .map_err(kernel("blend_edges"))?
         .into_result()
         .map_err(kernel("blend_edges"))?;
@@ -84,14 +101,7 @@ pub(super) fn blend(
         _ => return Err(FeatureFailure::UnrecognizedOutcome("blend_edges")),
     };
     let part = edit.as_part();
-    let names = name_blend(
-        &part,
-        &created.body(),
-        created.journal(),
-        &target.names,
-        id,
-        &blended,
-    )?;
+    let names = name_blend(&part, &created, &target.names, id, &ids)?;
     Ok(vec![BuiltBody {
         body: created.body(),
         names,

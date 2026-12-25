@@ -231,6 +231,7 @@ fn dependents_of_missing_features_are_skipped() {
             profile: super::rect("0", "0", "L", "W"),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let boss = doc.add_feature(

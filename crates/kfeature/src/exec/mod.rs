@@ -13,7 +13,9 @@
 //! ([`sweep_part`]).
 
 mod blend;
+mod clear;
 mod local;
+pub(crate) mod many;
 mod placement;
 mod region;
 mod revolve;
@@ -22,7 +24,7 @@ mod sweep;
 mod tools;
 mod transform;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use kernel::{
     BodyId, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanRefusal, BooleanResult,
@@ -59,6 +61,9 @@ pub(crate) struct Context<'a> {
     pub bodies: &'a BTreeMap<BodyRef, BuiltBody>,
     pub sketches: &'a BTreeMap<FeatureId, SolvedSketch>,
     pub strategy: CombineStrategy,
+    /// Apply the tools of a feature one Boolean at a time even where
+    /// [`many`] would apply them together.
+    pub one_by_one: bool,
 }
 
 /// What one feature produced.
@@ -107,7 +112,11 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
                 let target_body = ctx.input(target)?.clone();
                 let tools =
                     tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
-                apply_tools(ctx, op, (target_body, false), tools, 0)?
+                if op == BooleanOp::Intersect && tools.len() != 1 {
+                    return Err(InputError::IntersectNeedsOneProfile { count: tools.len() }.into());
+                }
+                let steps = many::steps(0, tools).collect();
+                many::apply(ctx, op, target_body, steps, None)?
             }
             _ => tools::build_tools(ctx, &feature.kind, id, 0, None, None)?,
         },
@@ -137,9 +146,16 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
             target,
             edges,
             distance,
+            shape,
         } => {
             let size = ctx.positive(distance, "chamfer distance")?;
-            blend::blend(ctx, id, *target, edges, blend::Shape::Chamfer(size))?
+            blend::blend(
+                ctx,
+                id,
+                *target,
+                edges,
+                blend::Shape::Chamfer(size, shape.clone()),
+            )?
         }
         FeatureKind::Fillet {
             target,
@@ -225,39 +241,6 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
     Ok(Built::Bodies(bodies))
 }
 
-/// Combine `tools` into `target` one after another with `op`. `target.1`
-/// says whether the target body is internal to the feature (deleted once
-/// consumed). Every step but the last must leave exactly one body; the last
-/// may split it.
-fn apply_tools(
-    ctx: &mut Context<'_>,
-    op: BooleanOp,
-    target: (BuiltBody, bool),
-    tools: Vec<BuiltBody>,
-    instance: u32,
-) -> Result<Vec<BuiltBody>, FeatureFailure> {
-    if op == BooleanOp::Intersect && tools.len() != 1 {
-        return Err(InputError::IntersectNeedsOneProfile { count: tools.len() }.into());
-    }
-    let (target, mut internal) = target;
-    let mut current = vec![target];
-    for (profile, tool) in tools.into_iter().enumerate() {
-        let [body] = current.as_slice() else {
-            return Err(FeatureFailure::ProfileBodyCount {
-                profile,
-                count: current.len(),
-            });
-        };
-        let consumed: Vec<&BodyId> = std::iter::once(&tool.body)
-            .chain(internal.then_some(&body.body))
-            .collect();
-        let next = combine(ctx, op, body, &tool, instance, &consumed)?;
-        current = next;
-        internal = true;
-    }
-    Ok(current)
-}
-
 /// Facade Boolean of two named bodies with the document's strategy,
 /// naming every result body. Result bodies are ordered by their centroid
 /// (lexicographic `x, y, z`), so output indices follow geometry rather than
@@ -323,18 +306,31 @@ pub(crate) fn combine(
             &[&target.names, &tool.names],
             None,
         )?;
-        let key = body_key(&part, body)?;
-        out.push((
-            key,
-            BuiltBody {
-                body: body.clone(),
-                names: named.names,
-            },
-        ));
+        out.push(BuiltBody {
+            body: body.clone(),
+            names: named.names,
+        });
     }
-    out.sort_by(|a, b| lexicographic(&a.0, &b.0));
+    let out = in_output_order(&part, out)?;
     delete_bodies(ctx.session, &ctx.part, consumed)?;
-    Ok(out.into_iter().map(|(_, body)| body).collect())
+    Ok(out)
+}
+
+/// The bodies one operation made, ordered by [`body_key`]; measured only
+/// when there is an order to find.
+fn in_output_order(
+    part: &Part<'_>,
+    bodies: Vec<BuiltBody>,
+) -> Result<Vec<BuiltBody>, FeatureFailure> {
+    if bodies.len() < 2 {
+        return Ok(bodies);
+    }
+    let mut keyed = bodies
+        .into_iter()
+        .map(|built| Ok((body_key(part, &built.body)?, built)))
+        .collect::<Result<Vec<_>, GeomError>>()?;
+    keyed.sort_by(|a, b| lexicographic(&a.0, &b.0));
+    Ok(keyed.into_iter().map(|(_, built)| built).collect())
 }
 
 /// Geometric order key of a result body: its closed-form centroid, else
@@ -379,15 +375,15 @@ pub(crate) fn delete_bodies(
     Ok(())
 }
 
-/// Delete every body of the part that is not in `keep`; returns the number
+/// Delete every body of the part that is not to be kept; returns the number
 /// deleted and the first facade error (deletion continues past it).
 pub(crate) fn sweep_part(
     session: &mut Session,
     part: &PartId,
-    keep: &HashSet<BodyId>,
+    keep: impl Fn(&BodyId) -> bool,
 ) -> (usize, Option<kernel::Error>) {
     let doomed: Vec<BodyId> = match session.part(part.clone()) {
-        Ok(view) => view.bodies().filter(|body| !keep.contains(body)).collect(),
+        Ok(view) => view.bodies().filter(|body| !keep(body)).collect(),
         Err(error) => return (0, Some(error)),
     };
     let mut deleted = 0;
@@ -457,15 +453,29 @@ fn pattern(
             )
         }
     };
-    let mut current = ctx.input(target)?.clone();
+    let target = ctx.input(target)?.clone();
+    let mut steps = Vec::new();
+    // A tool that cannot be built fails the feature only if the instances
+    // before it do not.
+    let mut unbuilt = None;
     for instance in 1..count {
         let motion = motion_of(instance);
-        let tools = tools::build_tools(ctx, seed_kind, id, instance, Some(motion), Some(&current))?;
-        let result = apply_tools(ctx, op, (current, instance > 1), tools, instance)?;
-        let count = result.len();
-        let [next] = <[BuiltBody; 1]>::try_from(result)
-            .map_err(|_| FeatureFailure::PatternBodyCount { instance, count })?;
-        current = next;
+        match tools::build_tools(ctx, seed_kind, id, instance, Some(motion), Some(&target)) {
+            Ok(tools) => steps.extend(many::steps(instance, tools)),
+            Err(failure) => {
+                unbuilt = Some(failure);
+                break;
+            }
+        }
     }
-    Ok(vec![current])
+    let last = steps.last().map_or(0, |step| step.instance);
+    let result = many::apply(ctx, op, target, steps, None)?;
+    let count = result.len();
+    if count != 1 {
+        return Err(FeatureFailure::PatternBodyCount {
+            instance: last,
+            count,
+        });
+    }
+    unbuilt.map_or(Ok(result), Err)
 }

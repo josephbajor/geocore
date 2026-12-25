@@ -1,11 +1,13 @@
 //! The format version each construct was introduced in.
 
 use crate::document::{CombineStrategy, Document};
-use crate::feature::{FeatureKind, Profile};
+use crate::feature::{ChamferShape, ExtrudeOptions, FeatureKind, Profile};
 use crate::naming::{FaceName, FaceRole, NameStep};
 
 fn kind_since(kind: &FeatureKind) -> u32 {
     match kind {
+        FeatureKind::Extrude { options, .. } if **options != ExtrudeOptions::default() => 6,
+        FeatureKind::Chamfer { shape, .. } if *shape != ChamferShape::Equal => 6,
         FeatureKind::Sketch(def) if !def.sketch.snapshot().extended_constraints.is_empty() => 4,
         FeatureKind::Sketch(_) => 2,
         FeatureKind::Sphere { .. }
@@ -46,6 +48,7 @@ fn name_since(name: &FaceName) -> u32 {
             | NameStep::Shell(_)
             | NameStep::Piece(_)
             | NameStep::Instance { .. } => 4,
+            NameStep::Wall { .. } | NameStep::Corner => 6,
         })
         .max()
         .unwrap_or(1);

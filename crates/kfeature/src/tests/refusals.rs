@@ -129,6 +129,7 @@ fn a_flange_on_an_elbow_leg_shorter_than_the_bend_reach() {
                 profile: flange,
                 distance: e("1"),
                 mode: CombineMode::Add(BodyRef::first(elbow)),
+                options: Box::default(),
             },
         );
         let volume = PI * (1.75 * (leg + 7.0 * PI / 2.0) + (20.25 - 4.0));

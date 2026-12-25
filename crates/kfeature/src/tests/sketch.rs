@@ -21,6 +21,7 @@ fn sketch_extrude(sketch: FeatureId, distance: &str, mode: CombineMode) -> Featu
         }),
         distance: e(distance),
         mode,
+        options: Box::default(),
     }
 }
 
@@ -185,6 +186,7 @@ fn sketch_on_a_face_and_a_hole_on_a_sketch_side_survive_upstream_changes() {
             profile: super::rect("0", "0", "L", "W"),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     // The face frame is the plate's top plane with world x/y as local axes.
@@ -270,6 +272,7 @@ fn sketch_cut_that_splits_a_plate_orders_pieces_by_centroid() {
             profile: super::rect("0", "0", "L", "20 mm"),
             distance: e("5 mm"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     // A gap of width G at X, taller than the plate, swept through it.
@@ -390,6 +393,7 @@ fn multi_profile_cuts_patterned_sketch_pockets_and_suppressed_sketches() {
             profile: super::rect("0", "0", "100 mm", "40 mm"),
             distance: e("10 mm"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     // Two disjoint circles: two profiles, cut one after the other.

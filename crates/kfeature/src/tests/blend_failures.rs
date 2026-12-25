@@ -163,6 +163,7 @@ fn inputs_and_edge_references_fail_typed() {
             profile: rect("-0.005", "-0.02", "0.005", "0.02"),
             distance: e("-0.004"),
             mode: CombineMode::Cut(BodyRef::first(b)),
+            options: Box::default(),
         },
     );
     doc.remove_feature(c).expect("remove");
@@ -241,6 +242,7 @@ fn edges_outside_the_domain_are_refused_by_fault() {
             }),
             distance: e("0.01"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let side = |source| FaceName::new(plate, FaceRole::SketchSide(source));
@@ -675,6 +677,7 @@ fn smooth_edge_chains_are_blended() {
                 profile: rect("0", "0", "L", "W"),
                 distance: e("T"),
                 mode: CombineMode::NewBody,
+                options: Box::default(),
             },
         );
         let side = |i| FaceName::new(plate, FaceRole::Side(i));

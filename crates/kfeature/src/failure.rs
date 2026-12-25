@@ -32,6 +32,21 @@ pub enum InputError {
         /// Evaluated value.
         value: f64,
     },
+    /// A distance or thickness that may be zero was negative, or no number.
+    Negative {
+        /// Input description.
+        input: &'static str,
+        /// Evaluated value.
+        value: f64,
+    },
+    /// The walls along a profile's outlines run into each other or fill the
+    /// profile: there are not as many as outlines.
+    WallsMeet {
+        /// Outlines of the profile.
+        outlines: usize,
+        /// Separate walls along them.
+        walls: usize,
+    },
     /// A count that must be an integer in `1..=MAX_PATTERN_COUNT` was not.
     InvalidCount(f64),
     /// A frame could not be formed (zero or parallel directions).
@@ -236,6 +251,12 @@ pub enum BlendReason {
     },
     /// Full checking proved a fault in the candidate.
     FullValidationRejected,
+    /// An unequal chamfer came without a reference face.
+    NoReferenceFace,
+    /// The reference face is not a face of the target.
+    FaceNotOnBody,
+    /// The edge does not bound the reference face.
+    EdgeOffReferenceFace,
     /// A refusal kind this crate does not know yet.
     Unrecognized,
 }
@@ -264,6 +285,11 @@ impl BlendReason {
                 (R::NotEmbedded(found.fault()), None, Some(found.witness()))
             }
             BlendRefusal::EmbeddingUndecided(gap) => (R::EmbeddingUndecided, None, gap.near()),
+            BlendRefusal::NoReferenceFace => (R::NoReferenceFace, None, None),
+            BlendRefusal::FaceNotOnBody { .. } => (R::FaceNotOnBody, None, None),
+            BlendRefusal::EdgeOffReferenceFace { edge } => {
+                (R::EdgeOffReferenceFace, Some(edge), None)
+            }
             BlendRefusal::LoweringRejected => (R::LoweringRejected, None, None),
             BlendRefusal::CandidateTopologyInvalid { fault_count } => (
                 R::CandidateTopologyInvalid {
@@ -597,6 +623,14 @@ pub enum FeatureFailure {
         edge: Box<EdgeRef>,
         /// Resolver error.
         error: Box<EdgeRefError>,
+    },
+    /// The reference face of an unequal chamfer is not one face of the
+    /// regenerated target.
+    ReferenceFaceUnresolved {
+        /// The name (boxed: names carry a path).
+        face: Box<FaceName>,
+        /// Resolution failure.
+        error: NameError,
     },
     /// The facade refused a chamfer or fillet: the reason, the edge
     /// reference it names (when the facade names an edge), and the facade

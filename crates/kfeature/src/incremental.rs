@@ -151,6 +151,7 @@ pub struct Regenerator {
     /// What the session's first run built; `None` before it.
     first: Option<Vec<FeatureId>>,
     report: RegenReport,
+    one_by_one: bool,
 }
 
 impl Default for Regenerator {
@@ -174,6 +175,7 @@ impl Regenerator {
             builds: 0,
             first: None,
             report: RegenReport::default(),
+            one_by_one: false,
         }
     }
 
@@ -190,14 +192,17 @@ impl Regenerator {
     /// Forget every kept result; the next run builds the whole history in a
     /// new session.
     pub fn reset(&mut self) {
-        *self = Regenerator::with_kernel(&self.kernel);
+        *self = Regenerator {
+            one_by_one: self.one_by_one,
+            ..Regenerator::with_kernel(&self.kernel)
+        };
     }
 
     /// Give up the kept results: the model with exactly the final bodies in
     /// its part.
     pub fn into_model(mut self) -> RegenResult {
         let keep: HashSet<BodyId> = self.model.live.iter().cloned().collect();
-        self.sweep(&keep);
+        self.sweep(|body| keep.contains(body));
         self.model
     }
 
@@ -209,7 +214,7 @@ impl Regenerator {
             self.run(document);
         }
         let keep = self.prune(document);
-        self.sweep(&keep);
+        self.sweep(|body| keep.contains(body));
         &self.model
     }
 
@@ -335,6 +340,7 @@ impl Regenerator {
         if known {
             self.report.reused.push(id);
         } else {
+            self.outdate(document, id);
             let mut ctx = Context {
                 session: &mut self.model.session,
                 part: self.model.part.clone(),
@@ -343,6 +349,7 @@ impl Regenerator {
                 bodies: &self.model.bodies,
                 sketches: &self.model.sketches,
                 strategy: document.combine_strategy(),
+                one_by_one: self.one_by_one,
             };
             let outcome = execute(&mut ctx, feature);
             self.builds += 1;
@@ -373,6 +380,40 @@ impl Regenerator {
             // Inserted above when absent.
             None => FeatureStatus::Failed(FeatureFailure::UnrecognizedOutcome("regenerate")),
         })
+    }
+
+    /// Drop the last build of `id` and what was made from it, before `id` is
+    /// built again: its bodies will be new ones, so none of those results
+    /// can match any more, and every facade call takes longer the more
+    /// bodies the part holds.
+    fn outdate(&mut self, document: &Document, id: FeatureId) {
+        let Some(entry) = self.cache.remove(&id) else {
+            return;
+        };
+        // A feature can hand on a body it was given; that one is not its own.
+        let own = |entry: &Entry| -> Vec<BodyId> {
+            (entry.bodies().iter())
+                .map(|built| built.body.clone())
+                .filter(|body| !entry.recipe.bodies.contains(body))
+                .collect()
+        };
+        let mut gone: HashSet<BodyId> = own(&entry).into_iter().collect();
+        let mut builds = HashSet::from([entry.build]);
+        // References point backward. What an earlier order of the history
+        // hides from this pass is left to `prune`.
+        for feature in document.features() {
+            let stale = self.cache.get(&feature.id()).is_some_and(|entry| {
+                let recipe = &entry.recipe;
+                recipe.bodies.iter().any(|body| gone.contains(body))
+                    || recipe.sketches.iter().any(|build| builds.contains(build))
+            });
+            if stale && let Some(entry) = self.cache.remove(&feature.id()) {
+                gone.extend(own(&entry));
+                builds.insert(entry.build);
+            }
+        }
+        let keep = |body: &BodyId| !gone.contains(body);
+        self.sweep(keep);
     }
 
     fn inputs<'a>(&self, document: &'a Document, feature: &'a Feature) -> Inputs<'a> {
@@ -431,8 +472,8 @@ impl Regenerator {
         keep
     }
 
-    /// Delete every body of the part but `keep`.
-    fn sweep(&mut self, keep: &HashSet<BodyId>) {
+    /// Delete every body of the part that is not to be kept.
+    fn sweep(&mut self, keep: impl Fn(&BodyId) -> bool) {
         let (deleted, error) = sweep_part(&mut self.model.session, &self.model.part, keep);
         self.model.deleted += deleted;
         if self.model.lifecycle_error.is_none() {
@@ -466,6 +507,18 @@ impl Document {
     /// Regenerate from scratch in a fresh session of `kernel`.
     pub fn regenerate_with(&self, kernel: &Kernel) -> RegenResult {
         let mut regenerator = Regenerator::with_kernel(kernel);
+        regenerator.regenerate(self);
+        regenerator.into_model()
+    }
+
+    /// [`Document::regenerate`] with every tool of a pattern or of a sketch
+    /// with several profiles applied in a Boolean of its own.
+    ///
+    /// Slow, and equal in statuses, names and geometry: it is the reference
+    /// that applying the tools together is checked against.
+    pub fn regenerate_one_by_one(&self) -> RegenResult {
+        let mut regenerator = Regenerator::new();
+        regenerator.one_by_one = true;
         regenerator.regenerate(self);
         regenerator.into_model()
     }

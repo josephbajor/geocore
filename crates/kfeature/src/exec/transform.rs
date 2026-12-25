@@ -3,11 +3,11 @@
 //! face lineage and leaves its source live.
 
 use kernel::{
-    BodyId, CircularPatternRequest, LinearPatternRequest, MirrorBodyRequest, Point3,
-    ScaleBodyRequest, TransformCreated, TransformOutcome, Vec3,
+    CircularPatternRequest, LinearPatternRequest, MirrorBodyRequest, Point3, ScaleBodyRequest,
+    TransformCreated, TransformOutcome, Vec3,
 };
 
-use super::{BuiltBody, Context, combine};
+use super::{BuiltBody, Context, combine, many};
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, TransformReason, kernel};
 use crate::feature::{BodyRef, BooleanOp, FeatureId, MirrorMode, PatternLayout, Placement};
@@ -199,17 +199,17 @@ pub(super) fn body_pattern(
     if !unite {
         return Ok(copies);
     }
-    let mut current = source;
-    for (i, copy) in copies.into_iter().enumerate() {
-        let instance = u32::try_from(i + 1).unwrap_or(u32::MAX);
-        let consumed: Vec<&BodyId> = std::iter::once(&copy.body)
-            .chain((i > 0).then_some(&current.body))
-            .collect();
-        let result = combine(ctx, BooleanOp::Unite, &current, &copy, instance, &consumed)?;
-        let count = result.len();
-        let [next] = <[BuiltBody; 1]>::try_from(result)
-            .map_err(|_| FeatureFailure::PatternBodyCount { instance, count })?;
-        current = next;
+    let steps = (1..count)
+        .zip(copies)
+        .flat_map(|(instance, copy)| many::steps(instance, vec![copy]))
+        .collect();
+    let result = many::apply(ctx, BooleanOp::Unite, source, steps, Some(many::Chain))?;
+    let bodies = result.len();
+    if bodies != 1 {
+        return Err(FeatureFailure::PatternBodyCount {
+            instance: count - 1,
+            count: bodies,
+        });
     }
-    Ok(vec![current])
+    Ok(result)
 }

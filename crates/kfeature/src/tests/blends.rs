@@ -46,6 +46,7 @@ pub(super) fn chamfer(target: BodyRef, edges: Vec<EdgeRef>, d: &str) -> FeatureK
         target,
         edges,
         distance: e(d),
+        shape: crate::ChamferShape::Equal,
     }
 }
 
@@ -312,6 +313,7 @@ fn rounded_plate_with_a_chamfered_hole() {
             profile: rect("0", "0", "L", "W"),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let side = |i| FaceName::new(plate, FaceRole::Side(i));
@@ -520,6 +522,7 @@ fn l_bracket_inner_corner_filleted_outer_corners_chamfered() {
             }),
             distance: e("D"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let side = |i: usize| FaceName::new(bracket, FaceRole::SketchSide(sides[i]));

@@ -90,16 +90,12 @@ pub(super) fn shell(
     let mut out = Vec::with_capacity(created.bodies().len());
     for body in created.bodies() {
         let names = name_shell(&part, body, created.journal(), &target.names, id)?;
-        out.push((
-            super::body_key(&part, body)?,
-            BuiltBody {
-                body: body.clone(),
-                names,
-            },
-        ));
+        out.push(BuiltBody {
+            body: body.clone(),
+            names,
+        });
     }
-    out.sort_by(|a, b| crate::geom::lexicographic(&a.0, &b.0));
-    Ok(out.into_iter().map(|(_, body)| body).collect())
+    super::in_output_order(&part, out)
 }
 
 /// Move the named faces of `target` by their signed outward distances.

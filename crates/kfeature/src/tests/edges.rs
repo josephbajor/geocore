@@ -202,6 +202,7 @@ fn arc_extrusion_edges_follow_the_sketch() {
             }),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let body = BodyRef::first(plate);

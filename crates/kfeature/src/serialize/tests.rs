@@ -73,6 +73,7 @@ fn every_kind_v3_parts() -> (Document, FeatureId, FeatureId) {
             }),
             distance: e("-L"),
             mode: CombineMode::Add(BodyRef::first(block)),
+            options: Box::default(),
         },
     );
     let hole = doc.add_feature(
@@ -140,6 +141,7 @@ fn every_kind_v3_parts() -> (Document, FeatureId, FeatureId) {
             }),
             distance: e("1"),
             mode: CombineMode::Cut(BodyRef::first(moved)),
+            options: Box::default(),
         },
     );
     let sketch = add_sketches(&mut doc, block);
@@ -166,6 +168,7 @@ fn add_blends(doc: &mut Document, block: FeatureId, turned: FeatureId) {
                 ),
             ],
             distance: e("L / 20"),
+            shape: crate::ChamferShape::Equal,
         },
     );
     doc.add_feature(
@@ -404,6 +407,7 @@ fn add_sketches(doc: &mut Document, block: FeatureId) -> FeatureId {
                 profile: Profile::Sketch(crate::SketchProfile { sketch, selection }),
                 distance: e("-L"),
                 mode: CombineMode::NewBody,
+                options: Box::default(),
             },
         );
     }

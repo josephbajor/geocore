@@ -39,6 +39,7 @@ fn drilled(doc: &mut Document, placement: Placement) -> (FeatureId, FeatureId) {
             profile: rect("0", "0", "L", "W"),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let mut top = placement;
@@ -353,6 +354,7 @@ fn circular_body_pattern_unites_a_plus() {
             ]),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let plus = doc.add_feature(

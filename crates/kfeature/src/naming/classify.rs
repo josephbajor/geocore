@@ -1,19 +1,17 @@
 //! Role assignment for faces of freshly constructed primitive bodies.
 //!
-//! The facade's primitive, extrusion, and revolve constructors journal
+//! The facade's primitive and polygon-extrusion constructors journal
 //! created entities but no lineage, so roles are assigned from the
 //! construction geometry the feature itself requested: outward normals in
 //! the construction frame for caps and block sides, carrier class for the
-//! curved faces of cylinders, cones, spheres, and tori, profile-edge
-//! endpoints among a side face's vertices for extrusion sides, and
-//! meridian-plane carriers for revolved faces ([`super::revolve`]). Every face
+//! curved faces of cylinders, cones, spheres, and tori, and profile-edge
+//! endpoints among a side face's vertices for extrusion sides. Every face
 //! must receive exactly one role and every role at most one face, otherwise
-//! classification fails closed.
+//! classification fails closed. Bodies the facade does account for are named
+//! by `super::generated`.
 
 use kernel::{BodyId, FaceId, Frame, Part, Point2};
-use ksketch::{ProfileSegment, ProfileSource};
 
-use super::revolve::{RevolveGeometry, revolve_role};
 use super::{BlockSide, FaceName, FaceNames, FaceRole};
 use crate::feature::FeatureId;
 use crate::geom::{GeomError, Support, face_support, face_vertex_positions, tolerance};
@@ -28,6 +26,8 @@ pub enum ClassifyError {
         /// Index in body face order.
         face: usize,
     },
+    /// The facade did not say what the faces were made from.
+    NoLineage,
     /// Two faces matched the same role.
     DuplicateRole(FaceRole),
 }
@@ -48,16 +48,6 @@ pub enum Construction<'a> {
         /// Height along `+z`.
         height: f64,
     },
-    /// Sketch-region sweep from local `z = start` to `z = end`; segment
-    /// coordinates are local `(x, y)`.
-    Region {
-        /// Every loop (outer loops and holes) of the swept profile.
-        loops: &'a [&'a [ProfileSegment]],
-        /// Local `z` of the profile plane.
-        start: f64,
-        /// Local `z` of the far cap.
-        end: f64,
-    },
     /// Sphere centered on `frame`.
     Sphere {
         /// Radius (tolerance scale).
@@ -73,8 +63,6 @@ pub enum Construction<'a> {
         /// Outer radius (tolerance scale).
         size: f64,
     },
-    /// Profile revolved about an axis in `frame`'s `(x, y)` plane.
-    Revolve(RevolveGeometry<'a>),
     /// Polygon extrusion from local `z = start` to `z = end`.
     Extrude {
         /// Outer profile points in local `(x, y)`.
@@ -141,15 +129,9 @@ pub fn classify(
                 }
                 _ => None,
             },
-            Construction::Region { loops, start, end } => {
-                region_role(part, &face, frame, support, loops, [start, end], tol)?
-            }
             Construction::Sphere { .. }
             | Construction::Cone { .. }
             | Construction::Torus { .. } => primitive_role(frame, support, construction, tol),
-            Construction::Revolve(geometry) => {
-                revolve_role(part, &face, frame, support, geometry, tol)?
-            }
         }
         .ok_or(ClassifyError::Unmatched { face: index })?;
         if used.contains(&role) {
@@ -178,17 +160,6 @@ fn scale_of(frame: &Frame, construction: Construction<'_>) -> f64 {
         Construction::Sphere { radius: size }
         | Construction::Cone { size }
         | Construction::Torus { size } => scale = scale.max(size.abs()),
-        Construction::Revolve(geometry) => {
-            for segment in geometry.segments {
-                let (points, radius) = segment.shape.extent_points();
-                for p in points {
-                    scale = scale.max(p[0].abs() + radius).max(p[1].abs() + radius);
-                }
-            }
-            for p in geometry.axis {
-                scale = scale.max(p[0].abs()).max(p[1].abs());
-            }
-        }
         Construction::Extrude {
             outer,
             holes,
@@ -200,127 +171,8 @@ fn scale_of(frame: &Frame, construction: Construction<'_>) -> f64 {
             }
             scale = scale.max(start.abs()).max(end.abs());
         }
-        Construction::Region { loops, start, end } => {
-            for segment in loops.iter().flat_map(|l| l.iter()) {
-                let (points, radius) = match *segment {
-                    ProfileSegment::Line { start, end, .. } => ([start, end, end], 0.0),
-                    ProfileSegment::Arc {
-                        start,
-                        end,
-                        center,
-                        radius,
-                        ..
-                    } => ([start, end, center], radius),
-                    ProfileSegment::Circle { center, radius, .. } => ([center; 3], radius),
-                    // Refused when the sketch is solved.
-                    _ => ([[f64::NAN; 2]; 3], 0.0),
-                };
-                for p in points {
-                    scale = scale.max(p[0].abs() + radius).max(p[1].abs() + radius);
-                }
-            }
-            scale = scale.max(start.abs()).max(end.abs());
-        }
     }
     scale
-}
-
-/// Role of one face of a swept sketch region: caps by plane height, line
-/// sides by both segment endpoints among the face's vertices, arc and
-/// circle sides by carrier center and radius (arcs sharing a carrier are
-/// told apart by their endpoints).
-fn region_role(
-    part: &Part<'_>,
-    face: &FaceId,
-    frame: &Frame,
-    support: Support,
-    loops: &[&[ProfileSegment]],
-    caps: [f64; 2],
-    tol: f64,
-) -> Result<Option<FaceRole>, GeomError> {
-    let segments = loops.iter().flat_map(|l| l.iter());
-    let local_vertices = || -> Result<Vec<Point2>, GeomError> {
-        Ok(face_vertex_positions(part, face)?
-            .into_iter()
-            .map(|p| {
-                let l = frame.to_local(p);
-                Point2::new(l.x, l.y)
-            })
-            .collect())
-    };
-    let near = |a: [f64; 2], b: &Point2| (a[0] - b.x).abs() <= tol && (a[1] - b.y).abs() <= tol;
-    let candidates: Vec<(ProfileSource, Option<[[f64; 2]; 2]>)> = match support {
-        Support::Plane { normal, point } if normal.dot(frame.z()).abs() > 1.0 - tol => {
-            let z = frame.to_local(point).z;
-            return Ok(if (z - caps[0]).abs() <= tol {
-                Some(FaceRole::CapStart)
-            } else if (z - caps[1]).abs() <= tol {
-                Some(FaceRole::CapEnd)
-            } else {
-                None
-            });
-        }
-        Support::Plane { .. } => {
-            let vertices = local_vertices()?;
-            let has = |p: [f64; 2]| vertices.iter().any(|v| near(p, v));
-            segments
-                .filter_map(|segment| match *segment {
-                    ProfileSegment::Line {
-                        start, end, source, ..
-                    } if has(start) && has(end) => Some((ProfileSource::Line(source), None)),
-                    _ => None,
-                })
-                .collect()
-        }
-        Support::Cylinder {
-            axis_point,
-            axis,
-            radius,
-        } if axis.dot(frame.z()).abs() > 1.0 - tol => {
-            let c = frame.to_local(axis_point);
-            let on_carrier = |center: [f64; 2], r: f64| {
-                near(center, &Point2::new(c.x, c.y)) && (r - radius).abs() <= tol
-            };
-            segments
-                .filter_map(|segment| match *segment {
-                    ProfileSegment::Arc {
-                        start,
-                        end,
-                        center,
-                        radius,
-                        source,
-                        ..
-                    } if on_carrier(center, radius) => {
-                        Some((ProfileSource::Arc(source), Some([start, end])))
-                    }
-                    ProfileSegment::Circle {
-                        center,
-                        radius,
-                        source,
-                        ..
-                    } if on_carrier(center, radius) => Some((ProfileSource::Circle(source), None)),
-                    _ => None,
-                })
-                .collect()
-        }
-        _ => Vec::new(),
-    };
-    let chosen: Vec<ProfileSource> = if candidates.len() > 1 {
-        let vertices = local_vertices()?;
-        candidates
-            .into_iter()
-            .filter(|(_, ends)| {
-                ends.is_some_and(|ends| ends.iter().all(|p| vertices.iter().any(|v| near(*p, v))))
-            })
-            .map(|(source, _)| source)
-            .collect()
-    } else {
-        candidates.into_iter().map(|(source, _)| source).collect()
-    };
-    Ok(match chosen.as_slice() {
-        [source] => Some(FaceRole::SketchSide(*source)),
-        _ => None,
-    })
 }
 
 /// Roles of sphere, cone, and torus faces: the single closed face of a

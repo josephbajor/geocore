@@ -17,6 +17,7 @@ fn extrude(sketch: FeatureId, selection: ProfileSelection) -> FeatureKind {
         profile: Profile::Sketch(SketchProfile { sketch, selection }),
         distance: e("1"),
         mode: CombineMode::NewBody,
+        options: Box::default(),
     }
 }
 
@@ -216,6 +217,7 @@ fn bad_bindings_and_selections_are_typed() {
             }),
             distance: e("1"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let model = doc.regenerate();

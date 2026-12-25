@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, HashSet};
 use kernel::{
     BodyBoundsRefusal, BodyId, BodyMeasureRefusal, BodyMesh, BodyMeshOutcome,
     BodyPropertiesOutcome, BodyPropertiesRefusal, BodyPropertiesRequest, EdgeId, ExportStepRequest,
-    ExportXtRequest, FaceId, Kernel, MeasureBodyRequest, MeshBodyRequest, MeshOptions, MeshRefusal,
-    PartId, PlaneSectionRefusal, Point3, ScalarEnclosure, Session, StepExportOutcome,
-    StepExportRefusal, TessOptions, TessellateBodyRequest, VertexId,
+    ExportXtRequest, FaceId, InquiryRefusal, Kernel, MeasureBodyRequest, MeshBodyRequest,
+    MeshOptions, MeshRefusal, PartId, PlaneSectionRefusal, Point3, ScalarEnclosure, Session,
+    StepExportOutcome, StepExportRefusal, TessOptions, TessellateBodyRequest, VertexId,
 };
 
 use crate::exec::{BuiltBody, View};
@@ -88,6 +88,8 @@ pub enum QueryError {
     MeshRefused(MeshRefusal),
     /// The STEP export was refused.
     StepRefused(StepExportRefusal),
+    /// An inquiry was refused.
+    InquiryRefused(InquiryRefusal),
     /// The placement of a query did not evaluate to a frame.
     Placement(Box<FeatureFailure>),
 }
@@ -112,6 +114,12 @@ impl From<kernel::Error> for QueryError {
 impl From<GeomError> for QueryError {
     fn from(error: GeomError) -> Self {
         QueryError::Geometry(error)
+    }
+}
+
+impl From<InquiryRefusal> for QueryError {
+    fn from(refusal: InquiryRefusal) -> Self {
+        QueryError::InquiryRefused(refusal)
     }
 }
 

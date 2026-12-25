@@ -5,17 +5,22 @@
 mod blend_failures;
 mod blends;
 mod chain;
+mod chamfers;
+mod cross_holes;
 mod edges;
 mod extended_sketch;
+mod extrude_options;
 mod failures;
 mod features;
 mod history;
 mod incremental;
 mod inquiry;
 mod local;
+mod many;
 mod mirrors;
 mod plate;
 mod primitives;
+mod probe;
 mod refusals;
 mod revolve;
 mod shells;
@@ -239,6 +244,7 @@ pub(super) fn drilled_plate() -> (Document, Plate) {
             profile: rect("0", "0", "L", "W"),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let hole = doc.add_feature(

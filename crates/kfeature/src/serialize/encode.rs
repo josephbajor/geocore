@@ -5,9 +5,10 @@ use super::sexpr::{SExpr, list, print, string, sym};
 use crate::document::Document;
 use crate::expr::Expr;
 use crate::feature::{
-    BodyRef, BooleanOp, CombineMode, FaceSurface, Feature, FeatureKind, HoleDepth, MirrorMode,
-    PathSegment, PatternLayout, Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent,
-    RigidMotion, ShellSide,
+    BodyRef, BooleanOp, ChamferShape, CombineMode, ExtrudeDraft, ExtrudeExtent, ExtrudeOptions,
+    ExtrudeWall, FaceSurface, Feature, FeatureKind, HoleDepth, MirrorMode, PathSegment,
+    PatternLayout, Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
+    ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{FaceName, FaceRole, NameStep};
@@ -121,6 +122,11 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
             NameStep::Mirror(id) => list(vec![sym("mirror"), number(id.get())]),
             NameStep::Shell(id) => list(vec![sym("shell"), number(id.get())]),
             NameStep::Piece(j) => list(vec![sym("piece"), small(*j)]),
+            NameStep::Wall { inner } => list(vec![
+                sym("wall"),
+                sym(if *inner { "inner" } else { "outer" }),
+            ]),
+            NameStep::Corner => list(vec![sym("corner")]),
             NameStep::Instance { feature, instance } => list(vec![
                 sym("instance"),
                 number(feature.get()),
@@ -273,14 +279,19 @@ fn kind(k: &FeatureKind) -> SExpr {
             placement: p,
             profile: pr,
             distance,
+            options,
             mode: m,
-        } => list(vec![
-            sym("extrude"),
-            placement(p),
-            profile(pr),
-            expr(distance),
-            mode(*m),
-        ]),
+        } => {
+            let mut items = vec![
+                sym("extrude"),
+                placement(p),
+                profile(pr),
+                expr(distance),
+                mode(*m),
+            ];
+            items.extend(extrude_options(options));
+            list(items)
+        }
         FeatureKind::Hole {
             target,
             placement: p,
@@ -327,21 +338,36 @@ fn kind(k: &FeatureKind) -> SExpr {
         FeatureKind::Chamfer {
             target,
             edges,
-            distance: size,
+            distance,
+            shape,
+        } => {
+            let mut items = vec![sym("chamfer"), body(*target), edge_list(edges)];
+            items.push(expr(distance));
+            match shape {
+                ChamferShape::Equal => {}
+                ChamferShape::Distances {
+                    other: size,
+                    reference,
+                } => items.push(list(vec![
+                    sym("other-distance"),
+                    expr(size),
+                    face_name(reference),
+                ])),
+                ChamferShape::Angle { angle, reference } => {
+                    items.push(list(vec![sym("angle"), expr(angle), face_name(reference)]));
+                }
+            }
+            list(items)
         }
-        | FeatureKind::Fillet {
+        FeatureKind::Fillet {
             target,
             edges,
-            radius: size,
+            radius,
         } => list(vec![
-            sym(k.label()),
+            sym("fillet"),
             body(*target),
-            list(
-                std::iter::once(sym("edges"))
-                    .chain(edges.iter().map(edge_ref))
-                    .collect(),
-            ),
-            expr(size),
+            edge_list(edges),
+            expr(radius),
         ]),
         FeatureKind::Shell { .. }
         | FeatureKind::OffsetFaces { .. }
@@ -522,6 +548,34 @@ fn kind_v5(k: &FeatureKind) -> Option<SExpr> {
         _ => return None,
     }
     Some(list(items))
+}
+
+fn edge_list(edges: &[EdgeRef]) -> SExpr {
+    let head = std::iter::once(sym("edges"));
+    list(head.chain(edges.iter().map(edge_ref)).collect())
+}
+
+/// The options an extrusion has, in their one order.
+fn extrude_options(options: &ExtrudeOptions) -> Vec<SExpr> {
+    let mut out = Vec::new();
+    match &options.extent {
+        ExtrudeExtent::OneSided => {}
+        ExtrudeExtent::Symmetric => out.push(list(vec![sym("symmetric")])),
+        ExtrudeExtent::TwoSided { backward } => {
+            out.push(list(vec![sym("backward"), expr(backward)]));
+        }
+    }
+    if let Some(ExtrudeDraft { angle, folded }) = &options.draft {
+        let plane = sym(if *folded { "folded" } else { "through" });
+        out.push(list(vec![sym("draft"), expr(angle), plane]));
+    }
+    if let Some(offset) = &options.offset {
+        out.push(list(vec![sym("offset"), expr(offset)]));
+    }
+    if let Some(ExtrudeWall { outward, inward }) = &options.wall {
+        out.push(list(vec![sym("wall"), expr(outward), expr(inward)]));
+    }
+    out
 }
 
 fn edge_ref(edge: &EdgeRef) -> SExpr {

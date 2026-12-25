@@ -159,6 +159,7 @@ fn sector_document(placement: Placement) -> Document {
             }),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     doc
@@ -229,6 +230,7 @@ fn extruded(def: SketchDef) -> Document {
             }),
             distance: e("0.005"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     doc

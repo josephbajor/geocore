@@ -34,7 +34,7 @@ const STACK: usize = if cfg!(debug_assertions) { 224 } else { 96 } * 1024;
 
 #[test]
 fn feature_regeneration_fits_a_small_stack() {
-    let cases: [(&str, fn()); 11] = [
+    let cases: [(&str, fn()); 12] = [
         ("drilled_plate", holes_and_a_row),
         ("turned_flange", revolve_and_circular_pattern),
         ("blended_plate", chamfer_and_fillet),
@@ -44,6 +44,7 @@ fn feature_regeneration_fits_a_small_stack() {
         ("parameter_chains", parameter_chains),
         ("every_construct", every_construct),
         ("nested_lists", nested_lists),
+        ("shaped_row", shaped_row),
         ("drafted_block", drafted_block),
         ("feature_chains", feature_chains),
     ];
@@ -182,6 +183,7 @@ fn solved_sketch() {
             }),
             distance: e("8 mm"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let slot = 0.03 * 0.012 + PI * 0.006 * 0.006;
@@ -286,6 +288,9 @@ fn every_construct() {
     for kind in crate::serialize::tests_v5::kinds_v5(&doc) {
         doc.add_feature("version 5", kind);
     }
+    for kind in crate::serialize::tests_v6::kinds_v6(&doc) {
+        doc.add_feature("version 6", kind);
+    }
     doc.roll_back(3).expect("in range");
     doc.add_configuration("named").expect("new");
     let first = doc.features()[0].id();
@@ -335,6 +340,7 @@ fn drafted_block() {
             profile: super::rect("0", "0", "a", "a"),
             distance: e("a"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let drafted = doc.add_feature(
@@ -358,6 +364,77 @@ fn drafted_block() {
     // Depth a - z / 8 over heights up to 2 a.
     let a = 0.04;
     assert_part(&doc, raised, a * a * a * (2.0 - 0.25));
+}
+
+/// A row of drafted pockets cut in one Boolean, a wall beside it, and an
+/// unequal chamfer.
+fn shaped_row() {
+    use crate::{ChamferShape, ExtrudeDraft, ExtrudeExtent, ExtrudeOptions, ExtrudeWall};
+    let mut doc = document(&[("a", "4")]);
+    let extrude = |profile, distance: &str, mode, options| FeatureKind::Extrude {
+        placement: Placement::world(),
+        profile,
+        distance: e(distance),
+        mode,
+        options: Box::new(options),
+    };
+    let two_sided = ExtrudeOptions {
+        extent: ExtrudeExtent::Symmetric,
+        ..ExtrudeOptions::default()
+    };
+    let plate = super::rect("0", "0", "2 * a", "a");
+    let plate = doc.add_feature(
+        "plate",
+        extrude(plate, "2", CombineMode::NewBody, two_sided),
+    );
+    let pocket = ExtrudeOptions {
+        draft: Some(ExtrudeDraft {
+            angle: e("atan(1 / 4)"),
+            folded: false,
+        }),
+        ..ExtrudeOptions::default()
+    };
+    let cut = CombineMode::Cut(BodyRef::first(plate));
+    // From the middle of the plate up through its top.
+    let seed = extrude(super::rect("0.25", "1", "1.25", "3"), "1.5", cut, pocket);
+    let seed = doc.add_feature("pocket", seed);
+    let row = doc.add_feature(
+        "row",
+        FeatureKind::Pattern {
+            seed,
+            target: BodyRef::first(seed),
+            layout: PatternLayout::Linear {
+                direction: e3("1", "0", "0"),
+                spacing: e("2"),
+                count: e("a"),
+            },
+        },
+    );
+    let [bottom, side] = [FaceRole::CapStart, FaceRole::Side(0)].map(|r| FaceName::new(plate, r));
+    let chamfered = doc.add_feature(
+        "chamfer",
+        FeatureKind::Chamfer {
+            target: BodyRef::first(row),
+            edges: vec![EdgeRef::between(bottom.clone(), side)],
+            distance: e("0.5"),
+            shape: ChamferShape::Distances {
+                other: e("0.25"),
+                reference: bottom,
+            },
+        },
+    );
+    let wall = ExtrudeOptions {
+        wall: Some(ExtrudeWall {
+            outward: e("0.5"),
+            inward: e("0"),
+        }),
+        ..ExtrudeOptions::default()
+    };
+    let around = super::rect("20", "0", "24", "4");
+    doc.add_feature("wall", extrude(around, "1", CombineMode::NewBody, wall));
+    // Sections 1 x 2 at the bottom, 0.5 x 1.5 at the top (Simpson).
+    let pocket = (2.0 + 4.0 * 0.75 * 1.75 + 0.5 * 1.5) / 6.0;
+    assert_part(&doc, chamfered, 64.0 - 4.0 * pocket - 8.0 * 0.0625);
 }
 
 /// Thousands of features, each on the last one's body, none of which can

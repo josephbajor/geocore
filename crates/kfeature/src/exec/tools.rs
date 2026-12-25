@@ -5,9 +5,12 @@ use kernel::{
     SphereRequest, TorusRequest,
 };
 
+use super::region::Extrusion;
+use super::revolve::polygon_region;
 use super::{BuiltBody, Context};
+use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, kernel};
-use crate::feature::{FeatureId, FeatureKind, HoleDepth, Profile};
+use crate::feature::{ExtrudeOptions, FeatureId, FeatureKind, HoleDepth, PolygonProfile, Profile};
 use crate::geom::{Rigid, body_extent};
 use crate::naming::classify::{Construction, classify};
 
@@ -34,6 +37,7 @@ pub(super) fn build_tools(
         placement,
         profile: Profile::Sketch(selected),
         distance,
+        options,
         ..
     } = kind
     {
@@ -41,7 +45,7 @@ pub(super) fn build_tools(
             ctx,
             placement,
             selected,
-            distance,
+            (distance, options),
             motion,
             (feature, instance),
         );
@@ -72,7 +76,32 @@ pub(super) fn build_tools(
         return super::sweep::sweep(ctx, placement, profile, path, motion, (feature, instance))
             .map(|tool| vec![tool]);
     }
+    if let FeatureKind::Extrude {
+        placement,
+        profile: Profile::Polygon(polygon),
+        distance,
+        options,
+        ..
+    } = kind
+        && **options != ExtrudeOptions::default()
+    {
+        let plane = moved(ctx.frame(placement)?, motion)?;
+        let (outer, holes) = polygon_points(ctx, polygon)?;
+        let extrusion = Extrusion::evaluate(ctx, distance, options)?;
+        let regions = vec![polygon_region(&outer, &holes)];
+        return super::region::extrude(ctx, plane, regions, &extrusion, (feature, instance));
+    }
     build_tool(ctx, kind, feature, instance, motion, target).map(|tool| vec![tool])
+}
+
+/// `frame` moved by a pattern instance's motion.
+fn moved(frame: Frame, motion: Option<Rigid>) -> Result<Frame, FeatureFailure> {
+    match motion {
+        None => Ok(frame),
+        Some(rigid) => rigid
+            .apply_frame(&frame)
+            .ok_or(FeatureFailure::InvalidInput(InputError::DegenerateFrame)),
+    }
 }
 
 /// [`build_tools`] for kinds that build exactly one body.
@@ -84,12 +113,7 @@ pub(super) fn build_tool(
     motion: Option<Rigid>,
     target: Option<&BuiltBody>,
 ) -> Result<BuiltBody, FeatureFailure> {
-    let moved = |frame: Frame| match motion {
-        None => Ok(frame),
-        Some(rigid) => rigid
-            .apply_frame(&frame)
-            .ok_or(FeatureFailure::InvalidInput(InputError::DegenerateFrame)),
-    };
+    let moved = |frame: Frame| moved(frame, motion);
     match kind {
         FeatureKind::Block { placement, size } => {
             let frame = moved(ctx.frame(placement)?)?;
@@ -297,6 +321,26 @@ fn cylinder(
     })
 }
 
+/// Evaluated outer loop and holes of a polygon profile.
+pub(super) fn polygon_points(
+    ctx: &Context<'_>,
+    polygon: &PolygonProfile,
+) -> Result<(Vec<Point2>, Vec<Vec<Point2>>), FeatureFailure> {
+    let ring = |points: &[[Expr; 2]]| {
+        (points.iter())
+            .map(|p| Ok(Point2::new(ctx.eval(&p[0])?, ctx.eval(&p[1])?)))
+            .collect::<Result<Vec<_>, FeatureFailure>>()
+    };
+    let outer = ring(&polygon.outer)?;
+    let holes = (polygon.holes.iter())
+        .map(|hole| ring(hole))
+        .collect::<Result<Vec<_>, _>>()?;
+    if outer.len() < 3 || holes.iter().any(|hole| hole.len() < 3) {
+        return Err(InputError::TooFewProfilePoints.into());
+    }
+    Ok((outer, holes))
+}
+
 fn extrude(
     ctx: &mut Context<'_>,
     plane: Frame,
@@ -308,22 +352,7 @@ fn extrude(
     let Profile::Polygon(polygon) = profile else {
         return Err(InputError::NotAToolFeature.into());
     };
-    let point = |p: &[crate::expr::Expr; 2]| -> Result<Point2, FeatureFailure> {
-        Ok(Point2::new(ctx.eval(&p[0])?, ctx.eval(&p[1])?))
-    };
-    let outer = polygon
-        .outer
-        .iter()
-        .map(point)
-        .collect::<Result<Vec<_>, _>>()?;
-    let holes = polygon
-        .holes
-        .iter()
-        .map(|ring| ring.iter().map(point).collect::<Result<Vec<_>, _>>())
-        .collect::<Result<Vec<_>, _>>()?;
-    if outer.len() < 3 || holes.iter().any(|ring| ring.len() < 3) {
-        return Err(InputError::TooFewProfilePoints.into());
-    }
+    let (outer, holes) = polygon_points(ctx, polygon)?;
     let distance = ctx.eval(distance)?;
     if distance == 0.0 {
         return Err(InputError::ZeroDistance.into());

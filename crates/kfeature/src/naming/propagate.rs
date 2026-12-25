@@ -17,6 +17,8 @@
 //! same center and radii for spheres and tori); a unique match supplies the name, otherwise the face stays
 //! unnamed and resolving it reports a dangling name.
 
+use std::collections::HashMap;
+
 use kernel::{BodyId, ChangeJournal, FaceId, JournalEntity, LineageView, Part, Point3, Vec3};
 
 use super::{FaceName, FaceNames, NameStep};
@@ -31,6 +33,8 @@ pub struct Propagation {
     pub from_lineage: usize,
     /// Faces named by the geometric fallback.
     pub from_geometry: usize,
+    /// Faces that several operand faces went into.
+    pub merged: usize,
 }
 
 pub(crate) struct Edge {
@@ -218,11 +222,21 @@ pub fn propagate(
     step: Option<NameStep>,
 ) -> Result<Propagation, GeomError> {
     let lineage = face_lineage(journal);
+    // Lookup only.
+    let mut by_result: HashMap<&FaceId, Vec<&Edge>> = HashMap::new();
+    for edge in &lineage {
+        by_result.entry(&edge.result).or_default().push(edge);
+    }
     let faces: Vec<FaceId> = part.body(body.clone())?.faces()?.collect();
     let mut base: Vec<(FaceId, Option<FaceName>, Option<u32>)> = Vec::with_capacity(faces.len());
-    let (mut from_lineage, mut from_geometry) = (0, 0);
+    let (mut from_lineage, mut from_geometry, mut merged) = (0, 0, 0);
     for face in faces {
-        let edges: Vec<&Edge> = lineage.iter().filter(|e| e.result == face).collect();
+        let edges = by_result.get(&face).map_or(&[][..], Vec::as_slice);
+        merged += usize::from(
+            edges
+                .iter()
+                .any(|e| Some(&e.source) != edges.first().map(|f| &f.source)),
+        );
         let mut names: Vec<&FaceName> = edges
             .iter()
             .filter_map(|e| lookup(operands, &e.source))
@@ -246,6 +260,7 @@ pub fn propagate(
         names,
         from_lineage,
         from_geometry,
+        merged,
     })
 }
 
@@ -257,19 +272,21 @@ pub(crate) fn discriminate(
     base: Vec<(FaceId, Option<FaceName>, Option<u32>)>,
     step: Option<NameStep>,
 ) -> Result<FaceNames, GeomError> {
-    let mut out: Vec<(FaceId, Option<FaceName>)> = Vec::with_capacity(base.len());
     let mut assigned: Vec<Option<FaceName>> = vec![None; base.len()];
+    // Lookup only: carriers of each name, in face order.
+    let mut groups: HashMap<&FaceName, Vec<usize>> = HashMap::new();
+    for (index, (_, name, _)) in base.iter().enumerate() {
+        if let Some(name) = name {
+            groups.entry(name).or_default().push(index);
+        }
+    }
     for (index, (_, name, _)) in base.iter().enumerate() {
         let Some(name) = name else { continue };
-        if assigned.get(index).is_some_and(Option::is_some) {
+        // Each group is dealt with at its first face.
+        let group = groups.get(name).map_or(&[][..], Vec::as_slice);
+        if group.first() != Some(&index) {
             continue;
         }
-        let group: Vec<usize> = base
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, other, _))| other.as_ref() == Some(name))
-            .map(|(i, _)| i)
-            .collect();
         let named = |name: FaceName| match step {
             Some(step) => name.with_step(step),
             None => name,
@@ -281,7 +298,7 @@ pub(crate) fn discriminate(
             continue;
         }
         let mut keyed = Vec::with_capacity(group.len());
-        for &i in &group {
+        for &i in group {
             let Some((face, _, split)) = base.get(i) else {
                 continue;
             };
@@ -300,8 +317,6 @@ pub(crate) fn discriminate(
             }
         }
     }
-    for ((face, _, _), name) in base.into_iter().zip(assigned) {
-        out.push((face, name));
-    }
-    Ok(FaceNames::new(out))
+    let faces = base.into_iter().map(|(face, _, _)| face);
+    Ok(FaceNames::new(faces.zip(assigned).collect()))
 }

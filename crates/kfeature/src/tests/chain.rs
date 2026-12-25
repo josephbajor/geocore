@@ -53,6 +53,7 @@ fn chain() -> Chain {
             }),
             distance: e("T"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let top = |body| FaceRef {
@@ -101,6 +102,7 @@ fn chain() -> Chain {
             }),
             distance: e("HB"),
             mode: CombineMode::Add(BodyRef::first(row)),
+            options: Box::default(),
         },
     );
     // A block centered on the plate's (0, W) corner, taller than the plate.

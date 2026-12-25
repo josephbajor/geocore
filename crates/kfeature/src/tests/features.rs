@@ -23,6 +23,7 @@ fn plate(doc: &mut Document, size: &str, t: &str) -> crate::FeatureId {
             profile: rect(&neg, &neg, &half, &half),
             distance: e(t),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     )
 }
@@ -94,6 +95,7 @@ fn negative_extrusion_and_profile_holes_are_named_geometrically() {
             }),
             distance: e("-2"),
             mode: CombineMode::NewBody,
+            options: Box::default(),
         },
     );
     let model = doc.regenerate();
@@ -242,6 +244,7 @@ fn through_slot_splits_the_plate_into_two_outputs() {
             profile: rect("-0.5", "-3", "0.5", "3"),
             distance: e("2"),
             mode: CombineMode::Cut(BodyRef::first(base)),
+            options: Box::default(),
         },
     );
     let model = doc.regenerate();
@@ -383,6 +386,7 @@ fn blind_hole_and_extruded_boss_match_closed_form() {
             profile: rect("-1", "-1", "1", "1"),
             distance: e("1.5"),
             mode: CombineMode::Add(BodyRef::first(other)),
+            options: Box::default(),
         },
     );
     // Drilling the stepped union: refused by the certified pipelines, built
@@ -439,6 +443,7 @@ fn split_face_pieces_still_define_a_placement_plane() {
             profile: rect("1", "-1", "3", "0"),
             distance: e("3"),
             mode: CombineMode::Cut(BodyRef::first(base)),
+            options: Box::default(),
         },
     );
     let top = FaceName::new(base, FaceRole::CapEnd);

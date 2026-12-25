@@ -44,7 +44,7 @@ pub(crate) fn kinds_v5(doc: &Document) -> Vec<FeatureKind> {
     out
 }
 
-fn under(text: &str, version: u32) -> String {
+pub(super) fn under(text: &str, version: u32) -> String {
     let (_, rest) = text.split_once('\n').expect("a header line");
     format!("{MAGIC} {version}\n{rest}")
 }
@@ -174,7 +174,13 @@ fn older_texts_keep_their_version() {
     let v1 = under(&v2, 1).replacen("(settings (combine-strategy certified))\n", "", 1);
     let v3 = under(&write_document(&every_kind_v3()), 3);
     let v4 = write_document(&every_kind());
-    for (version, text) in (1..).zip([v1, v2, v3, v4]) {
+    let mut newest = every_kind();
+    for kind in kinds_v5(&newest) {
+        newest.add_feature("new", kind);
+    }
+    newest.add_configuration("wide").expect("new");
+    let v5 = write_document(&newest);
+    for (version, text) in (1..).zip([v1, v2, v3, v4, v5]) {
         let mut doc = parse_document(&text).expect("loads");
         assert_eq!(write_document(&doc), text, "version {version}");
         doc.set_parameter("L", "120 mm").expect("set");
