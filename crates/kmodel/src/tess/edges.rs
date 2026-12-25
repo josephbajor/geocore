@@ -39,8 +39,9 @@ pub(super) enum Path {
 }
 
 impl Path {
-    pub fn of(curve: &BrepCurve) -> Path {
-        match curve {
+    /// `None` for a general intersection curve, which is not divided yet.
+    pub fn of(curve: &BrepCurve) -> Option<Path> {
+        Some(match curve {
             BrepCurve::Line(line) => Path::Line {
                 o: line.origin(),
                 d: line.dir(),
@@ -53,7 +54,8 @@ impl Path {
                 ellipse.major_radius(),
                 ellipse.minor_radius(),
             ),
-        }
+            BrepCurve::Intersection(_) => return None,
+        })
     }
 
     fn conic(fr: &Fr, a: f64, b: f64) -> Path {

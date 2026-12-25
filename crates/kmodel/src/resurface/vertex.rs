@@ -13,7 +13,7 @@ use kgeom::vec::Vec3;
 use super::carrier::{
     ambiguous, curve_distance, curve_eval, curve_radius, decide, distance, project,
 };
-use super::{FaceChange, Hint, ResurfaceError};
+use super::{FaceChange, Hint, ResurfaceError, not_resolved};
 use crate::brep::{Brep, BrepCurve, BrepEdge, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::numeric::{ANGLE_DISTINCT, Side};
 
@@ -213,6 +213,7 @@ pub(super) fn span(
             length(inside * radius, middle)?;
             (t0, t0 + sweep)
         }
+        BrepCurve::Intersection(_) => return Err(not_resolved(edge_ix)),
     };
     Ok(EdgeSpan::Bounded {
         range: new_range,

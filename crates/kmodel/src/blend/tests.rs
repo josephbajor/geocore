@@ -136,7 +136,7 @@ fn pick(brep: &Brep, frame: &Frame, wanted: impl Fn([f64; 3], &BrepCurve) -> boo
             (BrepCurve::Ellipse(ellipse), EdgeSpan::Bounded { range, .. }) => {
                 ellipse.eval(0.5 * (range.0 + range.1))
             }
-            (BrepCurve::Line(_), EdgeSpan::Ring) => continue,
+            (BrepCurve::Line(_), EdgeSpan::Ring) | (BrepCurve::Intersection(_), _) => continue,
         };
         let local = frame.to_local(point);
         if wanted([local.x, local.y, local.z], curve) {

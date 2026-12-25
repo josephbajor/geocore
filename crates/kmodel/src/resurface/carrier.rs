@@ -107,12 +107,14 @@ pub(crate) fn curve_eval(curve: &BrepCurve, t: f64) -> (Vec3, Vec3) {
         BrepCurve::Line(line) => line.eval_derivs(t, 1),
         BrepCurve::Circle(circle) => circle.eval_derivs(t, 1),
         BrepCurve::Ellipse(ellipse) => ellipse.eval_derivs(t, 1),
+        BrepCurve::Intersection(curve) => curve.eval_derivs(t, 1),
     };
     (derivs.d[0], derivs.d[1])
 }
 
 /// Parameter of the point of `curve` nearest `p` (for an ellipse, a local
-/// minimum reached from the point's parametric angle).
+/// minimum reached from the point's parametric angle; NaN, which every
+/// decision reads as ambiguous, for a point off an intersection curve).
 pub(crate) fn project(curve: &BrepCurve, p: Vec3) -> f64 {
     match curve {
         BrepCurve::Line(line) => (p - line.origin()).dot(line.dir()),
@@ -145,6 +147,7 @@ pub(crate) fn project(curve: &BrepCurve, p: Vec3) -> f64 {
             }
             t
         }
+        BrepCurve::Intersection(curve) => crate::ssi::query::param_of(curve, p).unwrap_or(f64::NAN),
     }
 }
 
@@ -154,6 +157,8 @@ pub(crate) fn curve_radius(curve: &BrepCurve) -> f64 {
         BrepCurve::Line(_) => 1.0,
         BrepCurve::Circle(circle) => circle.radius(),
         BrepCurve::Ellipse(ellipse) => ellipse.minor_radius(),
+        // No radius; `substitute` refuses such edges before asking.
+        BrepCurve::Intersection(_) => f64::NAN,
     }
 }
 

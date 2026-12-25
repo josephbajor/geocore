@@ -450,6 +450,10 @@ fn curve_node(
         Some(BrepCurve::Line(line)) => CurveGeom::Line(*line),
         Some(BrepCurve::Circle(circle)) => CurveGeom::Circle(*circle),
         Some(BrepCurve::Ellipse(ellipse)) => CurveGeom::Ellipse(*ellipse),
+        // Refused before any allocation by `materialize_with_report`.
+        Some(BrepCurve::Intersection(_)) => {
+            return Err(missing("store class for an intersection curve"));
+        }
         None => return Err(missing("curve index")),
     };
     let handle = store.insert_curve(descriptor)?;

@@ -162,6 +162,7 @@ fn face_scale(brep: &Brep, face: FaceIx) -> (f64, usize) {
             (BrepCurve::Line(line), EdgeSpan::Ring) => norm(line.origin()),
             (BrepCurve::Circle(c), _) => norm(c.frame().origin()) + c.radius(),
             (BrepCurve::Ellipse(e), _) => norm(e.frame().origin()) + e.major_radius(),
+            (BrepCurve::Intersection(_), _) => f64::INFINITY,
         };
         scale = scale.max(reach);
     }

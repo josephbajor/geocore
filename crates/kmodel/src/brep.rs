@@ -33,6 +33,15 @@
 //!   parameter origin. A bounded edge whose two vertices are the same vertex
 //!   is not allowed; a complete circle or ellipse is a [`EdgeSpan::Ring`]
 //!   with no vertex.
+//! * **Intersection edges.** A [`BrepCurve::Intersection`] carrier has its
+//!   own parameter domain ([`crate::ssi::Domain`]), never assumed to be
+//!   `2π`: a closed component has a period `P` ([`BrepCurve::period`]), a
+//!   bounded range on it is one window strictly shorter than `P` that may
+//!   extend past `P`, and a ring covers `[0, P]`. On an open component
+//!   (hyperbola and parabola branches) the range lies strictly inside the
+//!   open domain and a ring is not allowed. An edge visits each point once.
+//!   Its carrier is one connected component of the meeting of the curve's two
+//!   surfaces, not all of it; the using faces normally lie on those surfaces.
 //! * **Loop orientation.** A loop is a closed chain of edge uses. Walking the
 //!   uses in order, with the solid's outward normal pointing at the viewer,
 //!   the face interior lies on the left. Outer boundaries are therefore
@@ -57,10 +66,12 @@
 //!   same [`SurfaceIx`], and edges on the same carrier curve the same
 //!   [`CurveIx`], but equal geometry is not required to be shared.
 
-use kgeom::curve::{Circle, Ellipse, Line};
+use kgeom::curve::{Circle, Curve, Ellipse, Line};
 use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::Point3;
 use ktopo::entity::{EdgeId, FaceId, Sense, VertexId};
+
+use crate::ssi::SsiCurve;
 
 /// Index of a carrier surface in [`Brep::surfaces`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -99,6 +110,10 @@ pub enum BrepSurface {
 }
 
 /// Carrier curve classes representable in the neutral form.
+// Plain `Copy` values by design: every stage passes carriers by value, and a
+// form holds few enough curves that the size of the general class is paid
+// only in its curve table.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum BrepCurve {
@@ -108,6 +123,33 @@ pub enum BrepCurve {
     Circle(Circle),
     /// A full ellipse parameterized by its parametric angle.
     Ellipse(Ellipse),
+    /// One connected component of the meeting of two analytic surfaces that
+    /// is not a line, circle or ellipse, in its own parametrization (see
+    /// [`crate::ssi`]). It carries its two defining surfaces.
+    Intersection(SsiCurve),
+}
+
+impl BrepCurve {
+    /// Position at a carrier parameter.
+    pub fn eval(&self, t: f64) -> Point3 {
+        match self {
+            BrepCurve::Line(line) => line.eval(t),
+            BrepCurve::Circle(circle) => circle.eval(t),
+            BrepCurve::Ellipse(ellipse) => ellipse.eval(t),
+            BrepCurve::Intersection(curve) => curve.eval(t),
+        }
+    }
+
+    /// Parameter period of a closed carrier: `2π` for a circle or ellipse,
+    /// the component's own period for a closed intersection curve; `None`
+    /// for a line and for an open component. A ring edge covers `[0, P]`.
+    pub fn period(&self) -> Option<f64> {
+        match self {
+            BrepCurve::Line(_) => None,
+            BrepCurve::Circle(_) | BrepCurve::Ellipse(_) => Some(core::f64::consts::TAU),
+            BrepCurve::Intersection(curve) => curve.period(),
+        }
+    }
 }
 
 /// A vertex position with optional source lineage.
@@ -129,7 +171,8 @@ pub enum EdgeSpan {
         /// Start and end vertices at `range.0` and `range.1`.
         vertices: [VertexIx; 2],
     },
-    /// A complete closed carrier (a full circle or ellipse) with no vertex.
+    /// A complete closed carrier (a full circle, ellipse or closed
+    /// intersection curve) with no vertex.
     Ring,
 }
 
@@ -276,6 +319,7 @@ impl Brep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ssi::{self, Component};
     use crate::{build, check::check_brep, measure};
     use kcore::tolerance::Tolerances;
     use kgeom::frame::Frame;
@@ -315,5 +359,45 @@ mod tests {
         let mut alone = Brep::default();
         alone.append(&cylinder);
         assert_eq!(alone, cylinder);
+    }
+
+    /// The small loop where a cylinder of radius `r` through the origin
+    /// along `y` meets a cylinder of radius 1 about `z`.
+    fn cross_loop(r: f64) -> SsiCurve {
+        let along_y = Frame::new(
+            Point3::new(0.0, 0.0, 0.0),
+            kgeom::vec::Vec3::new(0.0, 1.0, 0.0),
+            kgeom::vec::Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let shaft = BrepSurface::Cylinder(Cylinder::new(Frame::world(), 1.0).unwrap());
+        let drill = BrepSurface::Cylinder(Cylinder::new(along_y, r).unwrap());
+        let section = ssi::components(&shaft, &drill).unwrap();
+        match section.components[0] {
+            Component::Curve(curve) => curve,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Forms are copied by the stage and curves by value; the table entry
+    /// must not grow unnoticed.
+    #[test]
+    fn carrier_values_stay_small_enough_to_copy() {
+        assert!(size_of::<BrepCurve>() <= 512, "{}", size_of::<BrepCurve>());
+        assert!(size_of::<SsiCurve>() <= 512, "{}", size_of::<SsiCurve>());
+    }
+
+    #[test]
+    fn an_intersection_carrier_reports_its_own_period() {
+        let curve = cross_loop(0.5);
+        let period = curve.period().unwrap();
+        let carrier = BrepCurve::Intersection(curve);
+        assert_eq!(carrier.period(), Some(period));
+        for t in [0.0, 0.3, 2.0] {
+            let p = carrier.eval(t);
+            assert!((p.x * p.x + p.y * p.y - 1.0).abs() < 1e-14);
+            assert!((p.x * p.x + p.z * p.z - 0.25).abs() < 1e-14);
+            assert!((p - carrier.eval(t + period)).norm() < 1e-14);
+        }
     }
 }

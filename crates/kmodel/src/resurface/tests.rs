@@ -178,6 +178,7 @@ fn solve(a: BrepSurface, b: BrepSurface, at: Vec3) -> (Got, bool, usize) {
                 BrepCurve::Line(l) => l.eval(t),
                 BrepCurve::Circle(c) => c.eval(t),
                 BrepCurve::Ellipse(e) => e.eval(t),
+                BrepCurve::Intersection(c) => c.eval(t),
             };
             for s in [&a, &b] {
                 let (d, _) = distance(s, p).unwrap();
@@ -194,6 +195,7 @@ fn solve(a: BrepSurface, b: BrepSurface, at: Vec3) -> (Got, bool, usize) {
         BrepCurve::Line(_) => Got::Line,
         BrepCurve::Circle(_) => Got::Circle,
         BrepCurve::Ellipse(_) => Got::Ellipse,
+        BrepCurve::Intersection(_) => panic!("outside the solver's classes"),
     };
     (kind, chosen.touching, count)
 }

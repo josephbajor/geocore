@@ -244,8 +244,13 @@ impl<'a> Work<'a> {
         let paths: Vec<Path> = brep
             .edges
             .iter()
-            .map(|edge| Path::of(&brep.curves[edge.curve.0]))
-            .collect();
+            .enumerate()
+            .map(|(index, edge)| {
+                Path::of(&brep.curves[edge.curve.0]).ok_or(TessError::EdgeUnresolved {
+                    edge: EdgeIx(index),
+                })
+            })
+            .collect::<Result<_, _>>()?;
         let mut charts = Vec::with_capacity(brep.faces.len());
         for (index, face) in brep.faces.iter().enumerate() {
             let mut corners = Vec::new();

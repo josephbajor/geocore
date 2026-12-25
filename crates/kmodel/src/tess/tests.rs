@@ -437,6 +437,7 @@ fn curve_distance(curve: &BrepCurve, p: Vec3) -> f64 {
             let (s, c) = sincos(t);
             v3(a * c - l.x, b * s - l.y, l.z).norm()
         }
+        BrepCurve::Intersection(_) => panic!("no such fixture"),
     }
 }
 

@@ -32,7 +32,10 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
         .curves
         .iter()
         .enumerate()
-        .map(|(i, c)| Curve::of(c).ok_or(("non-finite curve", i)))
+        .map(|(i, c)| match c {
+            BrepCurve::Intersection(_) => Err(("edge on a general intersection curve", i)),
+            _ => Curve::of(c).ok_or(("non-finite curve", i)),
+        })
         .collect::<Result<Vec<_>, _>>()?;
     for (i, v) in b.vertices.iter().enumerate() {
         if !finite3(v.point) {

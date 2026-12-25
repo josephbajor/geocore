@@ -419,7 +419,8 @@ pub enum Curve {
 }
 
 impl Curve {
-    /// Convert a neutral-form curve; `None` for non-finite data.
+    /// Convert a neutral-form curve; `None` for non-finite data and for a
+    /// general intersection curve, which has no internal class.
     pub fn of(c: &BrepCurve) -> Option<Curve> {
         let out = match c {
             BrepCurve::Line(l) => Curve::Line {
@@ -430,6 +431,7 @@ impl Curve {
             BrepCurve::Ellipse(e) => {
                 Curve::Ellipse(Fr::of(e.frame()), e.major_radius(), e.minor_radius())
             }
+            BrepCurve::Intersection(_) => return None,
         };
         let pos = |r: f64| r.is_finite() && r > 0.0;
         let ok = match &out {

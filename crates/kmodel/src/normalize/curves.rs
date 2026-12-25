@@ -75,6 +75,7 @@ pub(super) fn conic_param(curve: &BrepCurve, p: Point3) -> f64 {
         BrepCurve::Circle(c) => circle_angle(c, p),
         BrepCurve::Ellipse(e) => ellipse_param(e, p),
         BrepCurve::Line(l) => line_param(l, p),
+        BrepCurve::Intersection(_) => f64::NAN,
     }
 }
 
@@ -84,6 +85,7 @@ pub(super) fn curve_distance(curve: &BrepCurve, p: Point3) -> f64 {
         BrepCurve::Line(l) => line_distance(l, p),
         BrepCurve::Circle(c) => circle_distance(c, p),
         BrepCurve::Ellipse(e) => ellipse_distance(e, p),
+        BrepCurve::Intersection(_) => f64::NAN,
     }
 }
 
@@ -93,6 +95,7 @@ pub(super) fn tangent(curve: &BrepCurve, t: f64) -> Vec3 {
         BrepCurve::Line(l) => l.dir(),
         BrepCurve::Circle(c) => c.eval_derivs(t, 1).d[1],
         BrepCurve::Ellipse(e) => e.eval_derivs(t, 1).d[1],
+        BrepCurve::Intersection(c) => c.eval_derivs(t, 1).d[1],
     }
 }
 
@@ -102,6 +105,7 @@ pub(super) fn eval(curve: &BrepCurve, t: f64) -> Point3 {
         BrepCurve::Line(l) => l.eval(t),
         BrepCurve::Circle(c) => c.eval(t),
         BrepCurve::Ellipse(e) => e.eval(t),
+        BrepCurve::Intersection(c) => c.eval(t),
     }
 }
 
@@ -110,7 +114,7 @@ pub(super) fn conic_radius(curve: &BrepCurve) -> Option<f64> {
     match curve {
         BrepCurve::Circle(c) => Some(c.radius()),
         BrepCurve::Ellipse(e) => Some(e.major_radius()),
-        BrepCurve::Line(_) => None,
+        BrepCurve::Line(_) | BrepCurve::Intersection(_) => None,
     }
 }
 
@@ -119,6 +123,9 @@ impl Work<'_> {
         let mut flipped = vec![false; self.edges.len()];
         #[allow(clippy::needless_range_loop)] // `self` is borrowed mutably inside.
         for ix in 0..self.edges.len() {
+            if matches!(self.curve(self.edges[ix].curve), BrepCurve::Intersection(_)) {
+                return Err(NormalizeError::CarrierClass { edge: EdgeIx(ix) });
+            }
             let EdgeSpan::Bounded { range, vertices } = self.edges[ix].span else {
                 continue;
             };

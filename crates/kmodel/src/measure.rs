@@ -78,8 +78,8 @@ enum Path {
 }
 
 impl Path {
-    fn of(c: &BrepCurve) -> Path {
-        match c {
+    fn of(c: &BrepCurve) -> Option<Path> {
+        Some(match c {
             BrepCurve::Line(l) => Path::Line {
                 o: l.origin(),
                 d: l.dir(),
@@ -93,7 +93,8 @@ impl Path {
                 a: e.major_radius(),
                 b: e.minor_radius(),
             },
-        }
+            BrepCurve::Intersection(_) => return None,
+        })
     }
 
     fn eval(&self, t: f64) -> Vec3 {
@@ -183,7 +184,7 @@ pub fn face_terms(b: &Brep, face: usize) -> Result<FaceTerms, MeasureError> {
         .get(f.surface.0)
         .ok_or(MeasureError::InvalidIndex)?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
-    let loops = use_loops(b, f)?;
+    let loops = use_loops(b, f, face)?;
     match s {
         BrepSurface::Plane(plane) => plane_terms(&loops, &Fr::of(plane.frame()), sign, face),
         BrepSurface::Cylinder(cylinder) => {
@@ -251,17 +252,14 @@ fn near_nappe(cone: &Cone, loops: &[Vec<Use>]) -> Cone {
 
 /// The face's loops as traversed edge uses: carrier and parameter path
 /// `t_s → t_e`.
-fn use_loops(b: &Brep, f: &BrepFace) -> Result<Vec<Vec<Use>>, MeasureError> {
+fn use_loops(b: &Brep, f: &BrepFace, face: usize) -> Result<Vec<Vec<Use>>, MeasureError> {
     let mut out = Vec::new();
     for lp in &f.loops {
         let mut uses = Vec::new();
         for u in &lp.uses {
             let e = b.edges.get(u.edge.0).ok_or(MeasureError::InvalidIndex)?;
-            let c = b
-                .curves
-                .get(e.curve.0)
-                .map(Path::of)
-                .ok_or(MeasureError::InvalidIndex)?;
+            let c = b.curves.get(e.curve.0).ok_or(MeasureError::InvalidIndex)?;
+            let c = Path::of(c).ok_or(MeasureError::UnsupportedEdge { face })?;
             let (t0, t1) = match e.span {
                 EdgeSpan::Ring => (0.0, TAU),
                 EdgeSpan::Bounded { range, .. } => range,

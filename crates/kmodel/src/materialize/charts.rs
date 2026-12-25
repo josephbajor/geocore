@@ -81,7 +81,7 @@ fn carrier(curve: BrepCurve) -> Option<AnalyticShellCurve> {
     match curve {
         BrepCurve::Line(line) => Some(AnalyticShellCurve::Line(line)),
         BrepCurve::Circle(circle) => Some(AnalyticShellCurve::Circle(circle)),
-        BrepCurve::Ellipse(_) => None,
+        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) => None,
     }
 }
 

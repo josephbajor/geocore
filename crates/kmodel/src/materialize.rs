@@ -239,6 +239,7 @@ pub fn materialize_with_report(
 ) -> Result<Vec<MaterializedBody>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
     check_orientation(brep, tolerances).map_err(MaterializeError::Check)?;
+    refuse_intersection_edges(brep)?;
     let tolerance = tolerances.linear();
     let tier = match certified_plan(transaction, brep, tolerance) {
         Some(plan) => {
@@ -270,6 +271,27 @@ pub fn materialize_with_report(
         .into_iter()
         .map(|body| MaterializedBody { body, tier })
         .collect())
+}
+
+/// Refuse a form with an edge on a general intersection curve: neither tier
+/// has a store carrier or a pcurve for it.
+fn refuse_intersection_edges(brep: &Brep) -> Result<(), MaterializeError> {
+    for (index, face) in brep.faces.iter().enumerate() {
+        for use_ in face.loops.iter().flat_map(|l| &l.uses) {
+            let curve = brep
+                .edges
+                .get(use_.edge.0)
+                .and_then(|edge| brep.curves.get(edge.curve.0));
+            if matches!(curve, Some(BrepCurve::Intersection(_))) {
+                return Err(MaterializeError::Geometry {
+                    face: FaceIx(index),
+                    edge: Some(use_.edge),
+                    reason: "intersection-curve edges are not lowered",
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Certified-tier inputs grouped by assembler call.
@@ -401,7 +423,7 @@ fn assembled_carrier(
         EdgeSpan::Ring => None,
     };
     match curve {
-        BrepCurve::Ellipse(_) => None,
+        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) => None,
         BrepCurve::Circle(circle) => Some((AnalyticShellCurve::Circle(circle), range)),
         BrepCurve::Line(line) => {
             let range = range?;

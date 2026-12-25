@@ -55,7 +55,7 @@ pub fn face_second_moments(b: &Brep, face: usize) -> Result<[f64; 6], MeasureErr
         .get(f.surface.0)
         .ok_or(MeasureError::InvalidIndex)?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
-    let loops = use_loops(b, f)?;
+    let loops = use_loops(b, f, face)?;
     let (meridian, frame) = match s {
         BrepSurface::Plane(plane) => return plane_second(&loops, &Fr::of(plane.frame()), face),
         BrepSurface::Cylinder(c) => (Meridian::Cylinder { radius: c.radius() }, c.frame()),

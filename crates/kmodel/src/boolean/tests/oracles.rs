@@ -392,6 +392,7 @@ impl Xf {
                     )
                     .unwrap(),
                 ),
+                BrepCurve::Intersection(_) => panic!("no such fixture"),
             };
         }
         o

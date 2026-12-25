@@ -380,6 +380,7 @@ impl Transform {
                 )
                 .map_err(rejected)?,
             ),
+            BrepCurve::Intersection(_) => return Err(TransformError::ImageNotRepresentable),
         })
     }
 

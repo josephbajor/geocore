@@ -58,6 +58,7 @@ fn points(brep: &Brep) -> Vec<Vec3> {
                 BrepCurve::Circle(c) => c.frame().origin(),
                 BrepCurve::Ellipse(e) => e.frame().origin(),
                 BrepCurve::Line(l) => l.origin(),
+                BrepCurve::Intersection(c) => c.eval(0.0),
             }),
         }
     }

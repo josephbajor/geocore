@@ -54,6 +54,8 @@ impl Piece3 {
                     b: f.y() * e.minor_radius(),
                 }
             }
+            // No explicit piece: the caller refuses the face.
+            BrepCurve::Intersection(_) => return None,
         };
         let finite = match piece {
             Piece3::Line { o, d } => finite3(o) && finite3(d),

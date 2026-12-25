@@ -412,6 +412,13 @@ pub(crate) fn substitute(
     motion: Option<&Transform>,
 ) -> Result<Brep, ResurfaceError> {
     let tolerances = Tolerances::default();
+    if let Some(index) = brep
+        .edges
+        .iter()
+        .position(|edge| matches!(brep.curves[edge.curve.0], BrepCurve::Intersection(_)))
+    {
+        return Err(not_resolved(EdgeIx(index)));
+    }
     let changes = face_changes(brep, new);
     let extents = changes.iter().map(|c| carrier::surface_extent(&c.new));
     let scale = extents.fold(model_scale(brep), f64::max);
@@ -485,6 +492,14 @@ pub(crate) fn substitute(
     embed::planar_faces(&out, &solved, scale)?;
     check_orientation(&out, tolerances).map_err(ResurfaceError::InvalidResult)?;
     Ok(out)
+}
+
+/// Refusal for a form with an edge on a general intersection curve.
+pub(crate) fn not_resolved(edge: EdgeIx) -> ResurfaceError {
+    ResurfaceError::NonRepresentableMeeting {
+        edge,
+        what: "intersection-curve edges are not re-solved",
+    }
 }
 
 /// The carrier of `edge` after its faces' carriers changed.
@@ -570,6 +585,7 @@ fn orient(
             )
             .map_err(collapsed)?,
         ),
+        BrepCurve::Intersection(_) => return Err(not_resolved(edge)),
     })
 }
 

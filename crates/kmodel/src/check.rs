@@ -335,6 +335,7 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
                     && ellipse.major_radius().is_finite()
                     && ellipse.major_radius() >= ellipse.minor_radius()
             }
+            BrepCurve::Intersection(curve) => curve.is_finite(),
         };
         if !valid {
             return Err(BrepCheckError::InvalidCurve(CurveIx(index)));
@@ -352,6 +353,7 @@ pub(crate) fn eval_curve(curve: &BrepCurve, parameter: f64) -> Point3 {
         BrepCurve::Line(line) => line.eval(parameter),
         BrepCurve::Circle(circle) => circle.eval(parameter),
         BrepCurve::Ellipse(ellipse) => ellipse.eval(parameter),
+        BrepCurve::Intersection(curve) => curve.eval(parameter),
     }
 }
 
@@ -714,6 +716,7 @@ fn angular_advance(
         BrepCurve::Line(line) => line.dir().norm(),
         BrepCurve::Circle(circle) => circle.radius(),
         BrepCurve::Ellipse(ellipse) => ellipse.major_radius(),
+        BrepCurve::Intersection(_) => return None,
     };
     let length = speed * (hi - lo);
     let needed = (length / (radius_floor * 0.25 * core::f64::consts::PI)).ceil();

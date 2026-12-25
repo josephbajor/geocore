@@ -196,6 +196,17 @@ impl SsiCurve {
         }
     }
 
+    /// Whether every defining number is finite.
+    pub fn is_finite(&self) -> bool {
+        let (lo, hi) = match self.domain {
+            Domain::Periodic { period } => (0.0, period),
+            Domain::Open { lo, hi } => (lo, hi),
+        };
+        super::finite_surface(&self.host)
+            && super::finite_surface(&self.cutter)
+            && [self.dir, self.off, lo, hi].iter().all(|x| x.is_finite())
+    }
+
     /// The host surface (the fibered surface the parametrization follows).
     pub fn host(&self) -> BrepSurface {
         self.host

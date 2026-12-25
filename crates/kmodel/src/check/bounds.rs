@@ -323,6 +323,7 @@ impl Carrier {
                 q: ellipse.frame().y() * ellipse.minor_radius(),
                 range,
             },
+            BrepCurve::Intersection(_) => return None,
         })
     }
 

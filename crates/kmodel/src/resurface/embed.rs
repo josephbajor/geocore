@@ -26,7 +26,7 @@ use kgeom::vec::{Vec2, Vec3};
 use super::carrier::{ambiguous, decide};
 use super::section::{self, Meets, Shape};
 use super::vertex::turn;
-use super::{ResurfaceError, sense_sign};
+use super::{ResurfaceError, not_resolved, sense_sign};
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan, EdgeUse, FaceIx};
 use crate::numeric::{EPS_OFF, Side};
 
@@ -209,7 +209,7 @@ pub(super) fn planar_faces(
         // Seen from outside: `x`, and `y` turned over with the normal.
         let vector = |v: Vec3| Vec2::new(v.dot(frame.x()), v.dot(frame.y()) * sign);
         let point = |p: Vec3| vector(p - frame.origin());
-        let piece = |u: &EdgeUse| {
+        let piece = |u: &EdgeUse| -> Result<Piece, ResurfaceError> {
             let edge = &brep.edges[u.edge.0];
             let curve = &brep.curves[edge.curve.0];
             let conic = |f: &kgeom::frame::Frame, a: f64, b: f64| Flat::Conic {
@@ -224,12 +224,13 @@ pub(super) fn planar_faces(
                 },
                 BrepCurve::Circle(c) => conic(c.frame(), c.radius(), c.radius()),
                 BrepCurve::Ellipse(e) => conic(e.frame(), e.major_radius(), e.minor_radius()),
+                BrepCurve::Intersection(_) => return Err(not_resolved(u.edge)),
             };
             let (range, vertices) = match edge.span {
                 EdgeSpan::Bounded { range, vertices } => (range, Some(vertices.map(|v| v.0))),
                 EdgeSpan::Ring => ((0.0, TAU), None),
             };
-            Piece {
+            Ok(Piece {
                 flat,
                 range,
                 ring: vertices.is_none(),
@@ -237,13 +238,13 @@ pub(super) fn planar_faces(
                 vertices,
                 changed: changed[u.edge.0],
                 exact: !matches!(curve, BrepCurve::Ellipse(_)),
-            }
+            })
         };
         let loops: Vec<Vec<Piece>> = face
             .loops
             .iter()
             .map(|l| l.uses.iter().map(piece).collect())
-            .collect();
+            .collect::<Result<_, _>>()?;
         let crosses = ResurfaceError::BoundaryCrosses {
             face: FaceIx(index),
         };
