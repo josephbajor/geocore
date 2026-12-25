@@ -1,0 +1,325 @@
+//! Approximations with proven error bounds: arc length, chordal polylines
+//! (tessellation), cubic B-splines (STEP export), and the images of a curve
+//! in the `(u, v)` charts of its two surfaces (pcurves).
+//!
+//! Bounds are computed from interval Taylor jets of the curve over each
+//! parameter cell ([`Prepared::enclose`]), so they hold for the represented
+//! curve everywhere on the arc, not only at samples:
+//!
+//! * length: two-point Gauss–Legendre per cell, error `h⁵/4320 · max|f⁗|`
+//!   with `f = |P'|`;
+//! * polyline: chord deviation `h²/8 · max|P''|`;
+//! * cubic Hermite pieces: deviation `h⁴/384 · max|P⁗|` per coordinate.
+
+use kgeom::vec::{Point3, Vec3};
+
+use super::SsiError;
+use super::curve::{Domain, Prepared, SsiCurve};
+use super::num::{Iv, JV, jdot};
+use crate::brep::BrepSurface;
+
+fn check_arc(c: &SsiCurve, t0: f64, t1: f64) -> Result<(), SsiError> {
+    if !(t0.is_finite() && t1.is_finite() && t0 < t1) {
+        return Err(SsiError::OutOfDomain);
+    }
+    if let Domain::Open { lo, hi } = c.domain
+        && (t0 <= lo || t1 >= hi)
+    {
+        return Err(SsiError::OutOfDomain);
+    }
+    Ok(())
+}
+
+/// Norm bound of an interval vector.
+fn norm_hi(v: [Iv; 3]) -> f64 {
+    (v[0].mag().powi(2) + v[1].mag().powi(2) + v[2].mag().powi(2)).sqrt()
+}
+
+/// Four-point Gauss–Legendre nodes (on `[−1, 1]`) and weights.
+const GAUSS4: [(f64, f64); 4] = [
+    (-0.861_136_311_594_052_6, 0.347_854_845_137_453_85),
+    (-0.339_981_043_584_856_26, 0.652_145_154_862_546_1),
+    (0.339_981_043_584_856_26, 0.652_145_154_862_546_1),
+    (0.861_136_311_594_052_6, 0.347_854_845_137_453_85),
+];
+
+/// Arc length of `[t0, t1]` and a proven bound on its quadrature error
+/// (for the represented curve), refined until the bound is at most `tol`.
+///
+/// Four-point Gauss–Legendre per cell; its error is
+/// `h⁹ (4!)⁴ / (9 · (8!)³) · f⁽⁸⁾(ξ)` with `f = |P'|`, and `f⁽⁸⁾` is
+/// enclosed over the cell by interval Taylor jets. (Rounding in the node
+/// evaluations, ~1e-16 relative, is not part of the bound.)
+pub fn arc_length(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<(f64, f64), SsiError> {
+    check_arc(c, t0, t1)?;
+    if tol.is_nan() || tol <= 0.0 {
+        return Err(SsiError::InvalidInput("length tolerance must be positive"));
+    }
+    let prep = c.prepare();
+    // (4!)^4 / (9 (8!)^3) times 8! (jet coefficient to derivative).
+    let coef = 331_776.0 / (9.0 * 40_320.0f64.powi(2));
+    let speed = |t: f64| prep.derivs(t, 1).d[1].norm();
+    let n0 = 8;
+    let mut stack: Vec<(f64, f64)> = (0..n0)
+        .rev()
+        .map(|i| {
+            (
+                t0 + (t1 - t0) * f64::from(i) / f64::from(n0),
+                t0 + (t1 - t0) * f64::from(i + 1) / f64::from(n0),
+            )
+        })
+        .collect();
+    let (mut len, mut err) = (0.0, 0.0);
+    let mut budget = 1_000_000usize;
+    while let Some((a, b)) = stack.pop() {
+        budget = budget
+            .checked_sub(1)
+            .ok_or(SsiError::Limit("arc length budget"))?;
+        let h = b - a;
+        let share = tol * h / (t1 - t0);
+        let j: JV<Iv, 10> = prep.enclose::<10>(Iv::new(a, b));
+        let d = [j[0].deriv(), j[1].deriv(), j[2].deriv()];
+        let f = jdot(&d, &d).sqrt();
+        let bound = h.powi(9) * coef * f.c[8].mag();
+        if (bound.is_finite() && bound <= share) || h <= 1e-9 * (t1 - t0) {
+            let m = 0.5 * (a + b);
+            len += GAUSS4
+                .iter()
+                .map(|&(x, w)| w * speed(m + 0.5 * h * x))
+                .sum::<f64>()
+                * (0.5 * h);
+            err += if bound.is_finite() {
+                bound
+            } else {
+                f64::INFINITY
+            };
+        } else {
+            let m = 0.5 * (a + b);
+            stack.push((m, b));
+            stack.push((a, m));
+        }
+    }
+    Ok((len, err))
+}
+
+/// A polyline `(t, P(t))` whose chords deviate from the arc by at most
+/// `tol` (proven), with the ends of the arc as first and last vertices.
+pub fn polyline(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<Vec<(f64, Point3)>, SsiError> {
+    check_arc(c, t0, t1)?;
+    if tol.is_nan() || tol <= 0.0 {
+        return Err(SsiError::InvalidInput("chord tolerance must be positive"));
+    }
+    let prep = c.prepare();
+    let mut out = vec![(t0, prep.eval(t0))];
+    let mut stack: Vec<(f64, f64)> = (0..4)
+        .rev()
+        .map(|i| {
+            (
+                t0 + (t1 - t0) * f64::from(i) / 4.0,
+                t0 + (t1 - t0) * f64::from(i + 1) / 4.0,
+            )
+        })
+        .collect();
+    let mut budget = 2_000_000usize;
+    while let Some((a, b)) = stack.pop() {
+        budget = budget
+            .checked_sub(1)
+            .ok_or(SsiError::Limit("polyline budget"))?;
+        let h = b - a;
+        let j: JV<Iv, 3> = prep.enclose::<3>(Iv::new(a, b));
+        let acc = norm_hi([j[0].c[2], j[1].c[2], j[2].c[2]]) * 2.0;
+        let dev = h * h / 8.0 * acc;
+        if dev <= tol || h <= 1e-12 * (t1 - t0).max(1.0) {
+            out.push((b, prep.eval(b)));
+        } else {
+            let m = 0.5 * (a + b);
+            stack.push((m, b));
+            stack.push((a, m));
+        }
+    }
+    Ok(out)
+}
+
+/// A cubic B-spline in plain form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CubicSpline {
+    /// Knot vector (clamped; interior knots of multiplicity 3, so every
+    /// span is a Bézier piece; the pieces join with matching tangents).
+    pub knots: Vec<f64>,
+    /// Control points (`3n + 1` for `n` pieces).
+    pub poles: Vec<Point3>,
+    /// Proven bound on the distance between the spline and the arc at the
+    /// same parameter.
+    pub error_bound: f64,
+}
+
+impl CubicSpline {
+    /// Evaluate by de Casteljau on the containing piece.
+    pub fn eval(&self, t: f64) -> Point3 {
+        let n = (self.poles.len() - 1) / 3;
+        let breaks: Vec<f64> = (0..=n).map(|i| self.knots[3 + 3 * i]).collect();
+        let mut i = 0;
+        while i + 1 < n && t > breaks[i + 1] {
+            i += 1;
+        }
+        let (a, b) = (breaks[i], breaks[i + 1]);
+        let s = ((t - a) / (b - a)).clamp(0.0, 1.0);
+        let p = &self.poles[3 * i..3 * i + 4];
+        let l = |x: Vec3, y: Vec3| x + (y - x) * s;
+        let (q0, q1, q2) = (l(p[0], p[1]), l(p[1], p[2]), l(p[2], p[3]));
+        let (r0, r1) = (l(q0, q1), l(q1, q2));
+        l(r0, r1)
+    }
+}
+
+/// Cubic B-spline approximation of the arc `[t0, t1]` within `tol`
+/// (proven), parametrized by the curve parameter.
+pub fn cubic_spline(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<CubicSpline, SsiError> {
+    check_arc(c, t0, t1)?;
+    if tol.is_nan() || tol <= 0.0 {
+        return Err(SsiError::InvalidInput("spline tolerance must be positive"));
+    }
+    let prep = c.prepare();
+    let mut cells: Vec<(f64, f64, f64)> = Vec::new();
+    let mut stack: Vec<(f64, f64)> = (0..4)
+        .rev()
+        .map(|i| {
+            (
+                t0 + (t1 - t0) * f64::from(i) / 4.0,
+                t0 + (t1 - t0) * f64::from(i + 1) / 4.0,
+            )
+        })
+        .collect();
+    let mut budget = 1_000_000usize;
+    while let Some((a, b)) = stack.pop() {
+        budget = budget
+            .checked_sub(1)
+            .ok_or(SsiError::Limit("spline budget"))?;
+        let h = b - a;
+        let j: JV<Iv, 5> = prep.enclose::<5>(Iv::new(a, b));
+        let d4 = norm_hi([j[0].c[4], j[1].c[4], j[2].c[4]]) * 24.0;
+        let dev = h.powi(4) / 384.0 * d4;
+        if dev <= tol || h <= 1e-10 * (t1 - t0).max(1.0) {
+            cells.push((a, b, dev));
+        } else {
+            let m = 0.5 * (a + b);
+            stack.push((m, b));
+            stack.push((a, m));
+        }
+    }
+    let mut knots = vec![t0; 4];
+    let mut poles = Vec::with_capacity(3 * cells.len() + 1);
+    let mut bound: f64 = 0.0;
+    for (i, &(a, b, dev)) in cells.iter().enumerate() {
+        let (da, db) = (prep.derivs(a, 1), prep.derivs(b, 1));
+        let h = b - a;
+        if i == 0 {
+            poles.push(da.d[0]);
+        }
+        poles.push(da.d[0] + da.d[1] * (h / 3.0));
+        poles.push(db.d[0] - db.d[1] * (h / 3.0));
+        poles.push(db.d[0]);
+        let mult = if i + 1 == cells.len() { 4 } else { 3 };
+        knots.extend(core::iter::repeat_n(b, mult));
+        bound = bound.max(dev);
+    }
+    Ok(CubicSpline {
+        knots,
+        poles,
+        error_bound: bound,
+    })
+}
+
+/// Which carrier surface a chart refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The host surface.
+    Host,
+    /// The cutter surface.
+    Cutter,
+}
+
+/// Parameters `(u, v)` of a point in a surface's own chart
+/// (`kgeom::surface` conventions), with angles in `(−π, π]`.
+pub fn chart_uv(s: &BrepSurface, p: Point3) -> [f64; 2] {
+    let at2 = kcore::math::atan2;
+    match s {
+        BrepSurface::Plane(pl) => {
+            let l = pl.frame().to_local(p);
+            [l.x, l.y]
+        }
+        BrepSurface::Cylinder(c) => {
+            let l = c.frame().to_local(p);
+            [at2(l.y, l.x), l.z]
+        }
+        BrepSurface::Cone(c) => {
+            let l = c.frame().to_local(p);
+            let (sa, ca) = kcore::math::sincos(c.half_angle());
+            let v = l.z / ca;
+            if c.radius() + v * sa < 0.0 {
+                [at2(-l.y, -l.x), v]
+            } else {
+                [at2(l.y, l.x), v]
+            }
+        }
+        BrepSurface::Sphere(sp) => {
+            let l = sp.frame().to_local(p);
+            [at2(l.y, l.x), at2(l.z, (l.x * l.x + l.y * l.y).sqrt())]
+        }
+        BrepSurface::Torus(t) => {
+            let l = t.frame().to_local(p);
+            let rho = (l.x * l.x + l.y * l.y).sqrt();
+            [at2(l.y, l.x), at2(l.z, rho - t.major_radius())]
+        }
+    }
+}
+
+/// Image of the arc in a surface chart as a polyline `(t, [u, v])`
+/// following the 3D chordal polyline of tolerance `tol`. Periodic
+/// coordinates are unwrapped by continuity: each value is the
+/// representative within `π` of its predecessor, so a closed curve that
+/// winds around the surface ends `2πk` away from its start (`k` the
+/// winding number); the start lies in `(−π, π]`.
+pub fn pcurve(
+    c: &SsiCurve,
+    t0: f64,
+    t1: f64,
+    side: Side,
+    tol: f64,
+) -> Result<Vec<(f64, [f64; 2])>, SsiError> {
+    let s = match side {
+        Side::Host => c.host,
+        Side::Cutter => c.cutter,
+    };
+    let periodic = match s {
+        BrepSurface::Plane(_) => [false, false],
+        BrepSurface::Cylinder(_) | BrepSurface::Cone(_) | BrepSurface::Sphere(_) => [true, false],
+        BrepSurface::Torus(_) => [true, true],
+    };
+    let pts = polyline(c, t0, t1, tol)?;
+    let tau = core::f64::consts::TAU;
+    let mut out: Vec<(f64, [f64; 2])> = Vec::with_capacity(pts.len());
+    for (t, p) in pts {
+        let mut uv = chart_uv(&s, p);
+        if let Some((_, prev)) = out.last() {
+            for k in 0..2 {
+                if periodic[k] {
+                    let d = uv[k] - prev[k];
+                    uv[k] -= tau * (d / tau).round();
+                }
+            }
+        }
+        out.push((t, uv));
+    }
+    Ok(out)
+}
+
+/// Prepared evaluation of `[u, v]` at `t` in a chart (no unwrapping).
+pub fn uv_at(prep: &Prepared, t: f64, side: Side) -> [f64; 2] {
+    let c = prep.curve();
+    let s = match side {
+        Side::Host => c.host,
+        Side::Cutter => c.cutter,
+    };
+    chart_uv(&s, prep.eval(t))
+}
