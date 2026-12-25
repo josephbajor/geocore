@@ -140,6 +140,62 @@ impl BodyMesh {
         }
         output
     }
+
+    /// Serialize the triangles as binary STL.
+    ///
+    /// The layout is the conventional little-endian form: an 80-byte header,
+    /// a `u32` triangle count, then per triangle a unit facet normal, three
+    /// vertices as `f32` triples, and a zero attribute word. Coordinates are
+    /// model-space meters rounded to `f32`. A degenerate triangle carries a
+    /// zero normal. Output is deterministic for a given mesh.
+    pub fn to_stl(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(84 + 50 * self.triangles.len());
+        let mut header = [0_u8; 80];
+        let label = b"geocore binary STL";
+        header[..label.len()].copy_from_slice(label);
+        output.extend_from_slice(&header);
+        let count = u32::try_from(self.triangles.len()).unwrap_or(u32::MAX);
+        output.extend_from_slice(&count.to_le_bytes());
+        for corners in self.triangle_corners().take(count as usize) {
+            let normal = (corners[1] - corners[0])
+                .cross(corners[2] - corners[0])
+                .normalized()
+                .unwrap_or_default();
+            for value in [normal, corners[0], corners[1], corners[2]] {
+                for coordinate in value.to_array() {
+                    output.extend_from_slice(&(coordinate as f32).to_le_bytes());
+                }
+            }
+            output.extend_from_slice(&0_u16.to_le_bytes());
+        }
+        output
+    }
+
+    /// Signed volume enclosed by the triangles, by the divergence theorem.
+    ///
+    /// For the closed, outward-oriented mesh of a solid this is the volume of
+    /// the faceted approximation: it converges to the body volume as the
+    /// tessellation tolerance shrinks, and it is not a certified enclosure.
+    /// Use [`Part::body_properties`] for certified values.
+    pub fn enclosed_volume(&self) -> f64 {
+        let six_volumes: f64 = self
+            .triangle_corners()
+            .map(|corners| corners[0].dot(corners[1].cross(corners[2])))
+            .sum();
+        six_volumes / 6.0
+    }
+
+    /// Corner positions of every triangle whose indices are in range.
+    fn triangle_corners(&self) -> impl Iterator<Item = [Point3; 3]> + '_ {
+        self.triangles.iter().filter_map(|triangle| {
+            let corner = |index: u32| self.positions.get(index as usize).copied();
+            Some([
+                corner(triangle[0])?,
+                corner(triangle[1])?,
+                corner(triangle[2])?,
+            ])
+        })
+    }
 }
 
 impl Part<'_> {
@@ -227,6 +283,81 @@ mod tests {
         TessOptions {
             chord_tol: 0.25,
             max_edge_len: Some(0.75),
+        }
+    }
+
+    #[test]
+    fn stl_and_enclosed_volume_match_closed_form_solids() {
+        let mut session = Kernel::new().create_session();
+        let part_id = session.create_part();
+        let mut edit = session.edit_part(part_id.clone()).unwrap();
+        let block = edit
+            .create_block(BlockRequest::new(
+                Frame::world().with_origin(Point3::new(3.0, -2.0, 5.0)),
+                [10.0, 8.0, 2.0],
+            ))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body();
+        let cylinder = edit
+            .create_cylinder(crate::CylinderRequest::new(Frame::world(), 1.5, 4.0))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body();
+        let part = session.part(part_id).unwrap();
+
+        let mesh = part
+            .tessellate_body(TessellateBodyRequest::new(block, options()))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        // A faceted block is exact, so its mesh volume is the closed form.
+        assert!((mesh.enclosed_volume() - 160.0).abs() < 1e-9);
+        let stl = mesh.to_stl();
+        let count = mesh.triangles().len();
+        assert_eq!(stl.len(), 84 + 50 * count);
+        assert_eq!(
+            u32::from_le_bytes(stl[80..84].try_into().unwrap()) as usize,
+            count
+        );
+        let centre = [3.0_f32, -2.0, 5.0];
+        for facet in stl[84..].chunks_exact(50) {
+            let value = |index: usize| {
+                f32::from_le_bytes(facet[4 * index..4 * index + 4].try_into().unwrap())
+            };
+            let normal = [value(0), value(1), value(2)];
+            let length_sq: f32 = normal.iter().map(|n| n * n).sum();
+            assert!((length_sq - 1.0).abs() < 1e-5);
+            // Every facet of a convex solid faces away from its centre.
+            let outward: f32 = (0..3)
+                .map(|axis| normal[axis] * (value(3 + axis) - centre[axis]))
+                .sum();
+            assert!(outward > 0.0);
+            assert_eq!(&facet[48..50], &[0, 0]);
+        }
+
+        // An inscribed faceting of a cylinder lies inside it and converges.
+        let exact = core::f64::consts::PI * 1.5 * 1.5 * 4.0;
+        let mut previous_error = f64::INFINITY;
+        for chord_tol in [0.1, 0.02, 0.004] {
+            let mesh = part
+                .tessellate_body(TessellateBodyRequest::new(
+                    cylinder.clone(),
+                    TessOptions {
+                        chord_tol,
+                        max_edge_len: None,
+                    },
+                ))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let error = exact - mesh.enclosed_volume();
+            assert!(error > 0.0 && error < previous_error);
+            // Relative volume defect of an inscribed polygon is below 2 * chord / radius.
+            assert!(error / exact < 2.0 * chord_tol / 1.5);
+            previous_error = error;
         }
     }
 

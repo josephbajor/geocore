@@ -363,8 +363,8 @@ pub use section::{
 pub use session::{Kernel, Part, PartEdit, Session};
 pub use tessellation::{BodyMesh, EdgePolyline, FaceTriangleRange, TessellateBodyRequest};
 pub use view::{
-    BodyView, CurveView, EdgeView, FaceDomain, FaceView, FinView, LoopView, PcurveView, RegionView,
-    ShellView, SurfaceView, VertexView,
+    AnalyticCurve, AnalyticSurface, BodyView, CurveView, EdgeView, FaceDomain, FaceView, FinView,
+    LoopView, PcurveView, RegionView, ShellView, SurfaceView, VertexView,
 };
 
 pub use kcore::error::{CapabilityId, ClassifiedError, ErrorClass, ErrorCode};

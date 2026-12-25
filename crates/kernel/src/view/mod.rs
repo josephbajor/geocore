@@ -9,4 +9,4 @@ mod part;
 pub use body::{BodyView, RegionView, ShellView};
 pub use boundary::{FaceDomain, FaceView, FinView, LoopView};
 pub use edge::{EdgeView, VertexView};
-pub use geometry::{CurveView, PcurveView, SurfaceView};
+pub use geometry::{AnalyticCurve, AnalyticSurface, CurveView, PcurveView, SurfaceView};
