@@ -32,6 +32,8 @@ pub struct RFace {
     pub sources: Vec<FaceId>,
     /// A sample point in the face interior.
     pub sample: Vec3,
+    /// Indices of the selected cells merged into this face.
+    pub members: Vec<usize>,
 }
 
 fn find(p: &mut [usize], mut x: usize) -> usize {
@@ -135,6 +137,7 @@ pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, Bo
                 loops,
                 sources,
                 sample: cells[sel[members[ks[0]]].cell].sample,
+                members: ks.iter().map(|&k| members[k]).collect(),
             });
         }
     }

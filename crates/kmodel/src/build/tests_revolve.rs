@@ -567,7 +567,7 @@ fn profiles_that_cannot_be_revolved_are_refused() {
 /// coincide and vanish, and the swept faces join across them.
 #[test]
 fn two_half_turns_unite_into_the_whole_turn() {
-    use crate::boolean::{BoolOp, BooleanError, boolean};
+    use crate::boolean::{BoolOp, boolean};
     let place = placements()[9];
     let (mid, half_length, radius) = (2.0, 0.8, 0.6);
     let (r, bore) = (1.3_f64, 0.5_f64);
@@ -627,19 +627,8 @@ fn two_half_turns_unite_into_the_whole_turn() {
             turn(RevolveSweep::Angle(PI)),
             turn(RevolveSweep::Angle(-PI)),
         );
-        let united = boolean(&ahead, &behind, BoolOp::Unite);
-        if name == "stadium" {
-            // Pinned refusal, to flip: where the tube meets the cylinder
-            // smoothly, a cap edge of one half ends tangent to the other
-            // half's torus, and the engine cannot yet tell that contact
-            // from a crossing. Volume and area when fixed: the whole turn.
-            assert!(
-                matches!(united, Err(BooleanError::AmbiguousGeometry { .. })),
-                "{name}: {united:?}"
-            );
-            continue;
-        }
-        let united = united.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let united = boolean(&ahead, &behind, BoolOp::Unite)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
         check_brep(&united, Tolerances::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let (expected, actual) = (
             mass_properties(&whole).unwrap(),

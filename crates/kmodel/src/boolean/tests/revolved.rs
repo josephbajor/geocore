@@ -19,7 +19,7 @@ use kgeom::vec::Vec3;
 use std::f64::consts::PI;
 
 /// The two frames every case runs in.
-fn frames() -> [(&'static str, Frame); 2] {
+pub(super) fn frames() -> [(&'static str, Frame); 2] {
     [
         ("world", world_at(v3(0.0, 0.0, 0.0))),
         (
@@ -30,17 +30,17 @@ fn frames() -> [(&'static str, Frame); 2] {
 }
 
 /// Primitives placed in local coordinates of a frame.
-struct In(Frame);
+pub(super) struct In(pub(super) Frame);
 
 impl In {
-    fn p(&self, x: f64, y: f64, z: f64) -> Vec3 {
+    pub(super) fn p(&self, x: f64, y: f64, z: f64) -> Vec3 {
         self.0.point_at(x, y, z)
     }
-    fn d(&self, x: f64, y: f64, z: f64) -> Vec3 {
+    pub(super) fn d(&self, x: f64, y: f64, z: f64) -> Vec3 {
         self.0.x() * x + self.0.y() * y + self.0.z() * z
     }
     /// Frame at a local point with local axis `z`.
-    fn at(&self, o: [f64; 3], z: [f64; 3]) -> Frame {
+    pub(super) fn at(&self, o: [f64; 3], z: [f64; 3]) -> Frame {
         let zd = self.d(z[0], z[1], z[2]);
         let hint = if z[0].abs() < 0.9 {
             self.0.x()
@@ -50,14 +50,14 @@ impl In {
         frame(self.p(o[0], o[1], o[2]), zd, hint)
     }
     /// Box `[x0,x1]×[y0,y1]×[z0,z1]` in local coordinates.
-    fn block(&self, lo: [f64; 3], hi: [f64; 3]) -> Brep {
+    pub(super) fn block(&self, lo: [f64; 3], hi: [f64; 3]) -> Brep {
         let f = frame(self.p(lo[0], lo[1], lo[2]), self.0.z(), self.0.x());
         block_in(&f, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
     }
-    fn sphere(&self, c: [f64; 3], r: f64) -> Brep {
+    pub(super) fn sphere(&self, c: [f64; 3], r: f64) -> Brep {
         crate::build::sphere(&self.at(c, [0.0, 0.0, 1.0]), r).unwrap()
     }
-    fn cyl(&self, base: [f64; 3], axis: [f64; 3], r: f64, h: f64) -> Brep {
+    pub(super) fn cyl(&self, base: [f64; 3], axis: [f64; 3], r: f64, h: f64) -> Brep {
         cyl_in(&self.at(base, axis), r, h)
     }
     fn cone(&self, base: [f64; 3], axis: [f64; 3], rb: f64, rt: f64, h: f64) -> Brep {
@@ -68,7 +68,7 @@ impl In {
     }
 }
 
-fn asin(x: f64) -> f64 {
+pub(super) fn asin(x: f64) -> f64 {
     atan2(x, (1.0 - x * x).max(0.0).sqrt())
 }
 
@@ -81,18 +81,18 @@ fn acos(x: f64) -> f64 {
 }
 
 /// Expected properties of a result.
-struct Want {
-    vol: f64,
-    area: Option<f64>,
-    faces: usize,
-    solids: usize,
+pub(super) struct Want {
+    pub(super) vol: f64,
+    pub(super) area: Option<f64>,
+    pub(super) faces: usize,
+    pub(super) solids: usize,
     /// Total shells (outer + cavities).
-    shells: i64,
+    pub(super) shells: i64,
     /// Genus sum, for the Euler check (`None` skips it).
-    genus: Option<i64>,
+    pub(super) genus: Option<i64>,
 }
 
-fn want(vol: f64, area: Option<f64>, faces: usize, genus: i64) -> Want {
+pub(super) fn want(vol: f64, area: Option<f64>, faces: usize, genus: i64) -> Want {
     Want {
         vol,
         area,
@@ -107,7 +107,13 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b.abs().max(1.0)
 }
 
-fn check(name: &str, r: &Result<Brep, BooleanError>, w: &Want) {
+pub(super) fn check(name: &str, r: &Result<Brep, BooleanError>, w: &Want) {
+    check_grid(name, r, w, 80);
+}
+
+/// [`check`] with an `n × n` quadrature grid (coarser grids keep many
+/// cases cheap; the exact comparison does not depend on it).
+pub(super) fn check_grid(name: &str, r: &Result<Brep, BooleanError>, w: &Want, n: usize) {
     let r = match r {
         Ok(r) => r,
         Err(e) => panic!("{name}: refused {e}"),
@@ -130,7 +136,7 @@ fn check(name: &str, r: &Result<Brep, BooleanError>, w: &Want) {
     // Independent of measure: a coarse line quadrature of the engine's own
     // point location agrees with the closed form. It guards against gross
     // membership or orientation errors; the exact comparison is above.
-    let q = qvol(r, 80);
+    let q = qvol(r, n);
     assert!(
         (q - w.vol).abs() <= 2e-2 * w.vol.max(1.0),
         "{name}: quadrature {q} vs {}",
@@ -138,13 +144,13 @@ fn check(name: &str, r: &Result<Brep, BooleanError>, w: &Want) {
     );
 }
 
-fn each(name: &str, case: impl Fn(&In) -> Result<Brep, BooleanError>, w: &Want) {
+pub(super) fn each(name: &str, case: impl Fn(&In) -> Result<Brep, BooleanError>, w: &Want) {
     for (fname, f) in frames() {
         check(&format!("{name}/{fname}"), &case(&In(f)), w);
     }
 }
 
-fn ball(r: f64) -> f64 {
+pub(super) fn ball(r: f64) -> f64 {
     4.0 / 3.0 * PI * r * r * r
 }
 
@@ -707,7 +713,7 @@ fn corrupted_revolved_operands_are_typed_errors() {
 fn outside_the_conic_domain_is_refused_with_a_type() {
     for (fname, f) in frames() {
         let c = In(f);
-        let cases: [(&str, Brep, Brep, &str); 6] = [
+        let cases: [(&str, Brep, Brep, &str); 4] = [
             (
                 "crossing cylinders",
                 c.cyl([0.0, 0.0, -2.0], [0.0, 0.0, 1.0], 0.6, 4.0),
@@ -739,18 +745,6 @@ fn outside_the_conic_domain_is_refused_with_a_type() {
                 c.cone([0.0; 3], [0.0, 0.0, 1.0], 1.2, 0.6, 2.0),
                 c.block([0.5, -2.0, -1.0], [3.0, 2.0, 3.0]),
                 "non-representable",
-            ),
-            (
-                "sphere tangent to a plane",
-                c.sphere([0.0; 3], 1.0),
-                c.block([-2.0, -2.0, 1.0], [2.0, 2.0, 2.0]),
-                "tangent",
-            ),
-            (
-                "coaxial spheres touching",
-                c.sphere([0.0; 3], 1.0),
-                c.sphere([2.0, 0.0, 0.0], 1.0),
-                "tangent",
             ),
         ];
         for (name, a, b, cat) in &cases {

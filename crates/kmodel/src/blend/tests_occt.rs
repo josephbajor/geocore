@@ -508,16 +508,7 @@ fn differential() -> Tally {
 /// Refused cases with their classes. Improvements must shrink this list; a
 /// new refusal or any disagreement fails the test.
 const REFUSED: &[(&str, &str)] = &[
-    ("arc_half_cylinder_2", "boolean:ambiguous"),
-    ("arc_half_cylinder_3_tilted", "boolean:ambiguous"),
-    ("arc_quarter_cylinder_6", "boolean:ambiguous"),
-    ("arc_quarter_cylinder_7_tilted", "boolean:ambiguous"),
-    ("block_all_0_fillet", "boolean:tangent"),
-    ("block_all_0_fillet_tilted", "boolean:tangent"),
-    ("block_all_1_fillet", "boolean:tangent"),
-    ("block_all_1_fillet_tilted", "boolean:tangent"),
-    ("block_all_2_fillet", "boolean:tangent"),
-    ("block_all_2_fillet_tilted", "boolean:tangent"),
+    ("block_all_0_fillet_tilted", "boolean:ambiguous"),
     ("block_top_loop_0_fillet", "boolean:non-representable"),
     (
         "block_top_loop_0_fillet_tilted",
@@ -539,12 +530,6 @@ const REFUSED: &[(&str, &str)] = &[
     ("block_vertex2_07_tilted", "boolean:non-representable"),
     ("block_vertex2_10", "boolean:non-representable"),
     ("block_vertex2_11_tilted", "boolean:non-representable"),
-    ("block_vertex3_02", "boolean:tangent"),
-    ("block_vertex3_03_tilted", "boolean:tangent"),
-    ("block_vertex3_06", "boolean:tangent"),
-    ("block_vertex3_07_tilted", "boolean:tangent"),
-    ("block_vertex3_10", "boolean:tangent"),
-    ("block_vertex3_11_tilted", "boolean:tangent"),
     ("chamfered_top_loop_fillet_0p5", "boolean:non-representable"),
     (
         "chamfered_top_loop_fillet_0p5_tilted",
@@ -565,7 +550,6 @@ const REFUSED: &[(&str, &str)] = &[
     ("cylinder_rim_bottom_07_tilted", "tool:SpindleTorus"),
     ("cylinder_rim_bottom_10", "tool:SpindleTorus"),
     ("cylinder_rim_top_03_tilted", "tool:SpindleTorus"),
-    ("cylinder_rim_top_06", "boolean:tangent"),
     ("cylinder_rim_top_15_tilted", "tool:SpindleTorus"),
     ("hole_rim_bottom_07_tilted", "boolean:non-representable"),
     ("hole_rim_top_03_tilted", "boolean:non-representable"),
@@ -577,31 +561,11 @@ const REFUSED: &[(&str, &str)] = &[
         "boolean:non-representable",
     ),
     (
-        "rounded_top_loop_chamfer_0p6_0p2",
-        "boolean:non-representable",
-    ),
-    (
-        "rounded_top_loop_chamfer_0p6_0p2_tilted",
-        "boolean:non-representable",
-    ),
-    (
-        "rounded_top_loop_chamfer_0p8_0p5",
-        "boolean:non-representable",
-    ),
-    (
         "rounded_top_loop_chamfer_0p8_0p5_tilted",
-        "boolean:non-representable",
+        "boolean:ambiguous",
     ),
     ("rounded_top_loop_fillet_0p4_0p4", "tool:AxisContact"),
     ("rounded_top_loop_fillet_0p4_0p4_tilted", "tool:AxisContact"),
-    (
-        "rounded_top_loop_fillet_0p6_0p2",
-        "boolean:non-representable",
-    ),
-    (
-        "rounded_top_loop_fillet_0p6_0p2_tilted",
-        "boolean:non-representable",
-    ),
     ("rounded_top_loop_fillet_0p8_0p5", "tool:SpindleTorus"),
     (
         "rounded_top_loop_fillet_0p8_0p5_tilted",
@@ -613,10 +577,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("shaft_flat_top_line_fillet", "domain:end"),
     ("shaft_flat_upright_chamfer", "domain:faces"),
     ("shaft_flat_upright_fillet", "domain:faces"),
-    ("stepped_shaft_all_15_tilted", "boolean:ambiguous"),
     ("stepped_shaft_end_10", "tool:SpindleTorus"),
-    ("stepped_shaft_foot_07_tilted", "boolean:ambiguous"),
-    ("stepped_shaft_step_03_tilted", "boolean:ambiguous"),
 ];
 
 /// Cases without a comparable OpenCascade answer, with the kernel's
@@ -631,10 +592,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "failed:blend1 -> tool:ConeApex",
     ),
     ("rounded_one_edge_chamfer", "chain:1 -> solid"),
-    (
-        "rounded_one_edge_fillet",
-        "chain:1 -> boolean:non-representable",
-    ),
+    ("rounded_one_edge_fillet", "chain:1 -> solid"),
     (
         "l_concave_and_top_chamfer",
         "corner:0 -> boolean:non-manifold",
@@ -644,10 +602,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "failed:blend1 -> tool:ConeApex",
     ),
     ("rounded_one_edge_chamfer_tilted", "chain:1 -> solid"),
-    (
-        "rounded_one_edge_fillet_tilted",
-        "chain:1 -> boolean:non-representable",
-    ),
+    ("rounded_one_edge_fillet_tilted", "chain:1 -> solid"),
     (
         "l_concave_and_top_chamfer_tilted",
         "corner:0 -> boolean:non-manifold",
@@ -680,5 +635,5 @@ fn occt_blend_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), c.to_string()))
         .collect();
     assert_eq!(t.excluded, excluded, "excluded outcomes changed");
-    assert_eq!(t.agree.len(), 284);
+    assert_eq!(t.agree.len(), 308);
 }

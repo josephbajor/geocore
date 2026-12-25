@@ -10,8 +10,8 @@
 //! sample point with certified clearance from all arrangement edges.
 
 use super::chart::{
-    CCurve, Chart, P2, area_term, ccurve, chart_len, crossings, dart, mid_tangent, pick_chart,
-    ray_hit,
+    CCurve, Chart, P2, area_enclosure, area_term, ccurve, chart_len, crossings, dart, mid_tangent,
+    pick_chart, ray_hit,
 };
 use super::locate::{Loc, Locs};
 use super::model::{He, Model};
@@ -29,6 +29,10 @@ pub struct Cell {
     pub loops: Vec<Vec<He>>,
     /// Sample point with certified clearance.
     pub sample: Vec3,
+    /// The chart the loops were traced in.
+    pub chart: Chart,
+    /// The cell holds the chart's unbounded region (parity inverted).
+    pub flip: bool,
 }
 
 /// A traced region: an optional outer loop and hole loops (indices into
@@ -41,7 +45,10 @@ pub struct Traced {
     pub regions: Vec<(Option<usize>, Vec<usize>)>,
 }
 
-fn sort_ring(m: &Model, mut ds: Vec<(f64, f64, He)>, at: Vec3) -> Result<Vec<He>, BooleanError> {
+/// A dart: departure angle, signed curvature, half-edge, angle error radius.
+type Dart = (f64, f64, He, f64);
+
+fn sort_ring(m: &Model, mut ds: Vec<Dart>, at: Vec3) -> Result<Vec<He>, BooleanError> {
     let tau = core::f64::consts::TAU;
     ds.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
@@ -67,16 +74,22 @@ fn sort_ring(m: &Model, mut ds: Vec<(f64, f64, He)>, at: Vec3) -> Result<Vec<He>
         }
     }
     let base = ds[start].0;
-    let mut rel: Vec<(f64, f64, He)> = (0..n)
+    let mut rel: Vec<Dart> = (0..n)
         .map(|k| {
             let d = ds[(start + k) % n];
             let mut a = d.0 - base;
             if a < 0.0 {
                 a += tau;
             }
-            (a, d.1, d.2)
+            (a, d.1, d.2, d.3)
         })
         .collect();
+    // Separations are certified against the angles' error radii (the
+    // wrap-around gap is the largest, at least 2π/n).
+    let wrap = rel[0].0 + tau - rel[n - 1].0;
+    if wrap <= ANGLE_DISTINCT.max(rel[0].3 + rel[n - 1].3) && wrap >= ANGLE_TIE {
+        return Err(ambiguous("departure directions at a vertex", at));
+    }
     // Cluster tangent ties; order inside a cluster by curvature.
     let mut out = Vec::with_capacity(n);
     let mut i = 0;
@@ -86,7 +99,7 @@ fn sort_ring(m: &Model, mut ds: Vec<(f64, f64, He)>, at: Vec3) -> Result<Vec<He>
         while j < n && rel[j].0 - rel[j - 1].0 < ANGLE_TIE {
             j += 1;
         }
-        if j < n && rel[j].0 - rel[j - 1].0 <= ANGLE_DISTINCT {
+        if j < n && rel[j].0 - rel[j - 1].0 <= ANGLE_DISTINCT.max(rel[j].3 + rel[j - 1].3) {
             return Err(ambiguous("departure directions at a vertex", at));
         }
         let cl = &mut rel[i..j];
@@ -105,23 +118,23 @@ fn sort_ring(m: &Model, mut ds: Vec<(f64, f64, He)>, at: Vec3) -> Result<Vec<He>
 /// Trace the loops of a set of half-edges in chart `ch`.
 pub fn trace(m: &Model, ch: &Chart, hes: &BTreeSet<He>) -> Result<Vec<Vec<He>>, BooleanError> {
     let mut loops = Vec::new();
-    let mut darts: BTreeMap<usize, Vec<(f64, f64, He)>> = BTreeMap::new();
+    let mut darts: BTreeMap<usize, Vec<Dart>> = BTreeMap::new();
     let segs: BTreeSet<usize> = hes.iter().map(|h| h.0).collect();
     for &g in &segs {
         if m.segs[g].ring {
             continue;
         }
         let cc = ccurve(m, ch, g)?;
-        let (a0, k0) = dart(&cc, true);
-        let (a1, k1) = dart(&cc, false);
+        let (a0, k0, r0) = dart(&cc, true);
+        let (a1, k1, r1) = dart(&cc, false);
         darts
             .entry(m.segs[g].v[0])
             .or_default()
-            .push((a0, k0, (g, true)));
+            .push((a0, k0, (g, true), r0));
         darts
             .entry(m.segs[g].v[1])
             .or_default()
-            .push((a1, k1, (g, false)));
+            .push((a1, k1, (g, false), r1));
     }
     let mut rings: BTreeMap<usize, Vec<He>> = BTreeMap::new();
     let mut pos: BTreeMap<He, (usize, usize)> = BTreeMap::new();
@@ -183,6 +196,47 @@ pub fn loop_area(m: &Model, ch: &Chart, lp: &[He]) -> Result<f64, BooleanError> 
     Ok(a)
 }
 
+/// Certified sign of the total signed chart area of loops (`true`:
+/// positive): interval enclosures of every curve's Green term, generic
+/// curves refined until the sum excludes zero. `None` when it does not
+/// within the work cap (a sliver, or an uncertifiable orientation).
+pub fn area_sign(m: &Model, ch: &Chart, loops: &[&[He]]) -> Result<Option<bool>, BooleanError> {
+    let mut curves = Vec::new();
+    for lp in loops {
+        for &(g, fwd) in lp.iter() {
+            curves.push((ccurve(m, ch, g)?, fwd));
+        }
+    }
+    let generic = curves.iter().any(|(c, _)| matches!(c, CCurve::Gen { .. }));
+    for n in [8usize, 32, 128, 512, 2048] {
+        let mut total = crate::numeric::ipt(0.0);
+        let mut enclosed = true;
+        for (c, fwd) in &curves {
+            match area_enclosure(c, *fwd, n) {
+                Some(a) => total = total + a,
+                // Pieces too long to enclose: refine.
+                None => enclosed = false,
+            }
+        }
+        if !enclosed {
+            if !generic {
+                break;
+            }
+            continue;
+        }
+        if total.lo() > 0.0 {
+            return Ok(Some(true));
+        }
+        if total.hi() < 0.0 {
+            return Ok(Some(false));
+        }
+        if !generic {
+            break;
+        }
+    }
+    Ok(None)
+}
+
 /// Parity of a chart point against a set of loops.
 pub fn inside_loops(
     m: &Model,
@@ -210,10 +264,15 @@ pub fn trace_regions(m: &Model, ch: &Chart, hes: &BTreeSet<He>) -> Result<Traced
     let mut areas = Vec::with_capacity(loops.len());
     for lp in &loops {
         let a = loop_area(m, ch, lp)?;
+        let sliver = || BooleanError::DegenerateSliver {
+            at: m.seg_mid(lp[0].0).to_array(),
+        };
         if a.abs() <= 1e-14 || !a.is_finite() {
-            return Err(BooleanError::DegenerateSliver {
-                at: m.seg_mid(lp[0].0).to_array(),
-            });
+            return Err(sliver());
+        }
+        // The orientation decides outer boundary against hole: certified.
+        if area_sign(m, ch, &[lp])?.ok_or_else(sliver)? != (a > 0.0) {
+            return Err(ambiguous("loop orientation", m.seg_mid(lp[0].0)));
         }
         areas.push(a);
     }
@@ -275,6 +334,11 @@ fn face_segments(m: &Model, loc: &Locs, f: usize) -> BTreeSet<usize> {
     let face = &m.faces[f];
     let mut out: BTreeSet<usize> = face.bnd_set.keys().copied().collect();
     for &c in &m.supports[face.support].carriers {
+        // A tangential contact curve separates nothing: the material on
+        // both sides of it is the same.
+        if m.contacts.iter().any(|ct| ct.carrier == Some(c)) {
+            continue;
+        }
         for &g in &m.carriers[c].segs {
             if out.contains(&g) {
                 continue;
@@ -327,7 +391,7 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
                 continue;
             }
             let sample = if lps.is_empty() {
-                ch.kind.any_point()
+                loop_free_sample(m, f, &ch)
             } else {
                 sample_point(m, &ch, &lps, outer.is_none(), &curves)?
             };
@@ -335,10 +399,36 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
                 face: f,
                 loops: lps,
                 sample,
+                chart: ch,
+                flip: outer.is_none(),
             });
         }
     }
     Ok(cells)
+}
+
+/// Sample of a loop-free cell (a whole closed face): the candidate point of
+/// the support farthest from every tangential contact of the face, so the
+/// classification sample stays clear of surfaces that only touch it.
+fn loop_free_sample(m: &Model, f: usize, ch: &Chart) -> Vec3 {
+    let near: Vec<Vec3> = m
+        .contacts
+        .iter()
+        .filter(|c| c.pairs.iter().any(|&(a, b)| a == f || b == f))
+        .map(|c| c.at)
+        .collect();
+    let cands = ch.kind.sample_candidates();
+    let mut best = (f64::NEG_INFINITY, ch.kind.any_point());
+    for p in cands {
+        let d = near
+            .iter()
+            .map(|&q| (p - q).norm())
+            .fold(f64::INFINITY, f64::min);
+        if d > best.0 {
+            best = (d, p);
+        }
+    }
+    best.1
 }
 
 /// Whether chart point `q` lies in the region bounded by `lps` (parity,
@@ -370,6 +460,19 @@ pub fn sample_point(
         cand.push((chart_len(&cc), h));
     }
     cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Samples keep away from tangential contacts on the support, where
+    // the other operand's surface approaches only quadratically.
+    let contacts: Vec<Vec3> = m
+        .contacts
+        .iter()
+        .filter(|c| {
+            c.pairs
+                .iter()
+                .any(|&(a, b)| m.faces[a].support == ch.s || m.faces[b].support == ch.s)
+        })
+        .map(|c| c.at)
+        .collect();
+    let clearance = 1e-3 * m.ext.len;
     let mut last = m.seg_mid(lps[0][0].0);
     for &(_, (g, fwd)) in cand.iter().take(24) {
         let cc = ccurve(m, ch, g)?;
@@ -407,6 +510,9 @@ pub fn sample_point(
                     >= SLIVER_FLOOR
             });
             if !clear {
+                continue;
+            }
+            if contacts.iter().any(|&c| (p - c).norm() < clearance) {
                 continue;
             }
             let qp = ch.pt(m, p, None);

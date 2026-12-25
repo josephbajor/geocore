@@ -11,7 +11,7 @@
 //!   certified hit classification; any grazing or boundary hit retries with
 //!   the next direction of a fixed list.
 
-use super::arrange::loop_area;
+use super::arrange::area_sign;
 use super::chart::{Chart, Kind, ccurve, crossings, pick_chart};
 use super::model::{He, Model, in_box};
 use super::{BooleanError, ambiguous};
@@ -61,17 +61,16 @@ impl<'a> Region<'a> {
         } else if bnd.is_empty() {
             true
         } else {
-            let mut total = 0.0;
-            for lp in bnd {
-                total += loop_area(m, &chart, lp)?;
+            let loops: Vec<&[He]> = bnd.iter().map(|l| l.as_slice()).collect();
+            match area_sign(m, &chart, &loops)? {
+                Some(positive) => !positive,
+                None => {
+                    return Err(ambiguous(
+                        "region orientation on a closed support",
+                        m.supports[support].surf.frame().o,
+                    ));
+                }
             }
-            if !total.is_finite() || total == 0.0 {
-                return Err(ambiguous(
-                    "region orientation on a closed support",
-                    m.supports[support].surf.frame().o,
-                ));
-            }
-            total < 0.0
         };
         Ok(Region {
             support,

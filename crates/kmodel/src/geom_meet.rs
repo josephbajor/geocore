@@ -12,7 +12,7 @@
 //! ([`crate::geom_roots`]).
 
 use crate::geom::{Curve, Fr, Surface, TAU};
-use crate::geom_roots::curve_surface_roots;
+use crate::geom_roots::{MAX_PIECES, Root, curve_surface_roots_at};
 use crate::numeric::{EPS_OFF, EPS_ON, IVec3, iabs, ipt, isqrt};
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -459,6 +459,20 @@ pub enum CurveMeet {
 
 /// Intersect a curve with a surface known not to contain it.
 pub fn curve_meet(c: &Curve, s: &Surface, ext: &Extent) -> CurveMeet {
+    curve_meet_in(c, s, ext, &[], MAX_PIECES)
+}
+
+/// [`curve_meet`] where only crossings inside the boxes `relevant` matter
+/// (all when empty): root isolation skips the rest of the curve, so double
+/// roots there do not refuse, and stops after `budget` pieces per range.
+/// Closed forms report every crossing.
+pub fn curve_meet_in(
+    c: &Curve,
+    s: &Surface,
+    ext: &Extent,
+    relevant: &[(Vec3, Vec3)],
+    budget: usize,
+) -> CurveMeet {
     match (c, s) {
         (Curve::Line { o, d }, Surface::Plane(f)) => line_plane(*o, *d, f, ext),
         (Curve::Line { o, d }, Surface::Cyl(f, r)) => line_cyl(*o, *d, f, *r),
@@ -477,22 +491,51 @@ pub fn curve_meet(c: &Curve, s: &Surface, ext: &Extent) -> CurveMeet {
         {
             circle_cyl(g, *rr, f, *r)
         }
-        _ => by_roots(c, s, ext),
+        _ => match roots_meet(c, s, ext, &[], relevant, budget) {
+            CurveMeet::Ambiguous(_) => CurveMeet::Ambiguous("curve near tangent to surface"),
+            pts => pts,
+        },
     }
 }
 
-/// Crossings found by certified root isolation over the region of interest.
-fn by_roots(c: &Curve, s: &Surface, ext: &Extent) -> CurveMeet {
+/// Crossings of a curve with a surface that does not contain it, when some
+/// contacts are at `known` points (certified on both, typically where the
+/// curve touches the surface at a vertex of the arrangement): certified
+/// isolation away from certified contact cores around the known points
+/// ([`crate::geom_roots::curve_surface_roots_at`]). Known contacts are
+/// reported at the known points, as tangential.
+pub fn curve_meet_at(
+    c: &Curve,
+    s: &Surface,
+    ext: &Extent,
+    known: &[Vec3],
+    relevant: &[(Vec3, Vec3)],
+) -> CurveMeet {
+    roots_meet(c, s, ext, known, relevant, MAX_PIECES)
+}
+
+fn roots_meet(
+    c: &Curve,
+    s: &Surface,
+    ext: &Extent,
+    known: &[Vec3],
+    relevant: &[(Vec3, Vec3)],
+    budget: usize,
+) -> CurveMeet {
     let (t0, t1) = if c.is_closed() {
         (0.0, TAU)
     } else {
         let tc = c.param(ext.center);
         (tc - 2.0 * ext.len, tc + 2.0 * ext.len)
     };
-    match curve_surface_roots(c, s, t0, t1) {
-        Some(ts) => CurveMeet::Points(
-            ts.into_iter()
-                .map(|t| (c.eval(t), PointKind::Transversal))
+    let ts: Vec<f64> = known.iter().map(|&p| c.param(p)).collect();
+    match curve_surface_roots_at(c, s, (t0, t1), &ts, 1e-3 * ext.len, relevant, budget) {
+        Some(rs) => CurveMeet::Points(
+            rs.into_iter()
+                .map(|r| match r {
+                    Root::Isolated(t) => (c.eval(t), PointKind::Transversal),
+                    Root::Known(i) => (known[i], PointKind::Tangent),
+                })
                 .collect(),
         ),
         None => CurveMeet::Ambiguous("curve near tangent to surface"),

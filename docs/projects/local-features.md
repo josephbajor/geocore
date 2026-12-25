@@ -53,7 +53,7 @@ the facade's lowering path, like the general Boolean.
 - `blend::tests_occt::occt_blend_differential_ratchet`: 366 cases referenced
   to OpenCascade (`crates/kmodel/tests/fixtures/blend`, grammar in its
   README): block, prism (oblique, concave), rim, arc, chain and staged
-  blends. 284 agree (volume and area `1e-7`, centroid, `check_brep`), 70
+  blends. 308 agree (volume and area `1e-7`, centroid, `check_brep`), 46
   refusals pinned by class, 0 wrong, 12 excluded (no comparable reference).
   Three or more chamfers at a vertex are compared with the plane-extended
   mitre (OpenCascade adds a corner face, `d³/12` per block corner).
@@ -62,26 +62,21 @@ the facade's lowering path, like the general Boolean.
 
 ### Open items
 
-- Corner patches are generated and verified alone
-  (`the_corner_patch_is_a_closed_solid_with_closed_form_measures`, box and
-  skew corners, filled and pocket, `1e-12`), but applying one is refused by
-  the engine: its sphere touches each face at a vertex (`TangentContact`;
-  `three_fillets_meeting_at_a_corner_wait_for_the_engine` holds the closed
-  forms to flip to).
+- Three fillets at a corner are joined by the spherical patch and a whole
+  block rounds to a box grown by a ball
+  (`three_fillets_meet_in_a_spherical_corner`, closed forms, 26 faces). One
+  corner alone is refused in the tilted frame (`AmbiguousGeometry`: a
+  tangency of an edge tool inside the engine's guard band; pinned there).
 - Two fillets meeting at a vertex cross as equal cylinders; the engine
-  refuses (`fillets_that_meet_are_refused_by_the_engine`). Their meeting
+  refuses (`fillets_that_meet_and_chains_of_smooth_edges`). Their meeting
   curve is an ellipse (common inscribed sphere) and could be represented.
-- Chains of smoothly joined edges (the top loop of a rounded prism): a tool
-  touches the next face at one point where the carriers meet in a curve the
-  engine does not represent (same test). Needs the engine's touching-faces
-  proof and smooth-junction handling.
-- A fillet over an arc that ends on a face through the axis is refused by
-  the engine (tangency at a smooth junction of the tool; pinned in
-  `an_arc_edge_is_blended_through_its_angle`).
+- Chains of smoothly joined edges are blended by one tool per edge (same
+  test: the top loop of a rounded prism, chamfer and fillet, closed forms);
+  there is no single swept chain tool, so a chain whose neighbouring tools
+  would overlap is refused as interference.
 - Rim fillets whose radius exceeds the rim's (the tool would be a spindle
-  torus), one large world-frame cylinder rim fillet (`TangentContact`) and
-  three very small tilted shaft-rim fillets (`AmbiguousGeometry`) are
-  refused where OpenCascade completes them (pinned in the ratchet).
+  torus) are refused where OpenCascade completes them, as are a few rounded
+  loops in the tilted frame (pinned in the ratchet: 308 agree, 46 refused).
 - Neighbours on spheres or tori, straight edges beside cylinders, curved
   third faces at an edge's end, variable radius, setbacks: not supported.
 - The interference test does not detect a blend that stays inside the

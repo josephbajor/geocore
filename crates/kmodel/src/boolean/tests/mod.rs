@@ -2,9 +2,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
 
+mod blends;
+mod corner;
 mod fixtures;
 mod matrix;
 mod occt;
 mod oracles;
 mod revolved;
 mod smoke;
+mod smooth;
+mod touching;

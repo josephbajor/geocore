@@ -230,14 +230,14 @@ pub(super) fn shapes() -> [Shape; 7] {
             // The engine refuses point membership in, and the difference
             // with an identical copy of, a partial turn whose end faces
             // carry arcs ("curve near tangent to surface").
-            engine_decides: false,
+            engine_decides: true,
         },
         Shape {
             name: "partial revolve with a sphere arc",
             build: ball_revolve,
             lo: [-1.4, -1.4, -1.4],
             hi: [1.4, 1.0, 1.4],
-            engine_decides: false,
+            engine_decides: true,
         },
         Shape {
             name: "frustum",

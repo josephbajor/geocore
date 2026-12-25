@@ -267,8 +267,8 @@ fn occt_differential_ratchet() {
     assert_eq!(t.exact, 315);
 }
 
-/// Revolved-set refusals with their categories (curated `nonconic` and
-/// `tangent` cases leave the representable domain on purpose).
+/// Revolved-set refusals with their categories (curated `nonconic` cases
+/// leave the representable domain on purpose).
 const REFUSED_REVOLVED: &[(&str, &str)] = &[
     ("cone_nonconic_parallel_plane_subtract", "non-representable"),
     (
@@ -283,8 +283,6 @@ const REFUSED_REVOLVED: &[(&str, &str)] = &[
         "sphere_nonconic_offaxis_cylinder_subtract_tilted",
         "non-representable",
     ),
-    ("sphere_tangent_plane_unite", "tangent"),
-    ("sphere_tangent_plane_unite_tilted", "tangent"),
     // A seeded tilted hole whose cylinder crosses a second cylinder.
     ("tilted_hole_10", "non-representable"),
     ("torus_nonconic_oblique_block_subtract", "non-representable"),
@@ -319,6 +317,6 @@ fn occt_revolved_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), *c))
         .collect();
     assert_eq!(t.refused, expect, "revolved refusal ratchet changed");
-    assert_eq!(t.exact, 404);
+    assert_eq!(t.exact, 406);
     assert_eq!(t.sampled, 0);
 }

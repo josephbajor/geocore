@@ -11,8 +11,8 @@
 use super::model::{CVert, Model, NOV, Seg, box_union, boxes_overlap, in_box};
 use super::{BooleanError, Operand, ambiguous, internal};
 use crate::geom::{Curve, Surface, TAU, norm_angle};
-use crate::geom_meet::{CurveMeet, PointKind, curve_meet};
-use crate::numeric::{EPS_OFF, Mag, mag, same_point};
+use crate::geom_meet::{CurveMeet, PointKind, curve_meet_at, curve_meet_in};
+use crate::numeric::{EPS_OFF, Mag, iabs, mag, same_point};
 use kgeom::vec::Vec3;
 use std::collections::BTreeMap;
 
@@ -98,6 +98,8 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
     }
     let boxes: Vec<_> = (0..m.carriers.len()).map(|c| carrier_box(m, c)).collect();
     let mut on: Vec<Vec<usize>> = vec![Vec::new(); m.carriers.len()];
+    type Deferred = (usize, usize, (Vec3, Vec3), Vec<(Vec3, Vec3)>, &'static str);
+    let mut deferred: Vec<Deferred> = Vec::new();
     for c in 0..m.carriers.len() {
         let Some(cb) = boxes[c] else { continue };
         for s in 0..m.supports.len() {
@@ -112,25 +114,78 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
             if !fboxes.iter().any(|b| boxes_overlap(*b, cb, EPS_OFF)) {
                 continue;
             }
-            let at = m.carriers[c].curv.eval(0.0);
-            match curve_meet(&m.carriers[c].curv, &m.supports[s].surf, &m.ext) {
-                CurveMeet::Points(ps) => {
-                    for (p, kind) in ps {
-                        if !in_box(p, cb, EPS_OFF) || !fboxes.iter().any(|b| in_box(p, *b, EPS_OFF))
+            let relevant = clipped(&fboxes, cb);
+            if relevant.is_empty() {
+                continue;
+            }
+            match curve_meet_in(
+                &m.carriers[c].curv,
+                &m.supports[s].surf,
+                &m.ext,
+                &relevant,
+                crate::geom_roots::QUICK_PIECES,
+            ) {
+                CurveMeet::Points(ps) => add_crossings(m, &mut cl, &mut on[c], ps, cb, &fboxes)?,
+                CurveMeet::Ambiguous(what) => deferred.push((c, s, cb, fboxes, what)),
+            }
+        }
+    }
+    // Crossings that plain isolation cannot certify (double roots) are
+    // retried once every well-conditioned event exists: a contact at a
+    // canonical vertex on both the carrier and the support (where a curve
+    // ends on, or crosses, a smooth junction of the other operand) is
+    // certified by a contact core, and the rest is isolated around it.
+    for (c, s, cb, fboxes, _) in deferred {
+        let curv = m.carriers[c].curv;
+        let surf = m.supports[s].surf;
+        let mut known = Vec::new();
+        for v in &m.verts {
+            if in_box(v.p, cb, EPS_OFF)
+                && mag(curv.dist_full(v.p)) == Mag::On
+                && mag(iabs(surf.signed_dist(v.p))) == Mag::On
+            {
+                known.push(v.p);
+            }
+        }
+        // Only crossings inside the carrier's box and a face box of the
+        // support become events; double roots elsewhere do not matter.
+        let relevant = clipped(&fboxes, cb);
+        // A curve touches a surface typically where it crosses a curve of
+        // that surface (a smooth junction, or the line along which a plane
+        // holding the curve is tangent to the surface): crossings of the
+        // support's other carriers with the supports holding this one, on
+        // this carrier, are candidate contacts too.
+        for &k in &m.supports[s].carriers {
+            if k == c {
+                continue;
+            }
+            for &sp in &m.carriers[c].supports {
+                if m.carriers[k].supports.contains(&sp) {
+                    continue;
+                }
+                if let CurveMeet::Points(ps) = curve_meet_in(
+                    &m.carriers[k].curv,
+                    &m.supports[sp].surf,
+                    &m.ext,
+                    &relevant,
+                    crate::geom_roots::QUICK_PIECES,
+                ) {
+                    for (p, _) in ps {
+                        if in_box(p, cb, EPS_OFF)
+                            && mag(curv.dist_full(p)) == Mag::On
+                            && mag(iabs(surf.signed_dist(p))) == Mag::On
+                            && !known.iter().any(|&q| same_point(p, q) != Mag::Off)
                         {
-                            continue;
+                            known.push(p);
                         }
-                        // A tangential touch becomes an event too: the split
-                        // gives the arrangement a vertex where the curves
-                        // meet, and the rotation system orders the tangent
-                        // departures by curvature.
-                        let _ = matches!(kind, PointKind::Tangent);
-                        let v = cl.find_or_add(m, p, None)?;
-                        on[c].push(v);
                     }
                 }
-                CurveMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
             }
+        }
+        let at = curv.eval(0.0);
+        match curve_meet_at(&curv, &surf, &m.ext, &known, &relevant) {
+            CurveMeet::Points(ps) => add_crossings(m, &mut cl, &mut on[c], ps, cb, &fboxes)?,
+            CurveMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
         }
     }
     for e in 0..m.edges.len() {
@@ -167,6 +222,40 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
     face_charts(m)
 }
 
+/// Face boxes clipped to a carrier box (inflated by `EPS_OFF`, the event
+/// filter's pad); empty clips are dropped.
+fn clipped(fboxes: &[(Vec3, Vec3)], cb: (Vec3, Vec3)) -> Vec<(Vec3, Vec3)> {
+    let pad = Vec3::new(EPS_OFF, EPS_OFF, EPS_OFF);
+    fboxes
+        .iter()
+        .map(|b| ((b.0 - pad).max(cb.0 - pad), (b.1 + pad).min(cb.1 + pad)))
+        .filter(|b| b.0.x <= b.1.x && b.0.y <= b.1.y && b.0.z <= b.1.z)
+        .collect()
+}
+
+/// Cluster the crossings of a carrier that fall inside its box and some
+/// face box of the crossed support into events of the carrier. A
+/// tangential touch becomes an event too: the split gives the arrangement
+/// a vertex where the curves meet, and the rotation system orders tangent
+/// departures by curvature.
+fn add_crossings(
+    m: &mut Model,
+    cl: &mut Clusters,
+    on: &mut Vec<usize>,
+    ps: Vec<(Vec3, PointKind)>,
+    cb: (Vec3, Vec3),
+    fboxes: &[(Vec3, Vec3)],
+) -> Result<(), BooleanError> {
+    for (p, _kind) in ps {
+        if !in_box(p, cb, EPS_OFF) || !fboxes.iter().any(|b| in_box(p, *b, EPS_OFF)) {
+            continue;
+        }
+        let v = cl.find_or_add(m, p, None)?;
+        on.push(v);
+    }
+    Ok(())
+}
+
 /// Charts and unbounded-region flags of the operand faces.
 fn face_charts(m: &mut Model) -> Result<(), BooleanError> {
     for f in 0..m.faces.len() {
@@ -176,19 +265,19 @@ fn face_charts(m: &mut Model) -> Result<(), BooleanError> {
             if m.faces[f].bnd.is_empty() {
                 true
             } else {
-                let mut total = 0.0;
-                for lp in &m.faces[f].bnd {
-                    total += super::arrange::loop_area(m, &ch, lp)?;
+                let loops: Vec<&[super::model::He]> =
+                    m.faces[f].bnd.iter().map(|l| l.as_slice()).collect();
+                match super::arrange::area_sign(m, &ch, &loops)? {
+                    Some(positive) => !positive,
+                    None => {
+                        return Err(ambiguous(
+                            "face region orientation",
+                            m.verts
+                                .first()
+                                .map_or(m.supports[m.faces[f].support].surf.frame().o, |v| v.p),
+                        ));
+                    }
                 }
-                if !total.is_finite() || total == 0.0 {
-                    return Err(ambiguous(
-                        "face region orientation",
-                        m.verts
-                            .first()
-                            .map_or(m.supports[m.faces[f].support].surf.frame().o, |v| v.p),
-                    ));
-                }
-                total < 0.0
             }
         } else {
             false

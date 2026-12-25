@@ -18,13 +18,17 @@
 
 use crate::geom::{Curve, Surface, TAU};
 use crate::numeric::{ipt, ispan};
+use kgeom::vec::Vec3;
 
 /// Initial number of uniform pieces.
 const START: usize = 32;
 /// Width floor of a piece, relative to the range.
 const MIN_REL_WIDTH: f64 = 1e-11;
 /// Work cap on the number of pieces examined.
-const MAX_PIECES: usize = 40_000;
+pub const MAX_PIECES: usize = 40_000;
+/// Work cap of a first, quick attempt whose failure is retried with more
+/// information (see `crate::boolean::events`).
+pub const QUICK_PIECES: usize = 2_000;
 
 #[derive(Debug, Clone, Copy)]
 enum Piece {
@@ -54,6 +58,18 @@ pub fn curve_surface_roots(c: &Curve, s: &Surface, t0: f64, t1: f64) -> Option<V
         return None;
     }
     let closed = c.is_closed() && (t1 - t0 - TAU).abs() <= 1e-12;
+    isolate(c, s, t0, t1, closed, MAX_PIECES)
+}
+
+/// Root isolation over `[t0, t1]`; `closed` joins the ends periodically.
+fn isolate(
+    c: &Curve,
+    s: &Surface,
+    t0: f64,
+    t1: f64,
+    closed: bool,
+    budget: usize,
+) -> Option<Vec<f64>> {
     let min_w = MIN_REL_WIDTH * (t1 - t0);
     let mut stack: Vec<(f64, f64)> = (0..START)
         .rev()
@@ -71,20 +87,27 @@ pub fn curve_surface_roots(c: &Curve, s: &Surface, t0: f64, t1: f64) -> Option<V
     let mut seen = 0usize;
     while let Some((a, b)) = stack.pop() {
         seen += 1;
-        if seen > MAX_PIECES {
+        if seen > budget {
             return None;
         }
         let t = ispan(a, b);
         let (f, g) = s.implicit(c.ieval(t));
-        if f.lo() > 0.0 {
+        let d = g.dot(c.ideriv(t));
+        // The centred form `F(c(m)) + F'·[−w/2, w/2]` is far tighter than
+        // the direct enclosure where `F` is small and flat (high-order
+        // contacts); both enclose `F` over the piece.
+        let m = 0.5 * (a + b);
+        let half = 0.5 * (b - a);
+        let centred = s.implicit(c.ieval(ipt(m))).0 + d * ispan(-half, half);
+        let (lo, hi) = (f.lo().max(centred.lo()), f.hi().min(centred.hi()));
+        if lo > 0.0 {
             pieces.push((a, b, Piece::Excluded(1)));
             continue;
         }
-        if f.hi() < 0.0 {
+        if hi < 0.0 {
             pieces.push((a, b, Piece::Excluded(-1)));
             continue;
         }
-        let d = g.dot(c.ideriv(t));
         if d.lo() > 0.0 {
             pieces.push((a, b, Piece::Monotone(1)));
             continue;
@@ -96,7 +119,6 @@ pub fn curve_surface_roots(c: &Curve, s: &Surface, t0: f64, t1: f64) -> Option<V
         if b - a <= min_w {
             return None;
         }
-        let m = 0.5 * (a + b);
         // Depth-first in parameter order: push the right half first.
         stack.push((m, b));
         stack.push((a, m));
@@ -202,6 +224,246 @@ pub fn curve_surface_roots(c: &Curve, s: &Surface, t0: f64, t1: f64) -> Option<V
     }
     roots.sort_by(f64::total_cmp);
     Some(roots)
+}
+
+/// A root reported by [`curve_surface_roots_at`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Root {
+    /// An isolated crossing at this parameter.
+    Isolated(f64),
+    /// The known contact with this index: on a certified core around it
+    /// the curve stays within half the coincidence threshold of the
+    /// surface, so every root there is that contact.
+    Known(usize),
+}
+
+/// Roots of `c` on `s` over `[t0, t1]` when some are contacts at the known
+/// parameters `known` (points certified on both the curve and the surface,
+/// typically tangential, where plain isolation meets a double root), and
+/// only roots inside the boxes `relevant` matter (all of them when empty).
+///
+/// Around each known parameter a *core* `[t − h, t + h]` is certified by a
+/// mean-value bound: `|F(c(t'))| ≤ |F(c(t))| + max|F'|·h` over the core,
+/// converted to a distance by a certified lower bound of the gradient
+/// along the surface normal over the core's box inflated by `EPS_ON`. A
+/// core is accepted when the whole of it lies within `EPS_ON / 2` of the
+/// surface: every root inside is the known contact. Parameter pieces whose
+/// curve enclosure misses every relevant box (inflated by `EPS_OFF`) are
+/// cut out too, unreported. Without cuts this is plain isolation. The gaps
+/// between cuts are isolated as open
+/// ranges, so the signs at cut ends must be certified; anything else
+/// returns `None`. `reach` is the largest core half-length tried, in model
+/// units; `budget` caps the pieces of each isolated range.
+pub fn curve_surface_roots_at(
+    c: &Curve,
+    s: &Surface,
+    (t0, t1): (f64, f64),
+    known: &[f64],
+    reach: f64,
+    relevant: &[(Vec3, Vec3)],
+    budget: usize,
+) -> Option<Vec<Root>> {
+    if !t0.is_finite() || !t1.is_finite() || t1 <= t0 {
+        return None;
+    }
+    let closed = c.is_closed() && (t1 - t0 - TAU).abs() <= 1e-12;
+    // Cuts `(lo, hi, known indices)` in increasing order, merged where they
+    // overlap or touch.
+    let mut raw: Vec<(f64, f64, Option<usize>)> = Vec::new();
+    for (i, &t) in known.iter().enumerate() {
+        let t = if closed {
+            t0 + crate::geom::norm_angle(t - t0)
+        } else {
+            t
+        };
+        if !(t >= t0 && t <= t1) {
+            continue;
+        }
+        let h = contact_core(c, s, t, reach)?;
+        raw.push((t - h, t + h, Some(i)));
+    }
+    if !relevant.is_empty() {
+        irrelevant(c, t0, t1, relevant, &mut raw);
+    }
+    if raw.is_empty() {
+        return Some(
+            isolate(c, s, t0, t1, closed, budget)?
+                .into_iter()
+                .map(Root::Isolated)
+                .collect(),
+        );
+    }
+    raw.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut cuts: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+    for (lo, hi, i) in raw {
+        match cuts.last_mut() {
+            Some(last) if lo <= last.1 => {
+                last.1 = last.1.max(hi);
+                last.2.extend(i);
+            }
+            _ => cuts.push((lo, hi, i.into_iter().collect())),
+        }
+    }
+    if closed && cuts.len() >= 2 {
+        let n = cuts.len();
+        if cuts[n - 1].1 - TAU >= cuts[0].0 {
+            let last = cuts.pop()?;
+            cuts[0].0 = cuts[0].0.min(last.0 - TAU);
+            cuts[0].1 = cuts[0].1.max(last.1 - TAU);
+            cuts[0].2.extend(last.2);
+        }
+    }
+    let mut gaps: Vec<(f64, f64)> = Vec::new();
+    if closed {
+        if cuts[0].1 - cuts[0].0 < TAU {
+            for k in 0..cuts.len() {
+                let next = if k + 1 < cuts.len() {
+                    cuts[k + 1].0
+                } else {
+                    cuts[0].0 + TAU
+                };
+                gaps.push((cuts[k].1, next));
+            }
+        }
+    } else {
+        let mut a = t0;
+        for cut in &cuts {
+            gaps.push((a, cut.0));
+            a = cut.1;
+        }
+        gaps.push((a, t1));
+    }
+    let mut out: Vec<Root> = Vec::new();
+    for (a, b) in gaps {
+        if b <= a {
+            continue;
+        }
+        for t in isolate(c, s, a, b, false, budget)? {
+            out.push(Root::Isolated(if closed {
+                crate::geom::norm_angle(t)
+            } else {
+                t
+            }));
+        }
+    }
+    for cut in cuts {
+        out.extend(cut.2.into_iter().map(Root::Known));
+    }
+    Some(out)
+}
+
+/// Append to `cuts` the parameter pieces of `[t0, t1]` whose certified
+/// curve enclosure misses every box of `relevant` inflated by `EPS_OFF`.
+fn irrelevant(
+    c: &Curve,
+    t0: f64,
+    t1: f64,
+    relevant: &[(Vec3, Vec3)],
+    cuts: &mut Vec<(f64, f64, Option<usize>)>,
+) {
+    use crate::numeric::EPS_OFF;
+    let misses = |b: &crate::numeric::IVec3| {
+        relevant.iter().all(|(lo, hi)| {
+            b.x.hi() < lo.x - EPS_OFF
+                || b.x.lo() > hi.x + EPS_OFF
+                || b.y.hi() < lo.y - EPS_OFF
+                || b.y.lo() > hi.y + EPS_OFF
+                || b.z.hi() < lo.z - EPS_OFF
+                || b.z.lo() > hi.z + EPS_OFF
+        })
+    };
+    let inside = |b: &crate::numeric::IVec3| {
+        relevant.iter().any(|(lo, hi)| {
+            b.x.lo() >= lo.x
+                && b.x.hi() <= hi.x
+                && b.y.lo() >= lo.y
+                && b.y.hi() <= hi.y
+                && b.z.lo() >= lo.z
+                && b.z.hi() <= hi.z
+        })
+    };
+    let mut stack: Vec<(f64, f64, u32)> = (0..START)
+        .rev()
+        .map(|k| {
+            let a = t0 + (t1 - t0) * (k as f64) / (START as f64);
+            let b = if k + 1 == START {
+                t1
+            } else {
+                t0 + (t1 - t0) * ((k + 1) as f64) / (START as f64)
+            };
+            (a, b, 0)
+        })
+        .collect();
+    while let Some((a, b, depth)) = stack.pop() {
+        let bx = c.ieval(ispan(a, b));
+        if misses(&bx) {
+            cuts.push((a, b, None));
+        } else if depth < 8 && !inside(&bx) {
+            let m = 0.5 * (a + b);
+            stack.push((m, b, depth + 1));
+            stack.push((a, m, depth + 1));
+        }
+    }
+}
+
+/// Work cap of one core certification, in pieces.
+const CORE_PIECES: usize = 64;
+
+/// Half-length of a certified contact core about parameter `t` (see
+/// [`curve_surface_roots_at`]), or `None` when no core down to a
+/// thousandth of the linear resolution certifies. The largest core tried
+/// first is `reach` long; each candidate is covered by pieces certified
+/// with the centred mean-value form `|F(c(m))| + max|F'|·w/2`, so contacts
+/// of high order (a line tangent to a circle lying in the surface) get
+/// cores as long as the curve really stays on the surface.
+fn contact_core(c: &Curve, s: &Surface, t: f64, reach: f64) -> Option<f64> {
+    use crate::numeric::{EPS_ON, IVec3, iabs};
+    let speed = c.ideriv(ipt(t)).norm().hi();
+    if !(speed.is_finite() && speed > 0.0 && reach.is_finite() && reach > 0.0) {
+        return None;
+    }
+    let gp = s.implicit(c.ieval(ipt(t))).1;
+    let mid = |i: kcore::interval::Interval| i.lo().midpoint(i.hi());
+    let n = Vec3::new(mid(gp.x), mid(gp.y), mid(gp.z)).normalized()?;
+    let grow = |i: kcore::interval::Interval| ispan(i.lo() - EPS_ON, i.hi() + EPS_ON);
+    let mut h = reach / speed;
+    while h * speed >= 1e-3 * EPS_ON {
+        let bx = c.ieval(ispan(t - h, t + h));
+        let wide = IVec3 {
+            x: grow(bx.x),
+            y: grow(bx.y),
+            z: grow(bx.z),
+        };
+        let slope = s.implicit(wide).1.dot(IVec3::of(n)).lo();
+        if slope > 0.0 {
+            let bound = 0.5 * EPS_ON * slope;
+            let mut stack = vec![(t - h, t + h)];
+            let mut work = 0usize;
+            let mut ok = true;
+            while let Some((a, b)) = stack.pop() {
+                work += 1;
+                let m = 0.5 * (a + b);
+                let tt = ispan(a, b);
+                let fm = iabs(s.implicit(c.ieval(ipt(m))).0).hi();
+                let d = iabs(s.implicit(c.ieval(tt)).1.dot(c.ideriv(tt))).hi();
+                if fm + d * 0.5 * (b - a) <= bound {
+                    continue;
+                }
+                // The curve itself leaves the band: no smaller pieces help.
+                if fm > bound || work > CORE_PIECES || m <= a || m >= b {
+                    ok = false;
+                    break;
+                }
+                stack.push((m, b));
+                stack.push((a, m));
+            }
+            if ok {
+                return Some(h);
+            }
+        }
+        h *= 0.5;
+    }
+    None
 }
 
 #[cfg(test)]

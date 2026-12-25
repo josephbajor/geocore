@@ -7,7 +7,8 @@
 //! carrier then records the supports that contain it.
 
 use super::model::{
-    Carrier, Model, OpEdge, OpFace, RawVert, Support, box_union, boxes_overlap, curve_box, in_box,
+    Carrier, Contact, Model, OpEdge, OpFace, RawVert, Support, box_union, boxes_overlap, curve_box,
+    in_box,
 };
 use super::{BooleanError, Operand, ambiguous, internal};
 use crate::brep::{Brep, BrepCurve, EdgeSpan};
@@ -79,6 +80,8 @@ pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
         segs: Vec::new(),
         edges: Vec::new(),
         faces: Vec::new(),
+        contacts: Vec::new(),
+        pending: Vec::new(),
     };
     for (op, b) in ops.iter().enumerate() {
         ingest(&mut m, op, b)?;
@@ -323,6 +326,22 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
                 match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
                     SurfMeet::Meet { curves, tangents } => (curves, tangents),
                     SurfMeet::NonRepresentable(what) => {
+                        let mut checks = Vec::new();
+                        let mut apart = true;
+                        for &(f, g) in &pairs {
+                            match super::apart::faces_apart(m, f, g) {
+                                Some(c) => checks.extend(c),
+                                None => apart = false,
+                            }
+                        }
+                        if apart {
+                            // Interior extremes of sphere and torus faces are
+                            // checked once faces can locate points.
+                            for c in checks {
+                                m.pending.push((c, what, at));
+                            }
+                            continue;
+                        }
                         return Err(BooleanError::NonRepresentableIntersection {
                             what,
                             at: at.to_array(),
@@ -345,19 +364,33 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
 /// Exact box of face `f` in the local coordinates of frame `g`: its edges'
 /// boxes (extremes of linear functions over plane, cylinder and cone faces
 /// lie on their boundary), and the whole surface for spheres and tori.
-fn face_box_in(m: &Model, f: usize, g: &crate::geom::Fr) -> (Vec3, Vec3) {
+pub(super) fn face_box_in(m: &Model, f: usize, g: &crate::geom::Fr) -> (Vec3, Vec3) {
     let face = &m.faces[f];
-    let mut bx = m.supports[face.support]
+    let bx = m.supports[face.support]
         .surf
         .closed_in_frame(g)
         .and_then(|s| s.closed_box());
+    let eb = edge_box_in(m, f, g);
+    match (bx, eb) {
+        (Some(b), Some(e)) => box_union(b, e),
+        (Some(b), None) => b,
+        (None, Some(e)) => e,
+        (None, None) => face.bbox,
+    }
+}
+
+/// Exact box of the edges of face `f` in the local coordinates of frame
+/// `g` (`None` for a face without edges).
+pub(super) fn edge_box_in(m: &Model, f: usize, g: &crate::geom::Fr) -> Option<(Vec3, Vec3)> {
+    let face = &m.faces[f];
+    let mut bx: Option<(Vec3, Vec3)> = None;
     for &(e, _) in face.loops.iter().flatten() {
         let oe = &m.edges[e];
         let (c, t0, t1) = oe.own;
         let eb = curve_box(&c.in_frame(g), t0, t1, oe.ring);
         bx = Some(bx.map_or(eb, |x| box_union(x, eb)));
     }
-    bx.unwrap_or(face.bbox)
+    bx
 }
 
 /// Whether faces `f` and `g` may meet, judged by their boxes in the frame
@@ -368,19 +401,31 @@ fn overlap_in(m: &Model, f: usize, g: usize, s: usize) -> bool {
     boxes_overlap(face_box_in(m, f, &fr), face_box_in(m, g, &fr), EPS_OFF)
 }
 
-/// A tangential contact of two supports is refused where faces of both
-/// operands reach it, unless it runs along an existing edge carrier (a G1
-/// junction reused from an earlier result, decided by that edge).
-fn tangency(m: &Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(), BooleanError> {
+/// A tangential contact of two supports where faces of both operands may
+/// reach it is recorded as a [`Contact`]; a contact along a curve becomes
+/// a carrier too, so events split it and location tells which of its
+/// pieces lie on both operands' faces. A contact along an existing edge
+/// carrier (a G1 junction reused from an earlier result) is decided by that
+/// edge and needs no record.
+fn tangency(m: &mut Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(), BooleanError> {
+    let ordered = |m: &Model, (f, g): (usize, usize)| {
+        if m.faces[f].op == 0 { (f, g) } else { (g, f) }
+    };
     match tg {
         Tangency::Point(p) => {
-            for &(f, g) in pairs {
-                if in_box(p, m.faces[f].bbox, EPS_OFF) && in_box(p, m.faces[g].bbox, EPS_OFF) {
-                    return Err(BooleanError::TangentContact {
-                        what: "surfaces touch at a point",
-                        at: p.to_array(),
-                    });
-                }
+            let hits: Vec<(usize, usize)> = pairs
+                .iter()
+                .filter(|&&(f, g)| {
+                    in_box(p, m.faces[f].bbox, EPS_OFF) && in_box(p, m.faces[g].bbox, EPS_OFF)
+                })
+                .map(|&pr| ordered(m, pr))
+                .collect();
+            if !hits.is_empty() {
+                m.contacts.push(Contact {
+                    at: p,
+                    carrier: None,
+                    pairs: hits,
+                });
             }
             Ok(())
         }
@@ -392,6 +437,8 @@ fn tangency(m: &Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(), Boo
                     Rel::Ambiguous(what) => return Err(ambiguous(what, c.eval(0.0))),
                 }
             }
+            let mut hits = Vec::new();
+            let mut at = None;
             for &(f, g) in pairs {
                 let hit = match c {
                     Curve::Line { o, d } => {
@@ -412,16 +459,18 @@ fn tangency(m: &Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(), Boo
                     }
                 };
                 if let Some(p) = hit {
-                    return Err(BooleanError::TangentContact {
-                        what: if matches!(c, Curve::Line { .. }) {
-                            "surfaces tangent along a ruling"
-                        } else {
-                            "surfaces tangent along a circle"
-                        },
-                        at: p.to_array(),
-                    });
+                    at.get_or_insert(p);
+                    hits.push(ordered(m, (f, g)));
                 }
             }
+            let Some(at) = at else { return Ok(()) };
+            let (cv, out) = neutral_curve(&c)?;
+            let (carrier, _) = add_carrier(m, cv, out)?;
+            m.contacts.push(Contact {
+                at,
+                carrier: Some(carrier),
+                pairs: hits,
+            });
             Ok(())
         }
     }

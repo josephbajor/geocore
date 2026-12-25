@@ -11,13 +11,19 @@
 //! remaining cases into an explicit refusal. End points are the canonical
 //! vertex chart points, so neighbouring curves see the same ordinates.
 //!
-//! Tangents, curvature, areas and lengths are numerical (central
-//! differences, Richardson-extrapolated polygons): they order departures and
-//! signs of macroscopic areas, which only need accuracy far below the
-//! angular and area tie thresholds.
+//! Departure tangents are evaluated with forward-mode interval derivatives
+//! of the chart map ([`dart`]), so their angles carry certified error radii.
+//! Signed areas have certified enclosures ([`area_enclosure`]): the Green
+//! integral over each parameter piece is an exact chord term plus the
+//! enclosure of `½∫(p − o) × p′` from the piece's image and velocity boxes.
+//! Curvature (ordering exactly tangent departures), lengths and the ray
+//! heuristic are numerical (central differences, Richardson-extrapolated
+//! polygons); the area values themselves are only compared numerically.
 
-use super::chart::{CCurve, P2};
-use crate::numeric::ispan;
+use super::chart::{CCurve, Kind, P2};
+use crate::numeric::{IVec3, ipt, ispan, isqrt};
+use kcore::interval::Interval;
+use kgeom::vec::Vec3;
 
 /// Subdivision depth cap of the crossing predicate.
 const MAX_DEPTH: u32 = 64;
@@ -77,12 +83,116 @@ fn derivs(cc: &CCurve, t: f64) -> (P2, P2) {
     (d1, d2)
 }
 
+type I2 = [Interval; 2];
+
+fn rot(f: &crate::geom::Fr, d: IVec3) -> IVec3 {
+    IVec3 {
+        x: d.dot(IVec3::of(f.x)),
+        y: d.dot(IVec3::of(f.y)),
+        z: d.dot(IVec3::of(f.z)),
+    }
+}
+
+/// Polar image `ρ·(x, y)/|(x, y)|` and its derivative.
+fn polar_jet(l: IVec3, dl: IVec3, rho: Interval, drho: Interval) -> Option<(I2, I2)> {
+    let n = isqrt(l.x.square() + l.y.square());
+    let (ux, uy) = (l.x.checked_div(n)?, l.y.checked_div(n)?);
+    let dn = (l.x * dl.x + l.y * dl.y).checked_div(n)?;
+    let dux = (dl.x - ux * dn).checked_div(n)?;
+    let duy = (dl.y - uy * dn).checked_div(n)?;
+    Some((
+        [rho * ux, rho * uy],
+        [drho * ux + rho * dux, drho * uy + rho * duy],
+    ))
+}
+
+/// Enclosures of the chart image and chart velocity of a point in box `x`
+/// moving with velocity in box `dx` (forward-mode interval derivative of
+/// the chart maps that host generic curves); `None` when not enclosable.
+pub fn ijet(kind: &Kind, x: IVec3, dx: IVec3) -> Option<(I2, I2)> {
+    match kind {
+        Kind::Plane(f) => {
+            let (l, dl) = (f.ilocal(x), rot(f, dx));
+            Some(([l.x, l.y], [dl.x, dl.y]))
+        }
+        Kind::Polar {
+            f, r0, cone: None, ..
+        } => {
+            let (l, dl) = (f.ilocal(x), rot(f, dx));
+            polar_jet(l, dl, ipt(*r0) - l.z, -dl.z)
+        }
+        Kind::Polar {
+            r0, cone: Some(c), ..
+        } => {
+            let (l, dl) = (c.f.ilocal(x), rot(&c.f, dx));
+            let ca = ipt(c.ca);
+            let v = l.z.checked_div(ca)?;
+            let dv = dl.z.checked_div(ca)?;
+            let s = ipt(c.r) + v * ipt(c.sa);
+            let sg = if s.lo() > 0.0 {
+                ipt(1.0)
+            } else if s.hi() < 0.0 {
+                ipt(-1.0)
+            } else {
+                return None;
+            };
+            polar_jet(l, dl, (ipt(*r0) - v) * sg, -(dv * sg))
+        }
+        Kind::Stereo { o, rad, p, e1, e2 } => {
+            let inv = ipt(1.0).checked_div(ipt(*rad))?;
+            let w = x.sub(IVec3::of(*o)).scale(inv);
+            let dw = dx.scale(inv);
+            let pp = IVec3::of(*p);
+            let den = ipt(1.0) - w.dot(pp);
+            if den.lo() <= 0.0 {
+                return None;
+            }
+            let dden = -dw.dot(pp);
+            let r = ipt(*rad);
+            let q = |e: Vec3, sg: f64| -> Option<(Interval, Interval)> {
+                let ee = IVec3::of(e);
+                let (a, da) = (w.dot(ee), dw.dot(ee));
+                let val = (r * a).checked_div(den)? * ipt(sg);
+                let d = (r * (da * den - a * dden)).checked_div(den.square())? * ipt(sg);
+                Some((val, d))
+            };
+            let (u, du) = q(*e1, 1.0)?;
+            let (v, dv) = q(*e2, -1.0)?;
+            Some(([u, v], [du, dv]))
+        }
+        _ => None,
+    }
+}
+
+fn mid(i: Interval) -> f64 {
+    i.lo().midpoint(i.hi())
+}
+
 /// Departure angle and signed curvature at the start, or backwards at the
-/// end.
-pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64) {
+/// end, with the certified error radius of the angle (`∞` when the chart
+/// velocity is not enclosable or not certified nonzero). The curvature is
+/// numerical.
+pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64, f64) {
     let (t0, t1) = range(cc);
     let t = if at_start { t0 } else { t1 };
-    let (d1, d2) = derivs(cc, t);
+    let (_, d2) = derivs(cc, t);
+    let mut radius = f64::INFINITY;
+    let mut d1 = derivs(cc, t).0;
+    if let CCurve::Gen { c, kind, .. } = *cc
+        && let Some((_, v)) = ijet(&kind, c.ieval(ipt(t)), c.ideriv(ipt(t)))
+    {
+        let (vm, wid) = (
+            [mid(v[0]), mid(v[1])],
+            (v[0].width() * v[0].width() + v[1].width() * v[1].width()).sqrt(),
+        );
+        let n = (vm[0] * vm[0] + vm[1] * vm[1]).sqrt();
+        if wid.is_finite() && n > 2.0 * wid {
+            // The true velocity lies within `wid` of `vm`: its direction
+            // within `asin(wid / n) ≤ 2·wid / n`.
+            d1 = vm;
+            radius = 2.0 * wid / n;
+        }
+    }
     let n = (d1[0] * d1[0] + d1[1] * d1[1]).sqrt();
     let k = if n > 0.0 {
         (d1[0] * d2[1] - d1[1] * d2[0]) / (n * n * n)
@@ -90,9 +200,9 @@ pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64) {
         0.0
     };
     if at_start {
-        (kcore::math::atan2(d1[1], d1[0]), k)
+        (kcore::math::atan2(d1[1], d1[0]), k, radius)
     } else {
-        (kcore::math::atan2(-d1[1], -d1[0]), -k)
+        (kcore::math::atan2(-d1[1], -d1[0]), -k, radius)
     }
 }
 
@@ -135,6 +245,53 @@ pub fn area_term(cc: &CCurve, fwd: bool) -> f64 {
     let a2 = poly_area(&polygon(cc, 96));
     let a = (4.0 * a2 - a1) / 3.0;
     if fwd { a } else { -a }
+}
+
+fn icross(a: I2, b: I2) -> Interval {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+/// Certified enclosure of the Green term `½∮ p × dp` of the directed curve
+/// closed up to its canonical end points (by straight connectors from and
+/// to them), over `n` parameter pieces; `None` when not enclosable.
+pub fn area_enclosure(cc: &CCurve, fwd: bool, n: usize) -> Option<Interval> {
+    let CCurve::Gen {
+        c,
+        kind,
+        t0,
+        t1,
+        p0,
+        p1,
+    } = *cc
+    else {
+        return None;
+    };
+    let at = |t: f64| kind.ibox(c.ieval(ipt(t)));
+    let half = ipt(0.5);
+    let pin = |p: P2| [ipt(p[0]), ipt(p[1])];
+    let sub = |a: I2, b: I2| [a[0] - b[0], a[1] - b[1]];
+    let mut total = half * icross(pin(p0), at(t0)?);
+    let mut pa = at(t0)?;
+    let mut a = t0;
+    for i in 1..=n.max(1) {
+        let b = if i >= n {
+            t1
+        } else {
+            t0 + (t1 - t0) * (i as f64) / (n as f64)
+        };
+        let pb = at(b)?;
+        let o = pin([mid(pa[0]), mid(pa[1])]);
+        total = total + half * icross(o, sub(pb, pa));
+        let tt = ispan(a, b);
+        let (bx, v) = ijet(&kind, c.ieval(tt), c.ideriv(tt))?;
+        total = total + half * icross(sub(bx, o), v) * (ipt(b) - ipt(a));
+        (a, pa) = (b, pb);
+    }
+    total = total + half * icross(pa, pin(p1));
+    if !(total.lo().is_finite() && total.hi().is_finite()) {
+        return None;
+    }
+    Some(if fwd { total } else { -total })
 }
 
 /// Chart length.

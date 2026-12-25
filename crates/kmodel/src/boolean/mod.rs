@@ -16,17 +16,21 @@
 //! 4. [`arrange`] — per-face arrangements traced into cells;
 //! 5. [`classify`] — cell selection from the material on both sides;
 //! 6. [`sew`] — maximal faces, manifold verification;
-//! 7. [`emit`] — edges, shells, solids, lineage and a self-check.
+//! 7. [`emit`] — edges, shells, solids, lineage and a self-check;
+//!    [`contact`] then refuses results whose surviving faces touch
+//!    tangentially inside one solid.
 //!
 //! Every topological decision is a certified three-way comparison from
 //! [`crate::numeric`]; anything not certifiable is a typed
 //! [`BooleanError`].
 
+mod apart;
 mod arrange;
 mod chart;
 mod chart_gen;
 mod chart_pick;
 mod classify;
+mod contact;
 mod emit;
 mod events;
 mod locate;
@@ -185,11 +189,14 @@ pub fn boolean(a: &Brep, b: &Brep, op: BoolOp) -> Result<Brep, BooleanError> {
     })?;
     let mut m = supports::build(&[a, b])?;
     events::run(&mut m)?;
+    apart::verify(&m)?;
     let loc = locate::locate_segments(&m)?;
     let cells = arrange::arrange_faces(&m, &loc)?;
     let selected = classify::select(&m, &cells, op)?;
+    let touches = contact::touching(&m, &loc, &cells, &selected)?;
     let faces = sew::sew(&m, &cells, &selected)?;
     let out = emit::emit(&m, &faces)?;
+    contact::separate(&faces, &out, &touches)?;
     validate::validate(&out).map_err(|(reason, _)| internal(reason))?;
     Ok(out)
 }

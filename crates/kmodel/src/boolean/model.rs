@@ -127,6 +127,20 @@ pub struct OpFace {
     pub flip: bool,
 }
 
+/// A tangential contact between supports of the two operands, reached by
+/// faces of both. The contact itself creates no crossing curve; whether
+/// the result stays manifold there is decided once the result solids are
+/// known (see `super::contact`).
+#[derive(Debug, Clone)]
+pub struct Contact {
+    /// The contact point, or a point of the contact curve.
+    pub at: Vec3,
+    /// Carrier of a contact along a curve (`None` for a point contact).
+    pub carrier: Option<usize>,
+    /// Face pairs `(face of A, face of B)` whose boxes reach the contact.
+    pub pairs: Vec<(usize, usize)>,
+}
+
 /// An operand vertex before clustering.
 #[derive(Debug, Clone)]
 pub struct RawVert {
@@ -159,6 +173,23 @@ pub struct Model {
     pub edges: Vec<OpEdge>,
     /// Operand faces.
     pub faces: Vec<OpFace>,
+    /// Tangential contacts between the operands.
+    pub contacts: Vec<Contact>,
+    /// Side checks of separation proofs still owed for sphere and torus
+    /// faces (see `super::apart`), with the refusal they stand for.
+    pub pending: Vec<(SideCheck, &'static str, Vec3)>,
+}
+
+/// A separation proof's claim that face `face` lies on one closed side of
+/// a plane, proven for its edges and owed for interior extremes.
+#[derive(Debug, Clone, Copy)]
+pub struct SideCheck {
+    /// Face.
+    pub face: usize,
+    /// The plane (normal `z`).
+    pub plane: crate::geom::Fr,
+    /// The face lies on the side the normal points to.
+    pub above: bool,
 }
 
 impl Model {

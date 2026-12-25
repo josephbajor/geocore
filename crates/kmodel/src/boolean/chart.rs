@@ -28,7 +28,7 @@
 use super::model::{Model, NOV};
 use super::{BooleanError, internal};
 use crate::geom::{ConeG, Curve, Fr, Surface, TAU, norm_angle, torus_eval, torus_uv};
-use crate::numeric::{IVec3, ipt, isqrt};
+use crate::numeric::{IVec3, ipt, isincos, isqrt};
 use kcore::interval::Interval;
 use kcore::math::{atan2, sincos};
 use kcore::predicates::{Orientation, orient2d};
@@ -315,6 +315,32 @@ impl Kind {
         }
     }
 
+    /// Points of the support spread over it, [`Kind::any_point`] first
+    /// (sample candidates for cells covering a whole closed surface).
+    pub fn sample_candidates(&self) -> Vec<Vec3> {
+        match *self {
+            Kind::Stereo { o, rad, p, e1, e2 } => vec![
+                o - p * rad,
+                o + e1 * rad,
+                o - e1 * rad,
+                o + e2 * rad,
+                o - e2 * rad,
+            ],
+            _ => {
+                let pi = core::f64::consts::PI;
+                [
+                    (0.5, pi),
+                    (0.5 + pi, pi),
+                    (0.5, 0.5 * pi),
+                    (0.5 + pi, 1.5 * pi),
+                ]
+                .iter()
+                .map(|&(a, b)| self.unmap(self.at_params(a, b)))
+                .collect()
+            }
+        }
+    }
+
     /// A point of the support (for cells covering a whole closed surface).
     pub fn any_point(&self) -> Vec3 {
         match self {
@@ -573,8 +599,11 @@ pub fn ccurve(m: &Model, ch: &Chart, g: usize) -> Result<CCurve, BooleanError> {
 }
 
 /// Departure direction angle and signed curvature of a chart curve at its
-/// start (`at_start`) or, traversed backwards, at its end.
-pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64) {
+/// start (`at_start`) or, traversed backwards, at its end, with an error
+/// radius of the angle: certified for generic curves (interval chart
+/// derivatives), the rounding bound of the closed form otherwise.
+pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64, f64) {
+    let ulp = 8.0 * f64::EPSILON;
     match *cc {
         CCurve::Seg { a, b } => {
             let d = if at_start {
@@ -582,17 +611,64 @@ pub fn dart(cc: &CCurve, at_start: bool) -> (f64, f64) {
             } else {
                 [a[0] - b[0], a[1] - b[1]]
             };
-            (atan2(d[1], d[0]), 0.0)
+            let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            let size = a[0].abs() + a[1].abs() + b[0].abs() + b[1].abs();
+            let radius = if n > 0.0 {
+                ulp * size / n
+            } else {
+                f64::INFINITY
+            };
+            (atan2(d[1], d[0]), 0.0, radius)
         }
-        CCurve::Arc { r, a0, sw, .. } => {
+        CCurve::Arc { c, r, a0, sw, .. } => {
             let sg = if sw >= 0.0 { 1.0 } else { -1.0 };
             let (ang, k) = if at_start { (a0, sg) } else { (a0 + sw, -sg) };
-            let (s, c) = sincos(ang);
-            let t = [-s * k, c * k];
-            (atan2(t[1], t[0]), k / r)
+            let (s, co) = sincos(ang);
+            let t = [-s * k, co * k];
+            let radius = ulp * (c[0].abs() + c[1].abs() + r + ang.abs()) / r;
+            (atan2(t[1], t[0]), k / r, radius)
         }
         CCurve::Gen { .. } => super::chart_gen::dart(cc, at_start),
     }
+}
+
+/// Certified enclosure of the Green term of a directed chart curve, closed
+/// up to its canonical end points by straight connectors (`n` pieces for
+/// generic curves); `None` when not enclosable.
+pub fn area_enclosure(cc: &CCurve, fwd: bool, n: usize) -> Option<Interval> {
+    let pin = |p: P2| [ipt(p[0]), ipt(p[1])];
+    let cross = |a: [Interval; 2], b: [Interval; 2]| a[0] * b[1] - a[1] * b[0];
+    let half = ipt(0.5);
+    let v = match *cc {
+        CCurve::Seg { a, b } => {
+            let v = half * cross(pin(a), pin(b));
+            if fwd { v } else { -v }
+        }
+        CCurve::Arc {
+            c,
+            r,
+            a0,
+            sw,
+            p0,
+            p1,
+        } => {
+            let (s, e, ps, pe) = if fwd {
+                (a0, a0 + sw, p0, p1)
+            } else {
+                (a0 + sw, a0, p1, p0)
+            };
+            let (ss, cs) = isincos(ipt(s));
+            let (se, ce) = isincos(ipt(e));
+            let (cc0, cc1, rr) = (ipt(c[0]), ipt(c[1]), ipt(r));
+            let at_s = [cc0 + rr * cs, cc1 + rr * ss];
+            let at_e = [cc0 + rr * ce, cc1 + rr * se];
+            let arc =
+                half * (cc0 * rr * (se - ss) - cc1 * rr * (ce - cs) + rr * rr * (ipt(e) - ipt(s)));
+            half * cross(pin(ps), at_s) + arc + half * cross(at_e, pin(pe))
+        }
+        CCurve::Gen { .. } => return super::chart_gen::area_enclosure(cc, fwd, n),
+    };
+    (v.lo().is_finite() && v.hi().is_finite()).then_some(v)
 }
 
 /// Signed-area contribution of a directed chart curve (Green's theorem).
