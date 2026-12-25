@@ -12,7 +12,7 @@ use kgeom::vec::Vec3;
 
 use super::meet::edge_face;
 use super::scene::{Bx, Scene, aabb, clip, edge_entity, extent, face_entity, vertex_entity};
-use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, apart, violation};
+use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, apart, sift, violation};
 use crate::boolean::cull::line_in_box;
 use crate::boolean::locate::Loc;
 use crate::boolean::model::{box_union, curve_box};
@@ -45,6 +45,7 @@ pub(super) fn check_pairs(scene: &Scene<'_>) -> Result<Vec<Contact>, EmbedError>
     let edge_boxes: Vec<_> = scene.edges.iter().map(|e| aabb(e.bx)).collect();
     let bounds = |_| {
         EmbedError::Indeterminate(super::Indeterminate {
+            kind: super::GapKind::Undecided,
             what: "non-finite bounds",
             entities: [Entity::Solid(0); 2],
             near: None,
@@ -189,6 +190,7 @@ fn interiors(scene: &Scene<'_>, f: usize, g: usize) -> Result<Meeting, Unsure> {
     };
     match found {
         Err(_) if apart::separated(scene, f, g) => Ok(None),
+        Err(_) => sift::decide(scene, (f, g), world, &shared.vertices, &shared.edges),
         other => other,
     }
 }

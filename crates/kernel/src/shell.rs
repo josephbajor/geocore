@@ -5,16 +5,17 @@
 //! ([`kmodel::offset::shell`], which subtracts an offset inner solid with
 //! the general Boolean engine, or sews the wall where that engine refuses),
 //! and the result is lowered and committed as a new body; the source stays
-//! live. Faces and edges the move uses up are missing from the result. Facade faces are matched to neutral
-//! faces through the lineage extraction records. Full reports of the
-//! result are returned as evidence and may be indeterminate; when a Full
+//! live. Faces and edges the move uses up are missing from the result.
+//! Facade faces are matched to neutral faces through the lineage extraction
+//! records. Full reports of the result are returned as evidence and may be indeterminate; when a Full
 //! proof exhausts the work budget the result rests on its Fast check.
-//! Global self-intersection of an offset is not detected; see
-//! [`kmodel::offset`].
+//! An offset that would pass through itself is refused
+//! ([`ShellRefusal::NotEmbedded`]).
 
 use kmodel::brep::Brep;
 use kmodel::offset::OffsetError;
 
+use crate::embedding::{BodyEmbeddingGap, BodyEmbeddingViolation};
 use crate::localop::{Located, Rebuilt};
 use crate::operation::{BodyCheckReport, ChangeJournal, OperationOutcome, OperationSettings};
 use crate::{BodyId, FaceId, PartEdit, Point3, Result};
@@ -214,6 +215,11 @@ pub enum ShellRefusal {
     InvalidResult,
     /// The general Boolean that hollows the solid refused.
     BooleanRefused,
+    /// Certified: the new boundary would pass through or touch itself. The
+    /// entities are the source faces whose images meet.
+    NotEmbedded(BodyEmbeddingViolation),
+    /// Whether the new boundary passes through itself could not be decided.
+    EmbeddingUndecided(Box<BodyEmbeddingGap>),
     /// The result boundary could not be lowered into checked topology.
     LoweringRejected,
     /// The lowered candidate failed Fast validation and was rolled back.
@@ -311,6 +317,14 @@ fn refusal(located: &Located<'_>, error: OffsetError) -> ShellRefusal {
         E::AmbiguousGeometry { at, .. } => R::AmbiguousGeometry {
             at: Point3::from_array(at),
         },
+        E::NotEmbedded { kind, faces, at } => R::NotEmbedded(BodyEmbeddingViolation::refused(
+            kind,
+            located.faces(faces),
+            at,
+        )),
+        E::EmbeddingUndecided { what, faces, near } => R::EmbeddingUndecided(Box::new(
+            BodyEmbeddingGap::refused(what, located.faces(faces), near),
+        )),
         E::Boolean(_) => R::BooleanRefused,
         _ => R::InvalidResult,
     }

@@ -284,6 +284,8 @@ pub fn blend_class(error: &BlendError) -> String {
         }
         BlendError::Boolean { error, .. } => format!("boolean:{}", boolean_class(error)),
         BlendError::Interference { .. } => "interference".into(),
+        BlendError::NotEmbedded { .. } => "not-embedded".into(),
+        BlendError::EmbeddingUndecided { .. } => "embedding-undecided".into(),
         BlendError::Measure { .. } => "measure".into(),
     }
 }

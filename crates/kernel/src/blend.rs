@@ -13,12 +13,14 @@ use kgeom::curve::Curve;
 use kgeom::vec::Point3;
 use kmodel::blend::{BlendDomain, BlendError, Blended, EdgeBlend, FaceOrigin};
 use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
+use kmodel::embed::Entity;
 use ktopo::store::Store;
 
 use crate::boolean::{BooleanBudgetProfile, GeneralBooleanRefusal, validate_operand};
+use crate::embedding::{BodyEmbeddingGap, BodyEmbeddingViolation};
 use crate::lower::Lowered;
 use crate::operation::{
-    ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
+    ChangeJournal, CheckEntity, OperationOutcome, OperationSettings, adapt_transaction_check,
 };
 use crate::{BodyCheckReport, BodyId, EdgeId, Error, FaceId, PartEdit, PartId, Result, VertexId};
 
@@ -205,6 +207,12 @@ pub enum BlendRefusal {
         /// The edge.
         edge: EdgeId,
     },
+    /// Certified: the blended boundary would touch or pass through itself.
+    /// The entities are those of the source body the faces that meet come
+    /// from.
+    NotEmbedded(BodyEmbeddingViolation),
+    /// Whether the blended boundary meets itself could not be decided.
+    EmbeddingUndecided(Box<BodyEmbeddingGap>),
     /// The result boundary could not be lowered into checked topology.
     LoweringRejected,
     /// The lowered candidate failed Fast validation and was rolled back.
@@ -411,7 +419,9 @@ impl PartEdit<'_> {
                             .position(|candidate| *candidate == index)
                             .map_or_else(|| edges[0].clone(), |at| named[at].clone())
                     };
-                    return refused(refusal_of(error, name));
+                    return refused(refusal_of(error, name, |origins| {
+                        origin_entities(&part, &brep, origins)
+                    }));
                 }
             };
             if blended.brep.solids.len() != 1 {
@@ -489,9 +499,44 @@ fn neutral_shape(
     })
 }
 
-/// The refusal for a neutral blend error; `name` finds the caller's edge.
-fn refusal_of(error: BlendError, name: impl Fn(EdgeIx) -> EdgeId) -> BlendRefusal {
+/// The source body's entities behind two origins.
+fn origin_entities(
+    part: &PartId,
+    brep: &Brep,
+    origins: [Option<FaceOrigin>; 2],
+) -> Vec<CheckEntity> {
+    let entity = |origin| match origin {
+        FaceOrigin::Face(face) => Entity::Face(face),
+        FaceOrigin::Edge(edge) => Entity::Edge(edge),
+        FaceOrigin::Vertex(vertex) => Entity::Vertex(vertex),
+    };
+    let named = origins.map(|origin| origin.map(entity));
+    match (named[0].or(named[1]), named[1].or(named[0])) {
+        (Some(a), Some(b)) => crate::embedding::stored(part, brep, [a, b]),
+        _ => Vec::new(),
+    }
+}
+
+/// The refusal for a neutral blend error; `name` finds the caller's edge
+/// and `behind` the entities behind origins of created faces.
+fn refusal_of(
+    error: BlendError,
+    name: impl Fn(EdgeIx) -> EdgeId,
+    behind: impl Fn([Option<FaceOrigin>; 2]) -> Vec<CheckEntity>,
+) -> BlendRefusal {
     match error {
+        BlendError::NotEmbedded { kind, between, at } => {
+            BlendRefusal::NotEmbedded(BodyEmbeddingViolation::refused(kind, behind(between), at))
+        }
+        BlendError::EmbeddingUndecided {
+            what,
+            between,
+            near,
+        } => BlendRefusal::EmbeddingUndecided(Box::new(BodyEmbeddingGap::refused(
+            what,
+            behind(between),
+            near,
+        ))),
         BlendError::InvalidSize => BlendRefusal::InvalidSize,
         BlendError::InvalidIndex => BlendRefusal::BodyOutsideDomain,
         BlendError::DuplicateEdge { edge } => BlendRefusal::DuplicateEdge { edge: name(edge) },

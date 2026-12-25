@@ -5,11 +5,16 @@
 //! "undecided"; the part is not changed. Unlike the Full body check, which
 //! verifies the committed representation, this reads the body into the
 //! neutral form and decides the geometry of its faces against each other.
+//!
+//! Face offsets, shells, drafts, face moves and replacements, sweeps and
+//! blends run the same check on their result before committing it. Their
+//! refusals carry the values defined here, with the entities of the source
+//! body the result's faces come from.
 
 use kcore::operation::OperationScope;
 use kgraph::EvalBudgetProfile;
 use kmodel::brep::{Brep, FaceIx};
-use kmodel::embed::{EmbedError, Entity, ViolationKind, check_embedding};
+use kmodel::embed::{EmbedError, Entity, GapKind, ViolationKind, check_embedding};
 
 use crate::error::Result;
 use crate::operation::{CheckEntity, OperationOutcome, OperationSettings};
@@ -67,7 +72,7 @@ pub enum BodyEmbeddingFault {
 }
 
 impl BodyEmbeddingFault {
-    fn of(kind: ViolationKind) -> Self {
+    pub(crate) fn of(kind: ViolationKind) -> Self {
         use ViolationKind as K;
         match kind {
             K::LoopsCross | K::LoopLayout => Self::FaceBoundary,
@@ -83,11 +88,25 @@ impl BodyEmbeddingFault {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyEmbeddingViolation {
     fault: BodyEmbeddingFault,
-    entities: Vec<CheckEntity>,
+    entities: Box<[CheckEntity]>,
     witness: Point3,
 }
 
 impl BodyEmbeddingViolation {
+    /// The refusal of an operation whose result violates by `kind` at
+    /// `witness`, between images of `entities` of the source body.
+    pub(crate) fn refused(
+        kind: ViolationKind,
+        entities: Vec<CheckEntity>,
+        witness: [f64; 3],
+    ) -> Self {
+        Self {
+            fault: BodyEmbeddingFault::of(kind),
+            entities: entities.into(),
+            witness: Point3::from_array(witness),
+        }
+    }
+
     /// What is violated.
     pub const fn fault(&self) -> BodyEmbeddingFault {
         self.fault
@@ -105,15 +124,48 @@ impl BodyEmbeddingViolation {
     }
 }
 
+/// What kind of question the check left open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyEmbeddingGapKind {
+    /// Inside the tolerance guard band, or carriers whose meeting is not
+    /// decided.
+    Undecided,
+    /// The body has an edge on a general intersection curve, which the
+    /// check does not read: nothing is known about it.
+    IntersectionEdge,
+}
+
 /// Where the check could not decide.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyEmbeddingGap {
+    kind: BodyEmbeddingGapKind,
     reason: &'static str,
-    entities: Vec<CheckEntity>,
+    entities: Box<[CheckEntity]>,
     near: Option<Point3>,
 }
 
 impl BodyEmbeddingGap {
+    /// The refusal of an operation whose result could not be decided near
+    /// images of `entities` of the source body.
+    pub(crate) fn refused(
+        reason: &'static str,
+        entities: Vec<CheckEntity>,
+        near: Option<[f64; 3]>,
+    ) -> Self {
+        Self {
+            kind: BodyEmbeddingGapKind::Undecided,
+            reason,
+            entities: entities.into(),
+            near: near.map(Point3::from_array),
+        }
+    }
+
+    /// What kind of question it is.
+    pub const fn kind(&self) -> BodyEmbeddingGapKind {
+        self.kind
+    }
+
     /// The undecided question.
     pub const fn reason(&self) -> &'static str {
         self.reason
@@ -144,7 +196,7 @@ pub enum BodyEmbeddingOutcome {
     /// intersection is not supported.
     Undecided(BodyEmbeddingGap),
     /// The body is not a solid of planes, cylinders, cones, spheres and tori
-    /// with line, circle and ellipse edges.
+    /// with line, circle, ellipse and intersection-curve edges.
     OutsideDomain,
 }
 
@@ -172,7 +224,7 @@ impl BodyEmbeddingOutcome {
 }
 
 /// The stored entities behind two neutral ones, without repetition.
-fn stored(part: &PartId, brep: &Brep, entities: [Entity; 2]) -> Vec<CheckEntity> {
+pub(crate) fn stored(part: &PartId, brep: &Brep, entities: [Entity; 2]) -> Vec<CheckEntity> {
     let face = |f: FaceIx| {
         let raw = *brep.faces.get(f.0)?.sources.first()?;
         Some(CheckEntity::Face(FaceId::new(part.clone(), raw)))
@@ -240,14 +292,18 @@ impl Part<'_> {
                 Err(EmbedError::Violation(v)) => {
                     BodyEmbeddingOutcome::Violated(BodyEmbeddingViolation {
                         fault: BodyEmbeddingFault::of(v.kind),
-                        entities: named(v.entities),
+                        entities: named(v.entities).into(),
                         witness: v.at,
                     })
                 }
                 Err(EmbedError::Indeterminate(i)) => {
                     BodyEmbeddingOutcome::Undecided(BodyEmbeddingGap {
+                        kind: match i.kind {
+                            GapKind::IntersectionEdge => BodyEmbeddingGapKind::IntersectionEdge,
+                            _ => BodyEmbeddingGapKind::Undecided,
+                        },
                         reason: i.what,
-                        entities: named(i.entities),
+                        entities: named(i.entities).into(),
                         near: i.near,
                     })
                 }
@@ -261,10 +317,19 @@ impl Part<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::tests::{PI, close, facing, measure};
     use crate::{
-        CylinderRequest, Frame, Kernel, PartEdit, PlanarRegion, Point2, SphereRequest,
-        SweepPathSegment, SweepRegionRequest, TorusRequest, Vec3,
+        AnalyticSurface, BlendEdgesRequest, BlendRefusal, BlockRequest, BooleanBodiesRequest,
+        BooleanOperation, BooleanOutcome, BooleanStrategy, CylinderRequest, DraftFacesRequest,
+        EdgeBlendShape, ExtrudeRegionRequest, Frame, Kernel, LocalOpRefusal, MoveFacesRequest,
+        OffsetFacesRequest, PlanarRegion, Point2, Session, ShellBodyRequest, ShellRefusal,
+        SphereRequest, SweepOutcome, SweepPathSegment, SweepRefusal, SweepRegionRequest,
+        TorusRequest, Transform, Vec3,
     };
+    use kcore::math::atan2;
+
+    /// Walls that must still be built: beyond the guard band, however thin.
+    const WALLS: [f64; 3] = [3e-7, 1e-6, 1e-5];
 
     fn frames() -> [Frame; 2] {
         let z = Vec3::new(0.36, 0.48, 0.8);
@@ -277,7 +342,7 @@ mod tests {
 
     /// A bar swept through a square turn that comes back `aside` beside its
     /// first run in the frame's `x`; the bar is 0.8 wide there.
-    fn returning(edit: &mut PartEdit<'_>, frame: Frame, aside: f64) -> BodyId {
+    fn returning(session: &mut Session, id: &PartId, frame: Frame, aside: f64) -> SweepOutcome {
         let line = |length| SweepPathSegment::Line { length };
         let turn = SweepPathSegment::Arc {
             radius: 1.0,
@@ -298,41 +363,323 @@ mod tests {
             line(2.0),
         ];
         let request = SweepRegionRequest::new(frame, region, path);
-        let outcome = edit.sweep_region(request).unwrap().into_result().unwrap();
-        outcome.body().expect("swept")
+        let mut edit = session.edit_part(id.clone()).unwrap();
+        edit.sweep_region(request).unwrap().into_result().unwrap()
     }
 
+    fn bodies(session: &Session, part: &PartId) -> usize {
+        session.part(part.clone()).unwrap().bodies().count()
+    }
+
+    fn ask(session: &Session, part: &PartId, body: &BodyId) -> BodyEmbeddingOutcome {
+        let part = session.part(part.clone()).unwrap();
+        let request = BodyEmbeddingRequest::new(body.clone());
+        part.check_body_embedding(request)
+            .unwrap()
+            .into_result()
+            .unwrap()
+    }
+
+    /// Coordinates in a frame.
+    fn within(frame: &Frame, p: Point3) -> [f64; 3] {
+        let d = p - frame.origin();
+        [frame.x(), frame.y(), frame.z()].map(|axis| d.dot(axis))
+    }
+
+    fn block(session: &mut Session, part: &PartId, frame: Frame, size: [f64; 3]) -> BodyId {
+        let mut edit = session.edit_part(part.clone()).unwrap();
+        let made = edit.create_block(BlockRequest::new(frame, size)).unwrap();
+        made.into_result().unwrap().body()
+    }
+
+    fn subtract(session: &mut Session, part: &PartId, a: BodyId, b: BodyId) -> BodyId {
+        let mut edit = session.edit_part(part.clone()).unwrap();
+        let request = BooleanBodiesRequest::new(BooleanOperation::Subtract, a, b)
+            .with_strategy(BooleanStrategy::General);
+        let outcome = edit.boolean_bodies(request).unwrap().into_result().unwrap();
+        let BooleanOutcome::Success(made) = outcome else {
+            panic!("{outcome:?}");
+        };
+        made.bodies()[0].clone()
+    }
+
+    /// A 40 x 40 x 20 block centred on `frame` with holes `[x, radius,
+    /// depth]` drilled down from its top.
+    fn drilled(session: &mut Session, part: &PartId, frame: Frame, holes: &[[f64; 3]]) -> BodyId {
+        let mut body = block(session, part, frame, [40.0, 40.0, 20.0]);
+        for &[x, radius, depth] in holes {
+            let at = Frame::new(frame.point_at(x, 0.0, 10.0), -frame.z(), frame.x()).unwrap();
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let drill = edit.create_cylinder(CylinderRequest::new(at, radius, depth));
+            let drill = drill.unwrap().into_result().unwrap().body();
+            drop(edit);
+            body = subtract(session, part, body, drill);
+        }
+        body
+    }
+
+    /// Both faces of the body, or an edge or vertex of one, are named.
+    fn assert_named(found: &BodyEmbeddingViolation) {
+        assert_eq!(found.entities().len(), 2, "{found:?}");
+    }
+
+    /// The bottom of a block passes through the floor of a hole, moved in
+    /// each way a face can be moved; short of it by a thin wall it is built.
     #[test]
-    fn a_committed_sweep_that_runs_into_itself_is_reported() {
+    fn faces_moved_through_a_hole_floor_are_refused() {
         for frame in frames() {
             let mut session = Kernel::new().create_session();
             let id = session.create_part();
-            let mut edit = session.edit_part(id.clone()).unwrap();
-            let clear = returning(&mut edit, frame, 0.9);
-            let overlapping = returning(&mut edit, frame, 0.79);
+            let down = -frame.z();
 
-            let part = session.part(id).unwrap();
-            let ask = |body: &BodyId| {
-                part.check_body_embedding(BodyEmbeddingRequest::new(body.clone()))
-                    .unwrap()
-                    .into_result()
-                    .unwrap()
+            // The floor lies at -2; the bottom moves up from -10.
+            let body = drilled(&mut session, &id, frame, &[[0.0, 3.0, 12.0]]);
+            let bottom = facing(&session, &id, &body, down);
+            let offset = |session: &mut Session, distance: f64| {
+                let request =
+                    OffsetFacesRequest::new(body.clone(), vec![(bottom.clone(), distance)]);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                edit.offset_faces(request).unwrap().into_result().unwrap()
             };
-            assert_eq!(ask(&clear), BodyEmbeddingOutcome::Embedded);
-            let outcome = ask(&overlapping);
-            let found = outcome.violation().expect("violation");
-            // The flat sides of all runs are one face, whose outline crosses
-            // itself where the runs overlap.
-            assert_eq!(found.fault(), BodyEmbeddingFault::FaceBoundary);
-            assert!(matches!(
-                found.entities(),
-                [CheckEntity::Edge(a), CheckEntity::Edge(b)] if a != b
-            ));
-            let d = found.witness() - frame.origin();
-            let (x, y, z) = (d.dot(frame.x()), d.dot(frame.y()), d.dot(frame.z()));
+            for wall in WALLS {
+                let made = offset(&mut session, wall - 8.0);
+                let made = made.created().expect("offset").bodies()[0].clone();
+                let volume = 1600.0 * (12.0 + wall) - PI * 9.0 * 12.0;
+                close(measure(&session, &id, &made).0, volume, "offset");
+            }
+            let before = bodies(&session, &id);
+            let outcome = offset(&mut session, -10.0);
+            let Some(ShellRefusal::NotEmbedded(found)) = outcome.refusal() else {
+                panic!("{outcome:?}");
+            };
+            assert_named(found);
+            let [x, y, z] = within(&frame, found.witness());
+            assert!((x * x + y * y).sqrt() < 3.0 + 1e-6, "{x} {y}");
+            assert!((-2.0 - 1e-6..=1e-6).contains(&z), "{z}");
+            assert_eq!(bodies(&session, &id), before);
+
+            // The floor at -7, the bottom moved.
+            let body = drilled(&mut session, &id, frame, &[[0.0, 3.0, 17.0]]);
+            let bottom = vec![facing(&session, &id, &body, down)];
+            let shift = |session: &mut Session, up: f64| {
+                let up = Transform::translation(frame.z() * up).unwrap();
+                let request = MoveFacesRequest::new(body.clone(), bottom.clone(), up);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                edit.move_faces(request).unwrap().into_result().unwrap()
+            };
+            for wall in WALLS {
+                let made = shift(&mut session, 3.0 - wall);
+                let made = made.created().expect("moved").bodies()[0].clone();
+                let volume = 1600.0 * (17.0 + wall) - PI * 9.0 * 17.0;
+                close(measure(&session, &id, &made).0, volume, "moved");
+            }
+            let before = bodies(&session, &id);
+            let outcome = shift(&mut session, 5.0);
+            let Some(LocalOpRefusal::NotEmbedded(found)) = outcome.refusal() else {
+                panic!("{outcome:?}");
+            };
+            assert_named(found);
+
+            // The bottom tilted about its edge at x = -20: above that edge
+            // by `(x + 20) tan(angle)`, first at the floor at x = 3.
+            let neutral = Frame::new(frame.point_at(-20.0, 0.0, -10.0), frame.x(), frame.y());
+            let neutral = neutral.unwrap();
+            let tilt = |session: &mut Session, angle: f64| {
+                let request =
+                    DraftFacesRequest::new(body.clone(), bottom.clone(), frame.x(), neutral, angle);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                edit.draft_faces(request).unwrap().into_result().unwrap()
+            };
+            let outcome = tilt(&mut session, 0.3);
+            let Some(LocalOpRefusal::NotEmbedded(found)) = outcome.refusal() else {
+                panic!("{outcome:?}");
+            };
+            assert_named(found);
+            assert_eq!(bodies(&session, &id), before);
+            for wall in WALLS {
+                let rise = 3.0 - wall;
+                let made = tilt(&mut session, atan2(rise, 23.0));
+                let made = made.created().expect("drafted").bodies()[0].clone();
+                let volume = 1600.0 * (20.0 - 20.0 * rise / 23.0) - PI * 9.0 * 17.0;
+                close(measure(&session, &id, &made).0, volume, "drafted");
+            }
+        }
+    }
+
+    /// The cavity of a closed shell has 6 - 2 t of room under the hole.
+    #[test]
+    fn a_shell_whose_cavity_passes_through_itself_is_refused() {
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let id = session.create_part();
+            let body = drilled(&mut session, &id, frame, &[[0.0, 5.0, 14.0]]);
+            let shell = |session: &mut Session, t: f64| {
+                let request = ShellBodyRequest::new(body.clone(), Vec::new(), t);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                edit.shell_body(request).unwrap().into_result().unwrap()
+            };
+            for room in WALLS {
+                let t = 3.0 - 0.5 * room;
+                let made = shell(&mut session, t);
+                let made = made.created().expect("shelled").bodies()[0].clone();
+                let side = 40.0 - 2.0 * t;
+                let cavity = side * side * (20.0 - 2.0 * t) - PI * (5.0 + t) * (5.0 + t) * 14.0;
+                let volume = 32000.0 - PI * 25.0 * 14.0 - cavity;
+                close(measure(&session, &id, &made).0, volume, "shelled");
+            }
+            let before = bodies(&session, &id);
+            let outcome = shell(&mut session, 4.0);
+            let Some(ShellRefusal::NotEmbedded(found)) = outcome.refusal() else {
+                panic!("{outcome:?}");
+            };
+            assert_named(found);
+            assert_eq!(bodies(&session, &id), before);
+        }
+    }
+
+    /// Two bores of radius 2, 8 apart, widened until they meet.
+    #[test]
+    fn bores_widened_into_each_other_are_refused() {
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let id = session.create_part();
+            let holes = [[-4.0, 2.0, 12.0], [4.0, 2.0, 12.0]];
+            let body = drilled(&mut session, &id, frame, &holes);
+            let part = session.part(id.clone()).unwrap();
+            let mut walls: Vec<_> = part.body(body.clone()).unwrap().faces().unwrap().collect();
+            walls.retain(|face| {
+                let surface = part.face(face.clone()).unwrap().surface();
+                let surface = part.surface(surface).unwrap().analytic();
+                matches!(surface, Some(AnalyticSurface::Cylinder { .. }))
+            });
+            assert_eq!(walls.len(), 2);
+            let widen = |session: &mut Session, by: f64| {
+                let moves = walls.iter().map(|face| (face.clone(), -by)).collect();
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                let outcome = edit.offset_faces(OffsetFacesRequest::new(body.clone(), moves));
+                outcome.unwrap().into_result().unwrap()
+            };
+            for wall in WALLS {
+                let radius = 4.0 - 0.5 * wall;
+                let made = widen(&mut session, radius - 2.0);
+                let made = made.created().expect("widened").bodies()[0].clone();
+                let volume = 32000.0 - 2.0 * PI * radius * radius * 12.0;
+                close(measure(&session, &id, &made).0, volume, "widened");
+            }
+            // Their rims cross in the top face, which is refused as such.
+            for by in [2.0, 2.1] {
+                let outcome = widen(&mut session, by);
+                assert!(
+                    matches!(
+                        outcome.refusal(),
+                        Some(ShellRefusal::BoundaryCrosses { .. } | ShellRefusal::NotEmbedded(_))
+                    ),
+                    "{outcome:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sweep_that_runs_into_itself_is_refused() {
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let id = session.create_part();
+            let clear = returning(&mut session, &id, frame, 0.9).body();
+            let clear = clear.expect("swept");
+            assert_eq!(ask(&session, &id, &clear), BodyEmbeddingOutcome::Embedded);
+            let outcome = returning(&mut session, &id, frame, 0.79);
+            let SweepOutcome::Refused(SweepRefusal::NotEmbedded {
+                segments, witness, ..
+            }) = outcome
+            else {
+                panic!("{outcome:?}");
+            };
+            // The first and the last run overlap.
+            assert_eq!(segments, Some([0, 8]));
+            let [x, y, z] = within(&frame, witness);
             assert!((0.49 - 1e-9..=0.5 + 1e-9).contains(&x), "{x}");
             assert!((-0.2 - 1e-9..=0.4 + 1e-9).contains(&y), "{y}");
             assert!((-1e-9..=2.0 + 1e-9).contains(&z), "{z}");
+            assert_eq!(bodies(&session, &id), 1);
+        }
+    }
+
+    /// A chamfer of the block's upright edge that reaches the corner of a
+    /// pocket leaves two parts joined in a line.
+    #[test]
+    fn a_blend_that_grazes_a_pocket_is_refused() {
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let id = session.create_part();
+            let solid = block(&mut session, &id, frame, [4.0, 4.0, 2.0]);
+            let above = frame.with_origin(frame.point_at(0.0, 0.0, 1.0));
+            let pocket = block(&mut session, &id, above, [2.0, 2.0, 2.0]);
+            let body = subtract(&mut session, &id, solid, pocket);
+            let part = session.part(id.clone()).unwrap();
+            let view = part.body(body.clone()).unwrap();
+            let upright: Vec<_> = view
+                .edges()
+                .unwrap()
+                .filter(|edge| {
+                    let ends = part.edge(edge.clone()).unwrap().vertices();
+                    ends.into_iter().flatten().all(|v| {
+                        let at = part.vertex(v).unwrap().position().unwrap();
+                        let [x, y, _] = within(&frame, at);
+                        (x + 2.0).abs() < 1e-9 && (y + 2.0).abs() < 1e-9
+                    })
+                })
+                .collect();
+            assert_eq!(upright.len(), 1);
+            let bevel = |session: &mut Session, distance: f64| {
+                let shape = EdgeBlendShape::Chamfer { distance };
+                let request = BlendEdgesRequest::new(body.clone(), upright.clone(), shape);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                edit.blend_edges(request).unwrap().into_result().unwrap()
+            };
+            for wall in WALLS {
+                let d = 2.0 - wall;
+                let made = bevel(&mut session, d).body().expect("blended");
+                close(measure(&session, &id, &made).0, 28.0 - d * d, "blended");
+            }
+            let before = bodies(&session, &id);
+            let outcome = bevel(&mut session, 2.0);
+            let Some(BlendRefusal::NotEmbedded(found)) = outcome.refusal() else {
+                panic!("{outcome:?}");
+            };
+            assert!(!found.entities().is_empty());
+            let [x, y, z] = within(&frame, found.witness());
+            assert!((x + 1.0).abs() < 1e-6 && (y + 1.0).abs() < 1e-6, "{x} {y}");
+            assert!((-1e-6..=1.0 + 1e-6).contains(&z), "{z}");
+            assert_eq!(bodies(&session, &id), before);
+        }
+    }
+
+    /// The Boolean engine does not ask. A cut whose face runs through the
+    /// step's inner edge leaves two parts that hang together in a line.
+    #[test]
+    fn a_committed_body_that_touches_itself_is_reported() {
+        let step = [(0., 0.), (4., 0.), (4., 1.), (2., 1.), (2., 3.), (0., 3.)];
+        let wedge = [(-1.0, 4.0), (-1.0, -1.0), (4.0, -1.0)];
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let id = session.create_part();
+            let mut extruded = |points: &[(f64, f64)], from: f64, height: f64| {
+                let points: Vec<_> = points.iter().map(|&(x, y)| Point2::new(x, y)).collect();
+                let at = frame.with_origin(frame.point_at(0.0, 0.0, from));
+                let region = PlanarRegion::polygon(&points);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                let made = edit.extrude_region(ExtrudeRegionRequest::new(at, region, height));
+                made.unwrap().into_result().unwrap().body().unwrap()
+            };
+            let (step, wedge) = (extruded(&step, 0.0, 5.0), extruded(&wedge, -1.0, 7.0));
+            let body = subtract(&mut session, &id, step, wedge);
+            let outcome = ask(&session, &id, &body);
+            let found = outcome.violation().expect("violation");
+            assert!(!found.entities().is_empty());
+            let [x, y, z] = within(&frame, found.witness());
+            assert!((x - 2.0).abs() < 1e-6 && (y - 1.0).abs() < 1e-6, "{x} {y}");
+            assert!((-1e-6..=5.0 + 1e-6).contains(&z), "{z}");
         }
     }
 

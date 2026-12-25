@@ -72,20 +72,17 @@
 //! that fails [`check_brep`] or [`check_orientation`] are refused, each with
 //! its own variant.
 //!
-//! # What is not detected
+//! # Self-intersection
 //!
-//! Self-intersection is detected only where it shows locally: at a moved
-//! edge or vertex (reversal, collapse, splitting), in the plane of a
-//! planar face whose loops cross or leave each other (see `embed`), in
-//! the sign of each face's area and each shell's volume, and by
-//! [`check_orientation`].
-//! **Global** self-intersection is not detected: two faces that share no
-//! edge or vertex may pass through each other — a wall moved through an
-//! opposite, unconnected wall of a thin U-section, a boss grown or moved
-//! into a remote feature, a blind hole deepened through the far side — and
-//! the result then still satisfies [`check_brep`] but is not an
-//! embedded solid. A moved vertex continues the old one as far as the old
-//! and new positions can tell; the path between them is not followed.
+//! Reversal, collapse, splitting and planar loops that cross are refused
+//! where they show, each with its own variant. The finished boundary is then
+//! certified as a whole by [`crate::embed`]: faces that pass through or touch
+//! each other (a wall moved through an opposite one, a boss grown into a
+//! remote feature, a blind hole deepened through the far side) are refused
+//! with [`ResurfaceError::NotEmbedded`], and what cannot be decided with
+//! [`ResurfaceError::EmbeddingUndecided`]. A moved vertex continues the old
+//! one as far as the old and new positions can tell; the path between them
+//! is not followed.
 
 use core::fmt;
 
@@ -98,6 +95,7 @@ use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepSurface, EdgeIx, EdgeSpan, FaceIx, VertexIx,
 };
 use crate::check::{BrepCheckError, check_brep, check_orientation};
+use crate::embed::{Unfit, ViolationKind};
 use crate::numeric::{ANGLE_DISTINCT, ANGLE_TIE, GRAZE_COSINE, Side};
 use crate::transform::{Transform, TransformError};
 
@@ -253,6 +251,26 @@ pub enum ResurfaceError {
     InvalidResult(BrepCheckError),
     /// The Boolean difference that hollows the solid refused.
     Boolean(BooleanError),
+    /// Certified: the new boundary passes through or touches itself away
+    /// from the edges and vertices its faces share, or its cavities or lumps
+    /// are misplaced.
+    NotEmbedded {
+        /// How.
+        kind: ViolationKind,
+        /// The input faces whose images meet.
+        faces: [FaceIx; 2],
+        /// A point where they do.
+        at: [f64; 3],
+    },
+    /// Whether the new boundary passes through itself could not be decided.
+    EmbeddingUndecided {
+        /// The undecided predicate.
+        what: &'static str,
+        /// The input faces whose images it concerns.
+        faces: [FaceIx; 2],
+        /// A point nearby, when one is known.
+        near: Option<[f64; 3]>,
+    },
 }
 
 impl fmt::Display for ResurfaceError {
@@ -473,19 +491,36 @@ pub(crate) fn substitute_tracked(
         live += usize::from(kept);
         kept.then(|| FaceIx(live - 1))
     });
-    let track = track.collect();
+    let track: Vec<Option<FaceIx>> = track.collect();
     let out = assemble(brep, &changes, &settled, scale);
-    out.map(|out| (out, track))
-        .map_err(|refusal| match (first, refusal) {
-            // A gate that fails after faces vanished says that what is left is
-            // no solid: the vanishing itself is what is refused.
-            (Some(first), refusal)
-                if !matches!(refusal, ResurfaceError::AmbiguousGeometry { .. }) =>
-            {
-                first
-            }
-            (_, refusal) => refusal,
-        })
+    let out = out.map_err(|refusal| match (first, refusal) {
+        // A gate that fails after faces vanished says that what is left is
+        // no solid: the vanishing itself is what is refused.
+        (Some(first), refusal) if !matches!(refusal, ResurfaceError::AmbiguousGeometry { .. }) => {
+            first
+        }
+        (_, refusal) => refusal,
+    })?;
+    crate::embed::certify(&out).map_err(|unfit| not_embedded(unfit, &track))?;
+    Ok((out, track))
+}
+
+/// The refusal of a result that is not certified as embedded; `track` gives
+/// the face of the result each input face became.
+fn not_embedded(unfit: Unfit, track: &[Option<FaceIx>]) -> ResurfaceError {
+    let source = |f: FaceIx| FaceIx(track.iter().position(|t| *t == Some(f)).unwrap_or(f.0));
+    match unfit {
+        Unfit::Meets { kind, faces, at } => ResurfaceError::NotEmbedded {
+            kind,
+            faces: faces.map(source),
+            at: at.to_array(),
+        },
+        Unfit::Undecided { what, faces, near } => ResurfaceError::EmbeddingUndecided {
+            what,
+            faces: faces.map(source),
+            near: near.map(|p| p.to_array()),
+        },
+    }
 }
 
 /// Whether the loops of every planar face are disjoint and nested as a

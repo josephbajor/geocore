@@ -13,7 +13,7 @@ use kgeom::vec::Vec3;
 
 use super::apart::edge_apart;
 use super::scene::{Edge, Scene, clip, extent};
-use super::{Unsure, ViolationKind};
+use super::{Unsure, ViolationKind, thread};
 use crate::boolean::locate::Loc;
 use crate::boolean::model::box_union;
 use crate::geom::{Curve, Fr, Surface};
@@ -21,7 +21,7 @@ use crate::geom_meet::{
     CurveMeet, Rel, curve_in_surface, curve_meet_at, curve_meet_in, same_curve,
 };
 use crate::geom_roots::Cell;
-use crate::numeric::{EPS_OFF, Mag, Side, iabs, mag, same_point, side};
+use crate::numeric::{EPS_OFF, EPS_ON, Mag, Side, iabs, mag, same_point, side};
 
 /// A certified meeting away from shared topology.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -152,6 +152,17 @@ fn walls(scene: &Scene<'_>, g: &Edge, on: &Surface) -> Vec<Surface> {
     out
 }
 
+/// Whether two lines certainly have no common point but `p`: they pass it so
+/// closely, for their angle, that they can cross only there.
+fn lines_part_at(a: &Curve, b: &Curve, p: Vec3) -> bool {
+    let (Curve::Line { d: da, .. }, Curve::Line { d: db, .. }) = (a, b) else {
+        return false;
+    };
+    let miss = a.dist_full(p).hi() + b.dist_full(p).hi();
+    let angle = da.cross(*db).norm();
+    angle > 1e-6 && 2.0 * miss <= EPS_ON * angle
+}
+
 /// Meeting of two different edges on the surface `on`, away from the
 /// vertices they share.
 pub(super) fn edge_edge(
@@ -191,6 +202,11 @@ pub(super) fn edge_edge(
                 Mag::Ambiguous => return Err(Unsure::at("vertex near an edge", p)),
             }
         }
+    }
+    if let [v] = shared[..]
+        && lines_part_at(&ex.curve, &gx.curve, scene.points[v])
+    {
+        return Ok(None);
     }
     let reach = box_union(ex.bx, gx.bx);
     if same_curve(&ex.curve, &gx.curve, &extent(reach)) == Rel::Yes {
@@ -274,11 +290,11 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
     match curve_in_surface(&ex.curve, &face.surf, &extent(ex.bx)) {
         Rel::Yes => return edge_on_carrier(scene, e, f),
         Rel::No => {}
-        Rel::Ambiguous(what) => return Err(Unsure::at(what, ex.mid())),
+        Rel::Ambiguous(_) => return thread::decide(scene, e, f, world, &shared),
     }
     let cells = [vec![(None, world), (Some(frame), own)]];
     let known: Vec<Vec3> = shared.iter().map(|&v| scene.points[v]).collect();
-    crossings(
+    let found = crossings(
         &ex.curve,
         &face.surf,
         ex.bx,
@@ -317,11 +333,12 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
                 through: away && kind == ViolationKind::EdgeMeetsFace && crosses(ex, &face.surf, p),
             }))
         },
-    )
+    );
+    found.or_else(|_| thread::decide(scene, e, f, world, &shared))
 }
 
 /// Whether the edge certainly crosses the surface transversally at `p`.
-fn crosses(e: &Edge, s: &Surface, p: Vec3) -> bool {
+pub(super) fn crosses(e: &Edge, s: &Surface, p: Vec3) -> bool {
     let t = e.curve.param(p);
     let d = e.curve.ideriv(crate::numeric::ipt(t));
     let n = crate::numeric::IVec3::of(s.normal_at(p));

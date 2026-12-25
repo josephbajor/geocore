@@ -67,7 +67,9 @@
 //! way from the edge to the contact curves: its strips on them vanish with
 //! what they cover, so any piece of a strip left in the result is a place
 //! where the tool ran past the face's end or bridged a hole in it. Anything
-//! else is [`Interference`](BlendError::Interference).
+//! else is [`Interference`](BlendError::Interference). The finished boundary
+//! is certified by [`crate::embed`]: a blend that touches another part of it
+//! is [`NotEmbedded`](BlendError::NotEmbedded).
 //!
 //! This is the size limit, the same for edges that are cut and edges that
 //! are filled: **the region between the edge and each contact curve must
@@ -81,6 +83,7 @@
 use crate::boolean::BooleanError;
 use crate::brep::{Brep, EdgeIx, FaceIx, VertexIx};
 use crate::build::BuildError;
+use crate::embed::{Unfit, ViolationKind};
 
 mod cell;
 mod corner;
@@ -227,6 +230,25 @@ pub enum BlendError {
         /// The edge.
         edge: EdgeIx,
     },
+    /// Certified: the blended boundary touches or passes through itself (a
+    /// chamfer that grazes the edge of a pocket).
+    NotEmbedded {
+        /// How.
+        kind: ViolationKind,
+        /// What the two faces that meet come from.
+        between: [Option<FaceOrigin>; 2],
+        /// A point where they do.
+        at: [f64; 3],
+    },
+    /// Whether the blended boundary meets itself could not be decided.
+    EmbeddingUndecided {
+        /// The undecided predicate.
+        what: &'static str,
+        /// What the two faces concerned come from.
+        between: [Option<FaceOrigin>; 2],
+        /// A point nearby, when one is known.
+        near: Option<[f64; 3]>,
+    },
 }
 
 impl core::fmt::Display for BlendError {
@@ -329,6 +351,21 @@ pub fn blend_edges_traced(
         reference: reference.map(|face| vec![face.0]),
     };
     let Traced { brep, faces, .. } = run(&input, &jobs, &order)?;
+    crate::embed::certify(&brep).map_err(|unfit| {
+        let origin = |f: FaceIx| faces.get(f.0).and_then(|o| o.first()).copied();
+        match unfit {
+            Unfit::Meets { kind, faces, at } => BlendError::NotEmbedded {
+                kind,
+                between: faces.map(origin),
+                at: at.to_array(),
+            },
+            Unfit::Undecided { what, faces, near } => BlendError::EmbeddingUndecided {
+                what,
+                between: faces.map(origin),
+                near: near.map(|p| p.to_array()),
+            },
+        }
+    })?;
     Ok(Blended {
         brep,
         origins: faces,

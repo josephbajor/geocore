@@ -984,17 +984,17 @@ fn sweeps_that_cannot_be_built_are_refused() {
     );
 }
 
-/// Sweeps whose solids intersect or touch themselves and are built today:
-/// no carried interior point enters the common volume. A general embedding
-/// check on the result must refuse every one; then this test becomes the
-/// list of those refusals.
+/// Sweeps that intersect or touch themselves where no carried interior
+/// point enters the common volume: the finished boundary is refused, and a
+/// neighbour that clears it is built.
 #[test]
-fn self_intersecting_sweeps_that_are_still_built() {
+fn sweeps_that_return_into_themselves_are_refused() {
     let round = circle_shape((0.0, 0.0), 0.3).profile;
     let square = polygon_shape(
         "square",
         &[(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)],
-    );
+    )
+    .profile;
     let foil = tube_shape((0.0, 0.0), 0.3, 0.299).profile;
     let toward = (1.0, 0.0);
     // Up, over and down, under and up again at `x = 2 - 2 r`.
@@ -1015,18 +1015,99 @@ fn self_intersecting_sweeps_that_are_still_built() {
             line_piece(length),
         ]
     };
-    // A racetrack whose third straight is short by a millimetre.
-    let mut past_the_start = racetrack();
-    past_the_start[2] = line_piece(1.999);
-    for (what, profile, path) in [
-        ("legs overlapping by 0.01", &round, beside(1.295)),
-        ("legs in line contact", &round, beside(1.3)),
-        ("end 0.01 inside the first leg", &square.profile, into(0.71)),
-        ("end cap flat on the first leg", &square.profile, into(0.7)),
-        ("end 0.001 past the start cap", &round, past_the_start),
-        ("a foil pipe through itself", &foil, into(3.0)),
-    ] {
-        let built = sweep_profile(&Frame::world(), profile, &path);
-        assert!(built.is_ok(), "{what}: {:?}", built.map(|_| ()));
+    // A racetrack whose third straight is short, by a millimetre here.
+    let past_the_start = |length: f64| {
+        let mut path = racetrack();
+        path[2] = line_piece(length);
+        path
+    };
+    // The sections are symmetric about the path: volume is area by length.
+    let length = |path: &[PathPiece]| -> f64 {
+        path.iter()
+            .map(|piece| match *piece {
+                PathPiece::Line { length } => length,
+                PathPiece::Arc { radius, angle, .. } => radius * angle,
+            })
+            .sum()
+    };
+    let (disc, bar) = (PI * 0.09, 0.36);
+    let film = PI * (0.09 - 0.299 * 0.299);
+    let last = [0, 2];
+    for frame in frames() {
+        for (what, profile, area, bad, good, pieces) in [
+            (
+                "legs overlapping",
+                &round,
+                disc,
+                beside(1.295),
+                beside(1.305),
+                [0, 4],
+            ),
+            (
+                "legs in line contact",
+                &round,
+                disc,
+                beside(1.3),
+                beside(1.3 + 1e-6),
+                [0, 4],
+            ),
+            (
+                "end inside a leg",
+                &square,
+                bar,
+                into(0.71),
+                into(0.69),
+                last,
+            ),
+            (
+                "end flat on a leg",
+                &square,
+                bar,
+                into(0.7),
+                into(0.7 - 1e-6),
+                last,
+            ),
+            (
+                "end past the start",
+                &round,
+                disc,
+                past_the_start(1.999),
+                past_the_start(2.001),
+                [0, 3],
+            ),
+            (
+                "a foil pipe through itself",
+                &foil,
+                film,
+                into(3.0),
+                into(0.69),
+                last,
+            ),
+        ] {
+            let result = sweep_profile(&frame, profile, &bad);
+            let Err(BuildError::NotEmbedded {
+                pieces: named, at, ..
+            }) = result
+            else {
+                panic!("{what}: {:?}", result.map(|_| ()));
+            };
+            assert_eq!(named, Some(pieces), "{what}");
+            // Each of them meets the first leg, `|x|, |y| <= 0.3`,
+            // `0 <= z <= 4`.
+            let p = frame.to_local(Point3::from_array(at));
+            let within = |x: f64, lo: f64, hi: f64| x > lo - 1e-8 && x < hi + 1e-8;
+            assert!(
+                within(p.x, -0.3, 0.3) && within(p.y, -0.3, 0.3) && within(p.z, 0.0, 4.0),
+                "{what}: {p:?}"
+            );
+            let built = sweep_profile(&frame, profile, &good)
+                .unwrap_or_else(|e| panic!("clear of {what}: {e:?}"));
+            let volume = crate::measure::volume(&built).unwrap();
+            let expected = area * length(&good);
+            assert!(
+                (volume - expected).abs() <= 1e-9 * expected,
+                "clear of {what}: {volume}, not {expected}"
+            );
+        }
     }
 }

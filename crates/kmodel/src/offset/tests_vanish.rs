@@ -589,10 +589,10 @@ fn mitred_fillets_and_bent_rods_shell_along_their_pipes() {
     }
 }
 
-/// Two bores 0.7 apart: the wall around one reaches the other bore at a
-/// thickness of 0.7, and sewing refuses from there on.
+/// Two bores 0.7 apart: from a thickness of 0.35 on, the walls around them
+/// run into each other, and the inner solid is refused before any sewing.
 #[test]
-fn walls_that_reach_the_other_side_are_not_sewn() {
+fn walls_that_reach_each_other_are_refused() {
     for frame in frames() {
         let block = block_at(&frame, [0.0; 3], [6.0, 6.0, 6.0]);
         let bore = |o: [f64; 3], d: Vec3| {
@@ -604,13 +604,19 @@ fn walls_that_reach_the_other_side_are_not_sewn() {
         let solid = cut(&once, &bore([3.0, 3.0, 3.5], frame.y()));
         let inner = |t: f64| {
             let moves: Vec<_> = all_faces(&solid).into_iter().map(|f| (f, -t)).collect();
-            offset_faces(&solid, &moves).unwrap()
+            offset_faces(&solid, &moves)
         };
-        let thin = inner(0.2);
+        let thin = inner(0.2).unwrap();
         let volume = measure::volume(&solid).unwrap() - measure::volume(&thin).unwrap();
         assert_solid(&sew::sew(&solid, &thin, &[]).unwrap(), volume, "thin wall");
-        for t in [0.7, 0.8] {
-            assert!(sew::sew(&solid, &inner(t), &[]).is_none(), "{t}");
+        for t in [0.4, 0.7, 0.8] {
+            for refused in [inner(t), shell(&solid, &[], t)] {
+                assert!(
+                    matches!(refused, Err(OffsetError::NotEmbedded { .. })),
+                    "{t}: {:?}",
+                    refused.map(|_| ())
+                );
+            }
         }
     }
 }

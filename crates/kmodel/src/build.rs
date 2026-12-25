@@ -294,6 +294,24 @@ pub enum BuildError {
         /// Second path piece.
         second: usize,
     },
+    /// Certified: the swept boundary passes through or touches itself.
+    NotEmbedded {
+        /// How.
+        kind: crate::embed::ViolationKind,
+        /// First and last path piece at that point, when they were told.
+        pieces: Option<[usize; 2]>,
+        /// A point where it does.
+        at: [f64; 3],
+    },
+    /// Whether the swept boundary meets itself could not be decided.
+    EmbeddingUndecided {
+        /// The undecided predicate.
+        what: &'static str,
+        /// First and last path piece near that point, when they were told.
+        pieces: Option<[usize; 2]>,
+        /// A point nearby, when one is known.
+        near: Option<[f64; 3]>,
+    },
     /// A sweep path returns to its start without matching the start frame,
     /// so its end would meet its start.
     ClosureMismatch,

@@ -107,12 +107,11 @@ the facade's lowering path, like the general Boolean.
   closed forms in two frames, worst relative error `2.3e-15`, meshes),
   `resurface::{roots,pipes}::tests::*`; kernel `shell::tests::*` (Fast
   check, STEP round trip).
-- Open: faces sharing no edge may pass through each other undetected
-  (the embedding check below is not called yet); vertex splits (every edge
-  of a face reversed, sides not concurrent), bosses pushed below their
-  base, cone apexes, loopless spheres and tori, unequal offsets across
-  tangent edges, flips on curved edges, sewing along curved or adjacent
-  open faces, and meeting curves beyond conics are refused.
+- Open: vertex splits (every edge of a face reversed, sides not
+  concurrent), bosses pushed below their base, cone apexes, loopless
+  spheres and tori, unequal offsets across tangent edges, flips on curved
+  edges, sewing along curved or adjacent open faces, and meeting curves
+  beyond conics are refused.
 
 ## Carrier substitution: draft, move, replace
 
@@ -134,9 +133,8 @@ the facade's lowering path, like the general Boolean.
   with quarter-cone corners, wedges, domes against closed forms in world
   and tilted frames, Boolean identities, a 26-pair carrier table, STEP
   round trips); kernel `localop::tests::*`.
-- Open: global self-intersection as for offsets; intersection-curve edges
-  are not re-solved; no draft of faces on spheres or tori; no parting-line
-  draft.
+- Open: intersection-curve edges are not re-solved; no draft of faces on
+  spheres or tori; no parting-line draft.
 
 ## Sweep along a line and arc path
 
@@ -153,9 +151,8 @@ the facade's lowering path, like the general Boolean.
   elbow pipes, spatial paths, racetracks and frames, volume, area and
   centroid to `1e-10`, exact face counts, lowering); kernel
   `sweep::tests::*` (Fast valid, STEP round trip, refusals).
-- Open: thin or grazing self-intersections are built
-  (`self_intersecting_sweeps_that_are_still_built`; needs the embedding
-  check); no twist, scale or free-form path.
+- Open: no twist, scale or free-form path; the embedding gate costs more
+  than the sweep itself on bends beyond half a turn.
 
 ## Profiles, extrusions and lineage
 
@@ -213,24 +210,34 @@ the facade's lowering path, like the general Boolean.
 - Open: equidistant continua that do not cancel term by term (level chain
   links); intersection-curve edges; rays scan face boxes linearly.
 
-## Embedding check
+## Embedding check and gate
 
 - Contract: `kmodel::embed::check_embedding(&Brep, Tolerances)`: `Ok`
   certifies that faces meet only in shared edges and vertices, loops bound
   one region, cavities nest and solids share no volume (touching is
   allowed); otherwise a violation with entities and a witness, or an
-  explicit indeterminate (guard band `1e-8`/`1e-7`, unsupported pair).
-  Every edge is certified against nearby foreign faces first; then one
-  located point decides each arc of a carrier intersection. Nothing is
-  accepted by sampling. Facade: `Part::check_body_embedding`.
+  explicit indeterminate with its kind (guard band `1e-8`/`1e-7`,
+  unsupported pair, intersection-curve edge). Every edge is certified
+  against nearby foreign faces first; then one located point decides each
+  arc of a carrier intersection; pairs without a known carrier
+  intersection are decided by subdivision. Nothing is accepted by
+  sampling. Facade: `Part::check_body_embedding`.
+- Gate: offset, shell (the offset solid, before the Boolean), move, draft,
+  replace, sweep and blend return only solids certified as embedded;
+  otherwise `NotEmbedded` (with witness) or `EmbeddingUndecided`, typed
+  through the facade and the feature layer. Results with an edge on an
+  intersection curve pass unchecked. Boolean results are not gated.
 - Evidence: `embed::tests::valid::*` (both Boolean corpora, the blend
   corpus, generators, sweeps, offsets, as built and tilted: none refused),
-  `producers::*` (defects of real producers caught), `corrupt::*`,
-  `random::*` (750 cavity pairs against closed-form containment); kernel
-  `embedding::tests::*`.
-- Open: no producer calls the check yet; a torus against a cylinder, cone
-  or torus in general position without a separating plane is undecided;
-  solids with intersection-curve edges are not checked.
+  `producers::*`, `corrupt::*`, `random::*` (750 cavity pairs against
+  closed-form containment, all decided); kernel `embedding::tests::*`
+  (`faces_moved_through_a_hole_floor_are_refused`,
+  `a_shell_whose_cavity_passes_through_itself_is_refused`); walls of 3e-7
+  and more still build to closed forms.
+- Open: angled meetings in curved edges without a known carrier
+  intersection are undecided; Boolean cuts that graze an edge are built
+  (the check reports them); solids with intersection-curve edges are not
+  checked.
 
 ## Meshes of solids
 

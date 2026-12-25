@@ -10,9 +10,10 @@
 
 use kmodel::build::{self, BuildError, PathPiece};
 
+use crate::embedding::BodyEmbeddingFault;
 use crate::operation::{BodyCreated, OperationOutcome, OperationSettings};
 use crate::solid::NotBuilt;
-use crate::{BodyId, Frame, PartEdit, PlanarRegion, Point2, RegionFaultKind, Result};
+use crate::{BodyId, Frame, PartEdit, PlanarRegion, Point2, Point3, RegionFaultKind, Result};
 
 /// One segment of a sweep path, continuing tangentially from the previous
 /// segment (the first starts at the frame origin heading along frame `z`).
@@ -138,6 +139,24 @@ pub enum SweepRefusal {
         first: usize,
         /// Second path segment.
         second: usize,
+    },
+    /// Certified: the swept boundary would pass through or touch itself.
+    NotEmbedded {
+        /// How.
+        fault: BodyEmbeddingFault,
+        /// First and last path segment at that point, when they were told.
+        segments: Option<[usize; 2]>,
+        /// A model point where it happens.
+        witness: Point3,
+    },
+    /// Whether the swept boundary meets itself could not be decided.
+    EmbeddingUndecided {
+        /// The undecided question.
+        reason: &'static str,
+        /// First and last path segment near that point, when they were told.
+        segments: Option<[usize; 2]>,
+        /// A model point nearby, when one is known.
+        near: Option<Point3>,
     },
     /// The path returns to its start without matching the start frame.
     ClosureMismatch,
@@ -291,6 +310,16 @@ fn refusal_of(error: BuildError) -> SweepRefusal {
         BuildError::SweepSelfIntersection { first, second } => {
             SweepRefusal::SelfIntersection { first, second }
         }
+        BuildError::NotEmbedded { kind, pieces, at } => SweepRefusal::NotEmbedded {
+            fault: BodyEmbeddingFault::of(kind),
+            segments: pieces,
+            witness: Point3::from_array(at),
+        },
+        BuildError::EmbeddingUndecided { what, pieces, near } => SweepRefusal::EmbeddingUndecided {
+            reason: what,
+            segments: pieces,
+            near: near.map(Point3::from_array),
+        },
         BuildError::ClosureMismatch => SweepRefusal::ClosureMismatch,
         _ => SweepRefusal::AssemblyRejected,
     }

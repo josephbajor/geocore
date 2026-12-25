@@ -11,7 +11,7 @@ use crate::brep::{BrepShell, BrepSolid};
 use crate::build::{cone, sphere, torus};
 use kcore::math::sincos;
 
-struct Lcg(u64);
+pub(super) struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self) -> f64 {
@@ -132,7 +132,7 @@ impl Shape {
 }
 
 /// `outer` with each part turned inside out into a cavity.
-fn hollow(outer: &Brep, parts: &[Brep]) -> Brep {
+pub(super) fn hollow(outer: &Brep, parts: &[Brep]) -> Brep {
     let mut out = outer.clone();
     for part in parts {
         let first = out.faces.len();
@@ -195,11 +195,6 @@ fn random_cavity_pairs_agree_with_closed_form_containment() {
             Err(e) => panic!("{e}: {what}"),
         }
     }
-    // Undecided only where a torus meets a turned carrier without a plane
-    // between them.
-    for (a, b, overlap, what) in &refused {
-        let turned = ["cone", "cylinder", "ring"].contains(a);
-        assert!(turned && *b == "ring", "{a} and {b} ({overlap}): {what}");
-    }
-    assert_eq!((clear, caught, refused.len()), (396, 333, 21));
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!((clear, caught), (400, 350));
 }

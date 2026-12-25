@@ -41,19 +41,15 @@
 //! nothing certified can close the gap, as is an edge that vanishes or
 //! reverses.
 //!
-//! # What is not detected
+//! # Self-intersection
 //!
-//! Self-intersection is detected only where it shows locally: at a moved
-//! edge or vertex (reversal, collapse, splitting), where the loops of a
-//! planar face cross or leave each other, and in the sign of each face's
-//! area and the solid's volume. **Global** self-intersection is not
-//! detected: two faces that share no edge or vertex may pass through each
-//! other — a wall offset through an opposite, unconnected wall of a thin
-//! U-section, a boss grown into a remote feature, a pocket floor pushed
-//! through the far side — and the result then still satisfies
-//! [`check_brep`] but is not an embedded solid. [`shell`] inherits this for
-//! its inner solid; the Boolean then operates on a self-intersecting
-//! operand and its result is not meaningful.
+//! Every offset solid is certified by [`crate::embed`] before it is
+//! returned: a wall offset through an unconnected one, a boss grown into a
+//! remote feature or a pocket floor pushed through the far side is refused
+//! ([`OffsetError::NotEmbedded`]), and so is what cannot be decided
+//! ([`OffsetError::EmbeddingUndecided`]). [`shell`] and [`shell_outward`]
+//! get their inner and outer solids this way, so both operands of the
+//! Boolean are embedded, and so is its result.
 
 use kcore::tolerance::Tolerances;
 
@@ -86,8 +82,7 @@ pub use crate::resurface::ResurfaceError as OffsetError;
 /// edge and vertex is recomputed, and faces and edges certified to have
 /// vanished are missing from the result. Lineage is kept for the faces and
 /// edges that remain; a moved vertex has no source. See the
-/// module documentation for the construction, the refusals and the
-/// self-intersection that is not detected.
+/// module documentation for the construction and the refusals.
 pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, OffsetError> {
     offset_tracked(brep, offsets).map(|(out, _)| out)
 }

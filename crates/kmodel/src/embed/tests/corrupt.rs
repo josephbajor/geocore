@@ -355,3 +355,24 @@ fn nonsense_never_panics_and_answers_repeat() {
     }
     assert!(matches!(check(&Brep::default()), Err(EmbedError::Form(_))));
 }
+
+/// A solid with an edge on a general intersection curve is told apart from
+/// an undecided one, and producers let it pass.
+#[test]
+fn intersection_curve_edges_are_their_own_answer() {
+    use crate::ssi::solids;
+    for place in solids::placements() {
+        let every = solids::all(&place);
+        assert!(!every.is_empty());
+        for solid in every {
+            match check(&solid.brep) {
+                Err(EmbedError::Indeterminate(i)) => {
+                    assert_eq!(i.kind, GapKind::IntersectionEdge, "{}", solid.name);
+                    assert!(matches!(i.entities[0], Entity::Edge(_)));
+                }
+                other => panic!("{}: {other:?}", solid.name),
+            }
+            assert_eq!(certify(&solid.brep), Ok(()), "{}", solid.name);
+        }
+    }
+}

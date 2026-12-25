@@ -5,9 +5,9 @@ mod local;
 use std::fmt;
 
 use kernel::{
-    BlendEdgeFault, BlendRefusal, BooleanOperand, BooleanRefusal, EdgeId, FaceId,
-    GeneralBooleanRefusal, LocalOpRefusal, PatternFault, Point3, RegionFaultKind, ShellRefusal,
-    SolidRefusal, SweepPathFaultKind, SweepRefusal, TransformError, TransformRefusal,
+    BlendEdgeFault, BlendRefusal, BodyEmbeddingFault, BooleanOperand, BooleanRefusal, CheckEntity,
+    EdgeId, FaceId, GeneralBooleanRefusal, LocalOpRefusal, PatternFault, Point3, RegionFaultKind,
+    ShellRefusal, SolidRefusal, SweepPathFaultKind, SweepRefusal, TransformError, TransformRefusal,
 };
 use ksketch::ProfileSource;
 
@@ -191,6 +191,14 @@ impl GeneralBooleanReason {
     }
 }
 
+/// The first face among the entities of a refusal.
+fn first_face(entities: &[CheckEntity]) -> Option<&FaceId> {
+    entities.iter().find_map(|entity| match entity {
+        CheckEntity::Face(face) => Some(face),
+        _ => None,
+    })
+}
+
 /// Why the facade's edge blend built nothing; one variant per
 /// [`BlendRefusal`] kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +223,10 @@ pub enum BlendReason {
     /// The blend is larger than a neighbouring face or runs into other
     /// geometry.
     Interference,
+    /// The blended boundary would touch or pass through itself.
+    NotEmbedded(BodyEmbeddingFault),
+    /// Whether the blended boundary meets itself could not be decided.
+    EmbeddingUndecided,
     /// The result boundary could not be lowered into checked topology.
     LoweringRejected,
     /// The lowered candidate failed Fast validation.
@@ -248,6 +260,10 @@ impl BlendReason {
                 (R::EngineRefused(reason), Some(edge), at)
             }
             BlendRefusal::Interference { edge } => (R::Interference, Some(edge), None),
+            BlendRefusal::NotEmbedded(found) => {
+                (R::NotEmbedded(found.fault()), None, Some(found.witness()))
+            }
+            BlendRefusal::EmbeddingUndecided(gap) => (R::EmbeddingUndecided, None, gap.near()),
             BlendRefusal::LoweringRejected => (R::LoweringRejected, None, None),
             BlendRefusal::CandidateTopologyInvalid { fault_count } => (
                 R::CandidateTopologyInvalid {
@@ -298,6 +314,10 @@ pub enum ShellReason {
     InvalidResult,
     /// The general Boolean that hollows the solid refused.
     BooleanRefused,
+    /// The moved boundary would pass through or touch itself.
+    NotEmbedded(BodyEmbeddingFault),
+    /// Whether the moved boundary meets itself could not be decided.
+    EmbeddingUndecided,
     /// The result could not be lowered into checked topology.
     LoweringRejected,
     /// The lowered candidate failed Fast validation.
@@ -337,6 +357,16 @@ impl ShellReason {
             ShellRefusal::AmbiguousGeometry { at } => (R::AmbiguousGeometry, None, Some(*at)),
             ShellRefusal::InvalidResult => (R::InvalidResult, None, None),
             ShellRefusal::BooleanRefused => (R::BooleanRefused, None, None),
+            ShellRefusal::NotEmbedded(found) => (
+                R::NotEmbedded(found.fault()),
+                first_face(found.entities()),
+                Some(found.witness()),
+            ),
+            ShellRefusal::EmbeddingUndecided(gap) => (
+                R::EmbeddingUndecided,
+                first_face(gap.entities()),
+                gap.near(),
+            ),
             ShellRefusal::LoweringRejected => (R::LoweringRejected, None, None),
             ShellRefusal::CandidateTopologyInvalid { fault_count } => (
                 R::CandidateTopologyInvalid {
@@ -410,6 +440,10 @@ pub enum SweepReason {
     RegionReachesAxis,
     /// Two path pieces sweep overlapping volume.
     SelfIntersection,
+    /// The swept boundary would pass through or touch itself.
+    NotEmbedded(BodyEmbeddingFault),
+    /// Whether the swept boundary meets itself could not be decided.
+    EmbeddingUndecided,
     /// The path returns to its start without matching the start frame.
     ClosureMismatch,
     /// The boundary could not be assembled into checked topology.
@@ -428,6 +462,7 @@ impl SweepReason {
     pub fn of(refusal: &SweepRefusal) -> (SweepReason, [Option<u32>; 2]) {
         use SweepReason as R;
         let piece = |i: usize| u32::try_from(i).ok();
+        let pieces = |named: &Option<[usize; 2]>| named.map_or([None; 2], |two| two.map(piece));
         match refusal {
             SweepRefusal::InvalidRegion { kind, .. } => (R::InvalidRegion(*kind), [None; 2]),
             SweepRefusal::InvalidPath { kind, segment } => {
@@ -438,6 +473,12 @@ impl SweepReason {
             }
             SweepRefusal::SelfIntersection { first, second } => {
                 (R::SelfIntersection, [piece(*first), piece(*second)])
+            }
+            SweepRefusal::NotEmbedded {
+                fault, segments, ..
+            } => (R::NotEmbedded(*fault), pieces(segments)),
+            SweepRefusal::EmbeddingUndecided { segments, .. } => {
+                (R::EmbeddingUndecided, pieces(segments))
             }
             SweepRefusal::ClosureMismatch => (R::ClosureMismatch, [None; 2]),
             SweepRefusal::AssemblyRejected => (R::AssemblyRejected, [None; 2]),

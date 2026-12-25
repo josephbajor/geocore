@@ -328,8 +328,8 @@ pub use edit::{
     ToleranceGrowthTarget,
 };
 pub use embedding::{
-    BodyEmbeddingFault, BodyEmbeddingGap, BodyEmbeddingOutcome, BodyEmbeddingRequest,
-    BodyEmbeddingViolation,
+    BodyEmbeddingFault, BodyEmbeddingGap, BodyEmbeddingGapKind, BodyEmbeddingOutcome,
+    BodyEmbeddingRequest, BodyEmbeddingViolation,
 };
 pub use error::{
     BodyCopyError, BodyTessellationError, EntityKind, Error, GeometryEvaluationError,

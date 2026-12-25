@@ -26,6 +26,7 @@
 use std::collections::BTreeSet;
 
 use kgeom::vec::Vec3;
+use ktopo::entity::Sense;
 
 use super::meet::edge_edge;
 use super::scene::{Scene, edge_entity, face_entity, refused, vertex_entity};
@@ -35,7 +36,7 @@ use crate::boolean::chart::Kind;
 use crate::boolean::model::{He, NOV, in_box};
 use crate::brep::FaceIx;
 use crate::geom::{Curve, Fr, Surface};
-use crate::numeric::EPS_OFF;
+use crate::numeric::{EPS_OFF, EPS_ON};
 
 /// Every vertex is surrounded by one fan of faces.
 fn check_fans(scene: &Scene<'_>) -> Result<(), EmbedError> {
@@ -173,6 +174,51 @@ fn torus_grid(scene: &Scene<'_>, f: usize, fr: &Fr, big: f64, small: f64) -> boo
     })
 }
 
+/// The answer of [`misplaced_loop`] for a planar face with one loop of lines
+/// and circles through no vertex twice, from the sign of its area alone and
+/// without a locating model. `None` for any other face, and when rounding
+/// could change the sign.
+fn lone_loop(scene: &Scene<'_>, f: usize) -> Option<Option<(usize, Vec3)>> {
+    let face = &scene.faces[f];
+    let (Surface::Plane(fr), [edges]) = (&face.surf, &face.loops[..]) else {
+        return None;
+    };
+    // A simple loop has as many vertices as edges (a ring has none).
+    let rings = edges.iter().filter(|&&e| scene.edges[e].ring).count();
+    if face.verts.len() + rings != edges.len() {
+        return None;
+    }
+    let normal = if face.forward { fr.z } else { fr.z * -1.0 };
+    let origin = scene.edges[edges[0]].curve.eval(scene.edges[edges[0]].t0);
+    let mut area = 0.0;
+    let mut size: f64 = 0.0;
+    for (&e, u) in edges.iter().zip(&scene.brep.faces[f].loops[0].uses) {
+        let edge = &scene.edges[e];
+        let [a, b] = edge.ends().map(|p| p - origin);
+        // Twice the area swept from the origin along the edge.
+        let swept = match edge.curve {
+            Curve::Line { .. } => a.cross(b).dot(normal),
+            Curve::Circle(c, r) => {
+                let turn = r * r * (edge.t1 - edge.t0) * c.z.dot(normal);
+                size = size.max(r);
+                (c.o - origin).cross(b - a).dot(normal) + turn
+            }
+            Curve::Ellipse(..) => return None,
+        };
+        size = size.max(a.norm()).max(b.norm());
+        area += if u.sense == Sense::Forward {
+            swept
+        } else {
+            -swept
+        };
+    }
+    // Ends of consecutive edges agree within `EPS_ON`; rounding is far less
+    // than the second term.
+    let n = edges.len() as f64;
+    let doubt = 8.0 * n * size * EPS_ON + 1e-12 * n * size * size;
+    (area.abs() > doubt).then(|| (area < 0.0).then(|| (0, scene.edges[edges[0]].mid())))
+}
+
 /// A loop that keeps the loops of face `f` from bounding one region, with a
 /// point of it.
 fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usize, Vec3)>, Unsure> {
@@ -184,6 +230,9 @@ fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usize, Vec3)>, 
             "torus edge that is no parallel or meridian",
             fr.o,
         ));
+    }
+    if let Some(found) = lone_loop(scene, f) {
+        return Ok(found);
     }
     let m = scene.model(f)?;
     let record = &m.faces[0];

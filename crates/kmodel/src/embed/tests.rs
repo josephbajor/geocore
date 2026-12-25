@@ -21,6 +21,7 @@ use crate::transform::{Transform, transform};
 mod corrupt;
 mod producers;
 mod random;
+mod thin;
 mod valid;
 
 fn v3(x: f64, y: f64, z: f64) -> Vec3 {

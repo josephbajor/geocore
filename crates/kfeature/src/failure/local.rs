@@ -1,6 +1,6 @@
 //! Reasons of draft, move-face and replace-face refusals.
 
-use kernel::{FaceId, LocalOpRefusal, Point3};
+use kernel::{BodyEmbeddingFault, FaceId, LocalOpRefusal, Point3};
 
 /// Why the facade's draft, face move or face replacement built nothing; one
 /// variant per [`LocalOpRefusal`] kind.
@@ -54,6 +54,10 @@ pub enum LocalOpReason {
     AmbiguousGeometry,
     /// The new boundary violates the neutral-form conventions.
     InvalidResult,
+    /// The new boundary would pass through or touch itself.
+    NotEmbedded(BodyEmbeddingFault),
+    /// Whether the new boundary meets itself could not be decided.
+    EmbeddingUndecided,
     /// The result could not be lowered into checked topology.
     LoweringRejected,
     /// The lowered candidate failed Fast validation.
@@ -99,6 +103,16 @@ impl LocalOpReason {
             L::Inverted => plain(R::Inverted),
             L::AmbiguousGeometry { at } => (R::AmbiguousGeometry, None, Some(*at)),
             L::InvalidResult => plain(R::InvalidResult),
+            L::NotEmbedded(found) => (
+                R::NotEmbedded(found.fault()),
+                super::first_face(found.entities()),
+                Some(found.witness()),
+            ),
+            L::EmbeddingUndecided(gap) => (
+                R::EmbeddingUndecided,
+                super::first_face(gap.entities()),
+                gap.near(),
+            ),
             L::LoweringRejected => plain(R::LoweringRejected),
             L::CandidateTopologyInvalid { fault_count } => plain(R::CandidateTopologyInvalid {
                 fault_count: *fault_count,

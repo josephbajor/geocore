@@ -16,7 +16,7 @@ use kgeom::vec::Vec3;
 use super::scene::{Edge, Scene};
 use crate::boolean::apart::critical_points;
 use crate::boolean::locate::Loc;
-use crate::geom::{Curve, Fr, Surface, norm_angle};
+use crate::geom::{Curve, Fr, Surface, TAU, norm_angle};
 use crate::geom_meet::mid;
 use crate::numeric::{EPS_OFF, EPS_ON, Mag, ipt};
 
@@ -62,6 +62,14 @@ pub(super) fn separated(scene: &Scene<'_>, f: usize, g: usize) -> bool {
     normals
         .iter()
         .any(|&n| separates(scene, f, g, n) || separates(scene, g, f, n))
+}
+
+/// Whether the whole face certainly lies on or above the plane through `o`
+/// with normal `n`.
+pub(super) fn beyond(scene: &Scene<'_>, f: usize, o: Vec3, n: Vec3) -> bool {
+    let level = o.dot(n);
+    lowest(scene, f, n).is_some_and(|low| low >= level - EPS_ON)
+        && hold(scene, f, n, level) != Hold::Open
 }
 
 /// Whether `up` lies above and `down` below some plane of normal `n`.
@@ -120,14 +128,43 @@ fn edge_above(scene: &Scene<'_>, e: usize, f: usize, n: Vec3) -> bool {
 
 /// Whether the height `a cos t + b sin t` of a conic edge may have a minimum
 /// inside its span.
-fn dips(edge: &Edge, a: f64, b: f64) -> bool {
-    if edge.ring {
-        return true;
-    }
+fn dips((t0, t1): (f64, f64), a: f64, b: f64) -> bool {
     let least = kcore::math::atan2(-b, -a);
-    let at = norm_angle(least - edge.t0);
+    let at = norm_angle(least - t0);
     let slack = 1e-9;
-    at > slack && at < edge.t1 - edge.t0 - slack
+    at > slack && at < t1 - t0 - slack
+}
+
+/// Least height along `n` over the part of an edge within `reach` of `c`;
+/// `None` when no part is.
+pub(super) fn lowest_near(edge: &Edge, c: Vec3, reach: f64, n: Vec3) -> Option<f64> {
+    let (whole, _) = edge_lowest(edge, n);
+    // Parameters of points within `reach`: about the parameter of `c`.
+    let at = edge.curve.param(c);
+    let wide = match edge.curve {
+        Curve::Line { .. } => reach,
+        Curve::Circle(_, r) | Curve::Ellipse(_, _, r) => {
+            if reach >= 0.5 * r {
+                return Some(whole);
+            }
+            0.5 * core::f64::consts::PI * reach / r
+        }
+    };
+    let (lo, hi) = (at - wide - 1e-9, at + wide + 1e-9);
+    if edge.ring {
+        return Some(span_lowest(&edge.curve, (lo, hi), false, n).0);
+    }
+    let turns: &[f64] = if edge.curve.is_closed() {
+        &[-TAU, 0.0, TAU]
+    } else {
+        &[0.0]
+    };
+    turns
+        .iter()
+        .map(|k| (edge.t0.max(lo + k), edge.t1.min(hi + k)))
+        .filter(|(a, b)| a <= b)
+        .map(|span| span_lowest(&edge.curve, span, false, n).0)
+        .reduce(f64::min)
 }
 
 /// Least height along `n` over the edges of a face; for a face without
@@ -151,9 +188,16 @@ fn lowest(scene: &Scene<'_>, f: usize, n: Vec3) -> Option<f64> {
 /// Least height of an edge along `n`, and whether it may be reached inside
 /// the edge.
 fn edge_lowest(edge: &Edge, n: Vec3) -> (f64, bool) {
-    let [a, b] = edge.ends().map(|p| p.dot(n));
-    match waves(&edge.curve, n) {
-        Some((c, x, y)) if dips(edge, x, y) => (a.min(b).min(c - (x * x + y * y).sqrt()), true),
+    span_lowest(&edge.curve, (edge.t0, edge.t1), edge.ring, n)
+}
+
+/// [`edge_lowest`] over a span of a curve.
+pub(super) fn span_lowest(curve: &Curve, (t0, t1): (f64, f64), ring: bool, n: Vec3) -> (f64, bool) {
+    let [a, b] = [t0, t1].map(|t| curve.eval(t).dot(n));
+    match waves(curve, n) {
+        Some((c, x, y)) if ring || dips((t0, t1), x, y) => {
+            (a.min(b).min(c - (x * x + y * y).sqrt()), true)
+        }
         _ => (a.min(b), false),
     }
 }

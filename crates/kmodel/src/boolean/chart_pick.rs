@@ -34,13 +34,26 @@ const POLES: [[f64; 3]; 14] = [
     [-0.577_350_269_2, -0.577_350_269_2, -0.577_350_269_2],
 ];
 
+/// Further candidates in general position, for a sphere whose carriers run
+/// through (nearly) every one of [`POLES`]: three great circles do, when the
+/// sphere's frame is turned by an eighth against them.
+const OBLIQUE: [[f64; 3]; 4] = [
+    [0.313, 0.241, 0.919],
+    [-0.871, 0.347, 0.347],
+    [0.229, -0.941, -0.249],
+    [-0.411, -0.283, -0.867],
+];
+
 /// Stereographic chart of a sphere suited to the given segments.
 pub fn sphere_pole(m: &Model, f: &Fr, rad: f64, segs: &[usize]) -> Kind {
     let mut carriers: Vec<usize> = segs.iter().map(|&g| m.segs[g].carrier).collect();
     carriers.sort_unstable();
     carriers.dedup();
     let mut best: Option<(f64, Vec3)> = None;
-    for raw in POLES {
+    for (k, raw) in POLES.into_iter().chain(OBLIQUE).enumerate() {
+        if k == POLES.len() && best.is_some_and(|(score, _)| score > 1e-3 * rad) {
+            break;
+        }
         let local = Vec3::from_array(raw);
         let Some(d) = (f.x * local.x + f.y * local.y + f.z * local.z).normalized() else {
             continue;

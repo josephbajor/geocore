@@ -9,14 +9,14 @@ use kgeom::aabb::Aabb3;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
-use super::{EmbedError, Entity, Indeterminate, Unsure};
+use super::{EmbedError, Entity, GapKind, Indeterminate, Unsure};
 use crate::boolean::BooleanError;
 use crate::boolean::locate::{Loc, point_in_face};
 use crate::boolean::model::{Model, box_union, curve_box};
 use crate::boolean::{events, supports};
 use crate::brep::{
-    Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, CurveIx, EdgeIx, EdgeSpan, EdgeUse,
-    FaceIx, SurfaceIx, VertexIx,
+    Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, CurveIx, EdgeIx, EdgeSpan,
+    EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::geom::{Curve, Fr, Surface, TAU};
 use crate::geom_meet::Extent;
@@ -43,6 +43,11 @@ impl Edge {
     /// Three-way membership of a point in the closed edge.
     pub fn near(&self, p: Vec3) -> Mag {
         mag(self.curve.dist_span(p, self.t0, self.t1, self.ring))
+    }
+
+    /// Distance from a point to the closed edge, rounded down.
+    pub fn near_dist(&self, p: Vec3) -> f64 {
+        self.curve.dist_span(p, self.t0, self.t1, self.ring).lo()
     }
 
     pub fn mid(&self) -> Vec3 {
@@ -254,11 +259,21 @@ impl<'a> Scene<'a> {
     pub fn new(brep: &'a Brep) -> Result<Scene<'a>, EmbedError> {
         let bad = |what, e| {
             EmbedError::Indeterminate(Indeterminate {
+                kind: GapKind::Undecided,
                 what,
                 entities: [e, e],
                 near: None,
             })
         };
+        let general = |e: &BrepEdge| matches!(brep.curves[e.curve.0], BrepCurve::Intersection(_));
+        if let Some(e) = brep.edges.iter().position(general) {
+            return Err(EmbedError::Indeterminate(Indeterminate {
+                kind: GapKind::IntersectionEdge,
+                what: "edge on a general intersection curve",
+                entities: [edge_entity(e); 2],
+                near: None,
+            }));
+        }
         let mut users: Vec<Vec<usize>> = vec![Vec::new(); brep.edges.len()];
         for (f, face) in brep.faces.iter().enumerate() {
             for u in face.loops.iter().flat_map(|l| &l.uses) {
@@ -376,6 +391,15 @@ impl<'a> Scene<'a> {
         let u = &self.brep.faces[f].loops[l].uses[k];
         let [a, b] = self.edges[u.edge.0].verts?;
         Some(if u.sense == Sense::Forward { b } else { a })
+    }
+
+    /// Whether face `f` runs along edge `e` in the edge's own direction.
+    pub fn runs_along(&self, f: usize, e: usize) -> bool {
+        self.brep.faces[f]
+            .loops
+            .iter()
+            .flat_map(|l| &l.uses)
+            .any(|u| u.edge.0 == e && u.sense == Sense::Forward)
     }
 
     /// Vertices used by both faces.

@@ -7,20 +7,23 @@
 //! faces are matched to neutral faces through the lineage extraction
 //! records. Full reports of the result are returned as evidence and may be
 //! indeterminate; when a Full proof exhausts the work budget the result
-//! rests on its Fast check. Faces that share no edge passing through each
-//! other are not detected; see [`kmodel::resurface`].
+//! rests on its Fast check. A result whose boundary would pass through
+//! itself is refused ([`LocalOpRefusal::NotEmbedded`]).
 
 use kcore::operation::OperationScope;
 use kgeom::curve::Curve;
 use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx, VertexIx};
+use kmodel::embed::Entity;
 use kmodel::resurface::ResurfaceError;
 use kmodel::transform::Transform;
 
+use crate::embedding::{BodyEmbeddingGap, BodyEmbeddingViolation};
 use crate::error::EntityKind;
 use crate::lower::Lowered;
 use crate::operation::{
-    BodyCheckReport, ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
+    BodyCheckReport, ChangeJournal, CheckEntity, OperationOutcome, OperationSettings,
+    adapt_transaction_check,
 };
 use crate::{
     AnalyticSurface, BodyId, Error, FaceId, Frame, PartEdit, PartId, Point3, Result, Vec3,
@@ -293,6 +296,11 @@ pub enum LocalOpRefusal {
     },
     /// The new boundary violates the neutral-form conventions.
     InvalidResult,
+    /// Certified: the new boundary would pass through or touch itself. The
+    /// entities are the source faces whose images meet.
+    NotEmbedded(BodyEmbeddingViolation),
+    /// Whether the new boundary passes through itself could not be decided.
+    EmbeddingUndecided(Box<BodyEmbeddingGap>),
     /// The result boundary could not be lowered into checked topology.
     LoweringRejected,
     /// The lowered candidate failed Fast validation and was rolled back.
@@ -373,6 +381,11 @@ impl Located<'_> {
         let face = self.source.faces.get(ix.0)?;
         let raw = *face.sources.first()?;
         Some(FaceId::new(self.part.clone(), raw))
+    }
+
+    /// The store faces of two neutral ones, without repetition.
+    pub(crate) fn faces(&self, faces: [FaceIx; 2]) -> Vec<CheckEntity> {
+        crate::embedding::stored(self.part, &self.source, faces.map(Entity::Face))
     }
 
     /// A point on a source edge: its start vertex, or a point of a ring.
@@ -551,6 +564,14 @@ fn refusal(located: &Located<'_>, error: ResurfaceError) -> LocalOpRefusal {
         E::AmbiguousGeometry { at, .. } => R::AmbiguousGeometry {
             at: Point3::from_array(at),
         },
+        E::NotEmbedded { kind, faces, at } => R::NotEmbedded(BodyEmbeddingViolation::refused(
+            kind,
+            located.faces(faces),
+            at,
+        )),
+        E::EmbeddingUndecided { what, faces, near } => R::EmbeddingUndecided(Box::new(
+            BodyEmbeddingGap::refused(what, located.faces(faces), near),
+        )),
         _ => R::InvalidResult,
     }
 }

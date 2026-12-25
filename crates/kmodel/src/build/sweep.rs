@@ -42,13 +42,11 @@
 //! carried along every piece at a spacing of half their clearance, and a
 //! carried point that lies strictly inside another piece (by a margin of
 //! `1e-9` relative to the model size) proves two pieces overlap in volume
-//! ([`BuildError::SweepSelfIntersection`]). Not detected: overlaps that
-//! none of the carried interior points enters (thin or grazing overlaps
-//! near the profile boundary), boundary contact without volume overlap
-//! (touching pieces, or an end cap touching another piece), and an open
-//! path whose end cap meets its start cap outside the closure window. Such
-//! inputs may produce a boundary that passes [`crate::check::check_brep`]
-//! but bounds no valid solid.
+//! ([`BuildError::SweepSelfIntersection`]), which names the two pieces.
+//! What none of the carried points enters (thin or grazing overlaps,
+//! pieces or caps that touch) is left to [`crate::embed`], which certifies
+//! the finished boundary: [`BuildError::NotEmbedded`] when it meets itself,
+//! [`BuildError::EmbeddingUndecided`] when that cannot be decided.
 
 use kcore::math::{atan2, sincos};
 use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
@@ -67,7 +65,8 @@ use crate::brep::{
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::check::{FULL_TURN, check_brep, directed_ends, eval_curve};
-use crate::numeric::EPS_ON;
+use crate::embed::Unfit;
+use crate::numeric::{EPS_OFF, EPS_ON};
 
 /// Smallest arc angle, and smallest gap an arc leaves to a full turn.
 const MIN_ANGLE: f64 = 1.0e-9;
@@ -314,7 +313,48 @@ pub fn sweep_traced(
     let swept = Glue::assemble(&parts, &loops, &stations, closed, scale)?;
     check_brep(&swept.brep, Tolerances::default())
         .map_err(|_| BuildError::Geometry("swept boundary violates the neutral form"))?;
+    crate::embed::certify(&swept.brep).map_err(|unfit| {
+        let pieces = |p| pieces_at(&loops, &pieces, &stations, closed, p);
+        match unfit {
+            Unfit::Meets { kind, at, .. } => BuildError::NotEmbedded {
+                kind,
+                pieces: pieces(at),
+                at: at.to_array(),
+            },
+            Unfit::Undecided { what, near, .. } => BuildError::EmbeddingUndecided {
+                what,
+                pieces: near.and_then(pieces),
+                near: near.map(|p| p.to_array()),
+            },
+        }
+    })?;
     Ok(swept)
+}
+
+/// The first and the last of the caller's path pieces whose closed solid
+/// holds `p`, within a hundred resolutions; of the later ones one not
+/// joined to the first is preferred.
+fn pieces_at(
+    loops: &[Vec<Seg>],
+    pieces: &[Piece],
+    stations: &[Station],
+    closed: bool,
+    p: Point3,
+) -> Option<[usize; 2]> {
+    let margin = 10.0 * EPS_OFF;
+    let holds = |k: &usize| {
+        let (q, depth) = placed(&stations[*k], pieces[*k].step, p);
+        depth >= -margin
+            && (clearance(loops, q).is_some()
+                || (loops.iter().flatten()).any(|seg| distance_to(*seg, q) <= margin))
+    };
+    let held: Vec<usize> = (0..pieces.len()).filter(holds).collect();
+    let (&first, rest) = held.split_first()?;
+    let n = pieces.len();
+    let joined = |k: usize| k == first + 1 || (closed && (k + 1) % n == first);
+    let second = rest.iter().rev().find(|&&k| !joined(k)).or(rest.last())?;
+    let named = [first, *second].map(|k| pieces[k].index);
+    Some([named[0].min(named[1]), named[0].max(named[1])])
 }
 
 /// Rewrite the lineage of one part in terms of the caller's path: `joined`
@@ -655,10 +695,10 @@ fn probes(loops: &[Vec<Seg>]) -> Vec<(Point2, f64)> {
     found
 }
 
-/// Whether model point `p` lies strictly inside piece `step` placed at
-/// `station`, by at least `margin`.
-fn inside_piece(loops: &[Vec<Seg>], station: &Station, step: Step, p: Point3, margin: f64) -> bool {
-    let (q, depth) = match step {
+/// Profile coordinates of `p` seen from piece `step` placed at `station`,
+/// and its depth behind the nearer end of the piece (negative beyond it).
+fn placed(station: &Station, step: Step, p: Point3) -> (Point2, f64) {
+    match step {
         Step::Line { length } => {
             let d = p - station.o;
             let h = d.dot(station.t);
@@ -679,15 +719,17 @@ fn inside_piece(loops: &[Vec<Seg>], station: &Station, step: Step, p: Point3, ma
             let radial = r - axis * along;
             let rho = radial.norm();
             let phi = atan2(radial.dot(station.t), -radial.dot(w)).rem_euclid(FULL_TURN);
-            if phi >= angle {
-                return false;
-            }
-            (
-                toward * (radius - rho) + toward.perp() * along,
-                rho * phi.min(angle - phi),
-            )
+            // Past the end, the way back to the start may be the shorter.
+            let ahead = phi.min(angle - phi).max(phi - FULL_TURN);
+            (toward * (radius - rho) + toward.perp() * along, rho * ahead)
         }
-    };
+    }
+}
+
+/// Whether model point `p` lies strictly inside piece `step` placed at
+/// `station`, by at least `margin`.
+fn inside_piece(loops: &[Vec<Seg>], station: &Station, step: Step, p: Point3, margin: f64) -> bool {
+    let (q, depth) = placed(station, step, p);
     depth > margin && clearance(loops, q).is_some_and(|room| room > margin)
 }
 

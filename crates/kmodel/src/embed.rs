@@ -30,10 +30,12 @@
 //! no common piece. No sampling argument is involved.
 //!
 //! 1. [`face`] — loops of each face: pairwise edge meetings, nesting;
-//! 2. [`meet`] — edges against edges and against foreign faces;
-//! 3. [`pair`] — carrier intersections of face pairs, as above, with
-//!    [`apart`] (a separating plane) where the carriers' intersection is not
-//!    available;
+//! 2. [`meet`] — edges against edges and against foreign faces, with
+//!    [`thread`] (subdivision of the edge) where their crossings cannot be
+//!    isolated;
+//! 3. [`pair`] — carrier intersections of face pairs, as above; where the
+//!    carriers' intersection is not available, [`apart`] (a separating
+//!    plane) and [`sift`] (subdivision of the distance between the faces);
 //! 4. [`nest`] — shells and solids by certified ray casting.
 //!
 //! Candidate pairs come from bounding-volume hierarchies, so the cost is
@@ -43,8 +45,17 @@
 //! # What it does not see
 //!
 //! A boundary can be embedded and still not be the one asked for (a blend
-//! that removes a whole neighbouring face). Undecided, without a separating
-//! plane: a torus against a cylinder, cone or torus in general position.
+//! that removes a whole neighbouring face). Undecided: two faces that share
+//! an edge or vertex, on carriers whose intersection is not available (a
+//! torus against a cylinder, cone or torus in general position), without a
+//! plane between them. A form with an edge on a general intersection curve
+//! is not examined: [`GapKind::IntersectionEdge`].
+//!
+//! # Producers
+//!
+//! Offsets, shells, carrier substitutions, sweeps and blends run the check
+//! on what they are about to return ([`certify`]) and refuse what is not
+//! certified, except [`GapKind::IntersectionEdge`].
 //!
 //! Predicates follow [`crate::numeric`]: coincidence is certified below
 //! `EPS_ON`, separation above `EPS_OFF`, anything between is
@@ -63,6 +74,9 @@ mod meet;
 mod nest;
 mod pair;
 mod scene;
+mod sift;
+mod site;
+mod thread;
 
 #[cfg(test)]
 mod tests;
@@ -137,9 +151,22 @@ pub struct Violation {
     pub at: Point3,
 }
 
+/// What kind of question is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GapKind {
+    /// Inside the guard band, or carriers whose meeting is not decided.
+    Undecided,
+    /// The form has an edge on a general intersection curve, a class the
+    /// check does not read: nothing is known about the form.
+    IntersectionEdge,
+}
+
 /// A question that could not be decided.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Indeterminate {
+    /// What kind of question it is.
+    pub kind: GapKind,
     /// The undecided predicate.
     pub what: &'static str,
     /// The two parts involved.
@@ -209,6 +236,7 @@ impl Unsure {
 
     fn with(self, a: Entity, b: Entity) -> Indeterminate {
         Indeterminate {
+            kind: GapKind::Undecided,
             what: self.what,
             entities: [a, b],
             near: self.near,
@@ -253,8 +281,94 @@ fn violation(kind: ViolationKind, a: Entity, b: Entity, at: Point3) -> EmbedErro
 /// never panics.
 pub fn check_embedding(brep: &Brep, tolerances: Tolerances) -> Result<(), EmbedError> {
     check_brep(brep, tolerances).map_err(EmbedError::Form)?;
+    check_boundary(brep)
+}
+
+/// [`check_embedding`] for a form known to satisfy [`check_brep`].
+fn check_boundary(brep: &Brep) -> Result<(), EmbedError> {
     let scene = scene::Scene::new(brep)?;
     face::check_faces(&scene)?;
     let contacts = pair::check_pairs(&scene)?;
     nest::check_nesting(&scene, &contacts)
+}
+
+/// Why a producer must not return its result, by the faces concerned.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Unfit {
+    /// Certified: the boundary meets itself.
+    Meets {
+        kind: ViolationKind,
+        faces: [FaceIx; 2],
+        at: Point3,
+    },
+    /// Not decided.
+    Undecided {
+        what: &'static str,
+        faces: [FaceIx; 2],
+        near: Option<Point3>,
+    },
+}
+
+/// The producers' gate: certify a finished result, which must satisfy
+/// [`check_brep`]. A result the check cannot read
+/// ([`GapKind::IntersectionEdge`]) passes: it is no worse known than before.
+pub(crate) fn certify(brep: &Brep) -> Result<(), Unfit> {
+    match check_boundary(brep) {
+        Ok(()) => Ok(()),
+        Err(EmbedError::Violation(v)) => Err(Unfit::Meets {
+            kind: v.kind,
+            faces: concerned(brep, v.entities),
+            at: v.at,
+        }),
+        Err(EmbedError::Indeterminate(i)) if i.kind == GapKind::IntersectionEdge => Ok(()),
+        Err(EmbedError::Indeterminate(i)) => Err(Unfit::Undecided {
+            what: i.what,
+            faces: concerned(brep, i.entities),
+            near: i.near,
+        }),
+        Err(EmbedError::Form(_)) => Err(Unfit::Undecided {
+            what: "result violates the neutral form",
+            faces: [FaceIx(0); 2],
+            near: None,
+        }),
+    }
+}
+
+/// A face for each of two entities. An edge or vertex stands for a face
+/// around it that the other entity does not touch, if there is one: of two
+/// crossing edges of one face, the walls that rise from them.
+fn concerned(brep: &Brep, entities: [Entity; 2]) -> [FaceIx; 2] {
+    let around = |entity: Entity| -> Vec<FaceIx> {
+        let users = |uses: &dyn Fn(EdgeIx) -> bool| {
+            let has = |f: &usize| {
+                let loops = &brep.faces[*f].loops;
+                loops.iter().flat_map(|l| &l.uses).any(|u| uses(u.edge))
+            };
+            (0..brep.faces.len()).filter(has).map(FaceIx).collect()
+        };
+        let first = |s: Option<&crate::brep::BrepShell>| s.map_or(vec![], |s| s.faces.clone());
+        match entity {
+            Entity::Face(f) | Entity::Loop { face: f, .. } => vec![f],
+            Entity::Edge(e) => users(&|x| x == e),
+            Entity::Vertex(v) => users(&|x| match brep.edges[x.0].span {
+                crate::brep::EdgeSpan::Bounded { vertices, .. } => vertices.contains(&v),
+                crate::brep::EdgeSpan::Ring => false,
+            }),
+            Entity::Shell { solid, shell } => {
+                let s = &brep.solids[solid];
+                first(if shell == 0 {
+                    Some(&s.outer)
+                } else {
+                    s.cavities.get(shell - 1)
+                })
+            }
+            Entity::Solid(solid) => first(Some(&brep.solids[solid].outer)),
+        }
+    };
+    let [a, b] = entities.map(around);
+    let pick = |of: &[FaceIx], not: &[FaceIx]| {
+        let own = of.iter().find(|f| !not.contains(f));
+        own.or(of.first()).copied().unwrap_or(FaceIx(0))
+    };
+    [pick(&a, &b), pick(&b, &a)]
 }

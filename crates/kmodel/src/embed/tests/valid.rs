@@ -312,6 +312,95 @@ fn offsets_and_shells_are_certified() {
     all_certified(&solids);
 }
 
+/// The octants of a rounded box, on spheres whose frames are turned by an
+/// eighth so that their circles run through every axis and diagonal.
+#[test]
+fn ball_corners_in_any_frame_are_certified() {
+    use crate::blend::{EdgeBlend, blend_edges};
+    let brick = bx([0.0; 3], [4.0, 3.0, 2.0]);
+    let every: Vec<EdgeIx> = (0..brick.edges.len()).map(EdgeIx).collect();
+    let round = blend_edges(&brick, &every, EdgeBlend::Fillet { radius: 0.3 }).unwrap();
+    let h = core::f64::consts::FRAC_1_SQRT_2;
+    let mut solids = Vec::new();
+    for (k, (z, x)) in [
+        (v3(0.0, h, h), v3(1.0, 0.0, 0.0)),
+        (v3(h, 0.0, h), v3(0.0, 1.0, 0.0)),
+        (v3(h, h, 0.0), v3(0.0, 0.0, 1.0)),
+        (v3(0.0, 0.6, 0.8), v3(0.0, 0.8, -0.6)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut turned = round.clone();
+        let mut count = 0;
+        for s in &mut turned.surfaces {
+            if let BrepSurface::Sphere(ball) = s {
+                let frame = Frame::new(ball.frame().origin(), z, x).unwrap();
+                *s =
+                    BrepSurface::Sphere(kgeom::surface::Sphere::new(frame, ball.radius()).unwrap());
+                count += 1;
+            }
+        }
+        assert_eq!(count, 8);
+        solids.push((format!("turned {k}"), turned));
+    }
+    all_certified(&solids);
+}
+
+/// Bends of more than half a turn: no plane separates such a bend from the
+/// straight, or from the bend out of its plane, that it runs into.
+#[test]
+fn bends_beyond_half_a_turn_are_certified() {
+    let line = |length: f64| PathPiece::Line { length };
+    let arc = |radius: f64, angle: f64, x: f64, y: f64| PathPiece::Arc {
+        radius,
+        angle,
+        toward: Vec2::new(x, y),
+    };
+    let paths = [
+        (
+            "hook",
+            vec![line(4.0), arc(2.0, 1.5 * PI, 1.0, 0.0), line(0.8)],
+        ),
+        (
+            "oblique hook",
+            vec![line(1.0), arc(2.0, 1.3 * PI, 0.6, 0.8), line(1.5)],
+        ),
+        (
+            "two hooks",
+            vec![arc(2.0, 1.4 * PI, 1.0, 0.0), arc(2.2, 1.2 * PI, -1.0, 0.0)],
+        ),
+        (
+            "knot",
+            vec![arc(2.0, 1.2 * PI, 1.0, 0.0), arc(2.0, 1.2 * PI, 0.0, 1.0)],
+        ),
+    ];
+    // Every path with one section, every section once: the producer itself
+    // certifies the solid as built, so the tilted copy is what is left.
+    let [_, tilt] = placements();
+    let sections = sections();
+    let mut count = 0;
+    for (section, path) in [
+        ("disc", "hook"),
+        ("disc", "oblique hook"),
+        ("disc", "two hooks"),
+        ("disc", "knot"),
+        ("tube", "hook"),
+        ("drilled", "oblique hook"),
+        ("stadium", "two hooks"),
+        ("slotted", "hook"),
+    ] {
+        let (_, profile) = sections.iter().find(|(name, _)| *name == section).unwrap();
+        let (_, pieces) = paths.iter().find(|(name, _)| *name == path).unwrap();
+        let brep = sweep_profile(&Frame::world(), profile, pieces);
+        let brep = brep.unwrap_or_else(|e| panic!("{section} {path}: {e:?}"));
+        let tilted = check(&transform(&brep, &tilt).unwrap());
+        assert!(tilted.is_ok(), "{section} {path} tilted: {tilted:?}");
+        count += 1;
+    }
+    assert_eq!(count, 8);
+}
+
 #[test]
 fn hundreds_of_faces_are_certified() {
     // A prism with 120 sides and a plate with an 8 × 8 grid of holes.
