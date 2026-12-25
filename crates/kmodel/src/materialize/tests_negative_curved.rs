@@ -145,9 +145,16 @@ fn wrong_face_senses_are_refused() {
         let band = face_on(&frustum, |s| matches!(s, BrepSurface::Cone(_)));
         frustum.faces[band.0].sense = Sense::Reversed;
         assert!(
-            matches!(lower(&frustum, false), Err(MaterializeError::ChartLayout { face, .. }) if face == band),
+            matches!(lower(&frustum, false), Err(MaterializeError::Check(BrepCheckError::FaceAreaNotPositive(face))) if face == band),
             "{:?}",
             lower(&frustum, false)
+        );
+        // The general tier's own planner (without the orientation gate)
+        // refuses the contradicting ring order as well.
+        assert!(
+            matches!(lower(&frustum, true), Err(MaterializeError::ChartLayout { face, .. }) if face == band),
+            "{:?}",
+            lower(&frustum, true)
         );
         // A whole sphere and a whole torus facing inward as exterior shells.
         for mut closed in [
@@ -158,13 +165,24 @@ fn wrong_face_senses_are_refused() {
             assert!(
                 matches!(
                     lower(&closed, false),
+                    Err(MaterializeError::Check(BrepCheckError::ShellVolumeSign {
+                        solid: 0,
+                        shell: 0
+                    }))
+                ),
+                "{:?}",
+                lower(&closed, false)
+            );
+            assert!(
+                matches!(
+                    lower(&closed, true),
                     Err(MaterializeError::FaceSense {
                         face: FaceIx(0),
                         ..
                     })
                 ),
                 "{:?}",
-                lower(&closed, false)
+                lower(&closed, true)
             );
         }
     }
@@ -217,34 +235,26 @@ fn open_curved_shells_are_refused() {
 }
 
 /// A spherical cap whose sphere face alone is flipped has no local
-/// contradiction (the face becomes the complementary region and the shell
-/// an inside-out closed surface), so lowering succeeds; the store's Full
-/// check then faults the shell orientation and the commit is refused.
+/// contradiction (the face becomes the complementary region with inward
+/// normal): its shell then integrates to the cap volume minus the ball's,
+/// which is negative, and the orientation gate refuses it before any
+/// allocation.
 #[test]
-fn an_inside_out_cap_is_refused_at_full_commit() {
-    use ktopo::transaction::FullCommitRequirement;
+fn an_inside_out_cap_is_refused_before_allocation() {
     for frame in frames() {
         let mut brep = sphere_slab(&frame, [0.6, 0.0, 0.8], 1.3, &[0.2]);
         let face = face_on(&brep, |s| matches!(s, BrepSurface::Sphere(_)));
         brep.faces[face.0].sense = Sense::Reversed;
-        let mut store = Store::new();
-        let mut transaction = store.transaction().unwrap();
-        let lowered =
-            materialize_with_report(&mut transaction, &brep, Tolerances::default()).unwrap();
-        let decision = transaction
-            .commit_full(
-                &[lowered[0].body],
-                FullCommitRequirement::AllowIndeterminate,
-            )
-            .unwrap();
-        assert!(!decision.is_committed());
-        let report = decision.checks()[0].report();
         assert!(
-            report
-                .faults
-                .iter()
-                .any(|fault| fault.kind == ktopo::check::FaultKind::ShellOrientation),
-            "{report:?}"
+            matches!(
+                lower(&brep, false),
+                Err(MaterializeError::Check(BrepCheckError::ShellVolumeSign {
+                    solid: 0,
+                    shell: 0
+                }))
+            ),
+            "{:?}",
+            lower(&brep, false)
         );
     }
 }

@@ -21,8 +21,10 @@
 //!    adjacent faces is allowed.
 //!
 //! The tier is chosen for the whole form before any allocation, so a
-//! refusal never leaves partial topology behind. [`check_brep`] gates both
-//! tiers: no form that violates a neutral-form convention is lowered.
+//! refusal never leaves partial topology behind. [`check_brep`] and
+//! [`check_orientation`] gate both tiers: no form that violates a
+//! neutral-form convention, or whose face senses or shell orientations
+//! contradict their loops and roles, is lowered.
 //!
 //! Pcurves are derived from the carrier classes in both tiers:
 //!
@@ -63,7 +65,7 @@ use ktopo::transaction::{LineageEvent, Transaction};
 use crate::brep::{
     Brep, BrepCurve, BrepShell, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx, VertexIx,
 };
-use crate::check::{BrepCheckError, FULL_TURN, check_brep};
+use crate::check::{BrepCheckError, FULL_TURN, check_brep, check_orientation};
 
 pub(crate) mod charts;
 mod curved;
@@ -87,6 +89,8 @@ mod tests_lineage;
 mod tests_negative;
 #[cfg(test)]
 mod tests_negative_curved;
+#[cfg(test)]
+mod tests_orientation;
 #[cfg(test)]
 mod tests_sphere_arcs;
 #[cfg(test)]
@@ -234,6 +238,7 @@ pub fn materialize_with_report(
     tolerances: Tolerances,
 ) -> Result<Vec<MaterializedBody>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
+    check_orientation(brep, tolerances).map_err(MaterializeError::Check)?;
     let tolerance = tolerances.linear();
     let tier = match certified_plan(transaction, brep, tolerance) {
         Some(plan) => {
