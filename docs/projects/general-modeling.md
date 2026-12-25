@@ -199,7 +199,12 @@ is Indeterminate and body properties are refused.
 - `boolean::point_in_brep(&Brep, Point3) -> Result<bool, BooleanError>`:
   certified membership (errors on or near the boundary).
 - `measure::{volume, area, mass_properties, face_terms, shell_volume}`:
-  closed-form divergence/Green integrals (exact arc and band terms).
+  divergence/Green integrals. Planar faces with line/circle edges and
+  cylinder faces with rulings/coaxial circles are closed-form; ellipse
+  edges and every cone, sphere and torus face (any conic boundary, apex
+  and pole containing, inward facing, zero-loop) use adaptive
+  Gauss–Legendre boundary integrals in the surface-of-revolution chart
+  (`measure/revolved.rs`), matching closed forms to `1e-12` relative.
 - `numeric`: the single three-way policy. `EPS_ON = 1e-8` (same),
   `EPS_OFF = 1e-7` (distinct), guard band between them refuses; interval
   enclosures for every coincidence, containment, distance and crossing-side
