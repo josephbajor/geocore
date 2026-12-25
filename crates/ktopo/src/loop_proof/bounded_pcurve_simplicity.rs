@@ -13,6 +13,7 @@ use kgeom::vec::Point2;
 
 #[cfg(test)]
 mod certified_join_tests;
+pub(super) mod crossing_parity;
 
 const MAX_SAFE_SCALAR: f64 = f64::from_bits(((1023 + 450) as u64) << 52);
 const MIN_SAFE_SCALAR: f64 = f64::from_bits(((1023 - 450) as u64) << 52);

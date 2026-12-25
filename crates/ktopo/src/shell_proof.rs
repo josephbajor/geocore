@@ -14,9 +14,11 @@ use crate::incidence::{
     IncidenceCertification, certify_edge_surface_incidence, exact_line_carrier,
 };
 use crate::incidence_authority::{WholeFinIncidence, certify_whole_fin_incidence};
+#[cfg(test)]
+use crate::loop_proof::certify_loop_containment;
 use crate::loop_proof::{
-    LoopContainment, LoopSimplicity, certify_face_loop_layout, certify_loop_containment,
-    certify_loop_orientation, certify_loop_simplicity,
+    LoopContainment, LoopSimplicity, certify_face_loop_layout, certify_loop_orientation,
+    certify_loop_simplicity,
 };
 use crate::store::Store;
 use kcore::error::Result;
@@ -150,7 +152,8 @@ fn certify_shell_impl(
         for &loop_id in &face.loops {
             simple &= certify_loop_simplicity(store, loop_id)? == LoopSimplicity::Certified;
         }
-        let contained = certify_loop_containment(store, &face.loops)? == LoopContainment::Certified;
+        let contained =
+            certify_face_loop_layout(store, shell.faces[0])? == LoopContainment::Certified;
         return Ok(ShellCertification {
             embedding: if planar && simple && contained {
                 ShellEmbedding::Certified

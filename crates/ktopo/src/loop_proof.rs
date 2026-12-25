@@ -11,6 +11,9 @@
 mod analytic_face_layout;
 pub(crate) mod bounded_pcurve_integral;
 pub(crate) mod bounded_pcurve_simplicity;
+mod general_plane_layout;
+#[cfg(test)]
+mod general_plane_layout_tests;
 #[cfg(test)]
 mod periodic_lift_tests;
 mod periodic_line_loop;
@@ -26,6 +29,10 @@ use self::bounded_pcurve_integral::{
 use self::bounded_pcurve_simplicity::{
     BoundedLoopSimplicity, BoundedLoopSpan, CertifiedBoundedLoopJoin,
     certify_bounded_loop_simplicity,
+};
+use self::general_plane_layout::charge_general_plane_layout_work;
+pub(crate) use self::general_plane_layout::{
+    LoopLayoutViolation, PlaneLayoutVerdict, certify_general_plane_layout,
 };
 use self::periodic_line_loop::certify_piecewise_periodic_line_loop;
 pub(crate) use self::periodic_line_loop::{
@@ -77,6 +84,8 @@ pub(crate) enum LoopContainment {
     /// At least one loop representation is outside this proof slice or the
     /// supported strict-containment relation was not established.
     Indeterminate,
+    /// A complete certified layout proof found a violation.
+    Violated(LoopLayoutViolation),
 }
 
 /// Exact planar straight-loop orientation and outer-loop evidence.
@@ -807,6 +816,14 @@ pub(crate) fn certify_face_loop_layout(
     store: &Store,
     face_id: crate::entity::FaceId,
 ) -> Result<LoopContainment> {
+    certify_face_loop_layout_impl(store, face_id, None)
+}
+
+fn certify_face_loop_layout_impl(
+    store: &Store,
+    face_id: crate::entity::FaceId,
+    scope: Option<&mut kcore::operation::OperationScope<'_, '_>>,
+) -> Result<LoopContainment> {
     let face = store.get(face_id)?;
     if face.loops.len() < 2 {
         return Ok(LoopContainment::Certified);
@@ -819,7 +836,22 @@ pub(crate) fn certify_face_loop_layout(
         {
             return Ok(LoopContainment::Certified);
         }
-        return Ok(LoopContainment::Indeterminate);
+        // The general proof runs only after every specialized proof, so the
+        // outcomes and work of faces those proofs certify are unchanged.
+        if let Some(scope) = scope {
+            charge_general_plane_layout_work(store, face_id, scope)?;
+        }
+        return Ok(match certify_general_plane_layout(store, face_id)? {
+            PlaneLayoutVerdict::Embedded {
+                misoriented: None, ..
+            } => LoopContainment::Certified,
+            PlaneLayoutVerdict::Embedded {
+                misoriented: Some(loop_id),
+                ..
+            } => LoopContainment::Violated(LoopLayoutViolation::WrongOrientation(loop_id)),
+            PlaneLayoutVerdict::Violated(violation) => LoopContainment::Violated(violation),
+            PlaneLayoutVerdict::Indeterminate => LoopContainment::Indeterminate,
+        });
     }
     if crate::shell_proof::bounded_skew_lobe_shell_proof::certify_bounded_skew_corner_face_layout(
         store, face_id,
@@ -851,7 +883,7 @@ pub(crate) fn certify_face_loop_layout_in_scope(
         }
         charge_face_loop_containment_work(scope, face.loops.len(), fin_count)?;
     }
-    certify_face_loop_layout(store, face_id)
+    certify_face_loop_layout_impl(store, face_id, Some(scope))
 }
 
 /// Certify that one circle lies strictly inside one convex polygon.
@@ -1407,7 +1439,16 @@ pub(crate) fn certified_analytic_planar_outer(
     store: &Store,
     face: crate::entity::FaceId,
 ) -> Result<Option<LoopId>> {
-    analytic_face_layout::certify_plane_layout(store, face)
+    if let Some(outer) = analytic_face_layout::certify_plane_layout(store, face)? {
+        return Ok(Some(outer));
+    }
+    // Orientation is deliberately not part of this authority: profile-cap
+    // consumers prove the orientation relation themselves and must be able
+    // to report a misoriented but embedded cap as an orientation fault.
+    Ok(match certify_general_plane_layout(store, face)? {
+        PlaneLayoutVerdict::Embedded { outer, .. } => Some(outer),
+        PlaneLayoutVerdict::Violated(_) | PlaneLayoutVerdict::Indeterminate => None,
+    })
 }
 
 #[cfg(test)]

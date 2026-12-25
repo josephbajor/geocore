@@ -101,3 +101,36 @@ shape is pinned below.
 - Annulus/tube Full proof gaps (shell orientation and self-intersection for
   coaxial bands) belong to rung 2.
 - Merge lineage with more than two sources; vertex lineage.
+
+## General Full proofs (`crates/ktopo`, rung 2)
+
+### Status
+
+- **Plane face loop layout: landed.** Any plane face whose loops are bounded
+  `Line2d` spans, `Circle2d` arcs, and full circles is Full-certified by
+  crossing-parity containment and cross-loop disjointness
+  (`loop_proof/general_plane_layout.rs`), after the older specialized proofs.
+  Proven violations are faults (`FaultKind::FaceLoopLayout`, wrong loop
+  orientation). Non-convex and arc-bearing profile prisms with holes reach
+  Full `Valid` through the mixed profile-prism theorem.
+- **Shell embedding: open.** General Plane/Cylinder shells outside the fixed
+  theorem list stay Full `Indeterminate` (shell orientation and
+  self-intersection gaps); the annulus is the smallest example.
+
+### Evidence
+
+`general_layouts_are_full_valid_with_closed_form_volume`,
+`proven_layout_violations_are_invalid_faults`,
+`wrong_hole_orientation_is_an_orientation_fault`,
+`adversarial_numerics_match_exact_geometry`,
+`circle_witnesses_match_an_exact_l_shape_oracle`.
+
+### Open items
+
+- Contact within pcurve rounding (a hole vertex on an outer edge) is a
+  containment gap, not a fault.
+- Loops without pcurves, ellipse and spline pcurves, cylinder faces.
+- Shell embedding by pairwise face intersection: carrier intersection in each
+  face chart, crossing-interval classification along the carrier, and exact
+  matching against shared edges. It must feed the existing general shell
+  certifiers, not add a cascade step.

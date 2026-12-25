@@ -65,8 +65,8 @@ use crate::incidence::{
     check_pcurve_parameterization,
 };
 use crate::loop_proof::{
-    LoopContainment, LoopSimplicity, certify_face_loop_layout_in_scope, certify_loop_orientation,
-    certify_loop_simplicity, certify_planar_loop_layout,
+    LoopContainment, LoopLayoutViolation, LoopSimplicity, certify_face_loop_layout_in_scope,
+    certify_loop_orientation, certify_loop_simplicity, certify_planar_loop_layout,
 };
 use crate::shell_proof::{ShellEmbedding, ShellOrientation, certify_shell_in_scope};
 use crate::store::{Entity, Store};
@@ -187,6 +187,9 @@ pub enum FaultKind {
     /// A global shell proof found one or more facet normals pointing into
     /// the material.
     ShellOrientation,
+    /// A complete face-loop layout proof found two loops of one face that
+    /// cross or touch, a hole inside another hole, or no unique outer loop.
+    FaceLoopLayout,
 }
 
 /// One checker finding.
@@ -581,15 +584,25 @@ fn collect_full_verification(
                 }
             }
         }
-        if face.loops.len() > 1
-            && certify_face_loop_layout_in_scope(store, face_id, scope)?
-                != LoopContainment::Certified
-        {
-            push(
-                EntityRef::Face(face_id),
-                VerificationGapKind::LoopContainment,
-                None,
-            );
+        if face.loops.len() > 1 {
+            match certify_face_loop_layout_in_scope(store, face_id, scope)? {
+                LoopContainment::Certified => {}
+                LoopContainment::Violated(LoopLayoutViolation::WrongOrientation(loop_id)) => {
+                    faults.push(Fault {
+                        entity: EntityRef::Loop(loop_id),
+                        kind: FaultKind::WrongLoopOrientation,
+                    });
+                }
+                LoopContainment::Violated(_) => faults.push(Fault {
+                    entity: EntityRef::Face(face_id),
+                    kind: FaultKind::FaceLoopLayout,
+                }),
+                LoopContainment::Indeterminate => push(
+                    EntityRef::Face(face_id),
+                    VerificationGapKind::LoopContainment,
+                    None,
+                ),
+            }
         }
     }
 
