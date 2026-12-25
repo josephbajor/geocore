@@ -22,5 +22,6 @@ pub mod normalize;
 pub mod numeric;
 pub mod offset;
 pub mod query;
+pub mod resurface;
 pub mod ssi;
 pub mod transform;

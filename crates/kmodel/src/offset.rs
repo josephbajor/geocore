@@ -8,15 +8,15 @@
 //!   radius and a torus's tube radius change by the natural-normal
 //!   distance; a cone keeps its axis and half-angle and its apex moves
 //!   along the axis.
-//! * **Edges.** An edge between transversally meeting faces becomes the
-//!   meeting curve of the moved faces (coaxial surfaces of revolution meet
-//!   in circles, prismatic surfaces in lines, a plane oblique to a cylinder
-//!   in an ellipse; see [`meet`]). Where two faces meet tangentially (a
-//!   fillet running into a plane or a cylinder) there is no intersection to
-//!   take: the edge's own curve moves along the common normal, and both
-//!   faces must move by the same distance there.
-//! * **Vertices.** A vertex becomes the meeting point of its edges (see
-//!   [`vertex`]).
+//!   A cone face's nappe is read from its boundary.
+//! * **Edges and vertices.** The offset is a carrier substitution
+//!   ([`crate::resurface`]): every edge next to a moved face becomes the
+//!   meeting curve of its two new carriers nearest the old edge (coaxial
+//!   surfaces of revolution meet in circles, prismatic surfaces in lines, a
+//!   plane oblique to a cylinder or a cone in an ellipse, a plane through a
+//!   torus's axis in its tube circles), or, across a tangent junction, their
+//!   contact curve; both faces of a tangent junction must move by the same
+//!   distance. Every vertex is solved again on its new carriers.
 //!
 //! [`shell`] hollows a solid: the inner solid is the same solid with every
 //! kept face moved inward by the wall thickness and every open face moved
@@ -26,16 +26,16 @@
 //!
 //! # Decisions and refusals
 //!
-//! Every metric decision is a guarded three-way comparison (see
-//! [`carrier::decide`]): certified zero within `EPS_ON`, certified signed
-//! beyond `EPS_OFF`, and a typed [`OffsetError::AmbiguousGeometry`] in the
-//! band between. Nothing invalid is returned. Refused, each with its own
+//! Every metric decision is a guarded three-way comparison: certified zero
+//! within `EPS_ON`, certified signed beyond `EPS_OFF`, and a typed
+//! [`OffsetError::AmbiguousGeometry`] in the band between. Nothing invalid is returned. Refused, each with its own
 //! variant: a radius reaching zero or a torus tube its spine; an edge whose
 //! length or arc vanishes, or whose ends overtake each other; faces that no
 //! longer meet; a vertex whose faces no longer pass through one point; a
 //! meeting curve outside lines, circles and ellipses; unequal offsets
-//! across a tangent junction; a face whose signed area or a solid whose
-//! volume is no longer positive; and a result that fails [`check_brep`].
+//! across a tangent junction; a cone face reaching its apex; a face whose
+//! signed area or a solid whose volume is no longer positive; and a result
+//! that fails [`check_brep`] or [`crate::check::check_orientation`].
 //!
 //! Where several meeting curves exist, the one nearest the old edge must be
 //! certified nearer than every other. A moved vertex is the root Newton
@@ -48,200 +48,37 @@
 //! # What is not detected
 //!
 //! Self-intersection is detected only where it shows locally: at a moved
-//! edge or vertex (reversal, collapse, splitting) and in the sign of each
-//! face's area and the solid's volume. **Global** self-intersection is not
+//! edge or vertex (reversal, collapse, splitting), where the loops of a
+//! planar face cross or leave each other, and in the sign of each face's
+//! area and the solid's volume. **Global** self-intersection is not
 //! detected: two faces that share no edge or vertex may pass through each
 //! other — a wall offset through an opposite, unconnected wall of a thin
-//! U-section, a boss grown into a remote feature, or a face swept across an
-//! inner loop of another face — and the result then still satisfies
+//! U-section, a boss grown into a remote feature, a pocket floor pushed
+//! through the far side — and the result then still satisfies
 //! [`check_brep`] but is not an embedded solid. [`shell`] inherits this for
 //! its inner solid; the Boolean then operates on a self-intersecting
 //! operand and its result is not meaningful.
 
-use core::fmt;
-
 use kcore::tolerance::Tolerances;
-use ktopo::entity::Sense;
 
-use crate::boolean::{BoolOp, BooleanError, boolean};
-use crate::brep::{Brep, BrepEdge, BrepFace, BrepSurface, EdgeIx, FaceIx, SurfaceIx, VertexIx};
-use crate::check::{BrepCheckError, check_brep};
+use crate::boolean::{BoolOp, boolean};
+use crate::brep::{Brep, EdgeIx, FaceIx};
+use crate::check::check_brep;
+use crate::resurface::carrier::surface_origin;
+use crate::resurface::{
+    cone_nappe, edge_samples, edge_users, face_changes, listed, model_scale, substitute,
+    tangent_junction,
+};
 
 mod carrier;
-mod meet;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_shell;
-mod vertex;
 
-/// Typed refusal of a face offset or a shell.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum OffsetError {
-    /// The input violates the neutral-form conventions.
-    InvalidInput(BrepCheckError),
-    /// A listed face is not a face of the input.
-    UnknownFace(FaceIx),
-    /// A face is listed twice.
-    DuplicateFace(FaceIx),
-    /// An offset distance is not finite, or a wall thickness is not
-    /// positive and finite.
-    InvalidDistance(f64),
-    /// Every face of the solid is open: no wall would remain.
-    NothingLeft,
-    /// A face's carrier vanishes: a radius reaches zero, or a torus tube
-    /// reaches its spine.
-    SurfaceCollapses {
-        /// The face whose carrier vanishes.
-        face: FaceIx,
-    },
-    /// An edge's length, arc or circle radius vanishes.
-    EdgeCollapses {
-        /// The vanishing edge.
-        edge: EdgeIx,
-    },
-    /// An edge's ends overtake each other: the edge would reverse.
-    EdgeReverses {
-        /// The reversing edge.
-        edge: EdgeIx,
-    },
-    /// The faces of a tangent junction move by different distances, so the
-    /// junction cannot stay an edge of both.
-    UnequalTangentOffsets {
-        /// The tangent edge.
-        edge: EdgeIx,
-    },
-    /// The moved faces of an edge meet in a curve outside lines, circles
-    /// and ellipses (or a tangent junction offset leaves them).
-    NonRepresentableMeeting {
-        /// The edge.
-        edge: EdgeIx,
-        /// What makes the meeting curve unrepresentable.
-        what: &'static str,
-    },
-    /// The moved faces of an edge no longer meet.
-    FacesNoLongerMeet {
-        /// The edge.
-        edge: EdgeIx,
-    },
-    /// The moved faces around a vertex no longer pass through one point.
-    VertexUnresolved {
-        /// The vertex.
-        vertex: VertexIx,
-    },
-    /// A face's signed area is no longer positive: its loops reversed.
-    FaceInverted {
-        /// The inverted face.
-        face: FaceIx,
-    },
-    /// The result's enclosed volume is no longer positive.
-    VolumeNotPositive,
-    /// A guarded comparison landed in the guard band.
-    AmbiguousGeometry {
-        /// The undecided predicate.
-        predicate: &'static str,
-        /// A model-space point near the ambiguity.
-        at: [f64; 3],
-    },
-    /// The assembled result violates the neutral-form conventions.
-    InvalidResult(BrepCheckError),
-    /// The Boolean difference that hollows the solid refused.
-    Boolean(BooleanError),
-}
-
-impl fmt::Display for OffsetError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "face offset refused: {self:?}")
-    }
-}
-
-impl std::error::Error for OffsetError {}
-
-/// One face's carrier before and after the move.
-#[derive(Debug, Clone, Copy)]
-struct FaceMove {
-    /// Old carrier.
-    old: BrepSurface,
-    /// Moved carrier.
-    new: BrepSurface,
-    /// `+1` when the outward normal is the natural normal, `-1` otherwise.
-    sign: f64,
-    /// Signed outward distance.
-    offset: f64,
-}
-
-fn sense_sign(sense: Sense) -> f64 {
-    match sense {
-        Sense::Forward => 1.0,
-        Sense::Reversed => -1.0,
-    }
-}
-
-/// Per-face outward distances from a list, refusing unknown and repeated
-/// faces and non-finite distances.
-fn face_distances(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Vec<f64>, OffsetError> {
-    let mut distances = vec![0.0; brep.faces.len()];
-    let mut seen = vec![false; brep.faces.len()];
-    for &(face, distance) in offsets {
-        if face.0 >= brep.faces.len() {
-            return Err(OffsetError::UnknownFace(face));
-        }
-        if seen[face.0] {
-            return Err(OffsetError::DuplicateFace(face));
-        }
-        if !distance.is_finite() {
-            return Err(OffsetError::InvalidDistance(distance));
-        }
-        seen[face.0] = true;
-        distances[face.0] = distance;
-    }
-    Ok(distances)
-}
-
-/// Model scale for rounding guards: the largest coordinate or radius.
-fn model_scale(brep: &Brep) -> f64 {
-    let vertices = brep.vertices.iter().map(|v| v.point.norm());
-    let surfaces = brep.surfaces.iter().map(carrier::surface_extent);
-    vertices.chain(surfaces).fold(1.0, f64::max)
-}
-
-/// The two faces using each edge (the input is checked to be manifold).
-fn edge_users(brep: &Brep) -> Vec<[FaceIx; 2]> {
-    let mut users = vec![Vec::with_capacity(2); brep.edges.len()];
-    for (index, face) in brep.faces.iter().enumerate() {
-        for boundary in &face.loops {
-            for edge_use in &boundary.uses {
-                users[edge_use.edge.0].push(FaceIx(index));
-            }
-        }
-    }
-    users
-        .into_iter()
-        .map(|faces| match faces[..] {
-            [a, b] => [a, b],
-            _ => [FaceIx(0), FaceIx(0)],
-        })
-        .collect()
-}
-
-/// Three points along an old edge: its ends and middle, or a ring's thirds.
-fn edge_samples(brep: &Brep, edge: &BrepEdge) -> Vec<kgeom::vec::Vec3> {
-    let curve = &brep.curves[edge.curve.0];
-    let parameters = match edge.span {
-        crate::brep::EdgeSpan::Bounded { range, .. } => {
-            [range.0, 0.5 * (range.0 + range.1), range.1]
-        }
-        crate::brep::EdgeSpan::Ring => {
-            let third = core::f64::consts::TAU / 3.0;
-            [0.0, third, 2.0 * third]
-        }
-    };
-    parameters
-        .iter()
-        .map(|&t| carrier::curve_eval(curve, t).0)
-        .collect()
-}
+/// Typed refusal of a face offset or a shell: the refusals of a carrier
+/// substitution.
+pub use crate::resurface::ResurfaceError as OffsetError;
 
 /// Move each listed face along its outward normal by its signed distance.
 ///
@@ -251,20 +88,23 @@ fn edge_samples(brep: &Brep, edge: &BrepEdge) -> Vec<kgeom::vec::Vec3> {
 /// module documentation for the construction, the refusals and the
 /// self-intersection that is not detected.
 pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, OffsetError> {
-    let tolerances = Tolerances::default();
-    check_brep(brep, tolerances).map_err(OffsetError::InvalidInput)?;
-    let distances = face_distances(brep, offsets)?;
+    check_brep(brep, Tolerances::default()).map_err(OffsetError::InvalidInput)?;
+    let distances = listed(brep, offsets)?;
+    if let Some(&(_, bad)) = offsets.iter().find(|(_, d)| !d.is_finite()) {
+        return Err(OffsetError::InvalidDistance(bad));
+    }
     let scale = model_scale(brep);
-
-    let mut moves = Vec::with_capacity(brep.faces.len());
+    let mut new = vec![None; brep.faces.len()];
     for (index, face) in brep.faces.iter().enumerate() {
+        let offset = distances[index].unwrap_or(0.0);
+        if offset == 0.0 {
+            continue;
+        }
         let old = brep.surfaces[face.surface.0];
-        let sign = sense_sign(face.sense);
-        let offset = distances[index];
-        let new = if offset == 0.0 {
-            old
-        } else {
-            match carrier::move_surface(&old, offset * sign, scale) {
+        let sign = crate::resurface::sense_sign(face.sense);
+        let nappe = cone_nappe(brep, FaceIx(index), scale)?.unwrap_or(1.0);
+        new[index] = Some(
+            match carrier::move_surface(&old, offset * sign, nappe, scale) {
                 carrier::Moved::Surface(surface) => surface,
                 carrier::Moved::Collapsed => {
                     return Err(OffsetError::SurfaceCollapses {
@@ -274,95 +114,24 @@ pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, Offs
                 carrier::Moved::Ambiguous => {
                     return Err(OffsetError::AmbiguousGeometry {
                         predicate: "radius of a moved face",
-                        at: carrier::surface_origin(&old).to_array(),
+                        at: surface_origin(&old).to_array(),
                     });
                 }
-            }
-        };
-        moves.push(FaceMove {
-            old,
-            new,
-            sign,
-            offset,
-        });
+            },
+        );
     }
-
-    let users = edge_users(brep);
-    let mut curves = Vec::with_capacity(brep.edges.len());
-    for (index, edge) in brep.edges.iter().enumerate() {
-        let old = brep.curves[edge.curve.0];
-        let [a, b] = users[index];
-        if moves[a.0].offset == 0.0 && moves[b.0].offset == 0.0 {
-            curves.push(old);
-            continue;
+    // A tangent junction stays tangent only when both faces move alike.
+    let changes = face_changes(brep, &new);
+    for (index, (edge, [a, b])) in brep.edges.iter().zip(edge_users(brep)).enumerate() {
+        let (da, db) = (distances[a.0].unwrap_or(0.0), distances[b.0].unwrap_or(0.0));
+        let faces = [&changes[a.0], &changes[b.0]];
+        if da != db && tangent_junction(EdgeIx(index), &edge_samples(brep, edge), faces)? {
+            return Err(OffsetError::UnequalTangentOffsets {
+                edge: EdgeIx(index),
+            });
         }
-        let samples = edge_samples(brep, edge);
-        curves.push(meet::edge_curve(
-            EdgeIx(index),
-            &old,
-            &samples,
-            [&moves[a.0], &moves[b.0]],
-            scale,
-        )?);
     }
-
-    let moving = vertex::Moving {
-        brep,
-        users: &users,
-        moves: &moves,
-        curves: &curves,
-        scale,
-    };
-    let vertices = vertex::vertices(&moving)?;
-    let mut edges = Vec::with_capacity(brep.edges.len());
-    for (index, edge) in brep.edges.iter().enumerate() {
-        edges.push(BrepEdge {
-            curve: crate::brep::CurveIx(index),
-            span: vertex::span(&moving, index, edge, &vertices)?,
-            sources: edge.sources.clone(),
-        });
-    }
-    let faces = brep
-        .faces
-        .iter()
-        .enumerate()
-        .map(|(index, face)| BrepFace {
-            surface: SurfaceIx(index),
-            sense: face.sense,
-            loops: face.loops.clone(),
-            sources: face.sources.clone(),
-        })
-        .collect();
-    let out = Brep {
-        surfaces: moves.iter().map(|m| m.new).collect(),
-        curves,
-        vertices,
-        edges,
-        faces,
-        solids: brep.solids.clone(),
-    };
-    check_brep(&out, tolerances).map_err(OffsetError::InvalidResult)?;
-    orientation(&out, scale)?;
-    Ok(out)
-}
-
-/// Every face keeps a positive signed area and the solid a positive volume.
-fn orientation(brep: &Brep, scale: f64) -> Result<(), OffsetError> {
-    let floor = 1e-12 * scale * scale;
-    let mut volume = 0.0;
-    for index in 0..brep.faces.len() {
-        let face = FaceIx(index);
-        let terms = crate::measure::face_terms(brep, index)
-            .map_err(|_| OffsetError::FaceInverted { face })?;
-        if terms.area.is_nan() || terms.area <= floor {
-            return Err(OffsetError::FaceInverted { face });
-        }
-        volume += terms.volume;
-    }
-    if volume.is_nan() || volume <= floor * scale {
-        return Err(OffsetError::VolumeNotPositive);
-    }
-    Ok(())
+    substitute(brep, &new, None)
 }
 
 /// Validated shell inputs: the per-face open flags.

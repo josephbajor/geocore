@@ -98,6 +98,7 @@ KERNEL_PACKAGE_FILES = {
     "src/session.rs",
     "src/lower.rs",
     "src/measure.rs",
+    "src/localop.rs",
     "src/shell.rs",
     "src/query.rs",
     "src/solid.rs",

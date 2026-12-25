@@ -11,16 +11,12 @@
 //! Global self-intersection of an offset is not detected; see
 //! [`kmodel::offset`].
 
-use kcore::operation::OperationScope;
-use kmodel::brep::{Brep, EdgeSpan, FaceIx};
+use kmodel::brep::Brep;
 use kmodel::offset::OffsetError;
 
-use crate::error::EntityKind;
-use crate::lower::Lowered;
-use crate::operation::{
-    BodyCheckReport, ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
-};
-use crate::{BodyId, Error, FaceId, PartEdit, Point3, Result};
+use crate::localop::{Located, Rebuilt};
+use crate::operation::{BodyCheckReport, ChangeJournal, OperationOutcome, OperationSettings};
+use crate::{BodyId, FaceId, PartEdit, Point3, Result};
 
 /// Which side of the boundary a shell's walls are added on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -174,6 +170,23 @@ pub enum ShellRefusal {
         /// A point on the tangent edge.
         at: Point3,
     },
+    /// Moved faces that crossed along an edge would touch along it, or the
+    /// reverse.
+    TangencyChanged {
+        /// A point on the source edge.
+        at: Point3,
+    },
+    /// A conical face would reach its carrier's apex.
+    ApexInFace {
+        /// The face.
+        face: FaceId,
+    },
+    /// The boundary of a planar face would cross itself, or a hole would
+    /// leave its face.
+    BoundaryCrosses {
+        /// The face.
+        face: FaceId,
+    },
     /// Moved faces meet in a curve outside lines, circles and ellipses.
     NonRepresentableMeeting {
         /// A point on the source edge.
@@ -268,87 +281,62 @@ impl ShellOutcome {
     }
 }
 
-/// What a request asks of the neutral layer.
-enum Edit {
-    Offset(Vec<(FaceId, f64)>),
-    Shell {
-        open: Vec<FaceId>,
-        thickness: f64,
-        side: ShellSide,
-    },
-}
-
-fn point(at: [f64; 3]) -> Point3 {
-    Point3::new(at[0], at[1], at[2])
-}
-
 /// The facade refusal of a neutral-layer refusal, located on `source`.
-fn refusal(edit: &PartEdit<'_>, source: &Brep, error: OffsetError) -> ShellRefusal {
-    let face = |ix: FaceIx| {
-        source
-            .faces
-            .get(ix.0)
-            .and_then(|face| face.sources.first())
-            .map(|&raw| FaceId::new(edit.id.clone(), raw))
-    };
-    let edge_point = |ix: kmodel::brep::EdgeIx| {
-        let at = source.edges.get(ix.0).and_then(|edge| match edge.span {
-            EdgeSpan::Bounded { vertices, .. } => source.vertices.get(vertices[0].0),
-            EdgeSpan::Ring => None,
-        });
-        at.map_or(Point3::new(f64::NAN, f64::NAN, f64::NAN), |v| v.point)
-    };
+fn refusal(located: &Located<'_>, error: OffsetError) -> ShellRefusal {
+    use OffsetError as E;
+    use ShellRefusal as R;
+    let on_face = |ix, make: fn(FaceId) -> R| located.face(ix).map_or(R::OutsideDomain, make);
+    let at = |ix| located.edge(ix);
     match error {
-        OffsetError::InvalidInput(_) => ShellRefusal::OutsideDomain,
-        OffsetError::UnknownFace(_) => ShellRefusal::OutsideDomain,
-        OffsetError::DuplicateFace(ix) => match face(ix) {
-            Some(face) => ShellRefusal::DuplicateFace { face },
-            None => ShellRefusal::OutsideDomain,
-        },
-        OffsetError::InvalidDistance(_) => ShellRefusal::InvalidDistance,
-        OffsetError::NothingLeft => ShellRefusal::NothingLeft,
-        OffsetError::SurfaceCollapses { face: ix } => match face(ix) {
-            Some(face) => ShellRefusal::SurfaceCollapses { face },
-            None => ShellRefusal::OutsideDomain,
-        },
-        OffsetError::EdgeCollapses { edge } => ShellRefusal::EdgeCollapses {
-            at: edge_point(edge),
-        },
-        OffsetError::EdgeReverses { edge } => ShellRefusal::EdgeReverses {
-            at: edge_point(edge),
-        },
-        OffsetError::UnequalTangentOffsets { edge } => ShellRefusal::UnequalTangentOffsets {
-            at: edge_point(edge),
-        },
-        OffsetError::NonRepresentableMeeting { edge, .. } => {
-            ShellRefusal::NonRepresentableMeeting {
-                at: edge_point(edge),
-            }
+        E::InvalidInput(_) | E::UnknownFace(_) => R::OutsideDomain,
+        E::DuplicateFace(ix) => on_face(ix, |face| R::DuplicateFace { face }),
+        E::InvalidDistance(_) => R::InvalidDistance,
+        E::NothingLeft => R::NothingLeft,
+        E::SurfaceCollapses { face } => on_face(face, |face| R::SurfaceCollapses { face }),
+        E::ApexInFace { face } => on_face(face, |face| R::ApexInFace { face }),
+        E::BoundaryCrosses { face } => on_face(face, |face| R::BoundaryCrosses { face }),
+        E::EdgeCollapses { edge } => R::EdgeCollapses { at: at(edge) },
+        E::EdgeReverses { edge } => R::EdgeReverses { at: at(edge) },
+        E::UnequalTangentOffsets { edge } => R::UnequalTangentOffsets { at: at(edge) },
+        E::TangencyLost { edge } | E::TangencyGained { edge } => {
+            R::TangencyChanged { at: at(edge) }
         }
-        OffsetError::FacesNoLongerMeet { edge } => ShellRefusal::FacesNoLongerMeet {
-            at: edge_point(edge),
+        E::NonRepresentableMeeting { edge, .. } => R::NonRepresentableMeeting { at: at(edge) },
+        E::FacesNoLongerMeet { edge } => R::FacesNoLongerMeet { at: at(edge) },
+        E::VertexUnresolved { vertex } => R::VertexUnresolved {
+            at: located.vertex(vertex),
         },
-        OffsetError::VertexUnresolved { vertex } => ShellRefusal::VertexUnresolved {
-            at: source
-                .vertices
-                .get(vertex.0)
-                .map_or(Point3::new(f64::NAN, f64::NAN, f64::NAN), |v| v.point),
+        E::FaceInverted { .. } | E::VolumeNotPositive => R::Inverted,
+        E::AmbiguousGeometry { at, .. } => R::AmbiguousGeometry {
+            at: Point3::from_array(at),
         },
-        OffsetError::FaceInverted { .. } | OffsetError::VolumeNotPositive => ShellRefusal::Inverted,
-        OffsetError::AmbiguousGeometry { at, .. } => {
-            ShellRefusal::AmbiguousGeometry { at: point(at) }
-        }
-        OffsetError::Boolean(_) => ShellRefusal::BooleanRefused,
-        _ => ShellRefusal::InvalidResult,
+        E::Boolean(_) => R::BooleanRefused,
+        _ => R::InvalidResult,
     }
 }
 
-/// The neutral face extracted from a store face of the body.
-fn neutral_face(brep: &Brep, face: &FaceId) -> Option<FaceIx> {
-    brep.faces
-        .iter()
-        .position(|candidate| candidate.sources[..] == [face.raw()])
-        .map(FaceIx)
+/// The outcome of a rebuilt body.
+fn outcome(rebuilt: Rebuilt<'_>) -> ShellOutcome {
+    ShellOutcome::Refused(match rebuilt {
+        Rebuilt::Committed {
+            bodies,
+            journal,
+            reports,
+        } => {
+            return ShellOutcome::Created(ShellCreated {
+                bodies,
+                journal,
+                reports,
+            });
+        }
+        Rebuilt::OutsideDomain => ShellRefusal::OutsideDomain,
+        Rebuilt::FaceNotInBody(face) => ShellRefusal::FaceNotInBody { face },
+        Rebuilt::Refused(located, error) => refusal(&located, error),
+        Rebuilt::Empty => ShellRefusal::BooleanRefused,
+        Rebuilt::LoweringRejected => ShellRefusal::LoweringRejected,
+        Rebuilt::FastFaults(fault_count) => ShellRefusal::CandidateTopologyInvalid { fault_count },
+        Rebuilt::FullFaults(reports) => ShellRefusal::FullValidationRejected { reports },
+    })
 }
 
 impl PartEdit<'_> {
@@ -369,7 +357,12 @@ impl PartEdit<'_> {
             offsets,
             settings,
         } = request;
-        self.execute_shell(body, Edit::Offset(offsets), settings)
+        let (faces, distances): (Vec<FaceId>, Vec<f64>) = offsets.into_iter().unzip();
+        let build = |source: &Brep, faces: &[_]| {
+            let moves: Vec<_> = faces.iter().copied().zip(distances).collect();
+            kmodel::offset::offset_faces(source, &moves)
+        };
+        self.rebuild_body(body, &faces, settings, build, outcome)
     }
 
     /// Hollow a body into walls of a given thickness as a new body.
@@ -390,147 +383,27 @@ impl PartEdit<'_> {
             side,
             settings,
         } = request;
-        self.execute_shell(
-            body,
-            Edit::Shell {
-                open,
-                thickness,
-                side,
-            },
-            settings,
-        )
-    }
-
-    fn check_identity(&self, kind: EntityKind, part: &crate::PartId, exists: bool) -> Result<()> {
-        if part != &self.id {
-            return Err(Error::WrongPart {
-                expected: self.id.clone(),
-                actual: part.clone(),
-            });
-        }
-        if exists {
-            Ok(())
-        } else {
-            Err(Error::StaleEntity { kind })
-        }
-    }
-
-    fn execute_shell(
-        &mut self,
-        body: BodyId,
-        edit: Edit,
-        settings: OperationSettings,
-    ) -> Result<OperationOutcome<ShellOutcome>> {
-        let exists = self.state.store.get(body.raw()).is_ok();
-        self.check_identity(EntityKind::Body, body.part(), exists)?;
-        let faces: Vec<&FaceId> = match &edit {
-            Edit::Offset(offsets) => offsets.iter().map(|(face, _)| face).collect(),
-            Edit::Shell { open, .. } => open.iter().collect(),
+        let build = |source: &Brep, open: &[_]| match side {
+            ShellSide::Inward => kmodel::offset::shell(source, open, thickness),
+            ShellSide::Outward => kmodel::offset::shell_outward(source, open, thickness),
         };
-        for face in faces {
-            let exists = self.state.store.get(face.raw()).is_ok();
-            self.check_identity(EntityKind::Face, face.part(), exists)?;
-        }
-
-        let tolerances = settings.tolerances();
-        let context = settings.context(self.policy)?.with_family_budget_defaults(
-            crate::lower::general_budget_defaults(&crate::BooleanBudgetProfile::v1_defaults()),
-        );
-        let mut scope = OperationScope::new(&context);
-        let part = self.id.clone();
-        let result = (|| -> Result<ShellOutcome> {
-            let refused = |refusal| Ok(ShellOutcome::Refused(refusal));
-            let Ok(source) = kmodel::extract::extract_solid(&self.state.store, body.raw()) else {
-                return refused(ShellRefusal::OutsideDomain);
-            };
-            let map = |face: &FaceId| {
-                neutral_face(&source, face)
-                    .ok_or_else(|| ShellRefusal::FaceNotInBody { face: face.clone() })
-            };
-            let built = match &edit {
-                Edit::Offset(offsets) => {
-                    let mut neutral = Vec::with_capacity(offsets.len());
-                    for (face, distance) in offsets {
-                        match map(face) {
-                            Ok(ix) => neutral.push((ix, *distance)),
-                            Err(refusal) => return refused(refusal),
-                        }
-                    }
-                    kmodel::offset::offset_faces(&source, &neutral)
-                }
-                Edit::Shell {
-                    open,
-                    thickness,
-                    side,
-                } => {
-                    let mut neutral = Vec::with_capacity(open.len());
-                    for face in open {
-                        match map(face) {
-                            Ok(ix) => neutral.push(ix),
-                            Err(refusal) => return refused(refusal),
-                        }
-                    }
-                    match side {
-                        ShellSide::Inward => kmodel::offset::shell(&source, &neutral, *thickness),
-                        ShellSide::Outward => {
-                            kmodel::offset::shell_outward(&source, &neutral, *thickness)
-                        }
-                    }
-                }
-            };
-            let brep = match built {
-                Ok(brep) => brep,
-                Err(error) => return refused(refusal(self, &source, error)),
-            };
-            if brep.solids.is_empty() {
-                return refused(ShellRefusal::BooleanRefused);
-            }
-            let lowered = crate::lower::commit_lowered(self, &[&brep], tolerances, &mut scope)?;
-            let adapt = |checks: &[ktopo::transaction::FullBodyCheck]| {
-                checks
-                    .iter()
-                    .map(|check| adapt_transaction_check(&part, check))
-                    .collect::<Vec<_>>()
-            };
-            match lowered {
-                Lowered::Committed {
-                    bodies,
-                    journal,
-                    checks,
-                } => Ok(ShellOutcome::Created(ShellCreated {
-                    bodies: bodies
-                        .into_iter()
-                        .map(|raw| BodyId::new(part.clone(), raw))
-                        .collect(),
-                    journal: ChangeJournal::from_raw(part.clone(), journal),
-                    reports: adapt(&checks),
-                })),
-                Lowered::LoweringRejected(_) => refused(ShellRefusal::LoweringRejected),
-                Lowered::FastFaults(fault_count) => {
-                    refused(ShellRefusal::CandidateTopologyInvalid { fault_count })
-                }
-                Lowered::FullFaults(checks) => refused(ShellRefusal::FullValidationRejected {
-                    reports: adapt(&checks),
-                }),
-            }
-        })();
-        Ok(scope.finish_typed(result))
+        self.rebuild_body(body, &open, settings, build, outcome)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
-        AnalyticSurface, BlockRequest, CheckBodyRequest, CheckLevel, CheckOutcome,
+        AnalyticSurface, BlockRequest, CheckBodyRequest, CheckLevel, CheckOutcome, Error,
         ExportStepRequest, Frame, ImportStepRequest, Kernel, MeasureBodyRequest, PartId,
         PlanarRegion, Point2, RevolveExtent, RevolveRegionRequest, Sense, Session, SphereRequest,
         Vec3,
     };
 
-    const PI: f64 = core::f64::consts::PI;
+    pub(crate) const PI: f64 = core::f64::consts::PI;
 
-    fn frames() -> [Frame; 2] {
+    pub(crate) fn frames() -> [Frame; 2] {
         [
             Frame::world(),
             Frame::new(
@@ -542,7 +415,7 @@ mod tests {
         ]
     }
 
-    fn close(actual: f64, expected: f64, what: &str) {
+    pub(crate) fn close(actual: f64, expected: f64, what: &str) {
         assert!(
             (actual - expected).abs() <= 1e-10 * expected.abs(),
             "{what}: {actual} vs {expected}"
@@ -550,7 +423,7 @@ mod tests {
     }
 
     /// The planar face whose outward normal is `dir`, farthest along it.
-    fn facing(session: &Session, part: &PartId, body: &BodyId, dir: Vec3) -> FaceId {
+    pub(crate) fn facing(session: &Session, part: &PartId, body: &BodyId, dir: Vec3) -> FaceId {
         let part = session.part(part.clone()).unwrap();
         let mut best: Option<(f64, FaceId)> = None;
         for face in part.body(body.clone()).unwrap().faces().unwrap() {
@@ -572,7 +445,7 @@ mod tests {
         best.expect("a face facing that way").1
     }
 
-    fn measure(session: &Session, part: &PartId, body: &BodyId) -> (f64, f64) {
+    pub(crate) fn measure(session: &Session, part: &PartId, body: &BodyId) -> (f64, f64) {
         let outcome = session
             .part(part.clone())
             .unwrap()
@@ -614,7 +487,12 @@ mod tests {
 
     /// Measures equal the closed forms, the body is Fast valid, and its
     /// STEP export reads back with the same measures.
-    fn assert_body(session: &mut Session, part: &PartId, body: &BodyId, expected: (f64, f64)) {
+    pub(crate) fn assert_body(
+        session: &mut Session,
+        part: &PartId,
+        body: &BodyId,
+        expected: (f64, f64),
+    ) {
         let (volume, area) = measure(session, part, body);
         close(volume, expected.0, "volume");
         close(area, expected.1, "area");

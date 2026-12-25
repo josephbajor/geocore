@@ -271,6 +271,7 @@ mod id;
 mod interchange;
 mod intersection;
 mod iter;
+mod localop;
 mod lower;
 mod measure;
 mod operation;
@@ -334,6 +335,10 @@ pub use interchange::{
 pub use iter::{
     BodyIds, CurveIds, EdgeIds, FaceIds, FinIds, LoopIds, PartIds, PcurveIds, RegionIds, ShellIds,
     SurfaceIds, VertexIds,
+};
+pub use localop::{
+    DraftFacesRequest, LocalOpCreated, LocalOpOutcome, LocalOpRefusal, MoveFacesRequest,
+    ReplaceFaceRequest,
 };
 pub use measure::{
     BodyInertia, BodyMeasure, BodyMeasureOutcome, BodyMeasureRefusal, MeasureBodyRequest,
