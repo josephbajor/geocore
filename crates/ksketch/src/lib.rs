@@ -4,3 +4,82 @@
 //! lines, circles, arcs), geometric and dimensional constraints, a
 //! deterministic numerical solver with degree-of-freedom diagnostics, and
 //! closed-profile extraction for sweep features.
+//!
+//! * [`Sketch`] - entities and constraints with stable ids, editing, read
+//!   access, and exact rebuild through [`SketchSnapshot`].
+//! * [`Constraint`] - constraint kinds; residuals are documented in
+//!   [`residual`].
+//! * [`Sketch::solve`] / [`Sketch::drag`] - failure-atomic minimum-norm
+//!   Levenberg-Marquardt ([`solve`] documents the convergence contract).
+//! * [`Sketch::diagnose`] - DOF, redundant and conflicting constraints
+//!   ([`diagnose`] documents the procedure).
+//! * [`Sketch::profiles`] - closed regions for extrude/revolve
+//!   ([`profile`] documents the rules).
+//!
+//! # Example
+//!
+//! ```
+//! use ksketch::{Constraint, ConstraintStatus, Sketch, SolveOptions, SolveStatus};
+//!
+//! // A rough quadrilateral, constrained into a 4 x 2 rectangle.
+//! let mut s = Sketch::new();
+//! let p: Vec<_> = [(0.0, 0.0), (3.5, 0.2), (3.8, 2.4), (0.1, 1.7)]
+//!     .iter()
+//!     .map(|&(x, y)| s.add_point(x, y).unwrap())
+//!     .collect();
+//! let l: Vec<_> = (0..4)
+//!     .map(|i| s.add_line(p[i], p[(i + 1) % 4], false).unwrap())
+//!     .collect();
+//! s.fix_point(p[0]).unwrap();
+//! for (i, &line) in l.iter().enumerate() {
+//!     let c = if i % 2 == 0 {
+//!         Constraint::Horizontal { line }
+//!     } else {
+//!         Constraint::Vertical { line }
+//!     };
+//!     s.add_constraint(c).unwrap();
+//! }
+//! let width = s.add_constraint(Constraint::Length { line: l[0], value: 4.0 }).unwrap();
+//! s.add_constraint(Constraint::Length { line: l[1], value: 2.0 }).unwrap();
+//!
+//! let report = s.solve(&SolveOptions::default());
+//! assert_eq!(report.status, SolveStatus::Solved);
+//! let diagnostics = report.diagnostics.unwrap();
+//! assert_eq!(diagnostics.status, ConstraintStatus::FullyConstrained);
+//! let corner = s.point(p[2]).unwrap();
+//! assert!((corner.x - 4.0).abs() < 1e-9 && (corner.y - 2.0).abs() < 1e-9);
+//!
+//! // Change a dimension and re-solve; then extract the closed profile.
+//! s.set_dimension(width, 5.0).unwrap();
+//! assert_eq!(s.solve(&SolveOptions::default()).status, SolveStatus::Solved);
+//! let profiles = s.profiles().unwrap();
+//! assert_eq!(profiles.len(), 1);
+//! assert_eq!(profiles[0].outer.segments.len(), 4);
+//! ```
+
+mod constraint;
+pub mod diagnose;
+mod dual;
+mod entity;
+mod error;
+mod id;
+mod incidence;
+mod linalg;
+pub mod profile;
+pub mod residual;
+mod sketch;
+pub mod solve;
+mod system;
+
+#[cfg(test)]
+mod tests;
+
+pub use constraint::{Constraint, TangencyKind};
+pub use diagnose::{ConstraintStatus, Diagnostics, PointFreedom};
+pub use entity::{Arc, Circle, CurveId, Line, Point};
+pub use error::{ProfileError, SketchError, error_code};
+pub use id::{ArcId, CircleId, ConstraintId, ID_LIMIT, LineId, PointId};
+pub use linalg::{RANK_TOLERANCE, STEP_RANK_TOLERANCE};
+pub use profile::{PROFILE_TOLERANCE, Profile, ProfileLoop, ProfileSegment, ProfileSource};
+pub use sketch::{Sketch, SketchSnapshot};
+pub use solve::{DRAG_WEIGHT, SolveOptions, SolveReport, SolveStatus, StallCause};
