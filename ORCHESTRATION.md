@@ -41,7 +41,11 @@ a parametric part. The queue head is the next unfinished rung:
 4. **Feature history** (`crates/kfeature`). Parameters and expressions,
    ordered features, persistent naming from lineage journals, deterministic
    regeneration, and a document format.
-5. **Local features and carrier breadth.** Chamfer, fillet, shell, patterns;
+5. **Open interchange** (`crates/kstep`). STEP AP214 import and export over
+   the neutral form. It also carries rung 1's independent oracle: results are
+   read back and measured by OpenCascade, and
+   `crates/kmodel/tests/fixtures/csg` pins its reference values.
+6. **Local features and carrier breadth.** Chamfer, fillet, shell, patterns;
    then ellipse edges and cone/sphere/torus faces in rung 1.
 
 The **first boolean ladder** (roadmap tranche 3) is paused at rung 4
