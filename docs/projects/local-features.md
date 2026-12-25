@@ -104,3 +104,75 @@ the facade's lowering path, like the general Boolean.
   form refuse `OutsideDomain`; non-uniform scale is not a similarity and is
   not offered; the engine refuses partial-turn revolves whose end faces
   carry arcs, so their mirrors are checked by measures only.
+
+## Face offsets and shell
+
+- Contract: `kmodel::offset::{offset_faces, shell, shell_outward}` move
+  chosen faces along their normals and keep the topology. A plane shifts, a
+  cylinder, sphere or torus tube changes radius, a cone keeps its angle.
+  Each edge is recomputed as the meeting curve of its moved faces (coaxial
+  surfaces of revolution: circles; prismatic: lines; plane and oblique
+  cylinder: an ellipse) or, across a tangent junction, as the offset of the
+  old curve (equal distances required). Vertices are solved on a third face
+  and certified on every carrier around them. Decisions use the engine's
+  guard band; collapse, reversal, unrepresentable meetings and faces that
+  stop meeting are typed `OffsetError`s. `shell` subtracts the solid with
+  kept faces moved in by the wall and open faces moved out. Facade:
+  `PartEdit::{offset_faces, shell_body}` (`ShellSide::{Inward, Outward}`),
+  new body, source live, Full reports.
+- Evidence: `offset::tests::*` (press-pull against resized blocks, holes,
+  frusta, spheres, tori, rounded and re-entrant prisms, Boolean-cut solids
+  with conic edges, refusals) and `offset::tests_shell::*` (open box, cup,
+  drilled plate, tangent-junction prisms, a revolved bottle through its
+  neck, hollow ball and torus with one cavity each, outward walls) against
+  closed forms in world and tilted frames; kernel `shell::tests::*` with
+  Fast check and STEP round trip.
+- Open: faces sharing no edge passing through each other are not detected
+  (thin walls crossing, a boss grown into a remote feature); a moved
+  vertex is certified on its carriers but not as the nearest root;
+  topology-changing offsets, unequal offsets across tangent edges, and
+  meeting curves beyond conics (partial-revolve caps on cones and tori) are
+  refused.
+
+## Sweep along a line and arc path
+
+- Contract: `kmodel::build::sweep_profile(frame, profile, &[PathPiece])`
+  and `PartEdit::sweep_region` sweep a line, arc and circle profile along a
+  tangent-continuous path given intrinsically (`Line { length }`,
+  `Arc { radius, angle, toward }`). Each piece is an extrusion or partial
+  revolve in the moving frame; pieces are stitched at their junction caps
+  without Booleans, faces on one carrier are joined across junctions, and a
+  path returning to its start frame closes without caps. Typed
+  `BuildError`/`SweepRefusal`: empty, degenerate or full-turn pieces, a
+  profile reaching an arc's axis, closure mismatch, self-intersection.
+- Evidence: `build::tests_sweep::*` (per-piece Pappus integrals: S-bends,
+  elbow pipes, spatial paths, racetracks and frames, volume, area and
+  centroid to `1e-10`, exact face counts, lowering); kernel
+  `sweep::tests::*` (Fast valid, STEP round trip, refusals).
+- Open: self-intersection is certified only by interior points carried
+  along the path (thin or grazing overlaps, touching, and an end cap
+  meeting the start outside the closure window are not detected); the STEP
+  writer refuses a junction ring whose frame is turned over
+  (`a_turned_over_junction_ring_is_refused_by_the_step_writer`); no twist,
+  scale or free-form path.
+
+## Inquiry: inertia, bounding boxes, plane sections
+
+- Contract: `kmodel::measure::MassProperties` (facade `BodyInertia`) adds
+  second moments, inertia about the origin and the centroid, and principal
+  moments; an axis is named only when its moment is separated by
+  `AXIS_SEPARATION`. A cone face is measured on whichever nappe of its
+  carrier it lies. `kmodel::query::{bounds, bounds_in}` and
+  `Part::body_bounds` give the tight box in any frame (exact edge extremes;
+  sphere and torus critical points located on their faces).
+  `kmodel::query::section` and `Part::section_body` return regions (outer
+  counter-clockwise, holes clockwise) of line, arc and ellipse-arc pieces
+  with area, perimeter and centroid.
+- Evidence: `measure::tests_inertia::*` (closed forms moved rigidly,
+  Boolean additivity, worst relative error `3.4e-14`),
+  `query::tests_bounds::*` (support functions to `1e-12`),
+  `query::tests_section::*`; kernel `measure::tests::*`, `query::tests::*`.
+- Open: a plane in a face's plane is refused (`Coincident`), as are
+  tangent planes and oblique torus sections (rung 7); an extreme inside the
+  point-location guard band is refused unless an edge attains it. Values
+  are floating-point with tested error, not enclosures.

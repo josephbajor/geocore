@@ -154,14 +154,14 @@ is Indeterminate and body properties are refused.
   Fast rule "every fin endpoint inside the face domain" with domain width
   ≤ period cannot hold for them. A checker change (endpoints modulo the
   period, or a declared seam-free full-period domain) would remove this.
-- The certified assembler accepts a face whose sense contradicts its loops
-  (e.g. one flipped `build::block` face) and produces a Fast-faulty body;
-  the Fast gate refuses it (`FastFaults`) after allocation, so the caller
-  must roll back.
+- `check::check_orientation` refuses, before allocation, a face sense that
+  contradicts its loops, folded faces, an overcovered closed carrier and a
+  shell whose volume sign contradicts its role; a closed-carrier face read
+  as a complement that is itself a valid form is not detected.
 - btess needs bit-exact collinear UV boundaries at ruling/arc corners
   (snapped here); a ~3e-16 mismatch gave a duplicate triangle.
 - Annulus/tube Full proof gaps (coaxial bands) belong to rung 2.
-- Cone faces may not reach their apex; an inside-out curved shell lowers.
+- No cone face reaches its apex; pierced torus faces do not tessellate.
 
 ## General Full proofs (`crates/ktopo`, rung 2)
 

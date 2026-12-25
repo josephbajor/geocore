@@ -56,11 +56,14 @@ a parametric part. The queue head is the next unfinished rung:
 
 Status 2026-12-25: rungs 1-5 cover planes, cylinders, cones, spheres and
 tori with line, circle and ellipse edges end to end (generators, revolve,
-Booleans, measurement, store boundary, STEP, feature history). Rung 6 is
-the queue head: edge blends landed (`docs/projects/local-features.md`);
-fillet corners and edge chains wait on tangency handling in the engine;
-shell, patterns, sweep, inquiry functions and Full proofs for curved
-shells are in flight. Rung 7 follows.
+sweep, Booleans, measurement, store boundary, STEP, feature history).
+Rung 6 has landed as slices recorded in `docs/projects/local-features.md`:
+edge blends (with spherical corners and smooth chains, as features too),
+face offsets and shell, mirror, scale and patterns, inquiry. Its open
+items and rung 7 are the queue head; `examples/parametric-part` is the
+end-to-end check. A Full proof for whole-turn solids of revolution is held
+on branch `held/revolution-shell-proof`: it adds a shell certifier, which
+the spine freeze reserves for operator review.
 
 The **first boolean ladder** (roadmap tranche 3) is paused at rung 4
 (block/cylinder). Its landed slices, evidence, and open strata are recorded in
