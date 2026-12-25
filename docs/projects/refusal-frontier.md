@@ -146,7 +146,7 @@ Pin: evidence paths named by each ledger row. Missing: its `next_required_step`.
 - [open] <!-- frontier-key: ledger::intersection.line_torus_quartic --> `ledger::intersection.line_torus_quartic` @ `docs/kernel-support.tsv:28`; [open] <!-- frontier-key: ledger::intersection.nurbs_plane --> `ledger::intersection.nurbs_plane` @ `docs/kernel-support.tsv:29`
 - [open] <!-- frontier-key: ledger::modeling.booleans --> `ledger::modeling.booleans` @ `docs/kernel-support.tsv:33`; [open] <!-- frontier-key: ledger::modeling.copy_transform --> `ledger::modeling.copy_transform` @ `docs/kernel-support.tsv:22`
 - [open] <!-- frontier-key: ledger::modeling.sectioning --> `ledger::modeling.sectioning` @ `docs/kernel-support.tsv:32`; [open] <!-- frontier-key: ledger::tessellation.periodic_loop_vertical_separation --> `ledger::tessellation.periodic_loop_vertical_separation` @ `docs/kernel-support.tsv:2`
-- [open] <!-- frontier-key: ledger::topology.face_domains --> `ledger::topology.face_domains` @ `docs/kernel-support.tsv:16`; [open] <!-- frontier-key: ledger::interrogation.neutral_inquiry --> `ledger::interrogation.neutral_inquiry` @ `docs/kernel-support.tsv:36`; [open] <!-- frontier-key: ledger::modeling.sweep_loft --> `ledger::modeling.sweep_loft` @ `docs/kernel-support.tsv:37`
+- [open] <!-- frontier-key: ledger::topology.face_domains --> `ledger::topology.face_domains` @ `docs/kernel-support.tsv:16`; [open] <!-- frontier-key: ledger::interrogation.neutral_inquiry --> `ledger::interrogation.neutral_inquiry` @ `docs/kernel-support.tsv:36`
 
 ### MEASURE
 

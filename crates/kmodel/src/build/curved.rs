@@ -794,15 +794,29 @@ fn leave_apart(s: (&Arc, (f64, f64), bool), t: (&Arc, (f64, f64), bool)) -> bool
     along(&a).lo() > 0.0 && along(&b).hi() < 0.0
 }
 
+/// Whether a closed outline and its translate are certified farther apart
+/// than the guard band. Neither can hold the other, so their insides are
+/// disjoint then.
+pub(super) fn shifted_apart(parts: &[Part], shift: Vec2) -> bool {
+    parts
+        .iter()
+        .all(|s| (parts.iter()).all(|t| apart_by((&s.arc, s.range), (&t.arc, t.range), shift)))
+}
+
 /// Whether two paths are certified farther apart than the guard band.
 fn apart(s: (&Arc, (f64, f64)), t: (&Arc, (f64, f64))) -> bool {
+    apart_by(s, t, Vec2::new(0.0, 0.0))
+}
+
+/// The same with the second path moved.
+fn apart_by(s: (&Arc, (f64, f64)), t: (&Arc, (f64, f64)), shift: Vec2) -> bool {
     const PAIRS: usize = 200_000;
     let mut stack = vec![(s.1, t.1)];
     let mut count = 0;
     while let Some((a, b)) = stack.pop() {
         count += 1;
         let (p, q) = (s.0.place(a), t.0.place(b));
-        if (0..2).any(|k| (p[k] - q[k]).mig() > EPS_OFF) {
+        if (0..2).any(|k| (p[k] - q[k] - Iv::pt([shift.x, shift.y][k])).mig() > EPS_OFF) {
             continue;
         }
         let size = |p: &[Iv; 3]| p[0].width().max(p[1].width());

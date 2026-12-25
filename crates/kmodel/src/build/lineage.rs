@@ -37,6 +37,28 @@ pub enum FaceSource {
         /// plane and piece `1` ahead of it.
         piece: usize,
     },
+    /// A face of a loft through a segment of one of its sections; the face
+    /// has one such source for every section it passes through.
+    Skin {
+        /// Section of the loft.
+        section: usize,
+        /// Profile loop of that section.
+        loop_index: usize,
+        /// Segment of the loop.
+        segment: usize,
+    },
+    /// As [`FaceSource::Side`], where one piece of the motion had to be
+    /// divided: at a break of the path's curvature, or along a long helix.
+    SidePart {
+        /// Profile loop.
+        loop_index: usize,
+        /// Segment of the loop.
+        segment: usize,
+        /// Piece of the path.
+        piece: usize,
+        /// Part of that piece, from its start.
+        part: usize,
+    },
     /// The face of a wall, swept by an offset of the profile's outline.
     Wall {
         /// Whether the face is on the side offset inward, away from the
@@ -85,6 +107,41 @@ pub enum EdgeSource {
         segment: usize,
         /// Piece beginning there.
         piece: usize,
+    },
+    /// A longitudinal edge of a loft, at a corner of one of its sections; an
+    /// edge has one such source for every section it joins with a corner
+    /// there or, when none has one, for every section of the loft that does.
+    Rail {
+        /// Section of the loft.
+        section: usize,
+        /// Profile loop of that section.
+        loop_index: usize,
+        /// Vertex of the loop; `None` where the loop was cut at the start
+        /// point the caller gave.
+        vertex: Option<usize>,
+    },
+    /// As [`EdgeSource::Lateral`], along one part of a divided piece.
+    LateralPart {
+        /// Profile loop.
+        loop_index: usize,
+        /// Vertex of the loop.
+        vertex: usize,
+        /// Piece of the path.
+        piece: usize,
+        /// Part of that piece.
+        part: usize,
+    },
+    /// As [`EdgeSource::Junction`], where a later part of a divided piece
+    /// begins.
+    JunctionPart {
+        /// Profile loop.
+        loop_index: usize,
+        /// Segment of the loop.
+        segment: usize,
+        /// Piece of the path.
+        piece: usize,
+        /// Part beginning there.
+        part: usize,
     },
 }
 

@@ -13,12 +13,12 @@
 //!   splitting/restriction, and curve-segment/surface-patch Bezier extraction;
 //! - bounded source-provenanced NURBS curve-pair subdivision with conservative
 //!   contact covers and structured operation accounting;
-//! - global curve interpolation ([`interpolate`]).
+//! - global curve interpolation ([`interpolate`], [`interpolate_closed`]);
+//! - the piecewise Bézier form ([`Piecewise`]): degree elevation, knot
+//!   removal, change of parameter and of weights, and the interpolation of
+//!   whole rows of controls ([`Interpolation`]) for skinned surfaces.
 //!
 //! Deliberately deferred (with rationale):
-//! - **general knot removal and degree elevation** — first needed by
-//!   loft/surface compatibility in M6. A narrower checked inverse-refinement
-//!   proof helper exists for exact curve-pair representation equivalence;
 //! - **periodic NURBS** — XT B-geometry can be periodic; support lands with
 //!   the XT reader (M3) when real periodic inputs exist to test against.
 //!   Until then [`NurbsCurve`] reports `periodicity() == None`.
@@ -34,6 +34,7 @@ mod ncurve;
 mod nsurface;
 pub(crate) mod ops;
 mod patch_bvh;
+mod piecewise;
 mod source_range_interval;
 mod spatial_algebraic_correspondence;
 mod spatial_curve_pair;
@@ -61,6 +62,9 @@ pub use patch_bvh::{
     NURBS_IMPLICIT_ISOLATION_DEPTH_LIMIT, NURBS_IMPLICIT_ISOLATION_NUMERIC_RESOLUTION,
     NURBS_IMPLICIT_ISOLATION_SUBDIVISION_LIMIT, NURBS_IMPLICIT_ISOLATION_SUBDIVISIONS,
     NurbsSurfaceBvh, PlanePatchRelation,
+};
+pub use piecewise::{
+    Interpolation, Piecewise, Quadratic, Row, curve_of, interpolate_closed, project,
 };
 pub use source_range_interval::{
     PlaneCurveRangeRelation, classify_curve_range_against_affine_band,

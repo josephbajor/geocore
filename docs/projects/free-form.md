@@ -107,6 +107,34 @@ listed below.
   nominal in one tilted case). Long sweeps: `cargo test --release -p kmodel
   --lib freeform::meet_ -- --ignored`.
 
+## Lofts, path sweeps and helices
+
+- `build::loft`: planar sections in order; ruled or curvature continuous,
+  open or closed, ends free or normal. Corners correspond when their
+  counts match, otherwise by arc length from a start point. Sections are
+  exact members of the surfaces.
+- `build::sweep_curves`: a profile normal to a tangent-continuous path of
+  lines, arcs and splines, with the rotation-minimizing frame or a fixed
+  direction. Exact for translations and single rotations; elsewhere the
+  fitted surfaces are the solid and `Swept::deviation` bounds their
+  distance from the ideal sweep.
+- `build::sweep_helix`: a profile in a half-plane through the axis;
+  cylindrical, conical or flat; ends in planes through the axis.
+- Folds, overlapping turns and self-intersections are refused by
+  certificate (`freeform/skin_apart.rs`); undecided cases have their own
+  refusals.
+- Evidence: `build::tests_loft`, `build::tests_path` (closed forms, part of
+  them at `1e4` from the origin); `build::tests_skin_oracle`: 24 solids
+  against OpenCascade (`2e-7`) or, where its frame or area is off, against
+  quadrature or closed form (`2e-9`); each passes the embedding check and
+  a store round trip. Full tables behind `--ignored`.
+- Open: the facade and the feature layer do not expose these generators;
+  helix ends ground flat across the axis; twist, scale, guide curves, loft
+  to a point; closed rational sections of size `2e-3` are refused as
+  `Crease`, and at `1e4` from the origin some of size `2e-2`; edges along
+  a patch border at `1e6` are refused by the trace; a square pipe on a
+  space curve takes about 8 s to build and 9-46 s to check (release).
+
 ## Stages still to land
 
 | Stage | Work | Files |
@@ -146,6 +174,9 @@ listed below.
 - `SplineCurve::is_simple`, used by the generators and STEP, compares all
   pairs of pieces (and refuses valid curves of more than about 632
   pieces); `check_brep` no longer does (`embed_simple::visits_once`).
-- `kgeom::nurbs` has no closed interpolation, degree elevation or knot
-  removal; OpenCascade's adaptive `BRepGProp` is off by up to 1% on
-  extruded B-spline faces (the oracle script measures profiles instead).
+- OpenCascade's adaptive `BRepGProp` is off by up to 1% on extruded
+  B-spline faces (the oracle script measures profiles instead).
+- The store keeps a rational seam closed, not periodic. `kgeom` now has a
+  geometric periodicity certificate, but the X_T reader
+  (`crates/kxt/src/recon.rs`) insists on the stricter one: writer, reader
+  and `ktopo/src/body_copy.rs` must change together.

@@ -780,14 +780,23 @@ impl Walker<'_> {
     /// How far the path itself leaves the rectangle, relative to the domain.
     fn excess(&self, panel: &Panel, a: [f64; 2], b: [f64; 2]) -> f64 {
         const CELLS: usize = 32;
+        // About the start of the path: the basis over a cell is wide, and
+        // multiplied with the coordinate itself that width would not cancel.
+        let base = panel.q.map(|q| q[0]);
+        let shifted: [[Iv; DEGREE + 1]; 2] =
+            core::array::from_fn(|k| panel.q[k].map(|q| Iv::pt(q) - Iv::pt(base[k])));
+        let at = |s: Jet<Iv, 3>| -> [Jet<Iv, 3>; 2] {
+            let b = basis(DEGREE, s)[0];
+            shifted.map(|q| (0..=DEGREE).fold(Jet::cst(Iv::ZERO), |sum, i| sum + b[i].mul_s(q[i])))
+        };
         let mut most = 0.0_f64;
         for i in 0..CELLS {
             let s = Iv::new(i as f64 / CELLS as f64, (i + 1) as f64 / CELLS as f64);
-            let mid = panel.at(Jet::<Iv, 3>::var(Iv::pt(s.mid())));
-            let all = panel.at(Jet::<Iv, 3>::var(s));
+            let mid = at(Jet::var(Iv::pt(s.mid())));
+            let all = at(Jet::var(s));
             let h = Iv::new(-0.5, 0.5).scale(1.0 / CELLS as f64);
             for k in 0..2 {
-                let x = mid[k].c[0] + mid[k].c[1] * h + all[k].c[2] * h.sqr();
+                let x = Iv::pt(base[k]) + mid[k].c[0] + mid[k].c[1] * h + all[k].c[2] * h.sqr();
                 most = most.max((a[k] - x.lo()).max(x.hi() - b[k]).max(0.0) / self.width[k]);
             }
         }

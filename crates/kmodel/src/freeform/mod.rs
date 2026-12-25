@@ -43,7 +43,9 @@ pub mod quad2;
 pub mod ring;
 pub mod roots;
 pub mod section;
+pub mod skin_apart;
 pub mod surface;
+pub mod sweep_motion;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

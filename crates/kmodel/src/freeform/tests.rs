@@ -340,3 +340,88 @@ fn a_conical_tip_is_not_a_pole() {
     assert!(turned(0.0).is_ok());
     assert!(matches!(turned(0.5), Err(FreeformError::Irregular { .. })));
 }
+
+/// The verdict on a joint belongs to the shape: it is the same at the
+/// origin and up to `1e6` away from it. A corner between legs of equal
+/// length and weight is refused from `√3 · SMOOTH` on: the residual is
+/// `L sin θ` across the leg, in one coordinate at least `1/√3` of that,
+/// against `SMOOTH · L`.
+#[test]
+fn joints_are_judged_alike_far_from_the_origin() {
+    let skew = Vec3::new(2.0, -3.0, 6.0) * (1.0 / 7.0);
+    let (x, y) = (
+        Vec3::new(3.0, 2.0, 0.0) * (1.0 / 13.0_f64.sqrt()),
+        Vec3::new(-12.0, 18.0, 13.0) * (1.0 / 637.0_f64.sqrt()),
+    );
+    for distance in [0.0, 1e4, 1e6] {
+        let at = |a: f64, b: f64| Point3::new(0.0, 0.0, 0.0) + skew * distance + x * a + y * b;
+        // Rational turns with double knots, as curves and as cylinders.
+        let w = 0.5_f64.sqrt();
+        for (a, b) in [(3.0, 3.0), (3.0, 2.0)] {
+            let corners = [
+                (1.0, 0.0),
+                (1.0, 1.0),
+                (0.0, 1.0),
+                (-1.0, 1.0),
+                (-1.0, 0.0),
+                (-1.0, -1.0),
+                (0.0, -1.0),
+                (1.0, -1.0),
+                (1.0, 0.0),
+            ];
+            let points: Vec<Point3> = corners.iter().map(|c| at(a * c.0, b * c.1)).collect();
+            let weights: Vec<f64> = (0..9).map(|i| if i % 2 == 0 { 1.0 } else { w }).collect();
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+            let turn =
+                NurbsCurve::new(2, knots.clone(), points.clone(), Some(weights.clone())).unwrap();
+            let turn = SplineCurve::new(turn).unwrap();
+            assert_eq!(turn.period(), Some(4.0), "{distance:e}");
+            let wall = NurbsSurface::new(
+                2,
+                1,
+                knots,
+                vec![0.0, 0.0, 1.0, 1.0],
+                (points.iter())
+                    .flat_map(|&p| [p, p + x.cross(y) * 2.0])
+                    .collect(),
+                Some(weights.iter().flat_map(|&w| [w; 2]).collect()),
+            )
+            .unwrap();
+            let wall = SplineSurface::new(wall).unwrap();
+            assert_eq!(wall.period(0), Some(4.0), "{distance:e}");
+        }
+        // Two quadratics that meet at a double knot, turned by an angle.
+        let joint = |angle: f64| {
+            let (sin, cos) = kcore::math::sincos(angle);
+            let points = vec![
+                at(-6.0, 2.0),
+                at(-3.0, 0.0),
+                at(0.0, 0.0),
+                at(3.0 * cos, 3.0 * sin),
+                at(6.0, 2.0),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            let curve = NurbsCurve::new(2, knots.clone(), points.clone(), None).unwrap();
+            let wall = NurbsSurface::new(
+                2,
+                1,
+                knots,
+                vec![0.0, 0.0, 1.0, 1.0],
+                (points.iter())
+                    .flat_map(|&p| [p, p + x.cross(y) * 2.0])
+                    .collect(),
+                None,
+            )
+            .unwrap();
+            (
+                SplineCurve::new(curve).err(),
+                SplineSurface::new(wall).err(),
+            )
+        };
+        assert_eq!(joint(0.0), (None, None), "{distance:e}");
+        let crease = Some(FreeformError::Crease { at: 1.0 });
+        for angle in [2e-9, 1e-7, 1e-3, -2e-9] {
+            assert_eq!(joint(angle), (crease, crease), "{distance:e} {angle:e}");
+        }
+    }
+}

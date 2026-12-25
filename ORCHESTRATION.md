@@ -71,8 +71,9 @@ Rung 7 has landed: its curve class (`kmodel::ssi`) is carried by the
 neutral form, the store boundary, meshes, STEP, queries, carrier
 substitution, the embedding check and the Boolean engine. The queue head
 is rung 8, which has its neutral form, certified primitives (including
-spline/spline intersection), generators, store boundary, facade entry
-points and feature wiring (`docs/projects/free-form.md` lists the stages):
+spline/spline intersection), generators (extrude, revolve, loft, path
+sweep, helix; the last three not yet at the facade), store boundary,
+facade and feature wiring (`docs/projects/free-form.md` lists the stages):
 a sketch with an ellipse or spline becomes a committed, measurable solid
 that meshes, answers queries, passes the embedding check and goes through
 STEP; Booleans, offsets and blends refuse spline carriers by type.

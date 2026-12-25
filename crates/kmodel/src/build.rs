@@ -27,6 +27,11 @@
 //! segments may also be ellipses, elliptical arcs and splines; those sweep
 //! faces on spline surfaces.
 //!
+//! [`loft`] joins profile sections in planes of their own, ruled or smooth;
+//! [`sweep_curves`] carries a profile along lines, arcs and splines in space
+//! and [`sweep_helix`] along a helix. They certify that the solid does not
+//! meet itself, and bound the deviation where a motion is fitted.
+//!
 //! The `_traced` generators also return the [`Lineage`] of the solid: the
 //! profile segment and path piece every face and edge comes from.
 //!
@@ -51,23 +56,32 @@ use crate::freeform::FreeformError;
 mod carry;
 mod curved;
 mod draft;
+mod helix;
 mod lineage;
+mod loft;
 mod offset;
+mod path;
 mod planar;
 mod profile;
 mod revolve;
 mod revolved;
+mod runs;
+mod skin;
 mod sweep;
 
 pub use carry::{extrude_curves, revolve_curves};
 pub use curved::{CurveProfile, CurveSegment};
 pub use draft::{Draft, DraftPlane, ExtrudeExtent, Extrusion, extrude_traced, mitre_profile};
+pub use helix::{Helix, sweep_helix};
 pub use lineage::{EdgeSource, FaceSource, Generated, Lineage, Lowering, lowered_entities};
+pub use loft::{LoftEnd, LoftSection, LoftStyle, loft};
 pub use offset::{
     OffsetOrigin, OffsetRegion, extrude_wall_traced, offset_profile, stroke_profile, wall_profiles,
 };
+pub use path::{FrameRule, PathCurve, Swept, sweep_curves};
 pub use revolve::{RevolveAxis, RevolveSweep, revolve_profile, revolve_traced};
 pub use revolved::{cone, sphere, torus};
+pub use skin::SkinError;
 pub use sweep::{PathPiece, sweep_profile, sweep_traced};
 #[cfg(test)]
 pub(crate) mod curved_solids;
@@ -80,11 +94,17 @@ mod tests_draft;
 #[cfg(test)]
 mod tests_lineage;
 #[cfg(test)]
+mod tests_loft;
+#[cfg(test)]
 mod tests_offset;
+#[cfg(test)]
+mod tests_path;
 #[cfg(test)]
 mod tests_profile;
 #[cfg(test)]
 mod tests_revolve;
+#[cfg(test)]
+mod tests_skin_oracle;
 #[cfg(test)]
 mod tests_sweep;
 

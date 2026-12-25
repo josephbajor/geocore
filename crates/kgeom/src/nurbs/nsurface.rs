@@ -9,6 +9,8 @@ use crate::surface::{Dir, Surface, SurfaceDerivs};
 use crate::vec::{Point3, Vec3};
 use kcore::error::{Error, Result};
 
+mod seam;
+
 /// A B-spline tensor-product surface, polynomial (`weights == None`) or
 /// rational.
 ///

@@ -8,7 +8,7 @@ use super::FreeformError;
 use super::bern::{
     H, H0, MAX_DEGREE, ORDER, basis, horner, hull, powers, restrict, span_coefficients,
 };
-use super::curve::{MAX_PIECES, SMOOTH, joins_smoothly, lift, local, reach};
+use super::curve::{MAX_PIECES, SMOOTH, joins_smoothly, lift, lift_about, local, reach, span_at};
 use super::ring::{Field, Ring, cross, dot, norm, point};
 use crate::ssi::num::{Iv, Num};
 
@@ -488,6 +488,31 @@ fn spans(knots: &[f64], p: usize, halve: bool) -> Vec<(usize, f64, f64)> {
     out
 }
 
+/// Bernstein net of the patch over two knot spans, `control` giving the
+/// homogeneous controls.
+fn patch_net(
+    nurbs: &NurbsSurface,
+    [(ru, au, bu), (rv, av, bv)]: [(usize, f64, f64); 2],
+    control: impl Fn(usize) -> H,
+) -> Net {
+    let n = [nurbs.degree_u(), nurbs.degree_v()];
+    let [p, q] = n;
+    let [ku, kv] = [Dir::U, Dir::V].map(|d| nurbs.knots(d).as_slice());
+    let nv = nurbs.net_size().1;
+    // Blossom along v for each active u-row, then along u.
+    let rows: Vec<[H; ORDER]> = (0..=p)
+        .map(|i| span_coefficients(kv, q, rv, (av, bv), |j| control((ru - p + i) * nv + j)))
+        .collect();
+    let mut c = vec![H0; (p + 1) * (q + 1)];
+    for j in 0..=q {
+        let col = span_coefficients(ku, p, ru, (au, bu), |i| rows[i + p - ru][j]);
+        for i in 0..=p {
+            c[i * (q + 1) + j] = col[i];
+        }
+    }
+    Net { n, c }
+}
+
 impl SplineSurface {
     /// Validate a spline as a carrier.
     pub fn new(nurbs: NurbsSurface) -> Result<Self, FreeformError> {
@@ -533,28 +558,11 @@ impl SplineSurface {
         let mut patches = Vec::with_capacity(cells[0].len() * cells[1].len());
         for &(ru, au, bu) in &cells[0] {
             for &(rv, av, bv) in &cells[1] {
-                let (p, q) = (n[0], n[1]);
-                // Blossom along v for each active u-row, then along u.
-                let rows: Vec<[H; ORDER]> = (0..=p)
-                    .map(|i| {
-                        span_coefficients(&knots[1], q, rv, (av, bv), |j| {
-                            let at = (ru - p + i) * nv + j;
-                            lift(nurbs.points()[at], weight(at))
-                        })
-                    })
-                    .collect();
-                let mut c = vec![H0; (p + 1) * (q + 1)];
-                for j in 0..=q {
-                    let col =
-                        span_coefficients(&knots[0], p, ru, (au, bu), |i| rows[i + p - ru][j]);
-                    for i in 0..=p {
-                        c[i * (q + 1) + j] = col[i];
-                    }
-                }
+                let spans = [(ru, au, bu), (rv, av, bv)];
                 patches.push(Patch {
                     a: [au, av],
                     b: [bu, bv],
-                    net: Net { n, c },
+                    net: patch_net(&nurbs, spans, |i| lift(nurbs.points()[i], weight(i))),
                     pole: None,
                 });
             }
@@ -592,10 +600,38 @@ impl SplineSurface {
         Ok(surface)
     }
 
-    /// Control rows of two neighbouring patch strips around a cut.
-    fn joint(&self, axis: usize, before: usize, after: usize) -> Vec<[H; 3]> {
+    /// Whether two neighbouring patch strips join smoothly. The rows are
+    /// taken about a point of the cut: from the nets at hand, and when their
+    /// rounding, that of the model coordinates, does not let it be decided,
+    /// from controls moved before the weights come in.
+    fn joins(&self, axis: usize, before: usize, after: usize) -> bool {
+        [false, true]
+            .into_iter()
+            .any(|anew| joins_smoothly(&self.joint(axis, before, after, anew)))
+    }
+
+    /// Control rows of two neighbouring patch strips around a cut, about a
+    /// point of the cut.
+    fn joint(&self, axis: usize, before: usize, after: usize, anew: bool) -> Vec<[H; 3]> {
         let n = self.patches[0].net.n;
         let across = self.cuts[1 - axis].len() - 1;
+        let first = |along: usize| {
+            let cell = if axis == 0 { [along, 0] } else { [0, along] };
+            &self.patches[self.patch_index(cell)]
+        };
+        let centre = self.nurbs.eval(first(after).a);
+        let [ku, kv] = [Dir::U, Dir::V].map(|d| self.nurbs.knots(d).as_slice());
+        let about = |patch: &Patch| {
+            if !anew {
+                return patch.net.about(point(centre));
+            }
+            let ([au, av], [bu, bv]) = (patch.a, patch.b);
+            let spans = [(span_at(ku, au), au, bu), (span_at(kv, av), av, bv)];
+            patch_net(&self.nurbs, spans, |i| {
+                let weight = self.nurbs.weights().map(|w| w[i]);
+                lift_about(self.nurbs.points()[i], weight, centre)
+            })
+        };
         let mut rows = Vec::new();
         for k in 0..across {
             let at = |along: usize| {
@@ -605,7 +641,10 @@ impl SplineSurface {
                     self.patch_index([k, along])
                 }
             };
-            let (x, y) = (&self.patches[at(before)].net, &self.patches[at(after)].net);
+            let (x, y) = (
+                about(&self.patches[at(before)]),
+                about(&self.patches[at(after)]),
+            );
             for j in 0..=n[1 - axis] {
                 let get = |net: &Net, i: usize| {
                     if axis == 0 {
@@ -614,7 +653,7 @@ impl SplineSurface {
                         *net.at(j, i)
                     }
                 };
-                rows.push([get(x, n[axis] - 1), get(y, 0), get(y, 1)]);
+                rows.push([get(&x, n[axis] - 1), get(&y, 0), get(&y, 1)]);
             }
         }
         rows
@@ -630,7 +669,7 @@ impl SplineSurface {
                 && self.nurbs.weights().is_none_or(|w| w[a] == w[b])
         });
         same && self.poles[axis].iter().all(Option::is_none)
-            && joins_smoothly(&self.joint(axis, self.cuts[axis].len() - 2, 0))
+            && self.joins(axis, self.cuts[axis].len() - 2, 0)
     }
 
     fn refuse_creases(&self) -> Result<(), FreeformError> {
@@ -639,7 +678,7 @@ impl SplineSurface {
             for i in 1..self.cuts[axis].len() - 1 {
                 let at = self.cuts[axis][i];
                 let sharp = self.nurbs.knots(dir).multiplicity(at) >= degree;
-                if sharp && !joins_smoothly(&self.joint(axis, i - 1, i)) {
+                if sharp && !self.joins(axis, i - 1, i) {
                     return Err(FreeformError::Crease { at });
                 }
             }

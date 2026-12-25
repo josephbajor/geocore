@@ -147,7 +147,7 @@ pub fn revolve_curves(
     Ok(builder.out)
 }
 
-fn placement(frame: &Frame) -> Result<Transform, BuildError> {
+pub(super) fn placement(frame: &Frame) -> Result<Transform, BuildError> {
     let finite = crate::check::finite_point;
     if !(finite(frame.origin()) && finite(frame.x()) && finite(frame.z())) {
         return Err(BuildError::InvalidFrame);
@@ -266,6 +266,57 @@ struct Builder {
     places: [Transform; 2],
     motion: Motion,
     out: Generated,
+}
+
+/// Plane or cylinder of a line or circle extruded from a placement.
+pub(super) fn extruded(
+    place: &Transform,
+    part: &Part,
+    shift: Vec3,
+) -> Option<(BrepSurface, Sense)> {
+    Builder::new([*place; 2], Motion::Along { shift, height: 1.0 })
+        .extruded(part, shift)
+        .ok()?
+}
+
+/// Analytic carrier of a line or circle turned about an axis in the plane
+/// of `frame`, which places the profile; the profile moves along `z`.
+pub(super) fn turned(
+    frame: &Frame,
+    part: &Part,
+    origin: Point3,
+    axis: Vec3,
+) -> Option<(BrepSurface, Sense)> {
+    let place = placement(frame).ok()?;
+    let flat = |v: Vec3| Vec3::new(v.dot(frame.x()), v.dot(frame.y()), 0.0);
+    // `along × toward` is the direction of motion, the profile's `z`.
+    let along = flat(axis);
+    let toward = Vec3::new(0.0, 0.0, 1.0).cross(along);
+    let centre = flat(origin - frame.origin());
+    let local = Frame::new(centre, along, toward).ok()?;
+    let world = Frame::new(origin, axis, place.direction(toward)).ok()?;
+    let reach = part.arc().place(part.range);
+    let size = (0..2).fold(0.0_f64, |m, k| {
+        m.max((reach[k] - Iv::pt(centre.to_array()[k])).mag())
+    });
+    let motion = Motion::About {
+        local,
+        world,
+        angle: Some(1.0),
+        snap: SNAP * size,
+    };
+    Builder::new([place; 2], motion)
+        .revolved(part, &world)
+        .ok()?
+}
+
+/// The circle about an axis that starts at a point.
+pub(super) fn circle_from(point: Point3, origin: Point3, axis: Vec3) -> Option<BrepCurve> {
+    let centre = origin + axis * (point - origin).dot(axis);
+    let frame = Frame::new(centre, axis, point - centre).ok()?;
+    Circle::new(frame, (point - centre).norm())
+        .map(BrepCurve::Circle)
+        .ok()
 }
 
 fn sense(forward: bool) -> Sense {

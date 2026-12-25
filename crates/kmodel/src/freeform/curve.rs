@@ -152,11 +152,34 @@ pub(super) fn lift(p: Point3, w: Option<f64>) -> H {
     }
 }
 
+/// As [`lift`], in coordinates about `centre`. Taken before the weights come
+/// in, the difference keeps the digits a product with a distant coordinate
+/// would lose; what is decided about a joint then does not depend on how far
+/// from the model's origin it is.
+pub(super) fn lift_about(p: Point3, w: Option<f64>, centre: Point3) -> H {
+    let w = Iv::pt(w.unwrap_or(1.0));
+    let (p, c) = (p.to_array(), centre.to_array());
+    core::array::from_fn(|k| {
+        if k < 3 {
+            (Iv::pt(p[k]) - Iv::pt(c[k])) * w
+        } else {
+            w
+        }
+    })
+}
+
+/// Index of the knot span that starts at `a`.
+pub(super) fn span_at(knots: &[f64], a: f64) -> usize {
+    knots.partition_point(|&k| k <= a) - 1
+}
+
 /// Whether homogeneous control rows `(before, at, after)` around a
 /// position-continuous knot join with one tangent direction: there are
 /// `α > 0` and `β` with `after − at = α (at − before) + β at` in every row,
 /// which makes the projected one-sided derivatives positive multiples of
-/// each other everywhere along the knot.
+/// each other everywhere along the knot. The condition holds or fails about
+/// any origin alike; rows about a point near the knot ([`lift_about`]) let
+/// it be decided to the full precision of the stored controls.
 pub(super) fn joins_smoothly(rows: &[[H; 3]]) -> bool {
     // Least squares for (α, β) on midpoints, then a certified residual.
     let (mut m, mut rhs) = ([[0.0_f64; 2]; 2], [0.0_f64; 2]);
@@ -241,20 +264,27 @@ impl SplineCurve {
         if pieces.len() > MAX_PIECES {
             return Err(FreeformError::Limit("spline pieces"));
         }
+        // The controls next to the joint of two pieces, about the joint.
+        let joint = |before: &Piece, after: &Piece| {
+            let centre = nurbs.eval(after.a);
+            let about = |piece: &Piece| {
+                span_coefficients(knots, p, span_at(knots, piece.a), (piece.a, piece.b), |i| {
+                    lift_about(nurbs.points()[i], nurbs.weights().map(|w| w[i]), centre)
+                })
+            };
+            let next = about(after);
+            [[about(before)[p - 1], next[0], next[1]]]
+        };
         for pair in pieces.windows(2) {
             let sharp = nurbs.knots().multiplicity(pair[1].a) >= p;
-            if sharp && !joins_smoothly(&[[pair[0].c[p - 1], pair[1].c[0], pair[1].c[1]]]) {
+            if sharp && !joins_smoothly(&joint(&pair[0], &pair[1])) {
                 return Err(FreeformError::Crease { at: pair[1].a });
             }
         }
         let weights = nurbs.weights();
         let closed = nurbs.points()[0] == nurbs.points()[last]
             && weights.is_none_or(|w| w[0] == w[last])
-            && joins_smoothly(&[[
-                pieces[pieces.len() - 1].c[p - 1],
-                pieces[0].c[0],
-                pieces[0].c[1],
-            ]]);
+            && joins_smoothly(&joint(&pieces[pieces.len() - 1], &pieces[0]));
         let mut curve = Self {
             nurbs,
             pieces,
