@@ -1,7 +1,8 @@
 # STEP interchange of analytic solids (`crates/kstep`)
 
 STEP (ISO 10303-21) export and import of solids on planes, cylinders, cones,
-spheres and tori with line, circle and ellipse edges over `kmodel::brep::Brep`, plus the shared topology normalization pass
+spheres and tori with line, circle, ellipse and general intersection-curve
+edges over `kmodel::brep::Brep`, plus the shared topology normalization pass
 `kmodel::normalize`. Serves rung 1 (general Boolean engine): OpenCascade reads
 the kernel's results as an independent differential oracle.
 
@@ -39,6 +40,30 @@ relative error 4.7e-7, see Evidence). No licensed-host (R5) replay yet.
   `StepNote`s (schema, ignored entity types, assumed units, instancing).
   Verification tolerance = max(file length uncertainty, `min_tolerance`
   (default 1e-8 m)).
+
+Intersection-curve edges:
+
+- Read (`read/section.rs`, `read/topo.rs`): an edge given as a B-spline,
+  polyline, hyperbola or parabola waits until both faces using it are read;
+  `kmodel::ssi::recover::recover(a, b, curve, ends, tolerance)` then returns
+  the component of `a ∩ b` the curve follows (conics as conics), its range
+  between the vertices, its direction, and a certified bound on the distance
+  over the whole span (interval Taylor forms on chained cells), which must
+  be within the verification tolerance. Refusals are
+  `StepReadError::EdgeCurve { edge, entity, error: RecoverError }`:
+  `OffIntersection`, `EndOffCurve`, `Extent`, `Undecided` (guard band or
+  work budget), `Section`; with both faces on one surface the curve is
+  `Unsupported`. Malformed curve data is `InvalidGeometry`. `ReadOptions::max_curve_points` bounds the
+  control points matched over the file.
+- Write (`write/spline.rs`): each such edge has its own
+  `B_SPLINE_CURVE_WITH_KNOTS` in `EDGE_CURVE`: quintic, C², parametrized by
+  the exact curve over the edge's span (over the origin or a whole period of
+  2π or 4π as it comes), from `kmodel::ssi::approx::quintic_spline`, proven
+  within min(1e-9 × edge size, 1e-9 m). No pcurves: OpenCascade projects the
+  3D curve itself and measures these solids within 1e-10 of the kernel
+  (1.4e-8 on Viviani's solid, whose edges end where its faces touch).
+- Placement axes and line directions are read as the value repeated
+  normalization settles on, so a rewritten file repeats its bytes.
 
 Orientation mapping (both directions):
 
@@ -85,6 +110,10 @@ sphere is a `VERTEX_LOOP` at its pole, a whole torus OCCT's two-seam loop.
   `TOROIDAL_SURFACE` (ring tori, major > minor); wrappers `SURFACE_CURVE`, `SEAM_CURVE`,
   `INTERSECTION_CURVE` (3D curve taken, pcurves ignored), `TRIMMED_CURVE`
   (basis curve; extent from vertices).
+- Edge curves matched with an intersection: `B_SPLINE_CURVE_WITH_KNOTS`,
+  `BEZIER_CURVE`, `UNIFORM_CURVE`, `QUASI_UNIFORM_CURVE` (simple, or complex
+  with `RATIONAL_B_SPLINE_CURVE`; degree ≤ 25), `POLYLINE`, `HYPERBOLA`,
+  `PARABOLA`. A straight degree-1 spline or polyline is a `LINE`.
 - Context: complex `GEOMETRIC_REPRESENTATION_CONTEXT` with
   `GLOBAL_UNIT_ASSIGNED_CONTEXT` / `GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT`;
   `SI_UNIT` metre with any SI prefix; `CONVERSION_BASED_UNIT` (inch, foot, ...)
@@ -103,8 +132,8 @@ sphere is a `VERTEX_LOOP` at its pole, a whole torus OCCT's two-seam loop.
   multiple `DATA` sections, forward references.
 
 Refused (typed, naming instance and line): any other curve/surface/topology
-class inside a solid (`POLY_LOOP`, `OPEN_SHELL`, B-splines,
-`DEGENERATE_TOROIDAL_SURFACE`, spindle/horn tori (major ≤ minor), complex
+class inside a solid (`POLY_LOOP`, `OPEN_SHELL`, B-spline surfaces,
+`DEGENERATE_TOROIDAL_SURFACE`, spindle/horn tori (major ≤ minor), other complex
 geometry instances, `AXIS2_PLACEMENT_2D`), cone semi-angles outside
 (0, 90°), non-positive radii or semi-axes, faces reaching a cone apex
 (`NormalizeError::ConeApex`: the neutral form cannot hold an apex; OCCT's
@@ -170,35 +199,51 @@ more than `max_solids` placements.
   ≤ 6e-14. Hand-built hollow sphere, torus and frustum match the closed
   forms to 1e-15.
 
-- Export corpus (`tests::export::*`, `tests/corpus.rs`): 252 solids from
+- Export corpus (`tests::export::*`, `tests/corpus.rs`): 266 solids from
   every generator and operation (primitives, Booleans, blends, revolves,
   sweeps, offsets and shells, transforms, windowed periodic faces, several
-  solids per file), each with a twin whose curves and surfaces are
-  re-framed, re-originated and reversed. OpenCascade reads all 504 files as
+  solids per file, section edges), each with a twin whose curves and surfaces are
+  re-framed, re-originated and reversed. OpenCascade reads all 532 files as
   valid solids with no flipped face and measures within 1e-7 of the kernel
   (5e-6 on two oblique-ellipse shapes, its pcurve approximation), entity
-  counts equal, and all 504 re-import with equal measures; reference in
+  counts equal, and all 532 re-import with equal measures; reference in
   `tests/fixtures/export/reference.tsv` (`step_export_reference.py`). The
   pin list `KNOWN` is empty.
 - Import breadth (`tests::import::*`, fixtures from
-  `step_import_fixtures.py`): 33 OpenCascade-written files (its own
+  `step_import_fixtures.py`): 45 OpenCascade-written files (its own
   fillets, chamfers and thick solids, cavities, several solids, mirrors,
-  AP203/214/242, mm/inch, degree angles, reversed bound and edge flags);
-  30 import within 1e-9, 3 are refused by type (B-spline curves, surface
-  models, split seams). The reader enforces a stated work budget
-  (`ReadOptions::max_topology_reads`); 340 structured mutations give typed
-  errors only.
+  AP203/214/242, mm/inch, degree angles, reversed bound and edge flags, and
+  the 12 section solids of `step_section_cases.py` in `fixtures/section`); 42 import within 1e-9
+  (`thick_box_arc` 3e-9, `countersunk` 2e-9), 3 are refused by type (a
+  B-spline between two halves of one sphere, a surface model, split seams).
+  The reader enforces stated work budgets; 460 structured mutations give
+  typed errors only.
+- Section edges (`tests::section::*`): cross holes (centred, offset,
+  oblique, blind), pipe tee, countersunk cross hole, four cone cuts, ball
+  drilled off centre, sliced torus: volumes equal quadrature of their
+  definitions to 3e-12; written and re-read, every carrier is the same curve
+  (`ssi::canon::compare`), measures agree to 1e-14 and the bytes are a fixed
+  point from the second file on;
+  `every_curve_form_leads_to_the_same_edge`,
+  `a_spline_along_a_circle_is_the_circle`,
+  `edges_on_a_self_crossing_curve_survive_a_file` (period 4π, closed-form
+  measures). Damage pinned by type:
+  `robustness::damaged_section_curves_are_refused_by_type`,
+  `control_points_are_read_within_a_budget`. Recovery itself:
+  `kmodel` `ssi::recover::tests::*`.
 
 ## Open items
 
-- B-spline curves and surfaces, surface models and faces split along
-  seams are refused on read; intersection edges (rung 7) are not written.
+- B-spline surfaces, surface models and faces split along seams are refused
+  on read, as are approximate edges between two faces on one surface (no
+  intersection defines them).
+- The facade (`crates/kernel/src/step.rs`) cannot commit intersection edges
+  to the store yet; the evidence is at `kstep` and `kmodel` level.
 - R5 licensed-host replay of written files (SolidWorks/Onshape/NX import).
 - Assembly direction follows OCCT (`rep_1` = component); files using the
   opposite convention place components wrongly. Not yet cross-checked with
   `NEXT_ASSEMBLY_USAGE_OCCURRENCE`.
 - Writer emits no assembly structure, colours, or names; one product.
-  B-spline carriers follow rung 5.
 - Cone apices: the neutral form has no apex vertex, so a full cone (or any
   face through an apex) is refused on read.
 - The kernel facade lowering refuses sphere solids (`LoweringRejected`), so

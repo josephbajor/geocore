@@ -13,9 +13,14 @@
 //!   oriented-shell flips reverse it along with the normal;
 //! * an edge runs `edge_start → edge_end`, along its curve when `same_sense`
 //!   (xor a `TRIMMED_CURVE` with `sense_agreement .F.`); the neutral edge runs
-//!   along increasing carrier parameter, so uses flip when the two disagree.
+//!   along increasing carrier parameter, so uses flip when the two disagree;
+//! * an edge whose curve is only given approximately (or as a hyperbola or
+//!   parabola) gets its carrier once both faces using it are known: the
+//!   component of the intersection of their surfaces that the curve is proven
+//!   to follow ([`kmodel::ssi::recover`]).
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use kcore::math;
 use kgeom::curve::Curve;
@@ -24,18 +29,34 @@ use kmodel::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
+use kmodel::normalize::NormalizeError;
+use kmodel::ssi::SsiError;
+use kmodel::ssi::recover::{Ends, RecoverError, recover};
 use ktopo::entity::Sense;
 
-use super::geom;
+use super::geom::{self, FileCurve};
 use super::model::{Model, Rec};
+use super::section::SectionCurve;
 use crate::error::{At, StepReadError};
 
 /// What [`crate::ReadOptions::max_topology_reads`] bounds.
 pub(crate) const TOPOLOGY_READS: &str = "topological instance reads";
 
+/// What [`crate::ReadOptions::max_curve_points`] bounds.
+pub(crate) const CURVE_POINTS: &str = "control points of approximate edge curves";
+
 /// Bound on `ORIENTED_*` wrapper chains.
 const MAX_ORIENTED: usize = 16;
 const TAU: f64 = core::f64::consts::TAU;
+
+/// An edge waiting for its carrier.
+struct Pending {
+    edge: EdgeIx,
+    at: At,
+    /// Instance and name of the curve.
+    base: u64,
+    curve: Rc<SectionCurve>,
+}
 
 /// Builds the raw neutral form of one solid.
 pub(crate) struct SolidBuilder<'m, 'a> {
@@ -49,10 +70,14 @@ pub(crate) struct SolidBuilder<'m, 'a> {
     vertices: BTreeMap<u64, VertexIx>,
     edges: BTreeMap<u64, (EdgeIx, bool)>,
     edge_ids: Vec<u64>,
+    sections: BTreeMap<u64, Rc<SectionCurve>>,
+    pending: Vec<Pending>,
     /// STEP instance of each raw face, in face order.
     pub face_ids: Vec<u64>,
     /// Remaining topological reads (see [`TOPOLOGY_READS`]).
     pub reads_left: usize,
+    /// Remaining control points (see [`CURVE_POINTS`]).
+    pub points_left: usize,
 }
 
 fn unexpected(rec: &Rec<'_>, expected: &'static str) -> StepReadError {
@@ -99,8 +124,11 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             vertices: BTreeMap::new(),
             edges: BTreeMap::new(),
             edge_ids: Vec::new(),
+            sections: BTreeMap::new(),
+            pending: Vec::new(),
             face_ids: Vec::new(),
             reads_left: 0,
+            points_left: 0,
         }
     }
 
@@ -136,6 +164,87 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             .map(|v| self.shell(v, false, rec.at))
             .collect::<Result<Vec<_>, _>>()?;
         self.brep.solids.push(BrepSolid { outer, cavities });
+        self.recover_carriers()
+    }
+
+    /// Give every pending edge the carrier its two faces define.
+    fn recover_carriers(&mut self) -> Result<(), StepReadError> {
+        let pending = core::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut using: Vec<Vec<SurfaceIx>> = vec![Vec::new(); self.brep.edges.len()];
+        for f in &self.brep.faces {
+            for u in f.loops.iter().flat_map(|l| &l.uses) {
+                using[u.edge.0].push(f.surface);
+            }
+        }
+        for p in pending {
+            let &[a, b] = &using[p.edge.0][..] else {
+                return Err(StepReadError::Normalize {
+                    solid: p.at,
+                    error: NormalizeError::UseCount {
+                        edge: p.edge,
+                        uses: using[p.edge.0].len(),
+                    },
+                });
+            };
+            self.recover_carrier(&p, a, b)?;
+        }
+        Ok(())
+    }
+
+    fn recover_carrier(
+        &mut self,
+        p: &Pending,
+        a: SurfaceIx,
+        b: SurfaceIx,
+    ) -> Result<(), StepReadError> {
+        let EdgeSpan::Bounded { vertices, .. } = self.brep.edges[p.edge.0].span else {
+            return Ok(());
+        };
+        let [from, to] = vertices.map(|v| self.brep.vertices[v.0].point);
+        let ends = if vertices[0] == vertices[1] {
+            Ends::Loop(from)
+        } else {
+            Ends::Arc(from, to)
+        };
+        let surfaces = [a, b].map(|s| self.brep.surfaces[s.0]);
+        let found = p
+            .curve
+            .between([from, to])
+            .and_then(|curve| recover(&surfaces[0], &surfaces[1], &curve, &ends, self.tol))
+            .map_err(|error| {
+                let entity = self.m.type_name(p.base);
+                match error {
+                    // Both faces lie on one surface: no intersection defines
+                    // the curve, and the neutral form has no class for it.
+                    RecoverError::Section(SsiError::Coincident) => StepReadError::Unsupported {
+                        entity,
+                        at: self.m.at(p.base),
+                    },
+                    error => StepReadError::EdgeCurve {
+                        edge: p.at,
+                        entity,
+                        error,
+                    },
+                }
+            })?;
+        // Several edges may lie on one curve.
+        let known = self.brep.curves.iter().position(|c| *c == found.carrier);
+        let curve = CurveIx(known.unwrap_or_else(|| {
+            self.brep.curves.push(found.carrier);
+            self.brep.curves.len() - 1
+        }));
+        let (lo, hi) = found.range;
+        let edge = &mut self.brep.edges[p.edge.0];
+        edge.curve = curve;
+        // A decreasing range runs against the carrier; normalization turns
+        // it over.
+        edge.span = EdgeSpan::Bounded {
+            range: if found.reversed { (hi, lo) } else { (lo, hi) },
+            vertices,
+        };
         Ok(())
     }
 
@@ -331,8 +440,30 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         let end_id = rec.reference(2)?;
         let start = self.vertex(start_id, rec.at)?;
         let end = self.vertex(end_id, rec.at)?;
-        let (curve, reversed) = self.curve(rec.reference(3)?, rec.at)?;
-        let along = rec.boolean(4)? != reversed;
+        let curve = rec.reference(3)?;
+        let resolved = geom::curve(self.m, curve, self.scale, rec.at, &self.sections)?;
+        let along = rec.boolean(4)? != resolved.reversed;
+        let inconsistent = |reason| StepReadError::InconsistentEdge {
+            edge: rec.at,
+            reason,
+        };
+        let (first, second) = if along { (start, end) } else { (end, start) };
+        let (p0, p1) = (
+            self.brep.vertices[first.0].point,
+            self.brep.vertices[second.0].point,
+        );
+        let close = first != second && p0.dist(p1) <= self.tol;
+        let curve = match resolved.curve {
+            FileCurve::Exact(carrier) => self.carrier(resolved.base, *carrier),
+            FileCurve::Section(_) if close => {
+                return Err(inconsistent("distinct vertices coincide"));
+            }
+            FileCurve::Section(curve) => {
+                let edge = self.pend(rec.at, resolved.base, curve, [first, second])?;
+                self.edges.insert(rec.at.id, (edge, !along));
+                return Ok((edge, !along));
+            }
+        };
         let carrier = self.brep.curves[curve.0];
         for (vid, v) in [(start_id, start), (end_id, end)] {
             let distance = geom::curve_distance(&carrier, self.brep.vertices[v.0].point);
@@ -344,16 +475,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
                 });
             }
         }
-        let inconsistent = |reason| StepReadError::InconsistentEdge {
-            edge: rec.at,
-            reason,
-        };
-        let (first, second) = if along { (start, end) } else { (end, start) };
-        let (p0, p1) = (
-            self.brep.vertices[first.0].point,
-            self.brep.vertices[second.0].point,
-        );
-        if first != second && p0.dist(p1) <= self.tol {
+        if close {
             return Err(inconsistent("distinct vertices coincide"));
         }
         let range = match &carrier {
@@ -428,18 +550,46 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         Ok(v)
     }
 
-    fn curve(&mut self, id: u64, from: At) -> Result<(CurveIx, bool), StepReadError> {
-        let resolved = geom::curve(self.m, id, self.scale, from)?;
-        let ix = match self.curves.get(&resolved.base) {
-            Some(&ix) => ix,
-            None => {
-                self.brep.curves.push(resolved.curve);
-                let ix = CurveIx(self.brep.curves.len() - 1);
-                self.curves.insert(resolved.base, ix);
-                ix
-            }
-        };
-        Ok((ix, resolved.reversed))
+    /// Add an edge whose carrier is still to be recovered.
+    fn pend(
+        &mut self,
+        at: At,
+        base: u64,
+        curve: Rc<SectionCurve>,
+        vertices: [VertexIx; 2],
+    ) -> Result<EdgeIx, StepReadError> {
+        self.points_left =
+            self.points_left
+                .checked_sub(curve.size())
+                .ok_or(StepReadError::LimitExceeded {
+                    what: CURVE_POINTS,
+                    limit: 0,
+                })?;
+        self.sections.insert(base, curve.clone());
+        let edge = EdgeIx(self.brep.edges.len());
+        self.brep.edges.push(BrepEdge {
+            curve: CurveIx(usize::MAX),
+            span: EdgeSpan::Bounded {
+                range: (0.0, 0.0),
+                vertices,
+            },
+            sources: Vec::new(),
+        });
+        self.edge_ids.push(at.id);
+        self.pending.push(Pending {
+            edge,
+            at,
+            base,
+            curve,
+        });
+        Ok(edge)
+    }
+
+    fn carrier(&mut self, base: u64, curve: BrepCurve) -> CurveIx {
+        *self.curves.entry(base).or_insert_with(|| {
+            self.brep.curves.push(curve);
+            CurveIx(self.brep.curves.len() - 1)
+        })
     }
 
     fn surface(&mut self, id: u64, from: At) -> Result<SurfaceIx, StepReadError> {
@@ -466,7 +616,10 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         let EdgeSpan::Bounded { range, .. } = e.span else {
             return Ok(());
         };
-        let carrier = &self.brep.curves[e.curve.0];
+        // Pending edges are matched with both surfaces later.
+        let Some(carrier) = self.brep.curves.get(e.curve.0) else {
+            return Ok(());
+        };
         let samples = match carrier {
             BrepCurve::Line(_) => 4,
             _ => 16,

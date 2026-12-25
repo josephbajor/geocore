@@ -16,7 +16,6 @@
 use super::plan::{PBound, PUse, Plan, wrap};
 use super::seam::{Crossing, Iso, Kind, Trace, crossings, edge_loops, uv, wrapped_diff};
 use kgeom::frame::Frame;
-use kmodel::brep::BrepCurve;
 
 const PI: f64 = core::f64::consts::PI;
 const TAU: f64 = core::f64::consts::TAU;
@@ -121,7 +120,6 @@ fn nodes(
 /// have split the edge).
 fn current_edge(plan: &Plan<'_>, fx: usize, c: &Crossing) -> usize {
     let curve = plan.edges[c.edge].curve;
-    let line = matches!(plan.curve(curve), BrepCurve::Line(_));
     edge_loops(plan, fx)
         .iter()
         .flatten()
@@ -129,7 +127,7 @@ fn current_edge(plan: &Plan<'_>, fx: usize, c: &Crossing) -> usize {
         .find(|&e| {
             let edge = &plan.edges[e];
             let (t0, t1) = edge.range;
-            let t = if line { c.t } else { t0 + wrap(c.t - t0) };
+            let t = plan.past_start(e, c.t);
             edge.curve == curve && (edge.ends.is_none() || (t >= t0 && t <= t1))
         })
         .unwrap_or(c.edge)

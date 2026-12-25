@@ -7,6 +7,7 @@
 use kgeom::curve::Curve;
 use kgeom::vec::Vec3;
 use kmodel::brep::{Brep, BrepCurve, BrepLoop, BrepSurface, EdgeSpan};
+use kmodel::ssi::canon::{Relation, compare};
 
 fn parallel(a: Vec3, b: Vec3, tol: f64) -> bool {
     a.cross(b).norm() <= tol
@@ -33,6 +34,9 @@ fn same_curve(a: &BrepCurve, b: &BrepCurve, tol: f64) -> bool {
                 && (x.minor_radius() - y.minor_radius()).abs() <= tol
                 && parallel(x.frame().z(), y.frame().z(), tol)
                 && parallel(x.frame().x(), y.frame().x(), tol)
+        }
+        (BrepCurve::Intersection(x), BrepCurve::Intersection(y)) => {
+            matches!(compare(x, y), Relation::Same { .. })
         }
         _ => false,
     }
@@ -73,6 +77,7 @@ fn eval(c: &BrepCurve, t: f64) -> Vec3 {
         BrepCurve::Line(l) => l.eval(t),
         BrepCurve::Circle(k) => k.eval(t),
         BrepCurve::Ellipse(e) => e.eval(t),
+        BrepCurve::Intersection(c) => c.eval(t),
         _ => Vec3::new(f64::NAN, f64::NAN, f64::NAN),
     }
 }

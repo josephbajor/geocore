@@ -72,8 +72,8 @@ fn flipped(f: &Frame) -> Frame {
     frame(f.origin(), -f.z(), f.x())
 }
 
-fn wrap(range: (f64, f64)) -> (f64, f64) {
-    let shift = TAU * (range.0 / TAU).floor();
+fn wrap(range: (f64, f64), period: f64) -> (f64, f64) {
+    let shift = period * (range.0 / period).floor();
     (range.0 - shift, range.1 - shift)
 }
 
@@ -165,6 +165,11 @@ fn curve(c: &BrepCurve, pick: &mut Choice, size: f64) -> (BrepCurve, f64, bool) 
             let e = Ellipse::new(turned(&f, turn), e.major_radius(), e.minor_radius());
             (BrepCurve::Ellipse(e.expect("ellipse")), -turn, reverse)
         }
+        BrepCurve::Intersection(c) => {
+            let turn = pick.angle();
+            let c = if reverse { c.reversed() } else { *c };
+            (BrepCurve::Intersection(c.shifted(turn)), -turn, reverse)
+        }
         _ => panic!("carrier"),
     }
 }
@@ -188,7 +193,6 @@ pub fn reframe(brep: &Brep, size: f64, seed: u64) -> Brep {
     }
     for e in &mut out.edges {
         let (shift, reverse) = maps[e.curve.0];
-        let line = matches!(out.curves[e.curve.0], BrepCurve::Line(_));
         if let EdgeSpan::Bounded { range, vertices } = &mut e.span {
             if reverse {
                 *range = (shift - range.1, shift - range.0);
@@ -196,8 +200,8 @@ pub fn reframe(brep: &Brep, size: f64, seed: u64) -> Brep {
             } else {
                 *range = (range.0 + shift, range.1 + shift);
             }
-            if !line {
-                *range = wrap(*range);
+            if let Some(period) = out.curves[e.curve.0].period() {
+                *range = wrap(*range, period);
             }
         }
     }

@@ -7,7 +7,7 @@ use core::f64::consts::{PI, TAU};
 use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 
-use super::super::approx::{CubicSpline, cubic_spline, polyline};
+use super::super::approx::{CubicSpline, cubic_spline, polyline, quintic_spline};
 use super::super::canon::{Relation, compare};
 use super::super::solids::{all, placements};
 use super::super::tests::support::{Rigid, cone, cyl, fr, plane, sphere, torus};
@@ -257,6 +257,58 @@ fn a_curve_of_period_four_pi_is_followed_through_its_node() {
         let ends = Ends::Arc(viviani(t0)[0], viviani(t1)[0]);
         let r = recover(&ball, &pipe, &s, &ends, TOL).unwrap();
         assert!((r.range.1 - r.range.0 - 1.9).abs() < 1e-8, "{:?}", r.range);
+    }
+}
+
+/// The export spline keeps its proven distance at the same parameter, over
+/// spans that cross the parameter origin and over whole closed curves
+/// (periods 2π and 4π), and leads back to its curve.
+#[test]
+fn quintic_splines_keep_their_bound_and_come_back() {
+    let id = Rigid::id();
+    let ball = sphere(&id, [0.0; 3], 1.0);
+    let upright = |x: f64, r: f64| {
+        let f = fr([x, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        cyl(&id, f, r)
+    };
+    for (pipe, period) in [(upright(0.5, 0.5), 2.0 * TAU), (upright(0.4, 0.3), TAU)] {
+        let s = components(&ball, &pipe).unwrap();
+        let Component::Curve(c) = s.components[0] else {
+            panic!("{:?}", s.components);
+        };
+        for (t0, t1, tol) in [
+            (0.0, period, 1e-9),
+            (0.7, 0.7 + period, 1e-6),
+            (period - 1.0, period + 0.5, 1e-10),
+        ] {
+            let q = quintic_spline(&c, t0, t1, tol).unwrap();
+            assert!(q.error_bound <= tol && q.breaks.len() < 200);
+            let (n, knots) = (q.breaks.len() - 1, q.knots());
+            assert_eq!((q.poles.len(), knots.len()), (3 * n + 3, 3 * n + 9));
+            let approx = Approximant::spline(5, &knots, &q.poles, None).unwrap();
+            assert_eq!(approx.pieces(), n);
+            for (k, w) in q.breaks.windows(2).enumerate() {
+                for x in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                    let p = approx.eval(k, x).unwrap();
+                    let off = p.dist(c.eval(w[0] + (w[1] - w[0]) * x));
+                    assert!(off <= q.error_bound + 1e-14, "{off:e} at {k}, {x}");
+                }
+            }
+            let whole = (t1 - t0 - period).abs() < 1e-12;
+            assert_eq!(whole, q.poles.first() == q.poles.last());
+            let ends = if whole {
+                Ends::Loop(c.eval(t0))
+            } else {
+                Ends::Arc(c.eval(t0), c.eval(t1))
+            };
+            let r = recover(&ball, &pipe, &approx, &ends, 2.0 * tol).unwrap();
+            assert!(matches!(compare(&c, &section(&r)), Relation::Same { .. }));
+            assert!((r.range.1 - r.range.0 - (t1 - t0)).abs() < 1e-12);
+        }
+        for bad in [0.0, -1.0, f64::NAN] {
+            assert!(quintic_spline(&c, 0.0, 1.0, bad).is_err());
+        }
+        assert!(quintic_spline(&c, 1.0, 0.0, 1e-6).is_err());
     }
 }
 

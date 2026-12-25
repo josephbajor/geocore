@@ -16,7 +16,9 @@
 //! input's size. After it: nesting at most [`ReadOptions::max_nesting`]
 //! (capped at [`MAX_NESTING_CAP`]), at most [`ReadOptions::max_solids`]
 //! placed solids, at most [`ReadOptions::max_topology_reads`] face, bound and
-//! edge-use reads over the file, fixed bounds on wrapper chains (16),
+//! edge-use reads over the file, at most [`ReadOptions::max_curve_points`]
+//! control points of approximate edge curves (each edge's exact curve is
+//! found in work linear in them), fixed bounds on wrapper chains (16),
 //! assembly depth (32), unit conversions (8) and the control points of a
 //! straight B-spline (4096), and no edge used more than twice in a solid.
 
@@ -25,6 +27,7 @@ mod model;
 mod orient;
 mod placement;
 mod repair;
+mod section;
 mod shells;
 mod topo;
 mod units;
@@ -61,6 +64,11 @@ pub struct ReadOptions {
     /// costs bounded work and memory, so this caps the reader's work after
     /// parsing even when many solids share one large shell.
     pub max_topology_reads: usize,
+    /// Bound on the control points of edge curves given approximately
+    /// (B-splines, polylines), counted once per edge that uses them, over the
+    /// whole file. Finding the exact curve of such an edge costs work linear
+    /// in them.
+    pub max_curve_points: usize,
 }
 
 impl Default for ReadOptions {
@@ -70,6 +78,7 @@ impl Default for ReadOptions {
             max_nesting: 64,
             max_solids: 4096,
             max_topology_reads: 4_000_000,
+            max_curve_points: 4_000_000,
         }
     }
 }
@@ -152,6 +161,7 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
     let index = placement::Index::build(&m)?;
     let mut out = Vec::new();
     let mut reads_left = options.max_topology_reads;
+    let mut points_left = options.max_curve_points;
     for (&solid, reps) in &index.solids {
         let at = m.at(solid);
         let (units, rep) = match reps.as_slice() {
@@ -182,6 +192,7 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
             .max(LINEAR_RESOLUTION);
         let mut builder = SolidBuilder::new(&m, units.length, units.angle, tolerance);
         builder.reads_left = reads_left;
+        builder.points_left = points_left;
         builder.solid(solid, at).map_err(|e| match e {
             StepReadError::LimitExceeded { what, .. } if what == topo::TOPOLOGY_READS => {
                 StepReadError::LimitExceeded {
@@ -189,9 +200,18 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
                     limit: options.max_topology_reads,
                 }
             }
+            StepReadError::LimitExceeded { what, .. } if what == topo::CURVE_POINTS => {
+                StepReadError::LimitExceeded {
+                    what,
+                    limit: options.max_curve_points,
+                }
+            }
+            // The use count of an edge names the solid.
+            StepReadError::Normalize { error, .. } => StepReadError::Normalize { solid: at, error },
             e => e,
         })?;
         reads_left = builder.reads_left;
+        points_left = builder.points_left;
         // An edge used more than twice is never manifold. Refusing it here
         // keeps one edge listed very many times from reaching the
         // normalizer, whose cost grows with the square of the uses per edge.

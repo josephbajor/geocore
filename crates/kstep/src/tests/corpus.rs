@@ -432,6 +432,9 @@ pub fn shapes() -> Vec<Shape> {
     // Several solids in one form.
     add("multi", "three_primitives", three_primitives, FOUR);
     add("multi", "hollow_and_solid", hollow_and_solid, THREE);
+    for (class, name, build, places) in super::section::SHAPES {
+        add(class, name, build, places);
+    }
     v
 }
 

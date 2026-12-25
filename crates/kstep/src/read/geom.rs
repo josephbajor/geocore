@@ -1,7 +1,7 @@
 //! Geometry entities of the supported subset: points, directions,
-//! placements, `LINE`/`CIRCLE`/`ELLIPSE` (through `SURFACE_CURVE`,
-//! `SEAM_CURVE`, `INTERSECTION_CURVE`, and `TRIMMED_CURVE` wrappers; a
-//! straight degree-1 `B_SPLINE_CURVE_WITH_KNOTS` as a `LINE`), `PLANE`,
+//! placements, `LINE`/`CIRCLE`/`ELLIPSE` and the curves of [`super::section`]
+//! (through `SURFACE_CURVE`, `SEAM_CURVE`, `INTERSECTION_CURVE`, and
+//! `TRIMMED_CURVE` wrappers), `PLANE`,
 //! `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, and
 //! `TOROIDAL_SURFACE`. Lengths are scaled to metres and plane angles to
 //! radians on the way in.
@@ -14,6 +14,9 @@
 //! semi_axis_1, semi_axis_2)` with `semi_axis_1 < semi_axis_2` turns the
 //! placement a quarter turn so the major axis is the frame's `x`.
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use kcore::math;
 use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
@@ -22,12 +25,13 @@ use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{BrepCurve, BrepSurface};
 
 use super::model::{Model, Rec};
+use super::section::{self, SectionCurve};
 use crate::error::{At, StepReadError};
 
 /// Bound on wrapper chains (`SURFACE_CURVE` → `TRIMMED_CURVE` → ...).
 const MAX_WRAPPERS: usize = 16;
 
-fn invalid(at: At, reason: &'static str) -> StepReadError {
+pub(super) fn invalid(at: At, reason: &'static str) -> StepReadError {
     StepReadError::InvalidGeometry { at, reason }
 }
 
@@ -39,7 +43,7 @@ fn unexpected(rec: &Rec<'_>, expected: &'static str) -> StepReadError {
     }
 }
 
-fn unsupported(rec: &Rec<'_>) -> StepReadError {
+pub(super) fn unsupported(rec: &Rec<'_>) -> StepReadError {
     StepReadError::Unsupported {
         at: rec.at,
         entity: rec.name().to_owned(),
@@ -118,23 +122,74 @@ pub(crate) fn placement(
             }
         }
     };
-    Frame::new(origin, z, x).map_err(|_| invalid(rec.at, "placement axes are parallel"))
+    settled(
+        Frame::new(origin, z, x).ok(),
+        |f| Frame::new(origin, f.z(), f.x()).ok(),
+        |f| [f.z().to_array(), f.x().to_array()],
+    )
+    .ok_or(invalid(rec.at, "placement axes are parallel"))
 }
 
-/// A resolved edge curve: the base geometry entity, its carrier, and whether
-/// the wrappers reverse its direction.
+/// The value repeated normalization settles on. Normalizing a unit vector can
+/// move its last digits, back and forth between two values at worst; taking
+/// one of them makes the carriers of a rewritten file those of the file.
+fn settled<T: PartialEq + Copy>(
+    first: Option<T>,
+    again: impl Fn(&T) -> Option<T>,
+    digits: impl Fn(&T) -> [[f64; 3]; 2],
+) -> Option<T> {
+    const ROUNDS: usize = 8;
+    let mut seen = vec![first?];
+    for _ in 0..ROUNDS {
+        let last = seen[seen.len() - 1];
+        let next = again(&last)?;
+        if let Some(k) = seen.iter().position(|s| *s == next) {
+            // A cycle, entered at its `k`-th value or, from another file,
+            // anywhere: the choice must not depend on where.
+            let order = |a: &T, b: &T| {
+                let (a, b) = (digits(a), digits(b));
+                let mut each = a.as_flattened().iter().zip(b.as_flattened());
+                each.find_map(|(x, y)| Some(x.total_cmp(y)).filter(|o| o.is_ne()))
+                    .unwrap_or(core::cmp::Ordering::Equal)
+            };
+            return seen[k..].iter().copied().min_by(order);
+        }
+        seen.push(next);
+    }
+    seen.pop()
+}
+
+/// The geometry of an edge curve as the file gives it.
+pub(crate) enum FileCurve {
+    /// A carrier of the neutral form.
+    Exact(Box<BrepCurve>),
+    /// A curve to be matched with the intersection of the edge's two
+    /// surfaces ([`super::section`]).
+    Section(Rc<SectionCurve>),
+}
+
+impl FileCurve {
+    pub fn exact(curve: BrepCurve) -> FileCurve {
+        FileCurve::Exact(Box::new(curve))
+    }
+}
+
+/// A resolved edge curve: the base geometry entity, its geometry, and
+/// whether the wrappers reverse its direction.
 pub(crate) struct ResolvedCurve {
     pub base: u64,
-    pub curve: BrepCurve,
+    pub curve: FileCurve,
     pub reversed: bool,
 }
 
-/// Resolve an edge geometry reference to a `LINE` or `CIRCLE` carrier.
+/// Resolve an edge geometry reference through its wrappers. `known` holds the
+/// section curves already read, by instance.
 pub(crate) fn curve(
     m: &Model<'_>,
     id: u64,
     scale: f64,
     from: At,
+    known: &BTreeMap<u64, Rc<SectionCurve>>,
 ) -> Result<ResolvedCurve, StepReadError> {
     let mut chain: Vec<u64> = Vec::new();
     let mut current = id;
@@ -151,6 +206,17 @@ pub(crate) fn curve(
             });
         }
         chain.push(current);
+        let read = match known.get(&current) {
+            Some(curve) => Some(curve.clone()),
+            None => section::complex_spline(m, current, scale, from)?.map(Rc::new),
+        };
+        if let Some(curve) = read {
+            return Ok(ResolvedCurve {
+                base: current,
+                curve: FileCurve::Section(curve),
+                reversed,
+            });
+        }
         let rec = m.simple(current, from)?;
         match rec.name() {
             "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" => {
@@ -183,11 +249,15 @@ pub(crate) fn curve(
                 if magnitude.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
                     return Err(invalid(vector.at, "vector magnitude is not positive"));
                 }
-                let line =
-                    Line::new(origin, dir).map_err(|_| invalid(rec.at, "degenerate line"))?;
+                let line = settled(
+                    Line::new(origin, dir).ok(),
+                    |l| Line::new(origin, l.dir()).ok(),
+                    |l| [l.dir().to_array(), [0.0; 3]],
+                )
+                .ok_or(invalid(rec.at, "degenerate line"))?;
                 return Ok(ResolvedCurve {
                     base: current,
-                    curve: BrepCurve::Line(line),
+                    curve: FileCurve::exact(BrepCurve::Line(line)),
                     reversed,
                 });
             }
@@ -199,7 +269,7 @@ pub(crate) fn curve(
                     .map_err(|_| invalid(rec.at, "circle radius is not positive"))?;
                 return Ok(ResolvedCurve {
                     base: current,
-                    curve: BrepCurve::Circle(circle),
+                    curve: FileCurve::exact(BrepCurve::Circle(circle)),
                     reversed,
                 });
             }
@@ -223,55 +293,20 @@ pub(crate) fn curve(
                     .map_err(|_| invalid(rec.at, "ellipse semi-axis is not positive"))?;
                 return Ok(ResolvedCurve {
                     base: current,
-                    curve: BrepCurve::Ellipse(ellipse),
+                    curve: FileCurve::exact(BrepCurve::Ellipse(ellipse)),
                     reversed,
                 });
             }
-            "B_SPLINE_CURVE_WITH_KNOTS" => {
-                let line = polyline_as_line(m, &rec, scale)?;
+            name if section::NAMES.contains(&name) => {
                 return Ok(ResolvedCurve {
                     base: current,
-                    curve: BrepCurve::Line(line),
+                    curve: section::curve(m, &rec, scale)?,
                     reversed,
                 });
             }
             _ => return Err(unsupported(&rec)),
         }
     }
-}
-
-/// Bound on the control points of a B-spline read as a straight line.
-pub(crate) const MAX_LINE_POLES: usize = 4096;
-
-/// A non-rational degree-1 `B_SPLINE_CURVE_WITH_KNOTS` whose control points
-/// lie, strictly advancing, on one straight line within the kernel's linear
-/// resolution is exactly a straight segment (systems write lines this way);
-/// any other B-spline is outside the subset.
-fn polyline_as_line(m: &Model<'_>, rec: &Rec<'_>, scale: f64) -> Result<Line, StepReadError> {
-    rec.arity(9)?;
-    if rec.real(1)? != 1.0 {
-        return Err(unsupported(rec));
-    }
-    let ids = rec.refs(2)?;
-    if ids.len() < 2 || ids.len() > MAX_LINE_POLES {
-        return Err(unsupported(rec));
-    }
-    let poles = ids
-        .iter()
-        .map(|&id| point(m, id, scale, rec.at))
-        .collect::<Result<Vec<_>, _>>()?;
-    let (first, last) = (poles[0], poles[poles.len() - 1]);
-    let line = Line::new(first, last - first).map_err(|_| invalid(rec.at, "degenerate line"))?;
-    let mut along = f64::NEG_INFINITY;
-    for &p in &poles {
-        let t = (p - first).dot(line.dir());
-        let off = (p - first - line.dir() * t).norm();
-        if !(t > along && off <= kcore::tolerance::LINEAR_RESOLUTION) {
-            return Err(unsupported(rec));
-        }
-        along = t;
-    }
-    Ok(line)
 }
 
 /// Resolve a face geometry reference to a supported elementary surface.

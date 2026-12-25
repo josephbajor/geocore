@@ -8,6 +8,7 @@ mod fixtures;
 mod import;
 mod reframe;
 mod robustness;
+mod section;
 mod support;
 mod windows;
 mod writer;

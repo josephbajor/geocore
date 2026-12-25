@@ -1,5 +1,5 @@
 //! Approximations with proven error bounds: arc length, chordal polylines
-//! (tessellation), cubic B-splines (STEP export), and the images of a curve
+//! (tessellation), cubic and quintic B-splines (STEP export), and the images of a curve
 //! in the `(u, v)` charts of its two surfaces (pcurves).
 //!
 //! Bounds are computed from interval Taylor jets of the curve over each
@@ -9,7 +9,8 @@
 //! * length: two-point Gauss–Legendre per cell, error `h⁵/4320 · max|f⁗|`
 //!   with `f = |P'|`;
 //! * polyline: chord deviation `h²/8 · max|P''|`;
-//! * cubic Hermite pieces: deviation `h⁴/384 · max|P⁗|` per coordinate.
+//! * cubic Hermite pieces: deviation `h⁴/384 · max|P⁗|` per coordinate;
+//! * quintic Hermite pieces: deviation `h⁶/46080 · max|P⁽⁶⁾|` per coordinate.
 
 use kgeom::vec::{Point3, Vec3};
 
@@ -227,6 +228,107 @@ pub fn cubic_spline(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<CubicSpl
         knots,
         poles,
         error_bound: bound,
+    })
+}
+
+/// A quintic B-spline in plain form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuinticSpline {
+    /// Break points: `n + 1` for `n` pieces. As knots the first and the last
+    /// have multiplicity 6 and the others 3: the spline is twice continuously
+    /// differentiable.
+    pub breaks: Vec<f64>,
+    /// Control points (`3n + 3` for `n` pieces).
+    pub poles: Vec<Point3>,
+    /// Proven bound on the distance between the spline and the arc at the
+    /// same parameter.
+    pub error_bound: f64,
+}
+
+impl QuinticSpline {
+    /// Multiplicity of the knot at break point `i`.
+    pub fn multiplicity(&self, i: usize) -> usize {
+        if i == 0 || i + 1 == self.breaks.len() {
+            6
+        } else {
+            3
+        }
+    }
+
+    /// The full knot vector (`poles + 6` knots).
+    pub fn knots(&self) -> Vec<f64> {
+        let each = self.breaks.iter().enumerate();
+        each.flat_map(|(i, &t)| core::iter::repeat_n(t, self.multiplicity(i)))
+            .collect()
+    }
+}
+
+/// Bound on the pieces of a [`QuinticSpline`].
+pub const MAX_QUINTIC_PIECES: usize = 4096;
+
+/// Quintic B-spline approximation of the arc `[t0, t1]` within `tol`
+/// (proven), parametrized by the curve parameter. A far shorter form than
+/// [`cubic_spline`] at small tolerances. On the whole of a closed curve the
+/// last control point is the first.
+pub fn quintic_spline(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<QuinticSpline, SsiError> {
+    check_arc(c, t0, t1)?;
+    if tol.is_nan() || tol <= 0.0 {
+        return Err(SsiError::InvalidInput("spline tolerance must be positive"));
+    }
+    let prep = c.prepare();
+    let at = |i: u32| t0 + (t1 - t0) * f64::from(i) / 4.0;
+    let mut stack: Vec<(f64, f64)> = (0..4)
+        .rev()
+        .map(|i| (at(i), if i == 3 { t1 } else { at(i + 1) }))
+        .collect();
+    let (mut breaks, mut error_bound) = (vec![t0], 0.0f64);
+    while let Some((a, b)) = stack.pop() {
+        if breaks.len() + stack.len() > MAX_QUINTIC_PIECES {
+            return Err(SsiError::Limit("spline pieces"));
+        }
+        let h = b - a;
+        let j: JV<Iv, 7> = prep.enclose::<7>(Iv::new(a, b));
+        let d6 = norm_hi([j[0].c[6], j[1].c[6], j[2].c[6]]) * 720.0;
+        let dev = h.powi(6) / 46_080.0 * d6;
+        if dev <= tol {
+            breaks.push(b);
+            error_bound = error_bound.max(dev);
+        } else {
+            let m = 0.5 * (a + b);
+            stack.push((m, b));
+            stack.push((a, m));
+        }
+    }
+    // Where a knot `t` meets neighbours `x`, `y` the control point is the
+    // blossom of the quintic at `(t, t, t, x, y)`, which its value and first
+    // two derivatives at `t` give.
+    let mut poles: Vec<Point3> = Vec::with_capacity(3 * breaks.len());
+    for (i, &t) in breaks.iter().enumerate() {
+        let back = if i == 0 { 0.0 } else { breaks[i - 1] - t };
+        let ahead = breaks.get(i + 1).map_or(0.0, |next| next - t);
+        let d = prep.derivs(t, 2).d;
+        let blossom = |x: f64, y: f64| d[0] + d[1] * ((x + y) / 5.0) + d[2] * (x * y / 20.0);
+        poles.extend(if i == 0 {
+            [d[0], blossom(0.0, ahead), blossom(ahead, ahead)]
+        } else if i + 1 == breaks.len() {
+            [blossom(back, back), blossom(back, 0.0), d[0]]
+        } else {
+            [
+                blossom(back, back),
+                blossom(back, ahead),
+                blossom(ahead, ahead),
+            ]
+        });
+    }
+    // Rounding aside the ends of a whole closed curve coincide.
+    let whole = c.period().is_some_and(|p| (t1 - t0 - p).abs() <= 1e-12 * p);
+    if whole && let Some(last) = poles.len().checked_sub(1) {
+        poles[last] = poles[0];
+    }
+    Ok(QuinticSpline {
+        breaks,
+        poles,
+        error_bound,
     })
 }
 

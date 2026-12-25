@@ -64,6 +64,15 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Entity name of an instance (partial names of a complex one joined by
+    /// `+`).
+    pub fn type_name(&self, id: u64) -> String {
+        self.ex
+            .data
+            .get(&id)
+            .map_or(String::new(), |i| i.type_name())
+    }
+
     /// Mark an instance as consulted without resolving it.
     pub fn touch(&self, id: u64) {
         self.visited.borrow_mut().insert(id);

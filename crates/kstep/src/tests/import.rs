@@ -4,7 +4,9 @@
 //! and partial revolves, an elbow, faces split at their seams, one part under
 //! AP203/AP214/AP242 and in metres, millimetres and inches, and text edits
 //! OCCT confirms keep the solid (degrees, `MANIFOLD_SURFACE_SHAPE_
-//! REPRESENTATION`, reversed bounds and edges, turned-over planes).
+//! REPRESENTATION`, reversed bounds and edges, turned-over planes), and
+//! solids whose faces meet in section curves that are not conics
+//! (`fixtures/section`).
 //!
 //! Every file OCCT reads as a valid solid imports into solids passing
 //! `kmodel::check::check_brep` whose `kmodel::measure` volume, area and
@@ -156,10 +158,59 @@ const FILES: [(&str, &str); NUM] = [
         "rims_split_seams",
         include_str!("../../tests/fixtures/import/rims_split_seams.step"),
     ),
+    (
+        "cross_centred",
+        include_str!("../../tests/fixtures/section/cross_centred.step"),
+    ),
+    (
+        "cross_offset",
+        include_str!("../../tests/fixtures/section/cross_offset.step"),
+    ),
+    (
+        "cross_oblique",
+        include_str!("../../tests/fixtures/section/cross_oblique.step"),
+    ),
+    (
+        "cross_blind",
+        include_str!("../../tests/fixtures/section/cross_blind.step"),
+    ),
+    (
+        "pipe_tee",
+        include_str!("../../tests/fixtures/section/pipe_tee.step"),
+    ),
+    (
+        "cone_parallel",
+        include_str!("../../tests/fixtures/section/cone_parallel.step"),
+    ),
+    (
+        "cone_below_top",
+        include_str!("../../tests/fixtures/section/cone_below_top.step"),
+    ),
+    (
+        "cone_oblique",
+        include_str!("../../tests/fixtures/section/cone_oblique.step"),
+    ),
+    (
+        "cone_parabola",
+        include_str!("../../tests/fixtures/section/cone_parabola.step"),
+    ),
+    (
+        "ball_offset",
+        include_str!("../../tests/fixtures/section/ball_offset.step"),
+    ),
+    (
+        "torus_sliced",
+        include_str!("../../tests/fixtures/section/torus_sliced.step"),
+    ),
+    (
+        "countersunk",
+        include_str!("../../tests/fixtures/section/countersunk.step"),
+    ),
 ];
-const NUM: usize = 33;
+const NUM: usize = 45;
 
 const MANIFEST: &str = include_str!("../../tests/fixtures/import/manifest.tsv");
+const SECTION_MANIFEST: &str = include_str!("../../tests/fixtures/section/manifest.tsv");
 
 /// Relative agreement of volume, area and centroid (centroid distance over
 /// the cube root of the volume) with OCCT.
@@ -168,15 +219,22 @@ const REL: f64 = 1e-9;
 /// Looser agreement where OpenCascade's own integration is the limit, with
 /// the reason; [`thick_arc_corners_match_the_closed_form`] proves the
 /// kernel side.
-const LOOSE: [(&str, f64, &str); 1] = [(
-    "thick_box_arc",
-    3e-9,
-    "OCCT integrates its four sphere-octant joins 1.2e-7 above πr²/2",
-)];
+const LOOSE: [(&str, f64, &str); 2] = [
+    (
+        "thick_box_arc",
+        3e-9,
+        "OCCT integrates its four sphere-octant joins 1.2e-7 above πr²/2",
+    ),
+    (
+        "countersunk",
+        2e-9,
+        "OCCT bounds the faces by its B-splines ([`super::section`] integrates the exact solid)",
+    ),
+];
 
 /// Neutral face count where it differs from OCCT's: faces split only at
 /// their seams are one face of the neutral form.
-const MERGED: [(&str, usize); 1] = [("split_cylinder", 4)];
+const MERGED: [(&str, usize); 2] = [("split_cylinder", 4), ("torus_sliced", 2)];
 
 pub(super) fn file(name: &str) -> &'static str {
     FILES
@@ -197,9 +255,11 @@ struct Row {
 }
 
 fn rows() -> Vec<Row> {
+    let section = SECTION_MANIFEST.lines().skip(1);
     MANIFEST
         .lines()
         .skip(1)
+        .chain(section)
         .map(|l| {
             let c: Vec<&str> = l.split('\t').collect();
             let centroid: Vec<f64> = c[12].split(',').map(|x| x.parse().expect("c")).collect();
@@ -290,8 +350,9 @@ fn import_fixtures_match_opencascade() {
 /// the subset, with the typed refusal.
 const REFUSED: [(&str, &str); 3] = [
     // OCCT's closed-face splitter approximates the sphere's cutting meridians
-    // by degree-4 B-splines: not exact circles.
-    ("split_sphere_zone", "B-spline"),
+    // by degree-4 B-splines. Both faces lie on the one sphere, so no
+    // intersection defines the curve.
+    ("split_sphere_zone", "one surface"),
     // A seam written as two edges on one line: each is used once (OCCT
     // reads an open shell, no solid).
     ("rims_split_seams", "use count"),
@@ -313,7 +374,7 @@ fn refusals_are_typed_and_pinned() {
             .find(|x| x.0 == row.name)
             .unwrap_or_else(|| panic!("{}: unexpected refusal {e}", row.name));
         let ok = match *why {
-            "B-spline" => {
+            "one surface" => {
                 matches!(&e, StepReadError::Unsupported { entity, .. } if entity == "B_SPLINE_CURVE_WITH_KNOTS")
             }
             "use count" => matches!(
@@ -458,23 +519,31 @@ fn straight_degree_one_b_splines_are_lines() {
     let with = |mid: &str| {
         text.replace(poles, "B_SPLINE_CURVE_WITH_KNOTS('',1,(#51,#9001,#52),")
             .replace(
+                "(2,\n    2),(0.,4.E-02)",
+                "(2,1,\n    2),(0.,1.E-02,4.E-02)",
+            )
+            .replace(
                 "ENDSEC;\nEND-ISO",
                 &format!("#9001 = CARTESIAN_POINT('',{mid});\nENDSEC;\nEND-ISO"),
             )
     };
     let (three, _) = read_all(&with("(-3.E-02,0.,1.E-02)"));
     tables_match(&reference, &three, 1e-15).expect("same solid");
-    for edit in [
-        with("(-3.E-02,1.E-04,1.E-02)"),
-        with("(-3.E-02,0.,5.E-02)"),
-        text.replace(poles, "B_SPLINE_CURVE_WITH_KNOTS('',2,(#51,#52),"),
-    ] {
-        let e = read_step(&edit, &ReadOptions::default());
+    // Bent or doubling back, it is an approximate curve; the seam it lies on
+    // is between two halves of one cylinder.
+    for mid in ["(-3.E-02,1.E-04,1.E-02)", "(-3.E-02,0.,5.E-02)"] {
+        let e = read_step(&with(mid), &ReadOptions::default());
         assert!(
             matches!(&e, Err(StepReadError::Unsupported { entity, .. }) if entity == "B_SPLINE_CURVE_WITH_KNOTS"),
             "{e:?}"
         );
     }
+    let edit = text.replace(poles, "B_SPLINE_CURVE_WITH_KNOTS('',2,(#51,#52),");
+    let e = read_step(&edit, &ReadOptions::default());
+    assert!(
+        matches!(&e, Err(StepReadError::InvalidGeometry { .. })),
+        "{e:?}"
+    );
 }
 
 #[test]

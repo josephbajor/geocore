@@ -418,6 +418,8 @@ class_tests! {
     transforms_export_like_opencascade_reads_them => "transform",
     windows_no_seam_avoids_export_like_opencascade_reads_them => "windows",
     multi_solid_forms_export_like_opencascade_reads_them => "multi",
+    cross_holes_export_like_opencascade_reads_them => "section_bores",
+    section_cuts_export_like_opencascade_reads_them => "section_cuts",
 }
 
 /// Dev-time driver: with `KSTEP_EXPORT_DIR` set, writes every case's STEP

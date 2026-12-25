@@ -3,6 +3,8 @@
 use core::fmt;
 
 use kmodel::normalize::NormalizeError;
+use kmodel::ssi::SsiError;
+use kmodel::ssi::recover::RecoverError;
 
 /// A data-section instance named in an error: its instance name `#id` and the
 /// line where it starts.
@@ -135,6 +137,17 @@ pub enum StepReadError {
         /// Largest sampled distance in metres.
         distance: f64,
     },
+    /// An edge whose curve is given approximately (a B-spline, a polyline, a
+    /// hyperbola or parabola) was not proven to follow the intersection of
+    /// its two faces' surfaces.
+    EdgeCurve {
+        /// The edge.
+        edge: At,
+        /// Entity name of the curve.
+        entity: String,
+        /// Why.
+        error: RecoverError,
+    },
     /// An edge's topology disagrees with its geometry.
     InconsistentEdge {
         /// The edge.
@@ -239,6 +252,11 @@ impl fmt::Display for StepReadError {
                 face,
                 distance,
             } => write!(f, "{edge}: edge lies {distance:e} m off face #{face}"),
+            Self::EdgeCurve {
+                edge,
+                entity,
+                error,
+            } => write!(f, "{edge}: {entity}: {error}"),
             Self::InconsistentEdge { edge, reason } => write!(f, "{edge}: {reason}"),
             Self::InconsistentOrientation { face, area } => {
                 write!(f, "{face}: face boundary encloses signed area {area:e} m^2")
@@ -306,6 +324,14 @@ pub enum StepWriteError {
         /// What failed.
         reason: &'static str,
     },
+    /// An edge on an intersection curve could not be approximated by a
+    /// B-spline within the written accuracy.
+    CurveApproximation {
+        /// Index of the curve in the B-rep.
+        curve: usize,
+        /// Why.
+        error: SsiError,
+    },
 }
 
 impl fmt::Display for StepWriteError {
@@ -324,6 +350,9 @@ impl fmt::Display for StepWriteError {
             Self::EmptyFace { face } => write!(f, "face {face} has no loop"),
             Self::PeriodicFace { face, reason } => {
                 write!(f, "face {face} on a periodic carrier: {reason}")
+            }
+            Self::CurveApproximation { curve, error } => {
+                write!(f, "curves[{curve}] as a B-spline: {error}")
             }
         }
     }

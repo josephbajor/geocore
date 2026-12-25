@@ -521,11 +521,13 @@ fn structured_mutations_yield_typed_results() {
         super::import::file("box_sphere_cavity"),
         super::import::file("three_solids"),
         super::import::file("cylinder_rims"),
+        super::import::file("cross_blind"),
+        super::import::file("cone_parallel"),
     ];
     let mut rng = Lcg(0x0bad_5eed);
     let mut outcomes = [0usize; 2];
     for (k, text) in fixtures.iter().enumerate() {
-        for _ in 0..[60, 60, 60, 60, 40, 60][k] {
+        for _ in 0..[60, 60, 60, 60, 40, 60, 60, 60][k] {
             let mutated = structured(text, &mut rng);
             let a = read(&mutated);
             let b = read_step_bytes(mutated.as_bytes(), &ReadOptions::default());
@@ -534,6 +536,171 @@ fn structured_mutations_yield_typed_results() {
         }
     }
     assert!(outcomes[0] > 0 && outcomes[1] > 0, "{outcomes:?}");
+}
+
+/// `text` with the `B_SPLINE_CURVE_WITH_KNOTS` instance `#id` changed by
+/// `edit` (body on one line).
+fn with_spline(text: &str, id: u64, edit: impl Fn(&str) -> String) -> String {
+    let start = text.find(&format!("\n#{id} = B_SPLINE")).expect("spline") + 1;
+    let end = start + text[start..].find(";\n").expect("end");
+    let body = text[start..end].replace("\n    ", "");
+    let new = edit(&body);
+    assert_ne!(new, body);
+    format!("{}{new}{}", &text[..start], &text[end..])
+}
+
+/// `text` with the point `#id` moved by `by` along every coordinate axis.
+fn with_point(text: &str, id: u64, by: f64) -> String {
+    let start = text
+        .find(&format!("\n#{id} = CARTESIAN_POINT"))
+        .expect("point")
+        + 1;
+    let end = start + text[start..].find(";\n").expect("end");
+    let at: Vec<f64> = text[start..end]
+        .split(['(', ')', ','])
+        .filter_map(|w| w.trim().parse().ok())
+        .collect();
+    let new = format!(
+        "#{id} = CARTESIAN_POINT('',({:?},{:?},{:?}))",
+        at[0] + by,
+        at[1] + by,
+        at[2] + by
+    );
+    format!("{}{new}{}", &text[..start], &text[end..])
+}
+
+/// Damage to the B-spline of an edge between two analytic faces: refused by
+/// type, naming the curve or the edge.
+#[test]
+fn damaged_section_curves_are_refused_by_type() {
+    use kmodel::ssi::recover::RecoverError;
+    // `#42`: degree 6, 27 control points `#43`..`#69`, in millimetres.
+    let text = super::import::file("cross_centred");
+    let head = "B_SPLINE_CURVE_WITH_KNOTS('',6,(";
+    let knots = "(7,5,5,5,5,7)";
+    let off = |e: &StepReadError| {
+        matches!(
+            e,
+            StepReadError::EdgeCurve {
+                error: RecoverError::OffIntersection { .. }
+                    | RecoverError::EndOffCurve { .. }
+                    | RecoverError::Extent(_)
+                    | RecoverError::Undecided(_),
+                ..
+            }
+        )
+    };
+    // Control points off the surfaces, from hardly to grossly.
+    for (id, by) in [
+        (43, 1.0),
+        (50, 1e-2),
+        (55, 1e-3),
+        (56, -30.0),
+        (60, 1e9),
+        (69, 0.1),
+    ] {
+        let e = read(&with_point(text, id, by)).expect_err("off the surfaces");
+        assert!(off(&e), "#{id} by {by}: {e:?}");
+    }
+    let invalid = |e: &StepReadError| {
+        matches!(
+            e,
+            StepReadError::InvalidGeometry { .. } | StepReadError::WrongParameterType { .. }
+        )
+    };
+    for (from, to) in [
+        // Knots out of order, repeated, not finite in effect.
+        ("(0.,0.326", "(0.6,0.326"),
+        ("(0.,0.326389225135,", "(0.,0.,"),
+        ("0.773628225999,1.)", "0.773628225999,0.5)"),
+        // Counts and degrees that disagree.
+        (knots, "(7,5,5,5,5,6)"),
+        (knots, "(7,5,5,5,5)"),
+        (knots, "(7,5,5,0,10,7)"),
+        (knots, "(7,5,5,-5,15,7)"),
+        (knots, "(4294967303,5,5,5,5,7)"),
+        (head, "B_SPLINE_CURVE_WITH_KNOTS('',5,("),
+        (head, "B_SPLINE_CURVE_WITH_KNOTS('',0,("),
+        (head, "B_SPLINE_CURVE_WITH_KNOTS('',-6,("),
+        (head, "B_SPLINE_CURVE_WITH_KNOTS('',26,("),
+        (head, "B_SPLINE_CURVE_WITH_KNOTS('',6.,("),
+        (head, "B_SPLINE_CURVE_WITH_KNOTS('',6,(#43,"),
+    ] {
+        let e = read(&with_spline(text, 42, |b| b.replacen(from, to, 1))).expect_err("damaged");
+        assert!(invalid(&e), "{from} -> {to}: {e:?}");
+    }
+    // Consistent, but another curve.
+    for (from, to) in [
+        ("0.326389225135", "0.35"),
+        ("#50,#51", "#51,#50"),
+        ("(#43,#44", "(#69,#44"),
+    ] {
+        let e = read(&with_spline(text, 42, |b| b.replacen(from, to, 1))).expect_err("moved");
+        assert!(off(&e), "{from} -> {to}: {e:?}");
+    }
+    // The curve of the other hole: a component, but not through this edge's
+    // vertices; and one that crosses over to it halfway.
+    let mirrored = |ids: core::ops::Range<u64>| {
+        ids.fold(text.to_owned(), |t, id| {
+            let start = t
+                .find(&format!("\n#{id} = CARTESIAN_POINT('',("))
+                .expect("p");
+            let at = start + t[start..].find(",(").expect("x") + 2;
+            let (sign, rest) = match t[at..].strip_prefix('-') {
+                Some(rest) => ("", rest),
+                None => ("-", &t[at..]),
+            };
+            format!("{}{sign}{rest}", &t[..at])
+        })
+    };
+    for ids in [43..70, 56..70] {
+        let e = read(&mirrored(ids)).expect_err("another component");
+        assert!(off(&e), "{e:?}");
+    }
+    // The cutting plane moved away from the torus: nothing to follow.
+    let text = super::import::file("torus_sliced");
+    let away = with_plane_moved(text, 200.0);
+    assert!(off(&read(&away).expect_err("surfaces apart")));
+}
+
+/// `torus_sliced` with its cutting plane moved by `by` along every axis.
+fn with_plane_moved(text: &str, by: f64) -> String {
+    let reference = |line: &str| -> u64 {
+        let at = line.rfind("('',#").expect("reference") + 5;
+        let end = at + line[at..].find([',', ')']).expect("end");
+        line[at..end].parse().expect("id")
+    };
+    let mut out = text.to_owned();
+    for plane in text.lines().filter(|l| l.contains(" = PLANE(")) {
+        let head = format!("\n#{} = ", reference(plane));
+        let at = text.find(&head).expect("placement") + 1;
+        let place = text[at..].lines().next().expect("line");
+        out = with_point(&out, reference(place), by);
+    }
+    out
+}
+
+#[test]
+fn control_points_are_read_within_a_budget() {
+    // Every B-spline of the file is one edge's.
+    let text = super::import::file("cross_centred");
+    let with = |points: usize| ReadOptions {
+        max_curve_points: points,
+        ..ReadOptions::default()
+    };
+    let need: usize = text
+        .split(";\n")
+        .filter_map(|i| i.split_once("B_SPLINE_CURVE_WITH_KNOTS("))
+        .map(|(_, body)| body.matches('#').count())
+        .sum();
+    assert!(need > 100 && read_step(text, &with(need)).is_ok());
+    assert_eq!(
+        read_step(text, &with(need - 1)),
+        Err(StepReadError::LimitExceeded {
+            what: "control points of approximate edge curves",
+            limit: need - 1
+        })
+    );
 }
 
 #[test]

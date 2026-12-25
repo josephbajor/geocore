@@ -35,6 +35,8 @@
 //! * `CONICAL_SURFACE` is written from `kgeom::surface::Cone` directly
 //!   (`radius` at the placement origin, `semi_angle` = half angle, radians);
 //!   `ELLIPSE` from `kgeom::curve::Ellipse` (`semi_axis_1` major along x).
+//! * An edge on an intersection curve, for which STEP has no exact form, has
+//!   its own `B_SPLINE_CURVE_WITH_KNOTS` ([`spline`]).
 //! * One `EDGE_CURVE` per edge, one `VERTEX_POINT` per vertex, one surface
 //!   per `SurfaceIx` (plus one per re-framed face), one curve per `CurveIx`
 //!   (plus one per seam); entity names are assigned in a fixed traversal
@@ -44,13 +46,18 @@
 mod cut;
 mod plan;
 mod seam;
+mod spline;
+
+use std::collections::BTreeMap;
 
 use kcore::math;
 use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{Brep, BrepCurve, BrepShell, BrepSolid, BrepSurface, EdgeSpan};
+use kmodel::ssi::approx::QuinticSpline;
 use ktopo::entity::Sense;
 
+use crate::curves::section_area_vector;
 use crate::error::StepWriteError;
 use plan::{CurveRef, PBound, PFace, PUse, Plan, SurfaceRef};
 
@@ -179,8 +186,9 @@ pub fn write_step(brep: &Brep, options: &WriteOptions) -> Result<String, StepWri
     }
     plan.pin_remaining_rings();
     let mut w = Writer {
+        splines: spline::splines(&plan)?,
         surfaces: vec![None; brep.surfaces.len()],
-        curves: std::collections::BTreeMap::new(),
+        curves: BTreeMap::new(),
         vertices: vec![None; plan.vertices.len()],
         edges: vec![None; plan.edges.len()],
         plan,
@@ -260,6 +268,12 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
         what: "carrier geometry",
     };
     for (index, c) in brep.curves.iter().enumerate() {
+        if let BrepCurve::Intersection(c) = c {
+            if !c.is_finite() {
+                return Err(non_finite());
+            }
+            continue;
+        }
         let (frame, sizes) = curve_data(c).ok_or(StepWriteError::UnsupportedCarrier {
             table: "curves",
             index,
@@ -340,11 +354,13 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
 
 struct Writer<'a> {
     plan: Plan<'a>,
+    /// The B-splines standing for edges on intersection curves, by edge.
+    splines: BTreeMap<usize, QuinticSpline>,
     scale: f64,
     lines: Vec<String>,
     next: u64,
     surfaces: Vec<Option<u64>>,
-    curves: std::collections::BTreeMap<CurveRef, u64>,
+    curves: BTreeMap<CurveRef, u64>,
     vertices: Vec<Option<u64>>,
     edges: Vec<Option<u64>>,
 }
@@ -493,7 +509,7 @@ impl Writer<'_> {
                 let r2 = self.length(e.minor_radius());
                 self.add(format!("ELLIPSE('',#{a},{r1},{r2})"))
             }
-            // Refused by `validate`.
+            // Refused by `validate`, or written per edge as a B-spline.
             _ => self.add("LINE('',$,$)".into()),
         };
         self.curves.insert(c, id);
@@ -518,7 +534,10 @@ impl Writer<'_> {
         // Every ring is pinned before emission.
         let [s, t] = e.ends.unwrap_or([0, 0]);
         let (start, end) = (self.vertex(s), self.vertex(t));
-        let c = self.curve(e.curve);
+        let c = match self.splines.remove(&ix) {
+            Some(spline) => self.spline(&spline),
+            None => self.curve(e.curve),
+        };
         let id = self.add(format!("EDGE_CURVE('',#{start},#{end},#{c},.T.)"));
         self.edges[ix] = Some(id);
         id
@@ -617,6 +636,7 @@ fn loop_area_vector(plan: &Plan<'_>, uses: &[PUse]) -> Vec3 {
             BrepCurve::Ellipse(e) => {
                 conic_area_vector(e.frame(), e.major_radius(), e.minor_radius(), ta, tb)
             }
+            BrepCurve::Intersection(c) => section_area_vector(c, ta, tb),
             _ => Vec3::new(0.0, 0.0, 0.0),
         };
     }

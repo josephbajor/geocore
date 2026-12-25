@@ -284,7 +284,7 @@ pub(super) fn crossings(
                 }
             }
             let mut t = 0.5 * (t0 + t1);
-            if t == TAU && plan.edges[s0.edge].ends.is_none() {
+            if plan.edges[s0.edge].ends.is_none() && Some(t) == plan.period(s0.edge) {
                 // The same point of a ring, evaluated without rounding.
                 t = 0.0;
             }

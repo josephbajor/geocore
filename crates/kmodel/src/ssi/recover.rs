@@ -10,8 +10,8 @@
 //!
 //! The approximation is held as rational Bézier pieces with interval control
 //! points ([`Approximant`]). Its span is cut into cells; on each, a monotone
-//! cubic `t(s)` pairs the approximation `A(s)` with the exact curve `C(t)`,
-//! and the interval Taylor form of `A(s) − C(t(s))` (low orders at the cell's
+//! polynomial `t(s)` pairs the approximation `A(s)` with the exact curve
+//! `C(t)`, and the interval Taylor form of `A(s) − C(t(s))` (low orders at the cell's
 //! middle, remainder over the whole cell) bounds their distance everywhere on
 //! the cell. The cells' ends chain, so when every bound is within the
 //! tolerance `A` stays that close to the arc and, `t` being continuous and
@@ -37,14 +37,16 @@ pub const MAX_DEGREE: usize = 25;
 /// Largest accepted number of polynomial pieces of an approximation.
 pub const MAX_PIECES: usize = 65_536;
 /// Cells one recovery may visit beyond a fixed number per piece.
-const CELL_BUDGET: usize = 20_000;
+const CELL_BUDGET: usize = 2_000;
 /// Boxes one search for a point on the approximation may visit beyond a
 /// fixed number per piece.
-const BOX_BUDGET: usize = 20_000;
+const BOX_BUDGET: usize = 4_000;
 /// Fewest starting cells of a span.
 const MIN_CELLS: usize = 8;
 /// Narrowest cell, as a fraction of its piece.
 const FLOOR: f64 = 1e-9;
+/// Steps per unit of the parameter from which ends are refined.
+const GRID: f64 = 1_048_576.0;
 
 /// Why no exact carrier was recovered.
 #[derive(Debug, Clone, PartialEq)]
@@ -730,11 +732,11 @@ impl Follower<'_> {
             let next = self.exact.refine(target, t + start * step);
             let way = (next - t) * step * self.sign;
             if way > 0.0 && self.exact.inside(next) {
-                let slopes = [start, self.slope(piece, to, next)];
+                let pairing = self.pairing(&cell, [t, next], start);
                 // A short Taylor form settles most cells; a long one the rest.
-                let mut bound = self.bound::<5>(&cell, [t, next], slopes);
+                let mut bound = self.bound::<5>(&cell, &pairing);
                 if bound > self.tol {
-                    bound = self.bound::<9>(&cell, [t, next], slopes);
+                    bound = self.bound::<9>(&cell, &pairing);
                 }
                 if bound <= self.tol {
                     self.deviation = self.deviation.max(bound);
@@ -765,23 +767,69 @@ impl Follower<'_> {
         Ok(t)
     }
 
+    /// A monotone `t` over a cell for `C(t)` to keep up with the
+    /// approximation, by its coefficients in `z ∈ [−½, ½]`: the quintic with
+    /// the feet and slopes at the ends and the middle, or, should that not be
+    /// monotone, the cubic with the end slopes limited so that it is.
+    fn pairing(&self, cell: &Cell, [t0, t1]: [f64; 2], start: f64) -> [f64; 6] {
+        let Cell { piece, from, to } = *cell;
+        let (step, rise, middle) = (to - from, t1 - t0, 0.5 * (from + to));
+        let m0 = start * step;
+        let m1 = self.slope(piece, to, t1) * step;
+        let mean = 0.5 * (t0 + t1);
+        let t = self
+            .exact
+            .refine(self.approx.pieces[piece].eval(middle), mean);
+        let m = self.slope(piece, middle, t) * step;
+        let (e, f) = (mean - t, 0.5 * (m1 - m0));
+        let (o, g) = (0.5 * rise, 0.5 * (m0 + m1));
+        let quintic = [
+            t,
+            m,
+            8.0 * e - f,
+            20.0 * o - 8.0 * m - 2.0 * g,
+            4.0 * (f - 4.0 * e),
+            16.0 * m + 8.0 * g - 48.0 * o,
+        ];
+        let rate = |lo: f64, hi: f64| {
+            let z = Iv::new(lo, hi);
+            let rates = [1.0, 2.0, 3.0, 4.0, 5.0].iter().zip(&quintic[1..]);
+            rates
+                .rev()
+                .fold(Iv::pt(0.0), |sum, (k, c)| sum * z + Iv::pt(*k) * Iv::pt(*c))
+        };
+        if [rate(-0.5, 0.0), rate(0.0, 0.5)]
+            .iter()
+            .all(|r| (*r * Iv::pt(rise)).lo() > 0.0)
+        {
+            return quintic;
+        }
+        // End slopes within [0, 3] times the rise make the cubic monotone.
+        let [m0, m1] = [m0, m1].map(|m| (m / rise).clamp(0.0, 3.0) * rise);
+        let (sum, turn) = (m0 + m1, m1 - m0);
+        [
+            mean - 0.125 * turn,
+            1.5 * rise - 0.25 * sum,
+            0.5 * turn,
+            sum - 2.0 * rise,
+            0.0,
+            0.0,
+        ]
+    }
+
     /// Certified bound on `|A(s) − C(t(s))|` over a cell, where `t` is the
-    /// cubic through `t0, t1` with the given end slopes, limited so that it
-    /// is monotone. `N` orders of the Taylor form are used.
-    fn bound<const N: usize>(&self, cell: &Cell, [t0, t1]: [f64; 2], slopes: [f64; 2]) -> f64 {
-        let step = cell.to - cell.from;
-        let rise = t1 - t0;
-        // Slopes per unit of `y = (s − from) / step`, within [0, 3] times the
-        // rise: the cubic is then monotone.
-        let [m0, m1] = slopes.map(|m| (m * step / rise).clamp(0.0, 3.0) * rise);
-        let (c2, c3) = (3.0 * rise - 2.0 * m0 - m1, m0 + m1 - 2.0 * rise);
+    /// pairing. `N` orders of the Taylor form are used.
+    fn bound<const N: usize>(&self, cell: &Cell, pairing: &[f64; 6]) -> f64 {
         let middle = 0.5 * (cell.from + cell.to);
         let series = self.approx.pieces[cell.piece].series(middle);
         // Everything in `z = y − ½ ∈ [−½, ½]`.
         let difference = |z: Iv| -> JV<Iv, N> {
-            let y = Jet::<Iv, N>::var(z).add_s(Iv::pt(0.5));
-            let t = ((y.scale(c3).add_s(Iv::pt(c2)) * y).add_s(Iv::pt(m0)) * y).add_s(Iv::pt(t0));
-            let exact = self.exact.point(t);
+            let y = Jet::<Iv, N>::var(z);
+            let mut t = y.scale(pairing[5]);
+            for &c in pairing[1..5].iter().rev() {
+                t = t.add_s(Iv::pt(c)) * y;
+            }
+            let exact = self.exact.point(t.add_s(Iv::pt(pairing[0])));
             // `middle` is rounded: the shift from the true middle is within
             // one ulp of 1 and enters as a widening of `z · step`.
             let slack = Iv::new(-f64::EPSILON, f64::EPSILON);
@@ -966,7 +1014,10 @@ fn extent(
     let period = carrier.period();
     let reversed = to < from;
     let settle = |p: Point3, near: f64| {
-        let t = exact.refine(p, near);
+        // Restarted from a coarse value, so the digits depend on the point
+        // and the curve only, not on how the approximation led there.
+        let coarse = (exact.refine(p, near) * GRID).round() / GRID;
+        let t = exact.refine(p, coarse);
         let distance = exact.distance(t, p);
         if distance <= tol && exact.at(t)[0].dist(exact.at(near)[0]) <= 8.0 * tol {
             Ok(t)

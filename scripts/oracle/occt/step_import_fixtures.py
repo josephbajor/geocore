@@ -84,6 +84,7 @@ from OCP.OCP.collections import List_TopoDS_Shape as TopTools_ListOfShape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from check_step import check_file  # noqa: E402
+from step_section_cases import SECTIONS, SESSION
 
 FIXED_STAMP = "2026-01-01T00:00:00"
 ANALYTIC = {GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_Torus}
@@ -480,9 +481,9 @@ def assert_analytic(name, shape):
         assert kind in ANALYTIC, (name, kind)
 
 
-def write_fixture(path, shape, schema, unit, pcurves):
+def write_fixture(path, shape, schema, unit, pcurves, session="M"):
     writer = STEPControl_Writer()  # constructing first initializes the statics
-    Interface_Static.SetCVal_s("xstep.cascade.unit", "M")
+    Interface_Static.SetCVal_s("xstep.cascade.unit", session)
     Interface_Static.SetCVal_s("write.step.unit", unit)
     Interface_Static.SetCVal_s("write.step.schema", schema)
     Interface_Static.SetIVal_s("write.surfacecurve.mode", 1 if pcurves else 0)
@@ -778,6 +779,20 @@ def main():
             assert abs(r[key] - base[key]) <= 1e-7 * base[key], (name, key, r[key], base[key])
     for name, *_ in EXTRA_SOURCES:
         os.remove(os.path.join(out, name + ".step"))
+    write_manifest(out, rows)
+    # Section curves, in the sibling directory `section`.
+    out = os.path.join(os.path.dirname(os.path.abspath(out)), "section")
+    os.makedirs(out, exist_ok=True)
+    rows = [header]
+    for name, schema, unit, pcurves, build in SECTIONS:
+        shape = build()
+        assert_analytic(name, shape)
+        write_fixture(os.path.join(out, name + ".step"), shape, schema, unit, pcurves, SESSION)
+        record(name, schema, unit)
+    write_manifest(out, rows)
+
+
+def write_manifest(out, rows):
     with open(os.path.join(out, "manifest.tsv"), "w", newline="\n") as f:
         f.write("\n".join(rows) + "\n")
 

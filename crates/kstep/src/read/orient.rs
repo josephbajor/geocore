@@ -18,6 +18,7 @@
 //!
 //! A face with non-positive area is refused.
 
+use crate::curves::section_area_vector;
 use kcore::math;
 use kgeom::curve::Curve;
 use kgeom::vec::{Point3, Vec3};
@@ -27,10 +28,10 @@ use ktopo::entity::Sense;
 const TAU: f64 = core::f64::consts::TAU;
 const PI: f64 = core::f64::consts::PI;
 
-fn window(span: EdgeSpan, sense: Sense) -> (f64, f64) {
+fn window(c: &BrepCurve, span: EdgeSpan, sense: Sense) -> (f64, f64) {
     let (t0, t1) = match span {
         EdgeSpan::Bounded { range, .. } => range,
-        EdgeSpan::Ring => (0.0, TAU),
+        EdgeSpan::Ring => (0.0, c.period().unwrap_or(TAU)),
     };
     match sense {
         Sense::Forward => (t0, t1),
@@ -43,6 +44,7 @@ fn eval(c: &BrepCurve, t: f64) -> Option<Point3> {
         BrepCurve::Line(l) => l.eval(t),
         BrepCurve::Circle(k) => k.eval(t),
         BrepCurve::Ellipse(e) => e.eval(t),
+        BrepCurve::Intersection(c) => c.eval(t),
         _ => return None,
     })
 }
@@ -68,8 +70,9 @@ pub(crate) fn face_area(b: &Brep, f: &BrepFace) -> Option<f64> {
             let mut v = Vec3::new(0.0, 0.0, 0.0);
             for u in f.loops.iter().flat_map(|l| &l.uses) {
                 let e = b.edges.get(u.edge.0)?;
-                let (ta, tb) = window(e.span, u.sense);
-                v += match b.curves.get(e.curve.0)? {
+                let c = b.curves.get(e.curve.0)?;
+                let (ta, tb) = window(c, e.span, u.sense);
+                v += match c {
                     BrepCurve::Line(l) => l.eval(ta).cross(l.eval(tb)) * 0.5,
                     BrepCurve::Circle(c) => {
                         conic_area_vector(c.frame(), c.radius(), c.radius(), ta, tb)
@@ -77,6 +80,7 @@ pub(crate) fn face_area(b: &Brep, f: &BrepFace) -> Option<f64> {
                     BrepCurve::Ellipse(c) => {
                         conic_area_vector(c.frame(), c.major_radius(), c.minor_radius(), ta, tb)
                     }
+                    BrepCurve::Intersection(c) => section_area_vector(c, ta, tb),
                     _ => return None,
                 };
             }
@@ -112,7 +116,8 @@ pub(crate) fn face_area(b: &Brep, f: &BrepFace) -> Option<f64> {
 fn near_nappe(b: &Brep, f: &BrepFace, cone: &kgeom::surface::Cone) -> Option<kgeom::surface::Cone> {
     let u = f.loops.iter().flat_map(|l| &l.uses).next()?;
     let e = b.edges.get(u.edge.0)?;
-    let p = eval(b.curves.get(e.curve.0)?, window(e.span, u.sense).0)?;
+    let c = b.curves.get(e.curve.0)?;
+    let p = eval(c, window(c, e.span, u.sense).0)?;
     let (apex, frame) = (cone.apex(), cone.frame());
     if (p - apex).dot(frame.z()) >= 0.0 {
         return Some(*cone);
@@ -142,7 +147,7 @@ fn revolution_area(
         if matches!(c, BrepCurve::Line(_)) {
             continue; // Rulings keep `u` constant.
         }
-        let (ta, tb) = window(e.span, u.sense);
+        let (ta, tb) = window(c, e.span, u.sense);
         let angle = |p: Point3| {
             let l = frame.to_local(p);
             math::atan2(l.y, l.x)

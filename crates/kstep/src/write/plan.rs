@@ -7,9 +7,12 @@
 //! meets them, and re-frames carriers so seams lie on their parameter seams.
 //! This module holds the mutable plan those edits act on.
 
+use std::rc::Rc;
+
 use kgeom::curve::Curve;
 use kgeom::vec::Point3;
 use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
+use kmodel::ssi::Prepared;
 use ktopo::entity::Sense;
 
 const TAU: f64 = core::f64::consts::TAU;
@@ -20,11 +23,16 @@ pub(super) const SNAP: f64 = 1e-9;
 
 /// Wrap an angle into `[0, 2π)`.
 pub(super) fn wrap(a: f64) -> f64 {
-    let mut a = a % TAU;
+    wrap_by(a, TAU)
+}
+
+/// Wrap a parameter into `[0, period)`.
+fn wrap_by(a: f64, period: f64) -> f64 {
+    let mut a = a % period;
     if a < 0.0 {
-        a += TAU;
+        a += period;
     }
-    if a >= TAU { a - TAU } else { a }
+    if a >= period { a - period } else { a }
 }
 
 /// Where an edge's geometry comes from.
@@ -88,16 +96,8 @@ pub(super) struct Plan<'a> {
     pub curves: Vec<BrepCurve>,
     pub edges: Vec<PEdge>,
     pub faces: Vec<PFace>,
-}
-
-pub(super) fn eval_curve(c: &BrepCurve, t: f64) -> Point3 {
-    match c {
-        BrepCurve::Line(l) => l.eval(t),
-        BrepCurve::Circle(k) => k.eval(t),
-        BrepCurve::Ellipse(e) => e.eval(t),
-        // Rejected by `validate`; never reached for supported classes.
-        _ => Point3::new(f64::NAN, f64::NAN, f64::NAN),
-    }
+    /// The intersection curves among `Brep::curves`, set up for evaluation.
+    sections: Rc<Vec<Option<Prepared>>>,
 }
 
 impl<'a> Plan<'a> {
@@ -115,7 +115,7 @@ impl<'a> Plan<'a> {
                 EdgeSpan::Ring => PEdge {
                     curve: CurveRef::Carrier(e.curve.0),
                     ends: None,
-                    range: (0.0, TAU),
+                    range: (0.0, brep.curves[e.curve.0].period().unwrap_or(TAU)),
                 },
             })
             .collect();
@@ -148,6 +148,15 @@ impl<'a> Plan<'a> {
             curves: Vec::new(),
             edges,
             faces,
+            sections: Rc::new(
+                brep.curves
+                    .iter()
+                    .map(|c| match c {
+                        BrepCurve::Intersection(c) => Some(c.prepare()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -166,7 +175,32 @@ impl<'a> Plan<'a> {
     }
 
     pub fn eval(&self, edge: usize, t: f64) -> Point3 {
-        eval_curve(self.curve(self.edges[edge].curve), t)
+        let at = self.edges[edge].curve;
+        match (self.curve(at), at) {
+            (BrepCurve::Line(l), _) => l.eval(t),
+            (BrepCurve::Circle(k), _) => k.eval(t),
+            (BrepCurve::Ellipse(e), _) => e.eval(t),
+            (BrepCurve::Intersection(_), CurveRef::Carrier(i)) => match &self.sections[i] {
+                Some(c) => c.eval(t),
+                None => Point3::new(f64::NAN, f64::NAN, f64::NAN),
+            },
+            // Rejected by `validate`; never reached for supported classes.
+            _ => Point3::new(f64::NAN, f64::NAN, f64::NAN),
+        }
+    }
+
+    /// Period of an edge's curve (`None` for a curve that does not close).
+    pub fn period(&self, edge: usize) -> Option<f64> {
+        self.curve(self.edges[edge].curve).period()
+    }
+
+    /// `t` moved by whole periods to at or after the start of `edge`.
+    pub fn past_start(&self, edge: usize, t: f64) -> f64 {
+        let start = self.edges[edge].range.0;
+        match self.period(edge) {
+            Some(period) => start + wrap_by(t - start, period),
+            None => t,
+        }
     }
 
     /// Parameter window of a use in traversal order.
@@ -205,9 +239,10 @@ impl<'a> Plan<'a> {
         let PEdge { curve, ends, range } = self.edges[edge].clone();
         let Some([start, end]) = ends else {
             let v = self.add_vertex(p);
-            let t = wrap(t);
+            let period = self.period(edge).unwrap_or(TAU);
+            let t = wrap_by(t, period);
             self.edges[edge].ends = Some([v, v]);
-            self.edges[edge].range = (t, t + TAU);
+            self.edges[edge].range = (t, t + period);
             return v;
         };
         for v in [start, end] {
@@ -216,11 +251,7 @@ impl<'a> Plan<'a> {
             }
         }
         // Map `t` into the window (periodic carriers).
-        let t = if matches!(self.curve(curve), BrepCurve::Line(_)) {
-            t
-        } else {
-            range.0 + wrap(t - range.0)
-        };
+        let t = self.past_start(edge, t);
         let v = self.add_vertex(p);
         self.edges[edge] = PEdge {
             curve,

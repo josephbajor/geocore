@@ -95,6 +95,20 @@ impl Rigid {
         .map_err(|_| "placed frame is degenerate")
     }
 
+    /// An intersection curve moved by this motion: `kmodel` maps its
+    /// definition, exactly.
+    fn section(&self, c: &BrepCurve) -> Result<BrepCurve, &'static str> {
+        let failed = "placed intersection curve is degenerate";
+        let frame = Frame::new(self.t, self.r[2], self.r[0]).map_err(|_| failed)?;
+        let motion = kmodel::transform::Transform::placement(&frame).map_err(|_| failed)?;
+        let alone = Brep {
+            curves: vec![*c],
+            ..Brep::default()
+        };
+        let moved = kmodel::transform::transform(&alone, &motion).map_err(|_| failed)?;
+        moved.curves.first().copied().ok_or(failed)
+    }
+
     /// The B-rep moved by this motion (topology and ranges unchanged).
     pub fn apply(&self, brep: &Brep) -> Result<Brep, &'static str> {
         if *self == Rigid::IDENTITY {
@@ -117,6 +131,7 @@ impl Rigid {
                     Ellipse::new(self.frame(k.frame())?, k.major_radius(), k.minor_radius())
                         .map_err(|_| "placed ellipse")?,
                 ),
+                BrepCurve::Intersection(_) => self.section(c)?,
                 _ => return Err("unsupported carrier curve"),
             };
         }
