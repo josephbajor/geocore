@@ -12,10 +12,6 @@ base extrude 0 0 0 0 0 1 1 0 0 40 L 20 0 L 40 -20 L 40 -40 L 0 -40 L 0 0
 unite block 21 0 20 0 0 1 1 0 0 6 20 10
 chamfer 3 at 18 5 15
 end
-recipe reread-boss-flush-with-side # kstep (import): refuses the file of a right body, two rings of which share a vertex
-base block 0 0 0 0 0 1 1 0 0 40 40 20
-unite cylinder 15 0 10 0 0 1 1 0 0 5 10
-end
 recipe hole-flush-with-inner-edge-a-hair-deep # ktopo Full check or kmodel::boolean: commits two vertices nearer than the tolerance; no reader takes the file
 base extrude 0 0 0 0 0 1 1 0 0 45.25 L 3.75 -29.25 L 3.75 21.75 L 13.5 21.75 L 13.5 29.25 L -13.5 29.25 L -13.5 21.75 L -3.75 21.75 L -3.75 -29.25
 subtract cylinder -3.75 16.15 22.25 1 0 0 0 1 0 5.6 7.500000005

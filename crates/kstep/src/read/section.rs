@@ -28,6 +28,7 @@ use kmodel::ssi::recover::{Approximant, MAX_DEGREE, RecoverError};
 
 use super::geom::{FileCurve, invalid, placement, point, unsupported};
 use super::model::{Model, Rec};
+use super::placement::Rigid;
 use crate::error::{At, StepReadError};
 use crate::part21::{Body, Param};
 
@@ -47,19 +48,57 @@ const MAX_LINE_POLES: usize = 4096;
 
 /// A curve to be matched with an intersection.
 pub(crate) enum SectionCurve {
-    /// B-spline or polyline, whole, with its number of control points.
-    Whole(Approximant, usize),
+    /// B-spline or polyline, whole.
+    Whole(Approximant, Poles),
     /// The branch `(a cosh t, b sinh t)` in the frame.
     Hyperbola(Frame, f64, f64),
     /// `(f t², 2 f t)` in the frame.
     Parabola(Frame, f64),
 }
 
+/// The data a whole curve was made from.
+pub(crate) struct Poles {
+    /// 0 for a polyline.
+    degree: usize,
+    knots: Vec<f64>,
+    points: Vec<Point3>,
+    weights: Option<Vec<f64>>,
+}
+
+impl Poles {
+    fn curve(&self) -> Result<Approximant, RecoverError> {
+        match self.degree {
+            0 => Approximant::polyline(&self.points),
+            degree => {
+                Approximant::spline(degree, &self.knots, &self.points, self.weights.as_deref())
+            }
+        }
+    }
+}
+
 impl SectionCurve {
+    /// The curve carried along by a rigid motion.
+    pub fn moved(&self, motion: &Rigid) -> Result<SectionCurve, RecoverError> {
+        let frame = |f: &Frame| motion.frame(f).map_err(RecoverError::InvalidCurve);
+        Ok(match self {
+            SectionCurve::Whole(_, p) => {
+                let poles = Poles {
+                    degree: p.degree,
+                    knots: p.knots.clone(),
+                    points: p.points.iter().map(|q| motion.point(*q)).collect(),
+                    weights: p.weights.clone(),
+                };
+                SectionCurve::Whole(poles.curve()?, poles)
+            }
+            SectionCurve::Hyperbola(f, a, b) => SectionCurve::Hyperbola(frame(f)?, *a, *b),
+            SectionCurve::Parabola(f, focal) => SectionCurve::Parabola(frame(f)?, *focal),
+        })
+    }
+
     /// Control points matching this curve costs.
     pub fn size(&self) -> usize {
         match self {
-            SectionCurve::Whole(_, poles) => *poles,
+            SectionCurve::Whole(_, poles) => poles.points.len(),
             SectionCurve::Hyperbola(..) | SectionCurve::Parabola(..) => 3,
         }
     }
@@ -126,8 +165,13 @@ pub(crate) fn curve(m: &Model<'_>, rec: &Rec<'_>, scale: f64) -> Result<FileCurv
             if let Some(line) = straight(&points) {
                 return Ok(FileCurve::exact(BrepCurve::Line(line)));
             }
-            let count = points.len();
-            SectionCurve::Whole(checked(rec.at, Approximant::polyline(&points))?, count)
+            let poles = Poles {
+                degree: 0,
+                knots: Vec::new(),
+                points,
+                weights: None,
+            };
+            SectionCurve::Whole(checked(rec.at, poles.curve())?, poles)
         }
         name => {
             let explicit = name == "B_SPLINE_CURVE_WITH_KNOTS";
@@ -144,7 +188,7 @@ pub(crate) fn curve(m: &Model<'_>, rec: &Rec<'_>, scale: f64) -> Result<FileCurv
             } else {
                 implied_knots(rec, name, degree, poles.len())?
             };
-            spline(rec.at, degree, &knots, &poles, None)?
+            spline(rec.at, degree, knots, poles, None)?
         }
     };
     Ok(FileCurve::Section(Rc::new(curve)))
@@ -186,7 +230,7 @@ pub(crate) fn complex_spline(
         }
         None => None,
     };
-    spline(at, degree, &knots, &poles, weights.as_deref()).map(Some)
+    spline(at, degree, knots, poles, weights).map(Some)
 }
 
 fn checked<T>(at: At, r: Result<T, RecoverError>) -> Result<T, StepReadError> {
@@ -199,12 +243,18 @@ fn checked<T>(at: At, r: Result<T, RecoverError>) -> Result<T, StepReadError> {
 fn spline(
     at: At,
     degree: usize,
-    knots: &[f64],
-    poles: &[Point3],
-    weights: Option<&[f64]>,
+    knots: Vec<f64>,
+    points: Vec<Point3>,
+    weights: Option<Vec<f64>>,
 ) -> Result<SectionCurve, StepReadError> {
-    let curve = checked(at, Approximant::spline(degree, knots, poles, weights))?;
-    Ok(SectionCurve::Whole(curve, poles.len()))
+    let curve = Approximant::spline(degree, &knots, &points, weights.as_deref());
+    let poles = Poles {
+        degree,
+        knots,
+        points,
+        weights,
+    };
+    Ok(SectionCurve::Whole(checked(at, curve)?, poles))
 }
 
 fn degree(rec: &Rec<'_>, i: usize) -> Result<usize, StepReadError> {

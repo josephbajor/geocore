@@ -29,6 +29,7 @@ pub mod numeric;
 pub mod offset;
 pub mod query;
 pub mod resurface;
+pub mod sew;
 pub mod ssi;
 pub mod tess;
 pub mod transform;

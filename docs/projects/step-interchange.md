@@ -40,6 +40,42 @@ relative error 4.7e-7, see Evidence). No licensed-host (R5) replay yet.
   `StepNote`s (schema, ignored entity types, assumed units, instancing).
   Verification tolerance = max(file length uncertainty, `min_tolerance`
   (default 1e-8 m)).
+- `kstep::write_step_document(&StepDocument, &WriteOptions)` and
+  `read_step_document(&str, &ReadOptions) -> StepDocumentImport`: products
+  (name, solids with name, colour and face colours, components with name and
+  placement frame), each solid held and written once.
+  `StepDocument::{roots, check, instances(limit)}`; depth at most 32.
+- `kmodel::sew::sew(&[SewFace], tolerance) -> Result<Sewn, SewError>`: closed
+  solids from faces that share nothing (rules in `crates/kmodel/src/sew.rs`).
+
+Loose faces (`read/bodies.rs`, `read/soup.rs`, `read/region.rs`):
+
+- Surface models, shells that are items of a representation, and solids in
+  which some edge is used by one face go through `sew` at the verification
+  tolerance. All loose faces of one coordinate space are sewn together. Faces
+  left open in a component placed once are tried again with the assembly's
+  other loose faces (OpenCascade writes each face of a compound as a
+  component); components that close are joined where one is a cavity of
+  another.
+- A sphere or torus face may cover either side of its loops. The side is the
+  one its seam lies in; without a seam, the one on which the other faces of
+  the body agree, if they do; else as the file states.
+- Not closing is `StepReadError::Sewing { model, error, faces }`; with
+  `SewError::Free` it lists every free edge, its place and the gap to the
+  nearest candidate. Beside other solids it is the note `NotSewn`. Shells a
+  solid already uses are not read twice.
+
+Product structure (`read/tree.rs`, `read/placement.rs`, `write/document.rs`):
+
+- A product is a set of representations joined by plain relationships. The
+  occurrence attached to a transformed relationship says which side is the
+  component; two items listed only by each other's representation are
+  exchanged. Without an occurrence `rep_1` is the component.
+- Refused in the tree: an occurrence without a placement or against its
+  relationship, one coordinate space shaping several products, cycles.
+- Colours: `COLOUR_RGB` reached from the surface styles of a `STYLED_ITEM` on
+  a solid, its shell or a face; an `OVER_RIDING_STYLED_ITEM` goes first.
+  Others are noted (`IgnoredColour`).
 
 Intersection-curve edges:
 
@@ -124,7 +160,7 @@ sphere is a `VERTEX_LOOP` at its pole, a whole torus OCCT's two-seam loop.
   plain `(SHAPE_)REPRESENTATION_RELATIONSHIP`s join coordinate spaces;
   `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION` +
   `ITEM_DEFINED_TRANSFORMATION` places `rep_1` (component) into `rep_2`
-  (assembly), one output solid per path. Solids outside any representation
+  (assembly) or the reverse (see above), one output solid per path. Solids outside any representation
   use the file's unique context (else metre, noted).
 - Part 21 syntax: simple and complex instances, typed parameters, nested
   lists, `$`, `*`, enumerations, binary literals, `/* */`, `''` and
@@ -132,7 +168,7 @@ sphere is a `VERTEX_LOOP` at its pole, a whole torus OCCT's two-seam loop.
   multiple `DATA` sections, forward references.
 
 Refused (typed, naming instance and line): any other curve/surface/topology
-class inside a solid (`POLY_LOOP`, `OPEN_SHELL`, B-spline surfaces,
+class inside a solid (`POLY_LOOP`, B-spline surfaces,
 `DEGENERATE_TOROIDAL_SURFACE`, spindle/horn tori (major ≤ minor), other complex
 geometry instances, `AXIS2_PLACEMENT_2D`), cone semi-angles outside
 (0, 90°), non-positive radii or semi-axes, faces reaching a cone apex
@@ -201,23 +237,19 @@ more than `max_solids` placements.
 
 - Export corpus (`tests::export::*`, `tests/corpus.rs`): 266 solids from
   every generator and operation (primitives, Booleans, blends, revolves,
-  sweeps, offsets and shells, transforms, windowed periodic faces, several
-  solids per file, section edges), each with a twin whose curves and surfaces are
-  re-framed, re-originated and reversed. OpenCascade reads all 532 files as
-  valid solids with no flipped face and measures within 1e-7 of the kernel
-  (5e-6 on two oblique-ellipse shapes, its pcurve approximation), entity
-  counts equal, and all 532 re-import with equal measures; reference in
-  `tests/fixtures/export/reference.tsv` (`step_export_reference.py`). The
-  pin list `KNOWN` is empty.
+  sweeps, offsets and shells, transforms, windowed periodic faces, section
+  edges), each with a re-framed and reversed twin. OpenCascade reads all 532
+  files as valid solids with no flipped face, equal entity counts and measures
+  within 1e-7 of the kernel (5e-6 on two oblique-ellipse shapes, its pcurve
+  approximation), and all re-import with equal measures
+  (`fixtures/export/reference.tsv`, `step_export_reference.py`).
 - Import breadth (`tests::import::*`, fixtures from
   `step_import_fixtures.py`): 45 OpenCascade-written files (its own
   fillets, chamfers and thick solids, cavities, several solids, mirrors,
   AP203/214/242, mm/inch, degree angles, reversed bound and edge flags, and
-  the 12 section solids of `step_section_cases.py` in `fixtures/section`); 42 import within 1e-9
-  (`thick_box_arc` 3e-9, `countersunk` 2e-9), 3 are refused by type (a
-  B-spline between two halves of one sphere, a surface model, split seams).
-  The reader enforces stated work budgets; 460 structured mutations give
-  typed errors only.
+  the 12 section solids of `step_section_cases.py` in `fixtures/section`); 43 import within 1e-9
+  (`thick_box_arc` 3e-9, `countersunk` 2e-9), 2 are refused by type (a
+  B-spline between two halves of one sphere, an open shell).
 - Section edges (`tests::section::*`): cross holes (centred, offset,
   oblique, blind), pipe tee, countersunk cross hole, four cone cuts, ball
   drilled off centre, sliced torus: volumes equal quadrature of their
@@ -232,18 +264,35 @@ more than `max_solids` placements.
   `control_points_are_read_within_a_budget`. Recovery itself:
   `kmodel` `ssi::recover::tests::*`.
 
+- Loose faces (`tests::sewing::*`, `fixtures/sew` from
+  `step_sew_fixtures.py`): 11 files give the solids OpenCascade sews (volume,
+  area, centroid within 1e-9), 2 are refused with the gap (4 free edges; a
+  face 1e-5 m away). `kmodel` `sew::tests::*`: every solid of the Boolean and
+  blend corpora, taken apart and damaged within the tolerance, comes back
+  with equal measures (1e-10) in two placements.
+- Documents (`tests::assembly::*`, `step_assembly.py`): 4
+  OpenCascade-written assemblies read into the tree it reads, and it reads our
+  4 documents alike: names, colours, and volume, area, centroid and box of
+  each of 24 + 24 placed solids. It shows a product's own solids beside
+  components as one component more.
+- Rims touching an outline (`tests::touching::*`): 7 kernel bodies in 2
+  frames read back within 1e-10, OpenCascade agreeing.
+- Damage and size (`tests::damage::*`, `tests::scale::*`): truncation and
+  structured mutation of these files give typed errors with a line of the
+  file; 100 000 entities read in 0.2 s, 0.6 s when sewn (release).
+
 ## Open items
 
-- B-spline surfaces, surface models and faces split along seams are refused
-  on read, as are approximate edges between two faces on one surface (no
-  intersection defines them).
+- B-spline surfaces are refused on read, as are approximate edges between two
+  faces on one surface (no intersection defines them).
+- An edge between two distinct vertices at one point is refused (OpenCascade
+  writes one where a seam starts at a contact: `seam_at_contact`).
+- Sewn faces: two solids sharing a wall or a face given twice are refused
+  (`Overused`); colours on an occurrence and `MAPPED_ITEM`s are not read.
 - The facade (`crates/kernel/src/step.rs`) cannot commit intersection edges
   to the store yet; the evidence is at `kstep` and `kmodel` level.
 - R5 licensed-host replay of written files (SolidWorks/Onshape/NX import).
-- Assembly direction follows OCCT (`rep_1` = component); files using the
-  opposite convention place components wrongly. Not yet cross-checked with
-  `NEXT_ASSEMBLY_USAGE_OCCURRENCE`.
-- Writer emits no assembly structure, colours, or names; one product.
+- The facade reads placed solids only: no tree, names or colours.
 - Cone apices: the neutral form has no apex vertex, so a full cone (or any
   face through an apex) is refused on read.
 - The kernel facade lowering refuses sphere solids (`LoweringRejected`), so

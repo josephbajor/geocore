@@ -64,6 +64,22 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// The simple instance `id`, without marking it as consulted.
+    pub fn peek(&self, id: u64) -> Result<Rec<'a>, StepReadError> {
+        let at = self.at(id);
+        match self.ex.data.get(&id).map(|i| &i.body) {
+            Some(Body::Simple(rec)) => Ok(Rec { at, rec }),
+            Some(Body::Complex(_)) => Err(StepReadError::Unsupported {
+                at,
+                entity: self.type_name(id),
+            }),
+            None => Err(StepReadError::MissingInstance {
+                id,
+                referenced_by: at,
+            }),
+        }
+    }
+
     /// Entity name of an instance (partial names of a complex one joined by
     /// `+`).
     pub fn type_name(&self, id: u64) -> String {
@@ -76,6 +92,11 @@ impl<'a> Model<'a> {
     /// Mark an instance as consulted without resolving it.
     pub fn touch(&self, id: u64) {
         self.visited.borrow_mut().insert(id);
+    }
+
+    /// Whether an instance has been consulted.
+    pub fn is_visited(&self, id: u64) -> bool {
+        self.visited.borrow().contains(&id)
     }
 
     /// Instances never consulted, counted by type name.
@@ -149,6 +170,14 @@ impl<'a> Rec<'a> {
 
     pub fn real(&self, i: usize) -> Result<f64, StepReadError> {
         number(self.get(i)?).ok_or(self.type_error(i, "a number"))
+    }
+
+    pub fn string(&self, i: usize) -> Result<&'a str, StepReadError> {
+        match self.get(i)? {
+            Param::Str(s) => Ok(s),
+            Param::Unset => Ok(""),
+            _ => Err(self.type_error(i, "a string")),
+        }
     }
 
     pub fn boolean(&self, i: usize) -> Result<bool, StepReadError> {

@@ -18,7 +18,7 @@ use kcore::tolerance::Tolerances;
 use kmodel::brep::{Brep, BrepSurface};
 use kmodel::check::check_brep;
 use kmodel::measure::{face_terms, mass_properties};
-use kmodel::normalize::NormalizeError;
+use kmodel::sew::SewError;
 
 use super::compare::tables_match;
 use super::support::{concat, rel};
@@ -348,17 +348,32 @@ fn import_fixtures_match_opencascade() {
 
 /// Files OCCT does not read as a valid solid, or whose curves are outside
 /// the subset, with the typed refusal.
-const REFUSED: [(&str, &str); 3] = [
+const REFUSED: [(&str, &str); 2] = [
     // OCCT's closed-face splitter approximates the sphere's cutting meridians
     // by degree-4 B-splines. Both faces lie on the one sphere, so no
     // intersection defines the curve.
     ("split_sphere_zone", "one surface"),
-    // A seam written as two edges on one line: each is used once (OCCT
-    // reads an open shell, no solid).
-    ("rims_split_seams", "use count"),
-    // An open shell in a surface model: no solid.
-    ("open_box_shell", "surface model"),
+    // Five faces of a box in a surface model: its rim is free.
+    ("open_box_shell", "open"),
 ];
+
+/// A seam written as two edges on one line, each used once: OCCT reads an
+/// open shell and no solid. Sewing joins the two edges.
+const SEWN_ONLY_HERE: &str = "rims_split_seams";
+
+#[test]
+fn seams_written_as_two_edges_are_sewn() {
+    let (reference, _) = read_all(file("cylinder_rims"));
+    let (b, import) = read_all(file(SEWN_ONLY_HERE));
+    let sewn = import
+        .notes
+        .iter()
+        .any(|n| matches!(n, StepNote::Sewn { solids: 1, .. }));
+    assert!(sewn && b.faces.len() == reference.faces.len());
+    let measure = |b: &Brep| mass_properties(b).expect("measure");
+    let (a, b) = (measure(&reference), measure(&b));
+    assert!(rel(b.volume, a.volume) < 1e-12 && rel(b.area, a.area) < 1e-12);
+}
 
 #[test]
 fn refusals_are_typed_and_pinned() {
@@ -366,7 +381,11 @@ fn refusals_are_typed_and_pinned() {
     for row in rows() {
         let r = read_step(file(&row.name), &ReadOptions::default());
         let Err(e) = r else {
-            assert!(row.valid, "{} imports but OCCT rejects it", row.name);
+            assert!(
+                row.valid || row.name == SEWN_ONLY_HERE,
+                "{} imports but OCCT rejects it",
+                row.name
+            );
             continue;
         };
         let (_, why) = REFUSED
@@ -377,15 +396,10 @@ fn refusals_are_typed_and_pinned() {
             "one surface" => {
                 matches!(&e, StepReadError::Unsupported { entity, .. } if entity == "B_SPLINE_CURVE_WITH_KNOTS")
             }
-            "use count" => matches!(
-                &e,
-                StepReadError::Normalize {
-                    error: NormalizeError::UseCount { uses: 1, .. },
-                    ..
-                }
-            ),
-            "surface model" => {
-                matches!(&e, StepReadError::Unsupported { entity, at } if entity == "SHELL_BASED_SURFACE_MODEL" && at.id == 15)
+            "open" => {
+                matches!(&e, StepReadError::Sewing { model, error, .. }
+                    if model.id == 15 && matches!(&**error, SewError::Free(r)
+                        if r.edges.len() == 4 && r.boundaries == 1))
             }
             _ => false,
         };

@@ -2,7 +2,9 @@
 
 use super::curves::{line_distance, speed, tangent, wrap_period};
 use super::{NormalizeError, Work};
-use crate::brep::{BrepCurve, BrepLoop, EdgeIx, EdgeSpan, EdgeUse, VertexIx};
+use ktopo::entity::Sense;
+
+use crate::brep::{BrepCurve, BrepLoop, BrepVertex, EdgeIx, EdgeSpan, EdgeUse, VertexIx};
 use crate::ssi::canon::{Relation, compare};
 use crate::ssi::query::nearest;
 use crate::ssi::{SsiCurve, metric};
@@ -20,7 +22,7 @@ impl Work<'_> {
     /// For each vertex, the `(edge, end)` pairs of live bounded edges touching
     /// it (`end` 0 = start, 1 = end).
     pub(super) fn incidence(&self) -> Vec<Vec<(usize, usize)>> {
-        let mut inc = vec![Vec::new(); self.brep.vertices.len()];
+        let mut inc = vec![Vec::new(); self.vertices.len()];
         for (ix, e) in self.edges.iter().enumerate() {
             if !self.alive[ix] {
                 continue;
@@ -63,6 +65,10 @@ impl Work<'_> {
             };
             let vertex = VertexIx(v);
             let far = plan.far;
+            let closes = plan.vertices[0] == plan.vertices[1];
+            if closes && inc[far.0].iter().any(|(e, _)| *e != ea && *e != eb) {
+                continue;
+            }
             self.apply_merge(vertex, ea, eb, &plan, &edge_faces)?;
             // Bookkeeping: the far vertex of `eb` now touches `ea`.
             for entry in &mut inc[far.0] {
@@ -290,14 +296,45 @@ impl Work<'_> {
                 return Err(NormalizeError::ClosedLine { edge });
             }
             if inc[vertices[0].0].len() != 2 {
-                return Err(NormalizeError::ClosedEdgeShared {
-                    edge,
-                    vertex: vertices[0],
-                });
+                self.cut_closed(ix, vertices[0]);
+            } else {
+                self.edges[ix].span = EdgeSpan::Ring;
             }
-            self.edges[ix].span = EdgeSpan::Ring;
         }
         Ok(())
+    }
+
+    /// Cut the closed edge `ix` on `vertex` at the middle of its range.
+    fn cut_closed(&mut self, ix: usize, vertex: VertexIx) {
+        let EdgeSpan::Bounded { range, .. } = self.edges[ix].span else {
+            return;
+        };
+        let middle = 0.5 * (range.0 + range.1);
+        let cut = VertexIx(self.vertices.len());
+        self.vertices.push(BrepVertex {
+            point: self.brep.curve_point(self.edges[ix].curve, middle),
+            source: None,
+        });
+        let half = |range, vertices| EdgeSpan::Bounded { range, vertices };
+        let mut second = self.edges[ix].clone();
+        second.span = half((middle, range.1), [cut, vertex]);
+        self.edges[ix].span = half((range.0, middle), [vertex, cut]);
+        let new = EdgeIx(self.edges.len());
+        self.edges.push(second);
+        self.alive.push(true);
+        self.point.push(false);
+        for l in self.faces.iter_mut().flat_map(|f| &mut f.loops) {
+            let mut at = 0;
+            while at < l.uses.len() {
+                let sense = l.uses[at].sense;
+                if l.uses[at].edge.0 == ix {
+                    let after = usize::from(sense == Sense::Forward);
+                    l.uses.insert(at + after, EdgeUse { edge: new, sense });
+                    at += 1;
+                }
+                at += 1;
+            }
+        }
     }
 }
 

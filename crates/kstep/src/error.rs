@@ -3,8 +3,11 @@
 use core::fmt;
 
 use kmodel::normalize::NormalizeError;
+use kmodel::sew::SewError;
 use kmodel::ssi::SsiError;
 use kmodel::ssi::recover::RecoverError;
+
+use crate::document::DocumentError;
 
 /// A data-section instance named in an error: its instance name `#id` and the
 /// line where it starts.
@@ -201,6 +204,16 @@ pub enum StepReadError {
         /// The normalization refusal (indices refer to the solid's raw form).
         error: NormalizeError,
     },
+    /// Faces that share no edges in the file were not sewn into solids; a
+    /// gap is reported with its size.
+    Sewing {
+        /// The surface model (the first of its representation) or solid.
+        model: At,
+        /// Why; face indices refer to `faces`.
+        error: Box<SewError>,
+        /// The faces, in the order handed to [`kmodel::sew`].
+        faces: Vec<At>,
+    },
 }
 
 impl fmt::Display for StepReadError {
@@ -269,6 +282,7 @@ impl fmt::Display for StepReadError {
             Self::NoSolids => write!(f, "no supported solid in the file"),
             Self::LimitExceeded { what, limit } => write!(f, "more than {limit} {what}"),
             Self::Normalize { solid, error } => write!(f, "{solid}: {error}"),
+            Self::Sewing { model, error, .. } => write!(f, "{model}: {error}"),
         }
     }
 }
@@ -332,6 +346,25 @@ pub enum StepWriteError {
         /// Why.
         error: SsiError,
     },
+    /// The product structure of a document is unusable.
+    Document(DocumentError),
+    /// A solid of a document is not exactly one solid.
+    SolidCount {
+        /// The product.
+        product: usize,
+        /// The solid in the product.
+        solid: usize,
+        /// Solids in its form.
+        found: usize,
+    },
+    /// A colour component is not in `[0, 1]`, or colours a face that does not
+    /// exist.
+    Colour {
+        /// The product.
+        product: usize,
+        /// The solid in the product.
+        solid: usize,
+    },
 }
 
 impl fmt::Display for StepWriteError {
@@ -353,6 +386,18 @@ impl fmt::Display for StepWriteError {
             }
             Self::CurveApproximation { curve, error } => {
                 write!(f, "curves[{curve}] as a B-spline: {error}")
+            }
+            Self::Document(error) => write!(f, "{error}"),
+            Self::SolidCount {
+                product,
+                solid,
+                found,
+            } => write!(
+                f,
+                "solid {solid} of product {product} holds {found} solids, expected one"
+            ),
+            Self::Colour { product, solid } => {
+                write!(f, "unusable colour on solid {solid} of product {product}")
             }
         }
     }

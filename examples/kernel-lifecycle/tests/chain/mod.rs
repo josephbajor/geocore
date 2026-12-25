@@ -264,8 +264,7 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-1740 agree
-5 agree, own STEP file unreadable
+1745 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
 9 chamfer EngineRefused:NonRepresentableIntersection
 4 chamfer Interference

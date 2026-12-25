@@ -7,9 +7,11 @@
 //! `REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION` and an
 //! `ITEM_DEFINED_TRANSFORMATION(item_1, item_2)` places `rep_1` (the
 //! component) in `rep_2` (the assembly) by the rigid map taking placement
-//! `item_1` onto `item_2` (the convention OpenCascade writes and reads). A
-//! representation reached by several such relationships is instanced once per
-//! path to a root.
+//! `item_1` onto `item_2` (the convention OpenCascade writes). Where a
+//! `NEXT_ASSEMBLY_USAGE_OCCURRENCE` says that `rep_2` is the component, the
+//! relationship is read the other way round; two items listed by each
+//! other's representation are exchanged. A representation reached by several
+//! such relationships is instanced once per path to a root.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,14 +23,19 @@ use kmodel::brep::{Brep, BrepCurve, BrepSurface};
 
 use super::geom;
 use super::model::{Model, Rec};
+use super::topo::SHEETS;
 use super::units::{self, Units};
 use crate::error::StepReadError;
 use crate::part21::{Body, Param, Record};
 
 /// Bound on assembly depth.
-const MAX_ASSEMBLY_DEPTH: usize = 32;
+pub(crate) const MAX_ASSEMBLY_DEPTH: usize = 32;
 
 const SOLIDS: [&str; 2] = ["MANIFOLD_SOLID_BREP", "BREP_WITH_VOIDS"];
+
+/// Collections of shells that need not bound a solid.
+pub(crate) const SURFACE_MODELS: [&str; 2] =
+    ["SHELL_BASED_SURFACE_MODEL", "FACE_BASED_SURFACE_MODEL"];
 
 /// A proper rigid motion `p ↦ t + R p` (columns of `R` in `r`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +54,7 @@ impl Rigid {
         t: Vec3::new(0.0, 0.0, 0.0),
     };
 
-    fn from_frame(f: &Frame) -> Rigid {
+    pub fn from_frame(f: &Frame) -> Rigid {
         Rigid {
             r: [f.x(), f.y(), f.z()],
             t: f.origin(),
@@ -66,16 +73,21 @@ impl Rigid {
         Rigid { r, t }
     }
 
+    /// The frame this motion takes the world frame to.
+    pub fn to_frame(self) -> Result<Frame, &'static str> {
+        Frame::new(self.t, self.r[2], self.r[0]).map_err(|_| "placement is degenerate")
+    }
+
     fn vector(&self, v: Vec3) -> Vec3 {
         self.r[0] * v.x + self.r[1] * v.y + self.r[2] * v.z
     }
 
-    fn point(&self, p: Point3) -> Point3 {
+    pub fn point(&self, p: Point3) -> Point3 {
         self.t + self.vector(p)
     }
 
     /// `self ∘ b`.
-    fn then_after(&self, b: &Rigid) -> Rigid {
+    pub fn then_after(&self, b: &Rigid) -> Rigid {
         Rigid {
             r: [
                 self.vector(b.r[0]),
@@ -86,7 +98,7 @@ impl Rigid {
         }
     }
 
-    fn frame(&self, f: &Frame) -> Result<Frame, &'static str> {
+    pub fn frame(&self, f: &Frame) -> Result<Frame, &'static str> {
         Frame::new(
             self.point(f.origin()),
             self.vector(f.z()),
@@ -160,23 +172,79 @@ impl Rigid {
     }
 }
 
-struct Transform {
-    rel: u64,
-    child: u64,
-    parent: u64,
+/// A placement of one representation in another.
+pub(crate) struct Transform {
+    /// The relationship.
+    pub rel: u64,
+    /// Representation of the component.
+    pub child: u64,
+    /// Representation of the assembly.
+    pub parent: u64,
     transformation: u64,
+    /// The component is `rep_2`.
+    turned: bool,
+    /// The occurrence it places.
+    pub occurrence: Option<u64>,
 }
 
 /// Representations, solid membership, and assembly relationships of a file.
 pub(crate) struct Index {
     /// Each solid with the representations listing it.
     pub solids: BTreeMap<u64, Vec<u64>>,
+    /// Each surface model, and each shell that is itself an item, with the
+    /// representations listing it.
+    pub sheets: BTreeMap<u64, Vec<u64>>,
+    /// Representations inserted through a `MAPPED_ITEM`, with one such item.
+    pub mapped: BTreeMap<u64, u64>,
+    /// Representations by the instance a `SHAPE_DEFINITION_REPRESENTATION`
+    /// makes them the shape of.
+    pub shapes: BTreeMap<u64, Vec<u64>>,
+    /// `NEXT_ASSEMBLY_USAGE_OCCURRENCE`s: assembly and component.
+    pub occurrences: BTreeMap<u64, [u64; 2]>,
     reps: BTreeMap<u64, u64>,
+    /// `(representation, item)` pairs.
+    items: BTreeSet<(u64, u64)>,
     link: BTreeMap<u64, u64>,
-    transforms: Vec<Transform>,
+    pub transforms: Vec<Transform>,
     /// Indices into `transforms` by the group of their child, filled once
     /// the groups are final.
     by_child: BTreeMap<u64, Vec<usize>>,
+}
+
+/// Product structure as written, read leniently: malformed records only lose
+/// their own statement.
+#[derive(Default)]
+struct Structure {
+    /// `PRODUCT_DEFINITION_SHAPE` → what it is the shape of.
+    definitions: BTreeMap<u64, u64>,
+    /// `(definition, representation)` of `SHAPE_DEFINITION_REPRESENTATION`.
+    shapes: Vec<(u64, u64)>,
+    occurrences: BTreeMap<u64, [u64; 2]>,
+    /// `CONTEXT_DEPENDENT_SHAPE_REPRESENTATION`: relationship → shape.
+    placed: BTreeMap<u64, u64>,
+}
+
+impl Structure {
+    fn read(&mut self, id: u64, r: &Record) {
+        match (r.name.as_str(), r.params.as_slice()) {
+            ("PRODUCT_DEFINITION_SHAPE", [_, _, Param::Ref(of)]) => {
+                self.definitions.insert(id, *of);
+            }
+            ("SHAPE_DEFINITION_REPRESENTATION", [Param::Ref(of), Param::Ref(rep)]) => {
+                self.shapes.push((*of, *rep));
+            }
+            (
+                "NEXT_ASSEMBLY_USAGE_OCCURRENCE",
+                [_, _, _, Param::Ref(assembly), Param::Ref(component), ..],
+            ) => {
+                self.occurrences.insert(id, [*assembly, *component]);
+            }
+            ("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION", [Param::Ref(rel), Param::Ref(shape)]) => {
+                self.placed.insert(*rel, *shape);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn representation(rec: &Record) -> Option<(Vec<u64>, u64)> {
@@ -207,18 +275,28 @@ impl Index {
     pub fn build(m: &Model<'_>) -> Result<Index, StepReadError> {
         let mut index = Index {
             solids: BTreeMap::new(),
+            sheets: BTreeMap::new(),
+            mapped: BTreeMap::new(),
+            shapes: BTreeMap::new(),
+            occurrences: BTreeMap::new(),
             reps: BTreeMap::new(),
+            items: BTreeSet::new(),
             link: BTreeMap::new(),
             transforms: Vec::new(),
             by_child: BTreeMap::new(),
         };
         let mut rep_items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut mapped = Vec::new();
+        let mut structure = Structure::default();
         for (&id, inst) in &m.ex.data {
             if let Body::Simple(r) = &inst.body {
                 if SOLIDS.contains(&r.name.as_str()) {
                     index.solids.insert(id, Vec::new());
                 }
+                if SURFACE_MODELS.contains(&r.name.as_str()) {
+                    index.sheets.insert(id, Vec::new());
+                }
+                structure.read(id, r);
                 if r.name == "MAPPED_ITEM" {
                     mapped.push(id);
                 }
@@ -254,9 +332,12 @@ impl Index {
                     child,
                     parent,
                     transformation,
+                    turned: false,
+                    occurrence: None,
                 });
             }
         }
+        index.orient(structure);
         for (i, t) in index.transforms.iter().enumerate() {
             let group = index.root(t.child);
             index.by_child.entry(group).or_default().push(i);
@@ -266,6 +347,13 @@ impl Index {
                 if let Some(list) = index.solids.get_mut(item) {
                     list.push(rep);
                 }
+                let of = m.ex.data.get(item).map(|i| &i.body);
+                if index.sheets.contains_key(item)
+                    || matches!(of, Some(Body::Simple(r)) if SHEETS.contains(&r.name.as_str()))
+                {
+                    index.sheets.entry(*item).or_default().push(rep);
+                }
+                index.items.insert((rep, *item));
             }
         }
         for id in mapped {
@@ -276,10 +364,13 @@ impl Index {
             let Some(Body::Simple(map)) = m.ex.data.get(&source).map(|i| &i.body) else {
                 continue;
             };
-            if let Some(Param::Ref(rep)) = map.params.get(1)
-                && rep_items
-                    .get(rep)
-                    .is_some_and(|items| items.iter().any(|i| index.solids.contains_key(i)))
+            let Some(Param::Ref(rep)) = map.params.get(1) else {
+                continue;
+            };
+            index.mapped.insert(*rep, id);
+            if rep_items
+                .get(rep)
+                .is_some_and(|items| items.iter().any(|i| index.solids.contains_key(i)))
             {
                 return Err(StepReadError::Unsupported {
                     at: rec.at,
@@ -288,6 +379,45 @@ impl Index {
             }
         }
         Ok(index)
+    }
+
+    /// Which representation of each transformation is the component's, by the
+    /// occurrence it is attached to.
+    fn orient(&mut self, structure: Structure) {
+        for (definition, rep) in structure.shapes {
+            let of = structure.definitions.get(&definition).copied();
+            self.shapes
+                .entry(of.unwrap_or(definition))
+                .or_default()
+                .push(rep);
+        }
+        self.occurrences = structure.occurrences;
+        let groups = |product: u64| -> Vec<u64> {
+            let reps = self.shapes.get(&product).map_or(&[][..], Vec::as_slice);
+            reps.iter().map(|r| self.root(*r)).collect()
+        };
+        let mut found = Vec::with_capacity(self.transforms.len());
+        for t in &self.transforms {
+            let occurrence = structure
+                .placed
+                .get(&t.rel)
+                .and_then(|shape| structure.definitions.get(shape))
+                .copied()
+                .filter(|o| self.occurrences.contains_key(o));
+            let turned = occurrence.is_some_and(|o| {
+                let [assembly, component] = self.occurrences[&o].map(groups);
+                let [first, second] = [t.child, t.parent].map(|r| self.root(r));
+                let reads = |c, a| component.contains(&c) && assembly.contains(&a);
+                reads(second, first) && !reads(first, second)
+            });
+            found.push((occurrence, turned));
+        }
+        for (t, (occurrence, turned)) in self.transforms.iter_mut().zip(found) {
+            (t.occurrence, t.turned) = (occurrence, turned);
+            if turned {
+                core::mem::swap(&mut t.child, &mut t.parent);
+            }
+        }
     }
 
     fn root(&self, mut id: u64) -> u64 {
@@ -323,6 +453,12 @@ impl Index {
             reason: "not a representation",
         })?;
         units::context_units(m, ctx, m.at(rep))
+    }
+
+    /// The transformations placing a coordinate space in others.
+    pub fn uses(&self, space: u64) -> impl ExactSizeIterator<Item = &Transform> {
+        let uses = self.by_child.get(&space).map_or(&[][..], Vec::as_slice);
+        uses.iter().map(|&i| &self.transforms[i])
     }
 
     /// Every placement of representation `rep` in root coordinates (metres).
@@ -377,7 +513,8 @@ impl Index {
         Ok(())
     }
 
-    fn transform(&self, m: &Model<'_>, t: &Transform) -> Result<Rigid, StepReadError> {
+    /// The motion from the component's space into the assembly's.
+    pub fn transform(&self, m: &Model<'_>, t: &Transform) -> Result<Rigid, StepReadError> {
         let at = m.at(t.rel);
         m.touch(t.rel);
         let rec = m.simple(t.transformation, at)?;
@@ -390,8 +527,18 @@ impl Index {
         rec.arity(4)?;
         let child = self.rep_units(m, t.child)?;
         let parent = self.rep_units(m, t.parent)?;
-        let a1 = geom::placement(m, rec.reference(2)?, child.length, rec.at)?;
-        let a2 = geom::placement(m, rec.reference(3)?, parent.length, rec.at)?;
+        let mut items = [rec.reference(2)?, rec.reference(3)?];
+        if t.turned {
+            items.swap(0, 1);
+        }
+        let lists = |rep, item| self.items.contains(&(rep, item));
+        let [own, other] = items;
+        let as_stated = lists(t.child, own) && lists(t.parent, other);
+        if !as_stated && lists(t.parent, own) && lists(t.child, other) {
+            items.swap(0, 1);
+        }
+        let a1 = geom::placement(m, items[0], child.length, rec.at)?;
+        let a2 = geom::placement(m, items[1], parent.length, rec.at)?;
         Ok(Rigid::from_frame(&a2).then_after(&Rigid::inverse_of_frame(&a1)))
     }
 }

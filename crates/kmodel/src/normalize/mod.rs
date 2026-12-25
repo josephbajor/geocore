@@ -38,9 +38,12 @@
 //!    whose geometry continues across it on one carrier is removed and the two
 //!    edges become one (on the first edge's carrier) in every loop. Two
 //!    intersection curves are one carrier when [`crate::ssi::canon::compare`]
-//!    certifies them the same component, however each is parametrized.
+//!    certifies them the same component, however each is parametrized. A
+//!    vertex stays where removing it would close an edge on a vertex that
+//!    other edges use (a rim touching an outline): the form has no such edge.
 //! 7. **Closed edges.** A full-turn edge on a closed carrier whose start and end
-//!    are one vertex that nothing else uses becomes an [`EdgeSpan::Ring`].
+//!    are one vertex that nothing else uses becomes an [`EdgeSpan::Ring`]; one
+//!    whose vertex other edges use is cut in two at the middle of its range.
 //! 8. **Compaction.** Unused vertices, edges, curves, surfaces and merged faces
 //!    are dropped preserving the input order of the survivors.
 //!
@@ -52,7 +55,7 @@
 use core::fmt;
 
 use crate::brep::{
-    Brep, BrepCurve, BrepEdge, BrepFace, EdgeIx, EdgeSpan, EdgeUse, FaceIx, VertexIx,
+    Brep, BrepCurve, BrepEdge, BrepFace, BrepVertex, EdgeIx, EdgeSpan, EdgeUse, FaceIx, VertexIx,
 };
 use kcore::tolerance::Tolerances;
 use kgeom::vec::Point3;
@@ -113,13 +116,6 @@ pub enum NormalizeError {
     ClosedLine {
         /// The edge.
         edge: EdgeIx,
-    },
-    /// A closed circle or ellipse edge's vertex is also used by other edges.
-    ClosedEdgeShared {
-        /// The edge.
-        edge: EdgeIx,
-        /// Its vertex.
-        vertex: VertexIx,
     },
     /// An edge lies on a carrier class normalization does not rewrite.
     CarrierClass {
@@ -195,11 +191,6 @@ impl fmt::Display for NormalizeError {
                 write!(f, "edge {} range disagrees with its vertices", edge.0)
             }
             Self::ClosedLine { edge } => write!(f, "straight edge {} is closed", edge.0),
-            Self::ClosedEdgeShared { edge, vertex } => write!(
-                f,
-                "closed edge {} shares its vertex {} with other edges",
-                edge.0, vertex.0
-            ),
             Self::CarrierClass { edge } => {
                 write!(
                     f,
@@ -257,6 +248,7 @@ pub fn normalize_traced(brep: &Brep, tolerances: Tolerances) -> Result<Normalize
     let mut work = Work {
         tol: tolerances.linear(),
         brep,
+        vertices: brep.vertices.clone(),
         edges: brep.edges.clone(),
         alive: vec![true; brep.edges.len()],
         point: vec![false; brep.edges.len()],
@@ -343,6 +335,8 @@ fn finite3(p: Point3) -> bool {
 struct Work<'a> {
     tol: f64,
     brep: &'a Brep,
+    /// The input's vertices, then those cutting closed edges.
+    vertices: Vec<BrepVertex>,
     edges: Vec<BrepEdge>,
     alive: Vec<bool>,
     /// Point edges (zero-length straight edges on one vertex).
@@ -354,7 +348,7 @@ struct Work<'a> {
 
 impl Work<'_> {
     fn point(&self, v: VertexIx) -> Point3 {
-        self.brep.vertices[v.0].point
+        self.vertices[v.0].point
     }
 
     fn curve(&self, c: crate::brep::CurveIx) -> &BrepCurve {

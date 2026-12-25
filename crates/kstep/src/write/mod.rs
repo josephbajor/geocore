@@ -44,6 +44,7 @@
 //!   byte-identical for identical input.
 
 mod cut;
+mod document;
 mod plan;
 mod seam;
 mod spline;
@@ -59,6 +60,9 @@ use ktopo::entity::Sense;
 
 use crate::curves::section_area_vector;
 use crate::error::StepWriteError;
+
+pub use document::write_step_document;
+
 use plan::{CurveRef, PBound, PFace, PUse, Plan, SurfaceRef};
 
 /// Length unit declared in a written file.
@@ -179,36 +183,25 @@ fn finite3(p: Vec3) -> bool {
 
 /// Write `brep` as a complete Part 21 file.
 pub fn write_step(brep: &Brep, options: &WriteOptions) -> Result<String, StepWriteError> {
-    validate(brep)?;
-    let mut plan = Plan::new(brep);
-    for fx in 0..brep.faces.len() {
-        seam::plan_face(&mut plan, fx)?;
-    }
-    plan.pin_remaining_rings();
-    let mut w = Writer {
-        splines: spline::splines(&plan)?,
-        surfaces: vec![None; brep.surfaces.len()],
-        curves: BTreeMap::new(),
-        vertices: vec![None; plan.vertices.len()],
-        edges: vec![None; plan.edges.len()],
-        plan,
-        scale: options.length_unit.per_metre(),
-        lines: Vec::new(),
-        next: 1,
-    };
-    let pds = w.product(options);
-    let ctx = w.context(options.length_unit);
-    let origin = w.placement(&Frame::world());
+    let mut w = Writer::new(brep, Text::new(options.length_unit.per_metre()))?;
+    let shared = w.text.shared_product(&options.product_name);
+    let ctx = w.text.context(options.length_unit);
+    let origin = w.text.placement(&Frame::world());
     let mut items = vec![origin];
     for solid in &brep.solids {
-        items.push(w.solid(solid));
+        items.push(w.solid(solid, "''"));
     }
-    let rep = w.add(format!(
+    let mut text = w.text;
+    let rep = text.add(format!(
         "ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#{ctx})",
         refs(&items)
     ));
-    w.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+    text.add(format!("SHAPE_DEFINITION_REPRESENTATION(#{shared},#{rep})"));
+    Ok(wrap(&text, options))
+}
 
+/// The complete file around its data section.
+fn wrap(text: &Text, options: &WriteOptions) -> String {
     let mut out = String::new();
     out.push_str("ISO-10303-21;\nHEADER;\n");
     out.push_str("FILE_DESCRIPTION(('geocore kstep analytic B-rep'),'2;1');\n");
@@ -221,12 +214,12 @@ pub fn write_step(brep: &Brep, options: &WriteOptions) -> Result<String, StepWri
     ));
     out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n");
     out.push_str("ENDSEC;\nDATA;\n");
-    for line in &w.lines {
+    for line in &text.lines {
         out.push_str(line);
         out.push('\n');
     }
     out.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
-    Ok(out)
+    out
 }
 
 fn refs(ids: &[u64]) -> String {
@@ -352,20 +345,42 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
     Ok(())
 }
 
+/// The data section under construction.
+struct Text {
+    scale: f64,
+    lines: Vec<String>,
+    next: u64,
+}
+
+/// Application contexts shared by the products of a file.
+struct Shared {
+    app: u64,
+    product: u64,
+}
+
+/// Writes the solids of one form.
 struct Writer<'a> {
     plan: Plan<'a>,
     /// The B-splines standing for edges on intersection curves, by edge.
     splines: BTreeMap<usize, QuinticSpline>,
-    scale: f64,
-    lines: Vec<String>,
-    next: u64,
+    text: Text,
     surfaces: Vec<Option<u64>>,
     curves: BTreeMap<CurveRef, u64>,
     vertices: Vec<Option<u64>>,
     edges: Vec<Option<u64>>,
+    /// Entity of each face written.
+    faces: Vec<Option<u64>>,
 }
 
-impl Writer<'_> {
+impl Text {
+    fn new(scale: f64) -> Text {
+        Text {
+            scale,
+            lines: Vec::new(),
+            next: 1,
+        }
+    }
+
     fn add(&mut self, body: String) -> u64 {
         let id = self.next;
         self.next += 1;
@@ -373,25 +388,38 @@ impl Writer<'_> {
         id
     }
 
-    fn product(&mut self, o: &WriteOptions) -> u64 {
-        let name = format_string(&o.product_name);
+    fn shared(&mut self) -> Shared {
         let app = self.add(
             "APPLICATION_CONTEXT('core data for automotive mechanical design processes')".into(),
         );
         self.add(format!(
             "APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#{app})"
         ));
-        let pc = self.add(format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
-        let product = self.add(format!("PRODUCT({name},{name},'',(#{pc}))"));
+        let product = self.add(format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
+        Shared { app, product }
+    }
+
+    /// The only product of a file: its `PRODUCT_DEFINITION_SHAPE`.
+    fn shared_product(&mut self, name: &str) -> u64 {
+        let shared = self.shared();
+        self.product(name, name, &shared).1
+    }
+
+    /// A product: its definition and the definition's shape.
+    fn product(&mut self, id: &str, name: &str, shared: &Shared) -> (u64, u64) {
+        let (id, name) = (format_string(id), format_string(name));
+        let product = self.add(format!("PRODUCT({id},{name},'',(#{}))", shared.product));
         self.add(format!(
             "PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#{product}))"
         ));
         let pdf = self.add(format!("PRODUCT_DEFINITION_FORMATION('','',#{product})"));
         let pdc = self.add(format!(
-            "PRODUCT_DEFINITION_CONTEXT('part definition',#{app},'design')"
+            "PRODUCT_DEFINITION_CONTEXT('part definition',#{},'design')",
+            shared.app
         ));
         let pd = self.add(format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
-        self.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"))
+        let shape = self.add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+        (pd, shape)
     }
 
     fn context(&mut self, unit: LengthUnit) -> u64 {
@@ -439,37 +467,60 @@ impl Writer<'_> {
         let x = self.direction(f.x());
         self.add(format!("AXIS2_PLACEMENT_3D('',#{p},#{z},#{x})"))
     }
+}
+
+impl<'a> Writer<'a> {
+    fn new(brep: &'a Brep, text: Text) -> Result<Writer<'a>, StepWriteError> {
+        validate(brep)?;
+        let mut plan = Plan::new(brep);
+        for fx in 0..brep.faces.len() {
+            seam::plan_face(&mut plan, fx)?;
+        }
+        plan.pin_remaining_rings();
+        Ok(Writer {
+            splines: spline::splines(&plan)?,
+            text,
+            surfaces: vec![None; brep.surfaces.len()],
+            curves: BTreeMap::new(),
+            vertices: vec![None; plan.vertices.len()],
+            edges: vec![None; plan.edges.len()],
+            faces: vec![None; brep.faces.len()],
+            plan,
+        })
+    }
 
     fn surface_entity(&mut self, s: &BrepSurface) -> u64 {
         match s {
             BrepSurface::Plane(p) => {
-                let a = self.placement(p.frame());
-                self.add(format!("PLANE('',#{a})"))
+                let a = self.text.placement(p.frame());
+                self.text.add(format!("PLANE('',#{a})"))
             }
             BrepSurface::Cylinder(c) => {
-                let a = self.placement(c.frame());
-                let r = self.length(c.radius());
-                self.add(format!("CYLINDRICAL_SURFACE('',#{a},{r})"))
+                let a = self.text.placement(c.frame());
+                let r = self.text.length(c.radius());
+                self.text.add(format!("CYLINDRICAL_SURFACE('',#{a},{r})"))
             }
             BrepSurface::Cone(c) => {
-                let a = self.placement(c.frame());
-                let r = self.length(c.radius());
+                let a = self.text.placement(c.frame());
+                let r = self.text.length(c.radius());
                 let angle = format_real(c.half_angle());
-                self.add(format!("CONICAL_SURFACE('',#{a},{r},{angle})"))
+                self.text
+                    .add(format!("CONICAL_SURFACE('',#{a},{r},{angle})"))
             }
             BrepSurface::Sphere(c) => {
-                let a = self.placement(c.frame());
-                let r = self.length(c.radius());
-                self.add(format!("SPHERICAL_SURFACE('',#{a},{r})"))
+                let a = self.text.placement(c.frame());
+                let r = self.text.length(c.radius());
+                self.text.add(format!("SPHERICAL_SURFACE('',#{a},{r})"))
             }
             BrepSurface::Torus(c) => {
-                let a = self.placement(c.frame());
-                let big = self.length(c.major_radius());
-                let small = self.length(c.minor_radius());
-                self.add(format!("TOROIDAL_SURFACE('',#{a},{big},{small})"))
+                let a = self.text.placement(c.frame());
+                let big = self.text.length(c.major_radius());
+                let small = self.text.length(c.minor_radius());
+                self.text
+                    .add(format!("TOROIDAL_SURFACE('',#{a},{big},{small})"))
             }
             // Refused by `validate`.
-            _ => self.add("PLANE('',$)".into()),
+            _ => self.text.add("PLANE('',$)".into()),
         }
     }
 
@@ -493,24 +544,24 @@ impl Writer<'_> {
         }
         let id = match *self.plan.curve(c) {
             BrepCurve::Line(l) => {
-                let p = self.point(l.origin());
-                let d = self.direction(l.dir());
-                let v = self.add(format!("VECTOR('',#{d},1.)"));
-                self.add(format!("LINE('',#{p},#{v})"))
+                let p = self.text.point(l.origin());
+                let d = self.text.direction(l.dir());
+                let v = self.text.add(format!("VECTOR('',#{d},1.)"));
+                self.text.add(format!("LINE('',#{p},#{v})"))
             }
             BrepCurve::Circle(c) => {
-                let a = self.placement(c.frame());
-                let r = self.length(c.radius());
-                self.add(format!("CIRCLE('',#{a},{r})"))
+                let a = self.text.placement(c.frame());
+                let r = self.text.length(c.radius());
+                self.text.add(format!("CIRCLE('',#{a},{r})"))
             }
             BrepCurve::Ellipse(e) => {
-                let a = self.placement(e.frame());
-                let r1 = self.length(e.major_radius());
-                let r2 = self.length(e.minor_radius());
-                self.add(format!("ELLIPSE('',#{a},{r1},{r2})"))
+                let a = self.text.placement(e.frame());
+                let r1 = self.text.length(e.major_radius());
+                let r2 = self.text.length(e.minor_radius());
+                self.text.add(format!("ELLIPSE('',#{a},{r1},{r2})"))
             }
             // Refused by `validate`, or written per edge as a B-spline.
-            _ => self.add("LINE('',$,$)".into()),
+            _ => self.text.add("LINE('',$,$)".into()),
         };
         self.curves.insert(c, id);
         id
@@ -520,8 +571,8 @@ impl Writer<'_> {
         if let Some(id) = self.vertices[ix] {
             return id;
         }
-        let pt = self.point(self.plan.vertices[ix]);
-        let id = self.add(format!("VERTEX_POINT('',#{pt})"));
+        let pt = self.text.point(self.plan.vertices[ix]);
+        let id = self.text.add(format!("VERTEX_POINT('',#{pt})"));
         self.vertices[ix] = Some(id);
         id
     }
@@ -538,7 +589,9 @@ impl Writer<'_> {
             Some(spline) => self.spline(&spline),
             None => self.curve(e.curve),
         };
-        let id = self.add(format!("EDGE_CURVE('',#{start},#{end},#{c},.T.)"));
+        let id = self
+            .text
+            .add(format!("EDGE_CURVE('',#{start},#{end},#{c},.T.)"));
         self.edges[ix] = Some(id);
         id
     }
@@ -555,14 +608,14 @@ impl Writer<'_> {
                         .map(|u| {
                             let e = self.edge(u.edge);
                             let o = bool_enum(u.forward);
-                            self.add(format!("ORIENTED_EDGE('',*,*,#{e},{o})"))
+                            self.text.add(format!("ORIENTED_EDGE('',*,*,#{e},{o})"))
                         })
                         .collect();
-                    self.add(format!("EDGE_LOOP('',({}))", refs(&uses)))
+                    self.text.add(format!("EDGE_LOOP('',({}))", refs(&uses)))
                 }
                 PBound::Vertex(v) => {
                     let v = self.vertex(*v);
-                    self.add(format!("VERTEX_LOOP('',#{v})"))
+                    self.text.add(format!("VERTEX_LOOP('',#{v})"))
                 }
             };
             let kind = if outer == Some(li) {
@@ -570,36 +623,49 @@ impl Writer<'_> {
             } else {
                 "FACE_BOUND"
             };
-            bounds.push(self.add(format!("{kind}('',#{lp},{})", bool_enum(!cavity))));
+            bounds.push(
+                self.text
+                    .add(format!("{kind}('',#{lp},{})", bool_enum(!cavity))),
+            );
         }
         let s = self.surface(face.surface);
         let same_sense = (face.sense == Sense::Forward) != cavity;
-        self.add(format!(
+        let id = self.text.add(format!(
             "ADVANCED_FACE('',({}),#{s},{})",
             refs(&bounds),
             bool_enum(same_sense)
-        ))
+        ));
+        self.faces[ix] = Some(id);
+        id
     }
 
     fn shell(&mut self, shell: &BrepShell, cavity: bool) -> u64 {
         let faces: Vec<u64> = shell.faces.iter().map(|f| self.face(f.0, cavity)).collect();
-        self.add(format!("CLOSED_SHELL('',({}))", refs(&faces)))
+        self.text
+            .add(format!("CLOSED_SHELL('',({}))", refs(&faces)))
     }
 
-    fn solid(&mut self, solid: &BrepSolid) -> u64 {
+    /// `name` is already quoted.
+    fn solid(&mut self, solid: &BrepSolid, name: &str) -> u64 {
         let outer = self.shell(&solid.outer, false);
         if solid.cavities.is_empty() {
-            return self.add(format!("MANIFOLD_SOLID_BREP('',#{outer})"));
+            return self
+                .text
+                .add(format!("MANIFOLD_SOLID_BREP({name},#{outer})"));
         }
         let voids: Vec<u64> = solid
             .cavities
             .iter()
             .map(|c| {
                 let s = self.shell(c, true);
-                self.add(format!("ORIENTED_CLOSED_SHELL('',*,#{s},.F.)"))
+                self.text
+                    .add(format!("ORIENTED_CLOSED_SHELL('',*,#{s},.F.)"))
             })
             .collect();
-        self.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", refs(&voids)))
+        self.text.add(format!(
+            "BREP_WITH_VOIDS({name},#{outer},({}))",
+            refs(&voids)
+        ))
     }
 }
 

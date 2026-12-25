@@ -480,6 +480,7 @@ fn bridge_edge_on_a_plane_splits_into_outer_and_hole_loops() {
         ]],
     )];
     let mut work = Work {
+        vertices: b.vertices.clone(),
         tol: 1e-8,
         brep: &b,
         edges: b.edges.clone(),
@@ -838,4 +839,83 @@ fn ellipse_arcs_merge_into_a_ring() {
     );
     assert!(out.edges.iter().all(|e| e.span == EdgeSpan::Ring));
     assert!(matches!(out.curves[1], BrepCurve::Ellipse(_)));
+}
+
+/// A boss whose rim touches the outline of the block's top: one closed edge
+/// on a vertex of the outline is cut in two, and two arcs stay two.
+#[test]
+fn a_closed_edge_on_a_shared_vertex_is_cut() {
+    use crate::boolean::{BoolOp, boolean};
+    use crate::build::{block, cylinder};
+    let base = block(&Frame::world(), [4.0, 4.0, 2.0]).expect("block");
+    let at = Frame::world().with_origin(p(1.5, 0.0, 1.0));
+    let boss = cylinder(&at, 0.5, 1.0).expect("cylinder");
+    let own = boolean(&base, &boss, BoolOp::Unite).expect("unite");
+    assert_eq!(checked(&own).edges.len(), own.edges.len());
+    let arcs: Vec<usize> = (0..own.edges.len())
+        .filter(|&e| {
+            matches!(own.curves[own.edges[e].curve.0], BrepCurve::Circle(_))
+                && own.edges[e].span != EdgeSpan::Ring
+        })
+        .collect();
+    let [a, b] = arcs[..] else { panic!("{arcs:?}") };
+    let ends = |e: usize| match own.edges[e].span {
+        EdgeSpan::Bounded { vertices, .. } => vertices,
+        EdgeSpan::Ring => unreachable!(),
+    };
+    assert!(ends(a)[0] == ends(b)[1] && ends(a)[1] == ends(b)[0]);
+    // The vertex of the outline is the one with more edges than the rim's.
+    let degree = |v: VertexIx| {
+        let on = |e: &&BrepEdge| matches!(e.span, EdgeSpan::Bounded { vertices, .. } if vertices.contains(&v));
+        own.edges.iter().filter(on).count()
+    };
+    for reversed in [false, true] {
+        let (first, second) = if degree(ends(a)[0]) > 2 {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let mut one = own.clone();
+        let EdgeSpan::Bounded { range, vertices } = own.edges[first].span else {
+            unreachable!()
+        };
+        let v = vertices[0];
+        let turn = core::f64::consts::TAU;
+        one.edges[first].span = EdgeSpan::Bounded {
+            range: if reversed {
+                (range.0 + turn, range.0)
+            } else {
+                (range.0, range.0 + turn)
+            },
+            vertices: [v, v],
+        };
+        for l in one.faces.iter_mut().flat_map(|f| &mut f.loops) {
+            l.uses.retain(|u| u.edge.0 != second);
+            for u in &mut l.uses {
+                if reversed && u.edge.0 == first {
+                    u.sense = u.sense.flipped();
+                }
+            }
+        }
+        one.edges.remove(second);
+        for u in one
+            .faces
+            .iter_mut()
+            .flat_map(|f| &mut f.loops)
+            .flat_map(|l| &mut l.uses)
+        {
+            u.edge.0 -= usize::from(u.edge.0 > second);
+        }
+        let out = checked(&one);
+        assert_eq!(
+            (out.edges.len(), out.vertices.len(), out.faces.len()),
+            (own.edges.len(), own.vertices.len(), own.faces.len())
+        );
+        let (m, n) = (
+            crate::measure::mass_properties(&own).expect("own"),
+            crate::measure::mass_properties(&out).expect("out"),
+        );
+        assert!((m.volume - n.volume).abs() < 1e-12 && (m.area - n.area).abs() < 1e-12);
+        assert!(m.centroid.dist(n.centroid) < 1e-12);
+    }
 }

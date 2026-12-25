@@ -44,7 +44,7 @@ pub(super) fn splines(plan: &Plan<'_>) -> Result<BTreeMap<usize, QuinticSpline>,
 
 impl Writer<'_> {
     pub(super) fn spline(&mut self, s: &QuinticSpline) -> u64 {
-        let poles: Vec<u64> = s.poles.iter().map(|&p| self.point(p)).collect();
+        let poles: Vec<u64> = s.poles.iter().map(|&p| self.text.point(p)).collect();
         let multiplicities: Vec<String> = (0..s.breaks.len())
             .map(|k| s.multiplicity(k).to_string())
             .collect();
@@ -54,7 +54,7 @@ impl Writer<'_> {
         } else {
             ".F."
         };
-        self.add(format!(
+        self.text.add(format!(
             "B_SPLINE_CURVE_WITH_KNOTS('',5,({}),.UNSPECIFIED.,{closed},.F.,({}),({}),.UNSPECIFIED.)",
             refs(&poles),
             multiplicities.join(","),

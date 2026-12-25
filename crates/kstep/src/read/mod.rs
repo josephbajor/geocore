@@ -10,6 +10,11 @@
 //! normalizes it with [`kmodel::normalize`]. Everything outside the subset
 //! that belongs to a returned solid is a typed refusal.
 //!
+//! Faces without a solid (surface models, bare shells) and the faces of a
+//! solid that do not share their edges go through [`kmodel::sew`], all loose
+//! faces of one coordinate space together. [`read_step_document`] returns
+//! products and their placements as a tree instead of placed solids.
+//!
 //! # Resource budget
 //!
 //! Parsing takes time and memory linear in the input; the caller bounds the
@@ -22,28 +27,30 @@
 //! assembly depth (32), unit conversions (8) and the control points of a
 //! straight B-spline (4096), and no edge used more than twice in a solid.
 
+mod bodies;
 mod geom;
 mod model;
 mod orient;
-mod placement;
+pub(crate) mod placement;
+mod region;
 mod repair;
 mod section;
 mod shells;
+mod soup;
+mod styles;
 mod topo;
+mod tree;
 mod units;
 
-use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
+use kcore::tolerance::LINEAR_RESOLUTION;
 use kmodel::brep::Brep;
-use kmodel::normalize::{NormalizeError, normalize_traced};
 
 use crate::error::StepReadError;
 use crate::part21::{self, Param};
 use model::Model;
 use placement::Rigid;
-use topo::SolidBuilder;
 
-/// Surface-model entities refused (by name) when a file holds no solid.
-const SURFACE_MODELS: [&str; 2] = ["SHELL_BASED_SURFACE_MODEL", "FACE_BASED_SURFACE_MODEL"];
+pub use tree::{StepDocumentImport, read_step_document};
 
 /// Largest accepted [`ReadOptions::max_nesting`].
 pub const MAX_NESTING_CAP: usize = 256;
@@ -119,6 +126,37 @@ pub enum StepNote {
         /// Number of placements.
         placements: usize,
     },
+    /// Faces without common edges were sewn into solids.
+    Sewn {
+        /// The surface model (the first of its representation) or solid.
+        model: u64,
+        /// Faces sewn.
+        faces: usize,
+        /// Solids they form.
+        solids: usize,
+        /// Faces turned over to agree with the others.
+        flipped: usize,
+        /// Sphere and torus faces whose bounds were taken in the other
+        /// direction, to show the side the rest of the solid agrees on.
+        reversed: usize,
+        /// Bound in metres on the distance of the file's edge curves from
+        /// the edges of the solids.
+        deviation: f64,
+    },
+    /// Loose faces beside the solids of the file do not form solids and were
+    /// left out.
+    NotSewn {
+        /// The surface model (the first of its representation).
+        model: u64,
+        /// Why.
+        error: Box<StepReadError>,
+    },
+    /// A colour is attached to something other than a returned solid or face,
+    /// or is not stated as red, green and blue.
+    IgnoredColour {
+        /// The `STYLED_ITEM`.
+        item: u64,
+    },
 }
 
 /// One imported solid.
@@ -126,7 +164,8 @@ pub enum StepNote {
 pub struct ImportedSolid {
     /// The solid in the neutral form (normalized, in metres, placed).
     pub brep: Brep,
-    /// Instance name of the `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS`.
+    /// Instance name of the `MANIFOLD_SOLID_BREP` / `BREP_WITH_VOIDS`, or of
+    /// the surface model whose faces were sewn.
     pub entity: u64,
     /// Verification tolerance used, in metres.
     pub tolerance: f64,
@@ -159,172 +198,49 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
         notes.push(StepNote::Schema(schemas));
     }
     let index = placement::Index::build(&m)?;
-    let mut out = Vec::new();
-    let mut reads_left = options.max_topology_reads;
-    let mut points_left = options.max_curve_points;
-    for (&solid, reps) in &index.solids {
-        let at = m.at(solid);
-        let (units, rep) = match reps.as_slice() {
-            [] => match units::file_units(&m)? {
-                Some(u) => (u, None),
-                None => {
-                    notes.push(StepNote::AssumedUnits { solid });
-                    (units::Units::METRE, None)
-                }
-            },
-            [rep, rest @ ..] => {
-                let u = index.rep_units(&m, *rep)?;
-                for r in rest {
-                    if index.group(*r) != index.group(*rep) || index.rep_units(&m, *r)? != u {
-                        return Err(StepReadError::Placement {
-                            at,
-                            reason: "solid belongs to several unrelated representations",
-                        });
-                    }
-                }
-                (u, Some(*rep))
-            }
-        };
-        let tolerance = units
-            .uncertainty
-            .unwrap_or(0.0)
-            .max(options.min_tolerance)
-            .max(LINEAR_RESOLUTION);
-        let mut builder = SolidBuilder::new(&m, units.length, units.angle, tolerance);
-        builder.reads_left = reads_left;
-        builder.points_left = points_left;
-        builder.solid(solid, at).map_err(|e| match e {
-            StepReadError::LimitExceeded { what, .. } if what == topo::TOPOLOGY_READS => {
-                StepReadError::LimitExceeded {
-                    what,
-                    limit: options.max_topology_reads,
-                }
-            }
-            StepReadError::LimitExceeded { what, .. } if what == topo::CURVE_POINTS => {
-                StepReadError::LimitExceeded {
-                    what,
-                    limit: options.max_curve_points,
-                }
-            }
-            // The use count of an edge names the solid.
-            StepReadError::Normalize { error, .. } => StepReadError::Normalize { solid: at, error },
-            e => e,
-        })?;
-        reads_left = builder.reads_left;
-        points_left = builder.points_left;
-        // An edge used more than twice is never manifold. Refusing it here
-        // keeps one edge listed very many times from reaching the
-        // normalizer, whose cost grows with the square of the uses per edge.
-        if let Some((edge, uses)) = shells::overused_edge(&builder.brep) {
-            return Err(StepReadError::Normalize {
-                solid: at,
-                error: NormalizeError::UseCount { edge, uses },
-            });
-        }
-        let reversed = repair::orient_bounds(&mut builder.brep);
-        if reversed > 0 {
-            notes.push(StepNote::ReversedBounds {
-                solid,
-                bounds: reversed,
-            });
-        }
-        let tols = Tolerances::with_linear(tolerance).map_err(|_| StepReadError::Units {
-            at,
-            reason: "tolerance is not finite",
-        })?;
-        let normalized = normalize_traced(&builder.brep, tols)
-            .map_err(|error| StepReadError::Normalize { solid: at, error })?;
-        let local = normalized.brep;
-        for s in &local.solids {
-            for shell in core::iter::once(&s.outer).chain(&s.cavities) {
-                let pieces = shells::pieces(&local, shell);
-                if pieces > 1 {
-                    return Err(StepReadError::DisconnectedShell { solid: at, pieces });
-                }
-            }
-        }
-        let face_id = |f: usize| {
-            let origin = normalized.face_origin.get(f).map_or(0, |o| o.0);
-            m.at(builder.face_ids.get(origin).copied().unwrap_or(solid))
-        };
-        for (fx, f) in local.faces.iter().enumerate() {
-            let Some(area) = orient::face_area(&local, f) else {
-                continue;
-            };
-            if area.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-                return Err(StepReadError::InconsistentOrientation {
-                    face: face_id(fx),
-                    area,
-                });
-            }
-        }
-        // A face covering a whole sphere or torus bounds material inside it
-        // in an outer shell and outside it in a cavity shell.
-        for s in &local.solids {
-            let shells =
-                core::iter::once((&s.outer, 1.0)).chain(s.cavities.iter().map(|c| (c, -1.0)));
-            for (shell, sign) in shells {
-                for f in &shell.faces {
-                    let Some(face) = local.faces.get(f.0) else {
-                        continue;
-                    };
-                    if let Some(area) = orient::closed_face_sign(&local, face)
-                        && area * sign <= 0.0
-                    {
-                        return Err(StepReadError::InconsistentOrientation {
-                            face: face_id(f.0),
-                            area: area * sign,
-                        });
-                    }
-                }
-            }
-        }
-        let placements = match rep {
+    let mut out: Vec<ImportedSolid> = Vec::new();
+    bodies::bodies(&m, &index, options, &mut notes, &mut |body, notes| {
+        let at = m.at(body.entity);
+        let placements = match body.rep {
             Some(rep) => index.placements(&m, rep, options.max_solids)?,
             None => vec![Rigid::IDENTITY],
         };
         if placements.len() > 1 {
             notes.push(StepNote::Instanced {
-                solid,
+                solid: body.entity,
                 placements: placements.len(),
             });
         }
         for p in placements {
             if out.len() >= options.max_solids {
-                return Err(StepReadError::LimitExceeded {
-                    what: "placed solids",
-                    limit: options.max_solids,
-                });
+                return Err(too_many_solids(options));
             }
             let brep = p
-                .apply(&local)
+                .apply(&body.brep)
                 .map_err(|reason| StepReadError::Placement { at, reason })?;
             out.push(ImportedSolid {
                 brep,
-                entity: solid,
-                tolerance,
+                entity: body.entity,
+                tolerance: body.tolerance,
             });
         }
+        Ok(())
+    })?;
+    ignored(&m, &mut notes);
+    Ok(StepImport { solids: out, notes })
+}
+
+fn too_many_solids(options: &ReadOptions) -> StepReadError {
+    StepReadError::LimitExceeded {
+        what: "placed solids",
+        limit: options.max_solids,
     }
-    if out.is_empty() {
-        // A surface model is the nearest thing to a solid a file can hold
-        // without one; name it rather than report an empty file.
-        let surface_model =
-            m.ex.data
-                .iter()
-                .find(|(_, inst)| SURFACE_MODELS.iter().any(|name| inst.part(name).is_some()));
-        if let Some((&id, inst)) = surface_model {
-            return Err(StepReadError::Unsupported {
-                at: m.at(id),
-                entity: inst.type_name(),
-            });
-        }
-        return Err(StepReadError::NoSolids);
-    }
+}
+
+fn ignored(m: &Model<'_>, notes: &mut Vec<StepNote>) {
     for (entity, count) in m.unvisited() {
         notes.push(StepNote::IgnoredEntities { entity, count });
     }
-    Ok(StepImport { solids: out, notes })
 }
 
 fn schema_names(ex: &part21::Exchange) -> Vec<String> {

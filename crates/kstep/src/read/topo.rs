@@ -45,6 +45,9 @@ pub(crate) const TOPOLOGY_READS: &str = "topological instance reads";
 /// What [`crate::ReadOptions::max_curve_points`] bounds.
 pub(crate) const CURVE_POINTS: &str = "control points of approximate edge curves";
 
+/// Sets of faces, closed or not.
+pub(crate) const SHEETS: [&str; 3] = ["CLOSED_SHELL", "OPEN_SHELL", "CONNECTED_FACE_SET"];
+
 /// Bound on `ORIENTED_*` wrapper chains.
 const MAX_ORIENTED: usize = 16;
 const TAU: f64 = core::f64::consts::TAU;
@@ -164,13 +167,13 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             .map(|v| self.shell(v, false, rec.at))
             .collect::<Result<Vec<_>, _>>()?;
         self.brep.solids.push(BrepSolid { outer, cavities });
-        self.recover_carriers()
+        Ok(())
     }
 
-    /// Give every pending edge the carrier its two faces define.
-    fn recover_carriers(&mut self) -> Result<(), StepReadError> {
-        let pending = core::mem::take(&mut self.pending);
-        if pending.is_empty() {
+    /// Give every pending edge the carrier its two faces define. No edge is
+    /// changed when one of them is not used exactly twice.
+    pub fn recover_carriers(&mut self) -> Result<(), StepReadError> {
+        if self.pending.is_empty() {
             return Ok(());
         }
         let mut using: Vec<Vec<SurfaceIx>> = vec![Vec::new(); self.brep.edges.len()];
@@ -179,17 +182,19 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
                 using[u.edge.0].push(f.surface);
             }
         }
-        for p in pending {
-            let &[a, b] = &using[p.edge.0][..] else {
-                return Err(StepReadError::Normalize {
-                    solid: p.at,
-                    error: NormalizeError::UseCount {
-                        edge: p.edge,
-                        uses: using[p.edge.0].len(),
-                    },
-                });
-            };
-            self.recover_carrier(&p, a, b)?;
+        if let Some(p) = self.pending.iter().find(|p| using[p.edge.0].len() != 2) {
+            return Err(StepReadError::Normalize {
+                solid: p.at,
+                error: NormalizeError::UseCount {
+                    edge: p.edge,
+                    uses: using[p.edge.0].len(),
+                },
+            });
+        }
+        for p in core::mem::take(&mut self.pending) {
+            if let &[a, b] = &using[p.edge.0][..] {
+                self.recover_carrier(&p, a, b)?;
+            }
         }
         Ok(())
     }
@@ -214,22 +219,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             .curve
             .between([from, to])
             .and_then(|curve| recover(&surfaces[0], &surfaces[1], &curve, &ends, self.tol))
-            .map_err(|error| {
-                let entity = self.m.type_name(p.base);
-                match error {
-                    // Both faces lie on one surface: no intersection defines
-                    // the curve, and the neutral form has no class for it.
-                    RecoverError::Section(SsiError::Coincident) => StepReadError::Unsupported {
-                        entity,
-                        at: self.m.at(p.base),
-                    },
-                    error => StepReadError::EdgeCurve {
-                        edge: p.at,
-                        entity,
-                        error,
-                    },
-                }
-            })?;
+            .map_err(|error| self.no_carrier(p, error))?;
         // Several edges may lie on one curve.
         let known = self.brep.curves.iter().position(|c| *c == found.carrier);
         let curve = CurveIx(known.unwrap_or_else(|| {
@@ -246,6 +236,61 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             vertices,
         };
         Ok(())
+    }
+
+    fn no_carrier(&self, p: &Pending, error: RecoverError) -> StepReadError {
+        let entity = self.m.type_name(p.base);
+        match error {
+            // Both faces lie on one surface: no intersection defines
+            // the curve, and the neutral form has no class for it.
+            RecoverError::Section(SsiError::Coincident) => StepReadError::Unsupported {
+                entity,
+                at: self.m.at(p.base),
+            },
+            error => StepReadError::EdgeCurve {
+                edge: p.at,
+                entity,
+                error,
+            },
+        }
+    }
+
+    /// The refusal of the curve of an edge still waiting.
+    pub fn no_curve(&self, edge: EdgeIx, error: RecoverError) -> StepReadError {
+        match self.pending.iter().find(|p| p.edge == edge) {
+            Some(p) => self.no_carrier(p, error),
+            None => StepReadError::InconsistentEdge {
+                edge: self.m.at(self.edge_ids[edge.0]),
+                reason: "edge has no curve",
+            },
+        }
+    }
+
+    /// Read the faces of the shell or connected face set `id`, open or not.
+    pub fn sheet(&mut self, id: u64, from: At) -> Result<(), StepReadError> {
+        let (mut rec, mut flip) = (self.m.simple(id, from)?, false);
+        for wrapper in ["ORIENTED_CLOSED_SHELL", "ORIENTED_OPEN_SHELL"] {
+            (rec, flip) = self.unwrap_oriented(rec.at.id, flip, from, wrapper)?;
+        }
+        if !SHEETS.contains(&rec.name()) {
+            return Err(unsupported(&rec));
+        }
+        rec.arity(2)?;
+        for f in rec.refs(1)? {
+            self.face(f, flip, rec.at)?;
+        }
+        Ok(())
+    }
+
+    /// Where the faces read start in the file.
+    pub fn first_face(&self) -> At {
+        self.m.at(self.face_ids.first().copied().unwrap_or(0))
+    }
+
+    /// Edges still waiting for their carrier, with their curves.
+    pub fn waiting(&self) -> BTreeMap<EdgeIx, Rc<SectionCurve>> {
+        let of = |p: &Pending| (p.edge, p.curve.clone());
+        self.pending.iter().map(of).collect()
     }
 
     fn shell(&mut self, id: u64, flip: bool, from: At) -> Result<BrepShell, StepReadError> {

@@ -51,7 +51,7 @@ impl Work<'_> {
     pub(super) fn compact(self) -> Normalized {
         let brep = self.brep;
         let mut edge_map = vec![usize::MAX; self.edges.len()];
-        let mut vertex_map = vec![usize::MAX; brep.vertices.len()];
+        let mut vertex_map = vec![usize::MAX; self.vertices.len()];
         let mut curve_map = vec![usize::MAX; brep.curves.len()];
         let mut surface_map = vec![usize::MAX; brep.surfaces.len()];
         let mut face_map = vec![usize::MAX; self.faces.len()];
@@ -85,9 +85,9 @@ impl Work<'_> {
         renumber(&mut curve_map);
         renumber(&mut surface_map);
         let keep = |map: &[usize], i: usize| map[i] != usize::MAX;
-        let vertices: Vec<BrepVertex> = (0..brep.vertices.len())
+        let vertices: Vec<BrepVertex> = (0..self.vertices.len())
             .filter(|&i| keep(&vertex_map, i))
-            .map(|i| brep.vertices[i].clone())
+            .map(|i| self.vertices[i].clone())
             .collect();
         let curves = (0..brep.curves.len())
             .filter(|&i| keep(&curve_map, i))

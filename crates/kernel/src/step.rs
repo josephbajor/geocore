@@ -330,7 +330,14 @@ impl StepImportRefusal {
                     ),
                 ..
             } => Self::OutsideDomain { detail },
-            StepReadError::InvalidGeometry { .. }
+            // Faces that do not close are a surface, not a broken solid.
+            StepReadError::Sewing { error, .. }
+                if matches!(**error, kmodel::sew::SewError::Free(_)) =>
+            {
+                Self::OutsideDomain { detail }
+            }
+            StepReadError::Sewing { .. }
+            | StepReadError::InvalidGeometry { .. }
             | StepReadError::VertexOffCurve { .. }
             | StepReadError::CurveOffSurface { .. }
             // The curve does not follow the surfaces, or misses its ends.
@@ -935,7 +942,7 @@ mod tests {
     /// OpenCascade files of the wider classes (its own fillets, thick solids,
     /// cavities, several solids, mirrored copies, schemas, units, reversed
     /// flags) import with their reference measures and export again; the
-    /// three outside the subset are refused by class.
+    /// two outside the subset are refused by class.
     #[test]
     fn opencascade_breadth_files_import_or_refuse_by_class() {
         let directory = concat!(
@@ -963,12 +970,6 @@ mod tests {
                         Some(StepImportRefusal::OutsideDomain { .. })
                     )
                 }
-                "rims_split_seams" => {
-                    matches!(
-                        outcome.refusal(),
-                        Some(StepImportRefusal::InconsistentModel { .. })
-                    )
-                }
                 _ => outcome.imported().is_some(),
             };
             assert!(expected, "{fixture}: {:?}", outcome.refusal());
@@ -980,6 +981,14 @@ mod tests {
             let total = |session: &Session, part: &PartId, bodies: &[BodyId]| {
                 let all = measures(session, part, bodies);
                 all.iter().fold((0.0, 0.0), |t, m| (t.0 + m.0, t.1 + m.1))
+            };
+            // `cylinder_rims` with each seam written as two edges: OpenCascade
+            // leaves it open, here it is sewn to the same body.
+            let fields: Vec<&str> = if fixture == "rims_split_seams" {
+                let same = |row: &&str| row.starts_with("cylinder_rims\t");
+                manifest.lines().find(same).unwrap().split('\t').collect()
+            } else {
+                fields
             };
             let count: usize = fields[solids].parse().unwrap();
             assert_eq!(imported.bodies().len(), count, "{fixture}");
@@ -1020,7 +1029,7 @@ mod tests {
             );
             read += 1;
         }
-        assert_eq!((read, refused), (30, 3));
+        assert_eq!((read, refused), (31, 2));
     }
 
     #[test]

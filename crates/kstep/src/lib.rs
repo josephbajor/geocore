@@ -17,10 +17,15 @@
 //!   the intersection of the two faces' surfaces), scales lengths to metres and
 //!   plane angles to radians, places them through assembly transforms,
 //!   verifies the geometry against the file's uncertainty, and normalizes
-//!   them with [`kmodel::normalize`]. Anything else inside a solid is a typed
-//!   [`StepReadError`].
+//!   them with [`kmodel::normalize`]. Faces that share no edges (surface
+//!   models, duplicated edges) are sewn by [`kmodel::sew`]. Anything else
+//!   inside a solid is a typed [`StepReadError`].
+//! * [`write_step_document`] and [`read_step_document`] carry a
+//!   [`StepDocument`]: products with names, coloured solids, and components
+//!   placed by rigid motions, each product written once.
 
 mod curves;
+mod document;
 mod error;
 mod part21;
 mod read;
@@ -29,8 +34,14 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub use document::{
+    DocumentError, Rgb, StepComponent, StepDocument, StepInstance, StepProduct, StepSolid,
+};
 pub use error::{At, StepReadError, StepWriteError};
 pub use read::{
-    ImportedSolid, MAX_NESTING_CAP, ReadOptions, StepImport, StepNote, read_step, read_step_bytes,
+    ImportedSolid, MAX_NESTING_CAP, ReadOptions, StepDocumentImport, StepImport, StepNote,
+    read_step, read_step_bytes, read_step_document,
 };
-pub use write::{LengthUnit, WriteOptions, format_real, format_string, write_step};
+pub use write::{
+    LengthUnit, WriteOptions, format_real, format_string, write_step, write_step_document,
+};

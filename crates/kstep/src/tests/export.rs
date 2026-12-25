@@ -115,7 +115,7 @@ fn options(case: &Case) -> WriteOptions {
 }
 
 /// FNV-1a, 64 bit.
-pub fn fnv(text: &str) -> u64 {
+pub(super) fn fnv(text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.bytes() {
         h ^= u64::from(b);

@@ -326,7 +326,7 @@ fn odd_strings_are_tolerated() {
 }
 
 /// Fixed-seed linear congruential generator.
-struct Lcg(u64);
+pub(super) struct Lcg(pub u64);
 
 impl Lcg {
     fn next(&mut self) -> u64 {
@@ -405,7 +405,7 @@ fn mutation_loop_on_curved_carriers_never_panics() {
 /// One structured mutation of a Part 21 text: truncation, token swaps,
 /// number rewrites (huge, overflowing, negative, zero), entity deletion,
 /// dangling and enormous references, and huge repeated aggregates.
-fn structured(text: &str, rng: &mut Lcg) -> String {
+pub(super) fn structured(text: &str, rng: &mut Lcg) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let pick = |rng: &mut Lcg| rng.below(lines.len());
     match rng.below(8) {
