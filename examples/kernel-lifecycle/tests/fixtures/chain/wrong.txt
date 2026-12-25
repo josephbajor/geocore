@@ -1,0 +1,22 @@
+recipe unite-plug-touching-rim # kmodel::boolean: contact along a circle only, committed as one self-touching body
+base block 0 0 0 0 0 1 1 0 0 40 40 10
+subtract cylinder 0 0 -10 0 0 1 1 0 0 8 30
+refuse unite cone 0 0 5 0 0 -1 1 0 0 8 5 20
+end
+recipe blind-hole-touching-wall # kmodel::boolean: the hole's end touches the wall in one point; one self-touching body
+base block 0 0 0 0 0 1 1 0 0 40 30 21
+refuse subtract cylinder 0 -13.939339828220188 7 0 0.7071067811865476 -0.7071067811865476 1 0 0 1.5 26
+end
+recipe chamfer-past-corner-of-end-wall # kmodel::blend: the wall the edge ends on turns away within the chamfer; a sliver is left
+base extrude 0 0 0 0 0 1 1 0 0 40 L 20 0 L 40 -20 L 40 -40 L 0 -40 L 0 0
+unite block 21 0 20 0 0 1 1 0 0 6 20 10
+chamfer 3 at 18 5 15
+end
+recipe reread-boss-flush-with-side # kstep (import): refuses the file of a right body, two rings of which share a vertex
+base block 0 0 0 0 0 1 1 0 0 40 40 20
+unite cylinder 15 0 10 0 0 1 1 0 0 5 10
+end
+recipe hole-flush-with-inner-edge-a-hair-deep # ktopo Full check or kmodel::boolean: commits two vertices nearer than the tolerance; no reader takes the file
+base extrude 0 0 0 0 0 1 1 0 0 45.25 L 3.75 -29.25 L 3.75 21.75 L 13.5 21.75 L 13.5 29.25 L -13.5 29.25 L -13.5 21.75 L -3.75 21.75 L -3.75 -29.25
+subtract cylinder -3.75 16.15 22.25 1 0 0 0 1 0 5.6 7.500000005
+end

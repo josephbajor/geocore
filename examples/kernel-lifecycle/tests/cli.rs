@@ -1,5 +1,7 @@
 //! Executed and structural contracts for the facade-only lifecycle client.
 
+mod chain;
+
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 

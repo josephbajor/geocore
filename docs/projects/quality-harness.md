@@ -179,6 +179,30 @@ diagnostic, not a correctness threshold.
 - `scripts/test_lanes.py`, `scripts/benchmark_baseline.py`, `scripts/fuzz_smoke.py`,
   `scripts/package_contract.py`, `scripts/tests/`
 
+## Operation chains against OpenCascade
+
+- Contract: random chains of facade operations (primitives and extrusions,
+  Booleans, patterns, mirror, scale, chamfer, fillet, shell, offset, draft,
+  move, many-tool Booleans) are run by
+  `examples/kernel-lifecycle/examples/chain_runner` and by OpenCascade
+  (`scripts/oracle/occt/chain_{recipes,recipes_extended,reference,campaign}.py`);
+  each step is compared on validity, volume, area and centroid, a sample
+  also through mesh, STEP re-read and the embedding check. A step is
+  agree, refused, expected refusal, or WRONG; every WRONG candidate is
+  classified by hand before it counts.
+- Ratchet: `kernel-lifecycle` test `chain` replays
+  `tests/fixtures/chain/{recipes,wrong}.txt` (grammar in the README
+  beside them): agreeing steps stay agreeing, `refuse` steps stay refused,
+  `pending` steps (valid, refused today) fail the test when they start to
+  build so they are re-pinned, and `wrong.txt` holds the open defects.
+- Status on `968e4b7`: 13,706 steps, 10,949 agree, 2,215 refused, 5 wrong
+  (a body touching itself along a circle or in a point, committed by the
+  Boolean; two vertices closer than the tolerance). Extended kinds: 3,272
+  steps, 1 wrong (a chamfer past the corner of an end wall). The STEP
+  reader refuses some files the kernel writes (a closed edge sharing its
+  vertex). Largest refusal group: `NonRepresentableIntersection` in
+  subtract (908) and unite (212).
+
 ## Open items
 
 - `intersection_result` and `topology_transactions` fuzz targets, plus the
