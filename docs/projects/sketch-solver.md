@@ -44,7 +44,8 @@ dragging, and profile extraction landed; no downstream consumer yet.
 - `drag` starts at the target with weight `DRAG_WEIGHT` on the dragged point.
 - Diagnostics: bisection over constraint prefixes for conflicts, then an
   incremental Gram-Schmidt row basis (`RANK_TOLERANCE = 1e-7`) for rank,
-  DOF, redundant constraints, and per-point `Fixed`/`Free`.
+  DOF, redundant constraints, and `Fixed`/`Free` per point and per circle
+  radius (`Diagnostics::circles`).
 
 ## Contract — profiles
 
@@ -83,6 +84,7 @@ Unit tests in `cargo test -p ksketch` (lib target, < 1 s debug):
   `tests::solve::already_satisfied_sketch_takes_no_steps_and_does_not_move`.
 - Determinism: `tests::solve::solving_is_bit_deterministic_and_survives_snapshot_rebuild`.
 - Diagnostics: `tests::diagnose::dof_counts_match_hand_derivation`,
+  `tests::diagnose::per_circle_radius_freedom`,
   `tests::diagnose::duplicate_horizontal_is_redundant_not_conflicting`,
   `tests::diagnose::geometric_redundancy_is_detected`,
   `tests::diagnose::two_different_lengths_on_one_line_conflict`,

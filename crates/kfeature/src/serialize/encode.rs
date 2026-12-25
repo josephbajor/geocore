@@ -22,8 +22,16 @@ pub(super) fn write(document: &Document) -> String {
     let features = std::iter::once(sym("features"))
         .chain(document.features().iter().map(feature))
         .collect();
+    let settings = list(vec![
+        sym("settings"),
+        list(vec![
+            sym("combine-strategy"),
+            sym(document.combine_strategy().name()),
+        ]),
+    ]);
     let mut out = format!("{MAGIC} {VERSION}\n");
     for node in [
+        settings,
         list(parameters),
         list(features),
         list(vec![sym("next-id"), number(document.next_id())]),
@@ -34,19 +42,19 @@ pub(super) fn write(document: &Document) -> String {
     out
 }
 
-fn number(value: u64) -> SExpr {
+pub(super) fn number(value: u64) -> SExpr {
     sym(&value.to_string())
 }
 
-fn small(value: u32) -> SExpr {
+pub(super) fn small(value: u32) -> SExpr {
     sym(&value.to_string())
 }
 
-fn expr(e: &Expr) -> SExpr {
+pub(super) fn expr(e: &Expr) -> SExpr {
     string(e.source())
 }
 
-fn exprs(items: &[Expr]) -> SExpr {
+pub(super) fn exprs(items: &[Expr]) -> SExpr {
     list(items.iter().map(expr).collect())
 }
 
@@ -62,6 +70,11 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
         FaceRole::HoleSide { hole, edge } => list(vec![sym("hole-side"), small(hole), small(edge)]),
         FaceRole::CylinderSide => list(vec![sym("cylinder-side")]),
         FaceRole::BlockFace(side) => list(vec![sym("block-face"), sym(side.name())]),
+        FaceRole::SketchSide(source) => list(
+            std::iter::once(sym("sketch-side"))
+                .chain(super::sketch::source(source))
+                .collect(),
+        ),
     };
     let mut items = vec![
         sym("face"),
@@ -78,7 +91,7 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
     list(items)
 }
 
-fn placement(p: &Placement) -> SExpr {
+pub(super) fn placement(p: &Placement) -> SExpr {
     let base = match &p.base {
         PlacementBase::WorldXY => list(vec![sym("world-xy")]),
         PlacementBase::WorldYZ => list(vec![sym("world-yz")]),
@@ -106,7 +119,10 @@ fn placement(p: &Placement) -> SExpr {
 }
 
 fn profile(p: &Profile) -> SExpr {
-    let Profile::Polygon(polygon) = p;
+    let polygon = match p {
+        Profile::Polygon(polygon) => polygon,
+        Profile::Sketch(selected) => return super::sketch::write_profile(selected),
+    };
     let outer = std::iter::once(sym("outer"))
         .chain(polygon.outer.iter().map(|point| exprs(point)))
         .collect();
@@ -150,6 +166,7 @@ fn motion(m: &RigidMotion) -> SExpr {
 
 fn kind(k: &FeatureKind) -> SExpr {
     match k {
+        FeatureKind::Sketch(def) => super::sketch::write_sketch(def),
         FeatureKind::Block { placement: p, size } => {
             list(vec![sym("block"), placement(p), exprs(size)])
         }

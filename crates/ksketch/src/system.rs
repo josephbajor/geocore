@@ -10,7 +10,7 @@
 use crate::constraint::{Constraint, TangencyKind};
 use crate::dual::SLOTS;
 use crate::entity::CurveId;
-use crate::id::{ArcId, ConstraintId, PointId};
+use crate::id::{ArcId, CircleId, ConstraintId, PointId};
 use crate::incidence::Incidence;
 use crate::residual::{Ctx, evaluate};
 use crate::sketch::Sketch;
@@ -124,6 +124,9 @@ pub(crate) struct System {
     pub(crate) x0: Vec<f64>,
     /// Point ids in var order (`2 * k` is the x var of `points[k]`).
     pub(crate) points: Vec<PointId>,
+    /// Circle ids in var order (`2 * points.len() + k` is the radius var of
+    /// `circles[k]`).
+    pub(crate) circles: Vec<CircleId>,
     /// Equation groups in canonical order.
     pub(crate) groups: Vec<Group>,
     /// Characteristic length scale (see [`crate::solve`]).
@@ -151,6 +154,7 @@ impl System {
     pub(crate) fn build(sketch: &Sketch) -> Option<Self> {
         let mut x0 = Vec::new();
         let mut points = Vec::new();
+        let mut circles = Vec::new();
         let mut layout = Layout {
             point_var: vec![None; sketch.points.next_raw() as usize],
             circle_var: vec![None; sketch.circles.next_raw() as usize],
@@ -163,6 +167,7 @@ impl System {
         }
         for (id, c) in sketch.circles() {
             *layout.circle_var.get_mut(id.raw() as usize)? = Some(x0.len());
+            circles.push(id);
             x0.push(c.radius);
         }
         let mut groups = Vec::new();
@@ -188,6 +193,7 @@ impl System {
         Some(Self {
             x0,
             points,
+            circles,
             groups,
             scale,
         })

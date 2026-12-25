@@ -15,9 +15,38 @@ const HOLE_TOP_MARGIN: f64 = 0.25;
 /// target's extent along the drilling axis, plus `HOLE_TOP_MARGIN` diameters.
 const THROUGH_MARGIN: f64 = 0.1;
 
-/// Build the body a primitive or tool-producing feature creates, optionally
-/// moved by `motion` (pattern instances), named with `feature`/`instance`.
-/// `target` is the body a through-all hole must traverse.
+/// Build the bodies a primitive or tool-producing feature creates (one,
+/// except a sketch extrude of several profiles), optionally moved by
+/// `motion` (pattern instances), named with `feature`/`instance`. `target`
+/// is the body a through-all hole must traverse.
+pub(super) fn build_tools(
+    ctx: &mut Context<'_>,
+    kind: &FeatureKind,
+    feature: FeatureId,
+    instance: u32,
+    motion: Option<Rigid>,
+    target: Option<&BuiltBody>,
+) -> Result<Vec<BuiltBody>, FeatureFailure> {
+    if let FeatureKind::Extrude {
+        placement,
+        profile: Profile::Sketch(selected),
+        distance,
+        ..
+    } = kind
+    {
+        return super::region::sweep(
+            ctx,
+            placement,
+            selected,
+            distance,
+            motion,
+            (feature, instance),
+        );
+    }
+    build_tool(ctx, kind, feature, instance, motion, target).map(|tool| vec![tool])
+}
+
+/// [`build_tools`] for kinds that build exactly one body.
 pub(super) fn build_tool(
     ctx: &mut Context<'_>,
     kind: &FeatureKind,
@@ -150,7 +179,9 @@ fn extrude(
     feature: FeatureId,
     instance: u32,
 ) -> Result<BuiltBody, FeatureFailure> {
-    let Profile::Polygon(polygon) = profile;
+    let Profile::Polygon(polygon) = profile else {
+        return Err(InputError::NotAToolFeature.into());
+    };
     let point = |p: &[crate::expr::Expr; 2]| -> Result<Point2, FeatureFailure> {
         Ok(Point2::new(ctx.eval(&p[0])?, ctx.eval(&p[1])?))
     };

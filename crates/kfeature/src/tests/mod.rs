@@ -2,9 +2,13 @@
 //!
 //! Wall-time budget: the whole module runs in well under 10 s in debug.
 
+mod chain;
 mod failures;
 mod features;
 mod plate;
+mod sketch;
+mod sketch_failures;
+mod sketcher;
 
 use kernel::{FaceId, Point3, Vec3};
 
@@ -35,17 +39,33 @@ pub(super) fn rect(x0: &str, y0: &str, x1: &str, y1: &str) -> Profile {
     })
 }
 
-/// Assert a certified volume enclosure contains `expected` up to a
-/// relative rounding allowance for the oracle itself.
-pub(super) fn assert_volume(model: &RegenResult, body: BodyRef, expected: f64) {
-    let volume = model.volume(body).expect("certified volume");
-    let slack = 1e-12 * expected.abs();
+/// Assert the closed-form volume of a live body matches `expected` to a
+/// relative `1e-10`.
+pub(super) fn assert_measured_volume(model: &RegenResult, body: BodyRef, expected: f64) {
+    let measured = model.measure(body).expect("closed-form measure").volume;
     assert!(
-        volume.lower() - slack <= expected && expected <= volume.upper() + slack,
-        "volume [{}, {}] does not contain {expected}",
-        volume.lower(),
-        volume.upper()
+        (measured - expected).abs() <= 1e-10 * expected.abs(),
+        "measured volume {measured} != {expected}"
     );
+}
+
+/// [`assert_measured_volume`], plus: the certified enclosure contains
+/// `expected` whenever the body's Full check lets the facade certify one.
+pub(super) fn assert_volume(model: &RegenResult, body: BodyRef, expected: f64) {
+    assert_measured_volume(model, body, expected);
+    match model.volume(body) {
+        Ok(volume) => {
+            let slack = 1e-12 * expected.abs();
+            assert!(
+                volume.lower() - slack <= expected && expected <= volume.upper() + slack,
+                "volume [{}, {}] does not contain {expected}",
+                volume.lower(),
+                volume.upper()
+            );
+        }
+        Err(crate::QueryError::PropertiesRefused(_)) => {}
+        Err(error) => panic!("volume query failed: {error}"),
+    }
 }
 
 pub(super) fn support(model: &RegenResult, face: &FaceId) -> Support {

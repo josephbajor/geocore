@@ -131,14 +131,222 @@ fn every_kind() -> Document {
             mode: CombineMode::Cut(BodyRef::first(moved)),
         },
     );
+    add_sketches(&mut doc, block);
     doc
+}
+
+/// A sketch using every entity and constraint kind (it need not solve:
+/// the format stores it as data), placed on a sketch-generated face, and
+/// extrusions of its profiles with both selection kinds.
+fn add_sketches(doc: &mut Document, block: FeatureId) {
+    use ksketch::{Constraint as C, CurveId, ProfileSource, Sketch, TangencyKind};
+    doc.set_combine_strategy(crate::CombineStrategy::CertifiedThenGeneral);
+    let mut s = Sketch::new();
+    let p: Vec<_> = [
+        (0.0, 0.0),
+        (1.5, -0.0),
+        (1e-7, 2.25),
+        (-3.0, 1e300),
+        (0.1, 0.2),
+        (0.3, 0.7),
+    ]
+    .iter()
+    .map(|&(x, y)| s.add_point(x, y).expect("point"))
+    .collect();
+    let l0 = s.add_line(p[0], p[1], false).expect("line");
+    let l1 = s.add_line(p[1], p[2], false).expect("line");
+    let l2 = s.add_line(p[2], p[3], true).expect("line");
+    let gone = s.add_line(p[3], p[0], false).expect("line");
+    s.remove_line(gone).expect("remove");
+    let circle = CurveId::Circle(s.add_circle(p[4], 0.1 + 0.2, false).expect("circle"));
+    let arc = s.add_arc(p[5], p[1], p[2], true).expect("arc");
+    let arc_curve = CurveId::Arc(arc);
+    let constraints = [
+        C::Coincident { a: p[0], b: p[1] },
+        C::PointOnLine {
+            point: p[2],
+            line: l0,
+        },
+        C::PointOnCurve {
+            point: p[3],
+            curve: circle,
+        },
+        C::Midpoint {
+            point: p[4],
+            line: l1,
+        },
+        C::Horizontal { line: l0 },
+        C::Vertical { line: l1 },
+        C::HorizontalPoints { a: p[0], b: p[2] },
+        C::VerticalPoints { a: p[1], b: p[3] },
+        C::Parallel { a: l0, b: l2 },
+        C::Perpendicular { a: l0, b: l1 },
+        C::Collinear { a: l1, b: l2 },
+        C::TangentLineCurve {
+            line: l0,
+            curve: arc_curve,
+        },
+        C::TangentCurves {
+            a: circle,
+            b: arc_curve,
+            kind: TangencyKind::External,
+        },
+        C::TangentCurves {
+            a: arc_curve,
+            b: circle,
+            kind: TangencyKind::Internal,
+        },
+        C::Concentric {
+            a: circle,
+            b: arc_curve,
+        },
+        C::EqualLength { a: l0, b: l2 },
+        C::EqualRadius {
+            a: circle,
+            b: arc_curve,
+        },
+        C::Symmetric {
+            a: p[0],
+            b: p[3],
+            axis: l1,
+        },
+        C::Fix {
+            point: p[5],
+            x: -0.0,
+            y: 1.0 / 3.0,
+        },
+        C::Distance {
+            a: p[0],
+            b: p[4],
+            value: 0.1,
+        },
+        C::DistancePointLine {
+            point: p[5],
+            line: l2,
+            value: 0.0,
+        },
+        C::HorizontalDistance {
+            a: p[0],
+            b: p[5],
+            value: -2.5e-3,
+        },
+        C::VerticalDistance {
+            a: p[1],
+            b: p[5],
+            value: 7.0,
+        },
+        C::Length {
+            line: l1,
+            value: 123.456,
+        },
+        C::Angle {
+            a: l0,
+            b: l1,
+            value: -4.0,
+        },
+        C::Radius {
+            curve: circle,
+            value: 5e-324,
+        },
+        C::Diameter {
+            curve: arc_curve,
+            value: f64::MAX,
+        },
+    ];
+    let mut ids = Vec::new();
+    for constraint in constraints {
+        ids.push(s.add_constraint(constraint).expect("constraint"));
+    }
+    let face = FaceName {
+        feature: block,
+        instance: 1,
+        role: FaceRole::SketchSide(ProfileSource::Arc(arc)),
+        path: vec![NameStep::Split(0)],
+    };
+    let def = crate::SketchDef::new(
+        Placement::on(PlacementBase::OnFace(FaceRef {
+            body: BodyRef::first(block),
+            face,
+        }))
+        .with_offset(e3("0", "0", "1 mm")),
+        s,
+    )
+    .bind(ids[23], e("L / 2"))
+    .bind(ids[24], e("30 deg"))
+    .with_rule(crate::ConstraintRule::AllowUnderConstrained);
+    let sketch = doc.add_feature("every constraint", FeatureKind::Sketch(Box::new(def)));
+    for (name, selection) in [
+        ("all", crate::ProfileSelection::All),
+        (
+            "containing",
+            crate::ProfileSelection::Containing(ProfileSource::Circle(
+                ksketch::CircleId::from_raw(0),
+            )),
+        ),
+    ] {
+        doc.add_feature(
+            name,
+            FeatureKind::Extrude {
+                placement: Placement::world().with_rotation(e("pi / 2")),
+                profile: Profile::Sketch(crate::SketchProfile { sketch, selection }),
+                distance: e("-L"),
+                mode: CombineMode::NewBody,
+            },
+        );
+    }
+}
+
+#[test]
+fn version_1_documents_still_parse_with_the_certified_strategy() {
+    let current = write_document(&every_kind());
+    let mut old = Document::new();
+    old.add_parameter("L", "100 mm").expect("param");
+    old.add_feature(
+        "block",
+        FeatureKind::Block {
+            placement: Placement::world(),
+            size: e3("L", "L", "L"),
+        },
+    );
+    old.set_combine_strategy(crate::CombineStrategy::Certified);
+    let text = write_document(&old);
+    let v1 = text
+        .replacen("kfeature-document 2", "kfeature-document 1", 1)
+        .replacen("(settings (combine-strategy certified))\n", "", 1);
+    let parsed = parse_document(&v1).expect("version 1 parses");
+    assert_eq!(parsed, old);
+    assert_eq!(parsed.combine_strategy(), crate::CombineStrategy::Certified);
+    assert!(current.contains("(settings (combine-strategy certified-then-general))"));
+    // Invalid sketch data is a typed sketch error at the sketch.
+    let dangling = current.replacen("(l 0 0 1 false)", "(l 0 0 77 false)", 1);
+    assert!(matches!(
+        parse_document(&dangling).map_err(|e| e.kind),
+        Err(ParseErrorKind::Sketch(ksketch::SketchError::UnknownPoint(
+            _
+        )))
+    ));
+    let infinite = current.replacen("(p 0 0.0 0.0)", "(p 0 inf 0.0)", 1);
+    assert!(matches!(
+        parse_document(&infinite).map_err(|e| e.kind),
+        Err(ParseErrorKind::Expected {
+            expected: "finite number",
+            ..
+        })
+    ));
+    assert!(matches!(
+        parse_document(&current.replacen("certified-then-general", "best", 1)).map_err(|e| e.kind),
+        Err(ParseErrorKind::Expected {
+            expected: "combine strategy",
+            ..
+        })
+    ));
 }
 
 #[test]
 fn round_trip_is_exact_and_canonical() {
     let doc = every_kind();
     let text = write_document(&doc);
-    assert!(text.starts_with("kfeature-document 1\n"));
+    assert!(text.starts_with("kfeature-document 2\n"));
     let parsed = parse_document(&text).expect("parses");
     assert_eq!(parsed, doc);
     assert_eq!(write_document(&parsed), text);

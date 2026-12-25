@@ -19,6 +19,9 @@ fn block(doc: &mut crate::Document, name: &str, x: &str, size: &str) -> crate::F
 #[test]
 fn refused_feature_fails_dependents_skip_and_suppression_restores() {
     let mut doc = crate::Document::new();
+    // The certified pipelines refuse face-to-face contact; the general
+    // engine (checked at the end) unites it.
+    doc.set_combine_strategy(crate::CombineStrategy::Certified);
     let a = block(&mut doc, "a", "0", "2");
     let touching = block(&mut doc, "touching", "2", "2");
     // Face-to-face contact: the facade Boolean refuses with BoundaryContact.
@@ -91,6 +94,23 @@ fn refused_feature_fails_dependents_skip_and_suppression_restores() {
             BodyRef::first(other_drill)
         ]
     );
+
+    doc.set_suppressed(flush, false).expect("unsuppress");
+    doc.set_combine_strategy(crate::CombineStrategy::General);
+    let model = doc.regenerate();
+    assert!(model.is_clean(), "{:?}", model.records());
+    // A 4 x 2 x 2 bar minus the through hole drilled in block `a`'s half.
+    assert_volume(&model, BodyRef::first(drill), 16.0 - pi * 0.0625 * 2.0);
+    assert_eq!(
+        model.final_bodies(),
+        [BodyRef::first(drill), BodyRef::first(other_drill)]
+    );
+    // The fallback strategy reaches the general engine after the certified
+    // refusal and builds the same model.
+    doc.set_combine_strategy(crate::CombineStrategy::CertifiedThenGeneral);
+    let model = doc.regenerate();
+    assert!(model.is_clean(), "{:?}", model.records());
+    assert_volume(&model, BodyRef::first(drill), 16.0 - pi * 0.0625 * 2.0);
 }
 
 #[test]

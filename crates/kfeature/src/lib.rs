@@ -1,7 +1,8 @@
 //! `kfeature` - parametric feature history above the `kernel` facade.
 //!
 //! This crate owns named parameters and expressions ([`expr`], [`params`]),
-//! the ordered feature history ([`feature`], [`document`]), persistent
+//! the ordered feature history ([`feature`], [`document`]), constrained
+//! sketches whose solved profiles drive extrusions ([`sketch`]), persistent
 //! topological naming ([`naming`]), deterministic from-scratch
 //! regeneration ([`regen`]), and a canonical text format ([`serialize`]).
 //! It reaches modeling operations only through the supported `kernel`
@@ -70,14 +71,15 @@ pub mod naming;
 pub mod params;
 pub mod regen;
 pub mod serialize;
+pub mod sketch;
 
 #[cfg(test)]
 mod tests;
 
-pub use document::{DocError, Document, IssueKind, ReferenceIssue};
+pub use document::{CombineStrategy, DocError, Document, IssueKind, ReferenceIssue};
 pub use exec::{BuiltBody, MAX_PATTERN_COUNT};
 pub use expr::{EvalError, Expr, ExprError, ExprErrorKind, Scope};
-pub use failure::{FeatureFailure, InputError};
+pub use failure::{FeatureFailure, GeneralBooleanReason, InputError};
 pub use feature::{
     BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
     PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RigidMotion,
@@ -86,5 +88,13 @@ pub use naming::{
     BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, VertexName,
 };
 pub use params::{ParamError, Parameter, ParameterTable};
-pub use regen::{FeatureRecord, FeatureStatus, QueryError, RegenResult};
+pub use regen::{FeatureRecord, FeatureStatus, Measurement, QueryError, RegenResult};
 pub use serialize::{ParseError, ParseErrorKind, parse_document, write_document};
+pub use sketch::{
+    ConstraintRule, DimensionBinding, ProfileSelection, SketchDef, SketchFailure, SketchProfile,
+    SolvedSketch,
+};
+
+/// The sketch crate, re-exported so documents can be built without a
+/// separate dependency.
+pub use ksketch;

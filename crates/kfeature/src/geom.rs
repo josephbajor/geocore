@@ -4,8 +4,8 @@
 //! `evaluate_surface`; no lower-layer crate is used.
 
 use kernel::{
-    BodyId, FaceId, Frame, Part, Point3, Sense, SurfaceDerivativeOrder, SurfaceEvaluationRequest,
-    Vec3, VertexId,
+    AnalyticSurface, BodyId, FaceId, Frame, Part, Point3, Sense, SurfaceDerivativeOrder,
+    SurfaceEvaluationRequest, Vec3, VertexId,
 };
 
 /// Supporting-surface class key of facade planes.
@@ -72,9 +72,35 @@ fn evaluate(
 }
 
 /// Supporting surface of a plane or cylinder face.
+///
+/// Reads the surface's analytic definition when the facade exposes one
+/// (authored and Boolean-created surfaces alike), else evaluates the
+/// surface at the face's domain center.
 pub fn face_support(part: &Part<'_>, face: &FaceId) -> Result<Support, GeomError> {
     let view = part.face(face.clone())?;
-    let class = part.surface(view.surface())?.class_key().as_str();
+    let surface = part.surface(view.surface())?;
+    match surface.analytic() {
+        Some(AnalyticSurface::Plane { frame }) => {
+            let normal = if view.sense() == Sense::Reversed {
+                -frame.z()
+            } else {
+                frame.z()
+            };
+            return Ok(Support::Plane {
+                point: frame.origin(),
+                normal,
+            });
+        }
+        Some(AnalyticSurface::Cylinder { frame, radius }) if radius > 0.0 => {
+            return Ok(Support::Cylinder {
+                axis_point: frame.origin(),
+                axis: frame.z(),
+                radius,
+            });
+        }
+        _ => {}
+    }
+    let class = surface.class_key().as_str();
     let domain = view.domain().ok_or(GeomError::MissingDomain)?;
     match class {
         PLANE_CLASS => {
@@ -208,6 +234,14 @@ pub fn body_extent(
     } else {
         Err(GeomError::Degenerate)
     }
+}
+
+/// `local` read in the coordinates of `base`: the frame whose origin and
+/// axes are `local`'s, mapped from `base`-local to model space.
+pub fn compose_frames(base: &Frame, local: &Frame) -> Option<Frame> {
+    let dir = |v: Vec3| base.x() * v.x + base.y() * v.y + base.z() * v.z;
+    let o = local.origin();
+    Frame::new(base.point_at(o.x, o.y, o.z), dir(local.z()), dir(local.x())).ok()
 }
 
 /// Rigid motion `p -> R p + t` with a row-major rotation matrix.

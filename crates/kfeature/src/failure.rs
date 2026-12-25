@@ -2,7 +2,8 @@
 
 use std::fmt;
 
-use kernel::BooleanRefusal;
+use kernel::{BooleanOperand, BooleanRefusal, GeneralBooleanRefusal, Point3, SolidRefusal};
+use ksketch::ProfileSource;
 
 use crate::document::IssueKind;
 use crate::expr::EvalError;
@@ -10,6 +11,7 @@ use crate::feature::{BodyRef, BooleanOp, FaceRef};
 use crate::geom::GeomError;
 use crate::naming::NameError;
 use crate::naming::classify::ClassifyError;
+use crate::sketch::SketchFailure;
 
 /// Invalid evaluated feature input.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +35,68 @@ pub enum InputError {
     ZeroDistance,
     /// A pattern seed is not a hole or a combining extrude.
     NotAToolFeature,
+    /// A sketch-profile extrude has an `OnFace` placement base; its
+    /// placement is relative to the sketch frame.
+    OnFaceRelativeToSketch,
+    /// The selected entity lies on no outer loop of the sketch's profiles.
+    ProfileNotInSketch(ProfileSource),
+    /// `Intersect` needs exactly one swept profile (intersecting with
+    /// several disjoint tools one after another would empty the target).
+    IntersectNeedsOneProfile {
+        /// Number of selected profiles.
+        count: usize,
+    },
+}
+
+/// Reason the general Boolean engine gave for building nothing; one
+/// variant per [`GeneralBooleanRefusal`] kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralBooleanReason {
+    /// An operand is not bounded by planes and cylinders with line and
+    /// circle edges.
+    OperandOutsideDomain(BooleanOperand),
+    /// An operand violates the neutral boundary form's rules.
+    OperandInvalid(BooleanOperand),
+    /// A comparison fell between the engine's same and distinct tolerances.
+    AmbiguousGeometry,
+    /// Faces of the operands touch tangentially.
+    TangentContact,
+    /// Two faces meet in a curve that is neither a line nor a circle (for
+    /// example an oblique plane/cylinder or crossing cylinders).
+    NonRepresentableIntersection,
+    /// The result would not be a manifold solid.
+    NonManifoldResult,
+    /// A result region is too thin to classify.
+    DegenerateSliver,
+    /// The engine found its own intermediate state inconsistent.
+    EngineInconsistency,
+    /// The result could not be lowered into checked topology.
+    LoweringRejected,
+    /// A refusal kind this crate does not know yet.
+    Unrecognized,
+}
+
+impl GeneralBooleanReason {
+    /// Reason and model-space point (when the refusal carries one).
+    pub fn of(refusal: &GeneralBooleanRefusal) -> (GeneralBooleanReason, Option<Point3>) {
+        use GeneralBooleanReason as R;
+        match *refusal {
+            GeneralBooleanRefusal::OperandOutsideDomain { operand } => {
+                (R::OperandOutsideDomain(operand), None)
+            }
+            GeneralBooleanRefusal::OperandInvalid { operand } => (R::OperandInvalid(operand), None),
+            GeneralBooleanRefusal::AmbiguousGeometry { at } => (R::AmbiguousGeometry, Some(at)),
+            GeneralBooleanRefusal::TangentContact { at } => (R::TangentContact, Some(at)),
+            GeneralBooleanRefusal::NonRepresentableIntersection { at } => {
+                (R::NonRepresentableIntersection, Some(at))
+            }
+            GeneralBooleanRefusal::NonManifoldResult { at } => (R::NonManifoldResult, Some(at)),
+            GeneralBooleanRefusal::DegenerateSliver { at } => (R::DegenerateSliver, Some(at)),
+            GeneralBooleanRefusal::EngineInconsistency => (R::EngineInconsistency, None),
+            GeneralBooleanRefusal::LoweringRejected => (R::LoweringRejected, None),
+            _ => (R::Unrecognized, None),
+        }
+    }
 }
 
 /// Why one feature could not be built.
@@ -68,7 +132,22 @@ pub enum FeatureFailure {
         /// Facade error with its lower-layer source.
         error: kernel::Error,
     },
-    /// The facade Boolean refused, with its typed refusal evidence.
+    /// The general Boolean engine refused: the reason, the model-space
+    /// point it names (when it names one), and the facade refusal.
+    GeneralBooleanRefused {
+        /// Requested operation.
+        op: BooleanOp,
+        /// Pattern instance (0 outside patterns).
+        instance: u32,
+        /// Refusal kind.
+        reason: GeneralBooleanReason,
+        /// Model-space point near the problem, when the engine names one.
+        at: Option<Point3>,
+        /// Facade refusal.
+        refusal: GeneralBooleanRefusal,
+    },
+    /// The facade Boolean refused, with its typed refusal evidence (any
+    /// refusal of the certified pipelines).
     BooleanRefused {
         /// Requested operation.
         op: BooleanOp,
@@ -86,6 +165,24 @@ pub enum FeatureFailure {
         instance: u32,
         /// Number of result bodies.
         count: usize,
+    },
+    /// A combine with several swept profiles left other than one body
+    /// before profile `profile` (0-based) could be applied.
+    ProfileBodyCount {
+        /// Profile about to be combined.
+        profile: usize,
+        /// Number of current bodies.
+        count: usize,
+    },
+    /// The sketch feature did not regenerate (with the solver's evidence).
+    Sketch(Box<SketchFailure>),
+    /// `extrude_region` refused to sweep profile `profile` (0-based, in
+    /// selection order).
+    SweepRefused {
+        /// Profile index in selection order.
+        profile: usize,
+        /// Facade refusal.
+        refusal: SolidRefusal,
     },
     /// Faces of a constructed body could not be named.
     Naming(ClassifyError),
@@ -110,6 +207,12 @@ impl From<ClassifyError> for FeatureFailure {
 impl From<GeomError> for FeatureFailure {
     fn from(error: GeomError) -> Self {
         FeatureFailure::Geometry(error)
+    }
+}
+
+impl From<SketchFailure> for FeatureFailure {
+    fn from(failure: SketchFailure) -> Self {
+        FeatureFailure::Sketch(Box::new(failure))
     }
 }
 

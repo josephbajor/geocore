@@ -2,6 +2,7 @@
 
 use crate::expr::Expr;
 use crate::naming::FaceName;
+use crate::sketch::{SketchDef, SketchProfile};
 
 /// Stable feature identity: allocated once per document, never reused, and
 /// independent of the feature's position in history.
@@ -131,14 +132,31 @@ pub struct PolygonProfile {
 }
 
 /// Source of a closed planar profile.
-///
-/// Extension point: a `Sketch` variant referencing a `ksketch` closed
-/// profile will be added once that crate exposes profile extraction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Profile {
-    /// Parametric polygon with polygon holes.
+    /// Parametric polygon with polygon holes, in the extrude placement's
+    /// `(x, y)`.
     Polygon(PolygonProfile),
+    /// Closed profiles (lines, arcs, whole circles, with holes) of an
+    /// earlier sketch feature, swept with `extrude_region`.
+    ///
+    /// The extrude's placement is then read relative to the sketch frame:
+    /// `Placement::world()` is the sketch plane itself, an offset moves
+    /// along the sketch's axes, and an explicit or world-plane base is
+    /// expressed in sketch coordinates. An `OnFace` base is refused
+    /// ([`crate::InputError::OnFaceRelativeToSketch`]).
+    Sketch(SketchProfile),
+}
+
+impl Profile {
+    /// Sketch feature this profile comes from, if any.
+    pub const fn sketch(&self) -> Option<FeatureId> {
+        match self {
+            Profile::Polygon(_) => None,
+            Profile::Sketch(profile) => Some(profile.sketch),
+        }
+    }
 }
 
 /// How a tool-producing feature's body is combined.
@@ -311,6 +329,9 @@ pub enum FeatureKind {
         /// Instance layout.
         layout: PatternLayout,
     },
+    /// A constrained 2D sketch on a plane; produces no body. Its solved
+    /// profiles feed [`Profile::Sketch`] extrusions later in history.
+    Sketch(Box<SketchDef>),
     /// Rigid copy of a body. With `keep_original` the source stays
     /// available (copy); otherwise it is consumed (move).
     Transform {
@@ -343,16 +364,18 @@ impl FeatureKind {
             FeatureKind::Boolean { .. } => "boolean",
             FeatureKind::Pattern { .. } => "pattern",
             FeatureKind::Transform { .. } => "transform",
+            FeatureKind::Sketch(_) => "sketch",
         }
     }
 
     /// Placement of this feature, if it has one.
-    pub const fn placement(&self) -> Option<&Placement> {
+    pub fn placement(&self) -> Option<&Placement> {
         match self {
             FeatureKind::Block { placement, .. }
             | FeatureKind::Cylinder { placement, .. }
             | FeatureKind::Extrude { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
+            FeatureKind::Sketch(def) => Some(&def.placement),
             _ => None,
         }
     }
@@ -384,12 +407,26 @@ impl FeatureKind {
         }
     }
 
-    /// Feature references other than body references (pattern seeds).
-    pub const fn feature_refs(&self) -> Option<FeatureId> {
+    /// Pattern seed referenced by this feature, if any.
+    pub const fn seed(&self) -> Option<FeatureId> {
         match self {
             FeatureKind::Pattern { seed, .. } => Some(*seed),
             _ => None,
         }
+    }
+
+    /// Sketch feature whose profiles this feature sweeps, if any.
+    pub const fn sketch_ref(&self) -> Option<FeatureId> {
+        match self {
+            FeatureKind::Extrude { profile, .. } => profile.sketch(),
+            _ => None,
+        }
+    }
+
+    /// Feature references other than body references (pattern seed and
+    /// profile sketch), in that order.
+    pub fn feature_refs(&self) -> Vec<FeatureId> {
+        self.seed().into_iter().chain(self.sketch_ref()).collect()
     }
 
     /// Bodies referenced directly by this feature's own inputs, in input
@@ -428,7 +465,7 @@ impl FeatureKind {
                     BodyUse::Consume
                 },
             )),
-            FeatureKind::Block { .. } | FeatureKind::Cylinder { .. } => {}
+            FeatureKind::Block { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Sketch(_) => {}
         }
         refs
     }
@@ -445,12 +482,14 @@ impl FeatureKind {
             FeatureKind::Extrude {
                 profile, distance, ..
             } => {
-                let Profile::Polygon(polygon) = profile;
-                for point in polygon.outer.iter().chain(polygon.holes.iter().flatten()) {
-                    out.extend(point.iter());
+                if let Profile::Polygon(polygon) = profile {
+                    for point in polygon.outer.iter().chain(polygon.holes.iter().flatten()) {
+                        out.extend(point.iter());
+                    }
                 }
                 out.push(distance);
             }
+            FeatureKind::Sketch(def) => out.extend(def.bindings.iter().map(|b| &b.value)),
             FeatureKind::Hole {
                 position,
                 diameter,
@@ -505,16 +544,18 @@ impl FeatureKind {
             FeatureKind::Extrude {
                 profile, distance, ..
             } => {
-                let Profile::Polygon(polygon) = profile;
-                for point in polygon
-                    .outer
-                    .iter_mut()
-                    .chain(polygon.holes.iter_mut().flatten())
-                {
-                    point.iter_mut().for_each(&mut *f);
+                if let Profile::Polygon(polygon) = profile {
+                    for point in polygon
+                        .outer
+                        .iter_mut()
+                        .chain(polygon.holes.iter_mut().flatten())
+                    {
+                        point.iter_mut().for_each(&mut *f);
+                    }
                 }
                 f(distance);
             }
+            FeatureKind::Sketch(def) => def.bindings.iter_mut().for_each(|b| f(&mut b.value)),
             FeatureKind::Hole {
                 position,
                 diameter,
@@ -569,6 +610,7 @@ impl FeatureKind {
             | FeatureKind::Cylinder { placement, .. }
             | FeatureKind::Extrude { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
+            FeatureKind::Sketch(def) => Some(&mut def.placement),
             _ => None,
         }
     }

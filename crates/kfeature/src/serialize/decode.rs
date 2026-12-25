@@ -1,8 +1,8 @@
 //! Canonical text to document, with typed positioned errors.
 
 use super::sexpr::{Pos, SExpr, read_all};
-use super::{MAGIC, ParseError, ParseErrorKind, VERSION};
-use crate::document::Document;
+use super::{MAGIC, OLDEST_VERSION, ParseError, ParseErrorKind, VERSION};
+use crate::document::{CombineStrategy, Document};
 use crate::expr::Expr;
 use crate::feature::{
     BodyRef, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
@@ -11,9 +11,9 @@ use crate::feature::{
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
 use crate::params::ParameterTable;
 
-type R<T> = Result<T, ParseError>;
+pub(super) type R<T> = Result<T, ParseError>;
 
-fn error(kind: ParseErrorKind, pos: Pos) -> ParseError {
+pub(super) fn error(kind: ParseErrorKind, pos: Pos) -> ParseError {
     ParseError {
         kind,
         line: pos.line,
@@ -21,7 +21,7 @@ fn error(kind: ParseErrorKind, pos: Pos) -> ParseError {
     }
 }
 
-fn expected(what: &'static str, node: &SExpr) -> ParseError {
+pub(super) fn expected(what: &'static str, node: &SExpr) -> ParseError {
     error(
         ParseErrorKind::Expected {
             expected: what,
@@ -32,14 +32,14 @@ fn expected(what: &'static str, node: &SExpr) -> ParseError {
 }
 
 /// Cursor over the arguments of one tagged list.
-struct Items<'a> {
+pub(super) struct Items<'a> {
     items: &'a [SExpr],
     index: usize,
     end: Pos,
 }
 
 impl<'a> Items<'a> {
-    fn next(&mut self, what: &'static str) -> R<&'a SExpr> {
+    pub(super) fn next(&mut self, what: &'static str) -> R<&'a SExpr> {
         let item = self.items.get(self.index).ok_or_else(|| {
             error(
                 ParseErrorKind::Expected {
@@ -53,13 +53,13 @@ impl<'a> Items<'a> {
         Ok(item)
     }
 
-    fn rest(&mut self) -> &'a [SExpr] {
+    pub(super) fn rest(&mut self) -> &'a [SExpr] {
         let rest = self.items.get(self.index..).unwrap_or_default();
         self.index = self.items.len();
         rest
     }
 
-    fn finish(self) -> R<()> {
+    pub(super) fn finish(self) -> R<()> {
         match self.items.get(self.index) {
             None => Ok(()),
             Some(extra) => Err(expected("end of list", extra)),
@@ -68,7 +68,7 @@ impl<'a> Items<'a> {
 }
 
 /// Split a list `(head args...)` into its head and argument cursor.
-fn tagged<'a>(node: &'a SExpr, what: &'static str) -> R<(&'a str, Items<'a>)> {
+pub(super) fn tagged<'a>(node: &'a SExpr, what: &'static str) -> R<(&'a str, Items<'a>)> {
     let SExpr::List(items, pos) = node else {
         return Err(expected(what, node));
     };
@@ -85,7 +85,7 @@ fn tagged<'a>(node: &'a SExpr, what: &'static str) -> R<(&'a str, Items<'a>)> {
     ))
 }
 
-fn tagged_as<'a>(node: &'a SExpr, head: &'static str) -> R<Items<'a>> {
+pub(super) fn tagged_as<'a>(node: &'a SExpr, head: &'static str) -> R<Items<'a>> {
     let (found, items) = tagged(node, head)?;
     if found == head {
         Ok(items)
@@ -94,14 +94,14 @@ fn tagged_as<'a>(node: &'a SExpr, head: &'static str) -> R<Items<'a>> {
     }
 }
 
-fn string<'a>(node: &'a SExpr, what: &'static str) -> R<&'a str> {
+pub(super) fn string<'a>(node: &'a SExpr, what: &'static str) -> R<&'a str> {
     match node {
         SExpr::Str(text, _) => Ok(text),
         _ => Err(expected(what, node)),
     }
 }
 
-fn integer(node: &SExpr, what: &'static str) -> R<u64> {
+pub(super) fn integer(node: &SExpr, what: &'static str) -> R<u64> {
     match node {
         SExpr::Symbol(text, _) if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) => {
             text.parse().map_err(|_| expected(what, node))
@@ -110,11 +110,11 @@ fn integer(node: &SExpr, what: &'static str) -> R<u64> {
     }
 }
 
-fn small(node: &SExpr, what: &'static str) -> R<u32> {
+pub(super) fn small(node: &SExpr, what: &'static str) -> R<u32> {
     u32::try_from(integer(node, what)?).map_err(|_| expected(what, node))
 }
 
-fn boolean(node: &SExpr) -> R<bool> {
+pub(super) fn boolean(node: &SExpr) -> R<bool> {
     match node {
         SExpr::Symbol(text, _) if text == "true" => Ok(true),
         SExpr::Symbol(text, _) if text == "false" => Ok(false),
@@ -122,12 +122,12 @@ fn boolean(node: &SExpr) -> R<bool> {
     }
 }
 
-fn expr(node: &SExpr) -> R<Expr> {
+pub(super) fn expr(node: &SExpr) -> R<Expr> {
     let source = string(node, "expression string")?;
     Expr::parse(source).map_err(|e| error(ParseErrorKind::Expr(e), node.pos()))
 }
 
-fn exprs<const N: usize>(node: &SExpr) -> R<[Expr; N]> {
+pub(super) fn exprs<const N: usize>(node: &SExpr) -> R<[Expr; N]> {
     let SExpr::List(items, _) = node else {
         return Err(expected("expression list", node));
     };
@@ -163,6 +163,7 @@ fn face_name(node: &SExpr) -> R<FaceName> {
             hole: small(role_items.next("hole index")?, "hole index")?,
             edge: small(role_items.next("edge index")?, "edge index")?,
         },
+        "sketch-side" => FaceRole::SketchSide(super::sketch::read_source(&mut role_items)?),
         "block-face" => {
             let side = role_items.next("block side")?;
             match side {
@@ -196,7 +197,7 @@ fn face_name(node: &SExpr) -> R<FaceName> {
     })
 }
 
-fn placement(node: &SExpr) -> R<Placement> {
+pub(super) fn placement(node: &SExpr) -> R<Placement> {
     let mut items = tagged_as(node, "placement")?;
     let base_node = items.next("placement base")?;
     let (head, mut base_items) = tagged(base_node, "placement base")?;
@@ -231,7 +232,16 @@ fn ring(items: &[SExpr]) -> R<Vec<[Expr; 2]>> {
 }
 
 fn profile(node: &SExpr) -> R<Profile> {
-    let mut items = tagged_as(node, "polygon")?;
+    let (head, mut items) = tagged(node, "profile")?;
+    match head {
+        "polygon" => {}
+        "sketch-profile" => {
+            let selected = super::sketch::read_profile(&mut items)?;
+            items.finish()?;
+            return Ok(Profile::Sketch(selected));
+        }
+        _ => return Err(expected("profile", node)),
+    }
     let outer = ring(tagged_as(items.next("outer")?, "outer")?.rest())?;
     let mut holes = Vec::new();
     for hole in tagged_as(items.next("holes")?, "holes")?.rest() {
@@ -286,6 +296,7 @@ fn layout(node: &SExpr) -> R<PatternLayout> {
 fn kind(node: &SExpr) -> R<FeatureKind> {
     let (head, mut items) = tagged(node, "feature kind")?;
     let kind = match head {
+        "sketch" => FeatureKind::Sketch(Box::new(super::sketch::read_sketch(&mut items)?)),
         "block" => FeatureKind::Block {
             placement: placement(items.next("placement")?)?,
             size: exprs(items.next("size")?)?,
@@ -378,14 +389,14 @@ pub(super) fn parse(text: &str) -> R<Document> {
         Some(SExpr::Symbol(magic, _)) if magic == MAGIC => {}
         _ => return Err(bad_header()),
     }
-    let version = nodes.next().ok_or_else(bad_header)?;
-    match version {
-        SExpr::Symbol(v, _) if *v == VERSION.to_string() => {}
-        SExpr::Symbol(v, pos) => {
-            return Err(error(ParseErrorKind::UnsupportedVersion(v.clone()), *pos));
-        }
+    let version_node = nodes.next().ok_or_else(bad_header)?;
+    let version = match version_node {
+        SExpr::Symbol(v, pos) => match v.parse::<u32>() {
+            Ok(n) if (OLDEST_VERSION..=VERSION).contains(&n) && *v == n.to_string() => n,
+            _ => return Err(error(ParseErrorKind::UnsupportedVersion(v.clone()), *pos)),
+        },
         other => return Err(expected("format version", other)),
-    }
+    };
     let end = Pos {
         line: text.lines().count().max(1),
         column: 1,
@@ -398,6 +409,22 @@ pub(super) fn parse(text: &str) -> R<Document> {
             },
             end,
         )
+    };
+    let strategy = if version >= 2 {
+        let settings_node = nodes.next().ok_or_else(|| missing("settings"))?;
+        let mut settings = tagged_as(settings_node, "settings")?;
+        let mut strategy_items = tagged_as(settings.next("combine strategy")?, "combine-strategy")?;
+        let name_node = strategy_items.next("strategy name")?;
+        let strategy = match name_node {
+            SExpr::Symbol(name, _) => CombineStrategy::from_name(name),
+            _ => None,
+        }
+        .ok_or_else(|| expected("combine strategy", name_node))?;
+        strategy_items.finish()?;
+        settings.finish()?;
+        strategy
+    } else {
+        CombineStrategy::Certified
     };
     let mut parameters = ParameterTable::new();
     let params_node = nodes.next().ok_or_else(|| missing("parameters"))?;
@@ -424,6 +451,8 @@ pub(super) fn parse(text: &str) -> R<Document> {
     if let Some(extra) = nodes.next() {
         return Err(expected("end of input", extra));
     }
-    Document::from_parts(parameters, features, next_id)
-        .map_err(|e| error(ParseErrorKind::Document(e), next_node.pos()))
+    let mut document = Document::from_parts(parameters, features, next_id)
+        .map_err(|e| error(ParseErrorKind::Document(e), next_node.pos()))?;
+    document.set_combine_strategy(strategy);
+    Ok(document)
 }

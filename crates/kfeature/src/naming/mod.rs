@@ -6,7 +6,9 @@
 //! - A face created by a feature is named by the creating feature, the
 //!   pattern instance, and a geometric [`FaceRole`] assigned by
 //!   [`classify`] from the feature's own construction geometry (the facade's
-//!   primitive constructors journal creations but no lineage).
+//!   primitive constructors journal creations but no lineage). Faces swept
+//!   from a sketch are named by the sketch entity that generated them
+//!   ([`FaceRole::SketchSide`]) plus the two caps.
 //! - Through a Boolean, each result face inherits the name of the operand
 //!   face it derives from, using the facade journal's `DerivedFrom`,
 //!   `Split`, `Merge`, and `Replaced` face lineage. Several result faces
@@ -96,6 +98,10 @@ pub enum FaceRole {
     CylinderSide,
     /// Block face.
     BlockFace(BlockSide),
+    /// Side swept by one sketch entity (a line's planar side, an arc's
+    /// partial cylinder, a whole circle's band), named by the entity's
+    /// stable sketch id so it survives edits that keep the entity.
+    SketchSide(ksketch::ProfileSource),
 }
 
 /// One provenance step appended to a face name after its creation.
@@ -154,6 +160,11 @@ impl fmt::Display for FaceName {
             FaceRole::HoleSide { hole, edge } => write!(f, ":hole{hole}-side{edge}")?,
             FaceRole::CylinderSide => f.write_str(":cylinder")?,
             FaceRole::BlockFace(side) => write!(f, ":block{}", side.name())?,
+            FaceRole::SketchSide(source) => match source {
+                ksketch::ProfileSource::Line(id) => write!(f, ":sketch-line{}", id.raw())?,
+                ksketch::ProfileSource::Arc(id) => write!(f, ":sketch-arc{}", id.raw())?,
+                ksketch::ProfileSource::Circle(id) => write!(f, ":sketch-circle{}", id.raw())?,
+            },
         }
         for step in &self.path {
             match step {

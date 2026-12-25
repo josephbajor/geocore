@@ -23,6 +23,8 @@ pub enum IssueKind {
     },
     /// A pattern seed is not a tool-producing feature.
     NotAToolFeature(FeatureId),
+    /// A sketch profile references a feature that is not a sketch.
+    NotASketch(FeatureId),
     /// An expression references a name that is not a parameter.
     UnknownParameter(String),
 }
@@ -69,12 +71,62 @@ impl From<ParamError> for DocError {
     }
 }
 
+/// Algorithm used by every combining feature (`Add`, `Cut`, `Intersect`,
+/// holes, `Boolean`, patterns); mirrors [`kernel::BooleanStrategy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum CombineStrategy {
+    /// The facade's proof-carrying pipelines only: Full-valid results, a
+    /// narrow set of configurations, coplanar faces left as facets.
+    Certified,
+    /// The general cell-complex engine: planes and cylinders with line and
+    /// circle edges, maximal merged faces, Fast-valid results whose Full
+    /// proof may be indeterminate. The default.
+    #[default]
+    General,
+    /// Certified first, the general engine when the certified pipelines
+    /// refuse.
+    CertifiedThenGeneral,
+}
+
+impl CombineStrategy {
+    /// Every strategy in a fixed order.
+    pub const ALL: [CombineStrategy; 3] = [
+        CombineStrategy::Certified,
+        CombineStrategy::General,
+        CombineStrategy::CertifiedThenGeneral,
+    ];
+
+    /// Stable spelling used by the text format.
+    pub const fn name(self) -> &'static str {
+        match self {
+            CombineStrategy::Certified => "certified",
+            CombineStrategy::General => "general",
+            CombineStrategy::CertifiedThenGeneral => "certified-then-general",
+        }
+    }
+
+    /// Parse the stable spelling.
+    pub fn from_name(name: &str) -> Option<CombineStrategy> {
+        CombineStrategy::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    /// Facade strategy.
+    pub const fn kernel(self) -> kernel::BooleanStrategy {
+        match self {
+            CombineStrategy::Certified => kernel::BooleanStrategy::Certified,
+            CombineStrategy::General => kernel::BooleanStrategy::General,
+            CombineStrategy::CertifiedThenGeneral => kernel::BooleanStrategy::CertifiedThenGeneral,
+        }
+    }
+}
+
 /// Parameters plus ordered feature history with stable identities.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     parameters: ParameterTable,
     features: Vec<Feature>,
     next_id: u64,
+    strategy: CombineStrategy,
 }
 
 impl Default for Document {
@@ -90,6 +142,7 @@ impl Document {
             parameters: ParameterTable::new(),
             features: Vec::new(),
             next_id: 1,
+            strategy: CombineStrategy::default(),
         }
     }
 
@@ -112,7 +165,18 @@ impl Document {
             parameters,
             features,
             next_id,
+            strategy: CombineStrategy::default(),
         })
+    }
+
+    /// Boolean strategy of every combining feature.
+    pub const fn combine_strategy(&self) -> CombineStrategy {
+        self.strategy
+    }
+
+    /// Choose the Boolean strategy of every combining feature.
+    pub fn set_combine_strategy(&mut self, strategy: CombineStrategy) {
+        self.strategy = strategy;
     }
 
     /// Parameters.
@@ -298,7 +362,7 @@ impl Document {
     /// of a pattern seed (read, not consumed).
     pub fn body_refs(&self, feature: &Feature) -> Vec<(BodyRef, BodyUse)> {
         let mut refs = feature.kind.body_refs();
-        if let Some(seed) = feature.kind.feature_refs().and_then(|id| self.feature(id)) {
+        if let Some(seed) = feature.kind.seed().and_then(|id| self.feature(id)) {
             for (body, usage) in seed.kind.body_refs() {
                 if usage == BodyUse::Read {
                     refs.push((body, BodyUse::Read));
@@ -306,6 +370,17 @@ impl Document {
             }
         }
         refs
+    }
+
+    /// Sketch features a feature needs: its own profile sketch and, for a
+    /// pattern, the seed's profile sketch.
+    pub fn sketch_refs(&self, feature: &Feature) -> Vec<FeatureId> {
+        let seed = feature
+            .kind
+            .seed()
+            .and_then(|id| self.feature(id))
+            .and_then(|seed| seed.kind.sketch_ref());
+        feature.kind.sketch_ref().into_iter().chain(seed).collect()
     }
 }
 
@@ -335,12 +410,20 @@ fn check_features(features: &[Feature]) -> Vec<ReferenceIssue> {
             .into_iter()
             .map(|r| (r.0.feature, Some(r)))
             .collect();
-        if let Some(seed) = feature.kind.feature_refs() {
+        if let Some(seed) = feature.kind.seed() {
             referenced.push((seed, None));
             if let Some(seed_feature) = position(seed).and_then(|i| features.get(i))
                 && !seed_feature.kind.is_tool_feature()
             {
                 push(IssueKind::NotAToolFeature(seed));
+            }
+        }
+        if let Some(sketch) = feature.kind.sketch_ref() {
+            referenced.push((sketch, None));
+            if let Some(target) = position(sketch).and_then(|i| features.get(i))
+                && !matches!(target.kind, FeatureKind::Sketch(_))
+            {
+                push(IssueKind::NotASketch(sketch));
             }
         }
         for (target, body) in referenced {

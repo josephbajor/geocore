@@ -9,6 +9,7 @@
 //! classification fails closed.
 
 use kernel::{BodyId, FaceId, Frame, Part, Point2};
+use ksketch::{ProfileSegment, ProfileSource};
 
 use super::{BlockSide, FaceName, FaceNames, FaceRole};
 use crate::feature::FeatureId;
@@ -43,6 +44,16 @@ pub enum Construction<'a> {
     Cylinder {
         /// Height along `+z`.
         height: f64,
+    },
+    /// Sketch-region sweep from local `z = start` to `z = end`; segment
+    /// coordinates are local `(x, y)`.
+    Region {
+        /// Every loop (outer loops and holes) of the swept profile.
+        loops: &'a [&'a [ProfileSegment]],
+        /// Local `z` of the profile plane.
+        start: f64,
+        /// Local `z` of the far cap.
+        end: f64,
     },
     /// Polygon extrusion from local `z = start` to `z = end`.
     Extrude {
@@ -110,6 +121,9 @@ pub fn classify(
                 }
                 Support::Cylinder { .. } => None,
             },
+            Construction::Region { loops, start, end } => {
+                region_role(part, &face, frame, support, loops, [start, end], tol)?
+            }
         }
         .ok_or(ClassifyError::Unmatched { face: index })?;
         if used.contains(&role) {
@@ -146,8 +160,125 @@ fn scale_of(frame: &Frame, construction: Construction<'_>) -> f64 {
             }
             scale = scale.max(start.abs()).max(end.abs());
         }
+        Construction::Region { loops, start, end } => {
+            for segment in loops.iter().flat_map(|l| l.iter()) {
+                let (points, radius) = match *segment {
+                    ProfileSegment::Line { start, end, .. } => ([start, end, end], 0.0),
+                    ProfileSegment::Arc {
+                        start,
+                        end,
+                        center,
+                        radius,
+                        ..
+                    } => ([start, end, center], radius),
+                    ProfileSegment::Circle { center, radius, .. } => ([center; 3], radius),
+                };
+                for p in points {
+                    scale = scale.max(p[0].abs() + radius).max(p[1].abs() + radius);
+                }
+            }
+            scale = scale.max(start.abs()).max(end.abs());
+        }
     }
     scale
+}
+
+/// Role of one face of a swept sketch region: caps by plane height, line
+/// sides by both segment endpoints among the face's vertices, arc and
+/// circle sides by carrier center and radius (arcs sharing a carrier are
+/// told apart by their endpoints).
+fn region_role(
+    part: &Part<'_>,
+    face: &FaceId,
+    frame: &Frame,
+    support: Support,
+    loops: &[&[ProfileSegment]],
+    caps: [f64; 2],
+    tol: f64,
+) -> Result<Option<FaceRole>, GeomError> {
+    let segments = loops.iter().flat_map(|l| l.iter());
+    let local_vertices = || -> Result<Vec<Point2>, GeomError> {
+        Ok(face_vertex_positions(part, face)?
+            .into_iter()
+            .map(|p| {
+                let l = frame.to_local(p);
+                Point2::new(l.x, l.y)
+            })
+            .collect())
+    };
+    let near = |a: [f64; 2], b: &Point2| (a[0] - b.x).abs() <= tol && (a[1] - b.y).abs() <= tol;
+    let candidates: Vec<(ProfileSource, Option<[[f64; 2]; 2]>)> = match support {
+        Support::Plane { normal, point } if normal.dot(frame.z()).abs() > 1.0 - tol => {
+            let z = frame.to_local(point).z;
+            return Ok(if (z - caps[0]).abs() <= tol {
+                Some(FaceRole::CapStart)
+            } else if (z - caps[1]).abs() <= tol {
+                Some(FaceRole::CapEnd)
+            } else {
+                None
+            });
+        }
+        Support::Plane { .. } => {
+            let vertices = local_vertices()?;
+            let has = |p: [f64; 2]| vertices.iter().any(|v| near(p, v));
+            segments
+                .filter_map(|segment| match *segment {
+                    ProfileSegment::Line {
+                        start, end, source, ..
+                    } if has(start) && has(end) => Some((ProfileSource::Line(source), None)),
+                    _ => None,
+                })
+                .collect()
+        }
+        Support::Cylinder {
+            axis_point,
+            axis,
+            radius,
+        } if axis.dot(frame.z()).abs() > 1.0 - tol => {
+            let c = frame.to_local(axis_point);
+            let on_carrier = |center: [f64; 2], r: f64| {
+                near(center, &Point2::new(c.x, c.y)) && (r - radius).abs() <= tol
+            };
+            segments
+                .filter_map(|segment| match *segment {
+                    ProfileSegment::Arc {
+                        start,
+                        end,
+                        center,
+                        radius,
+                        source,
+                        ..
+                    } if on_carrier(center, radius) => {
+                        Some((ProfileSource::Arc(source), Some([start, end])))
+                    }
+                    ProfileSegment::Circle {
+                        center,
+                        radius,
+                        source,
+                        ..
+                    } if on_carrier(center, radius) => Some((ProfileSource::Circle(source), None)),
+                    _ => None,
+                })
+                .collect()
+        }
+        Support::Cylinder { .. } => Vec::new(),
+    };
+    let chosen: Vec<ProfileSource> = if candidates.len() > 1 {
+        let vertices = local_vertices()?;
+        candidates
+            .into_iter()
+            .filter(|(_, ends)| {
+                ends.is_some_and(|ends| ends.iter().all(|p| vertices.iter().any(|v| near(*p, v))))
+            })
+            .map(|(source, _)| source)
+            .collect()
+    } else {
+        candidates.into_iter().map(|(source, _)| source).collect()
+    };
+    Ok(match chosen.as_slice() {
+        [source] => Some(FaceRole::SketchSide(*source)),
+        _ => None,
+    })
 }
 
 fn block_role(frame: &Frame, support: Support, tol: f64) -> Option<FaceRole> {

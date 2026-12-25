@@ -1,7 +1,8 @@
 //! Canonical, versioned s-expression text format for whole documents.
 //!
 //! ```text
-//! kfeature-document 1
+//! kfeature-document 2
+//! (settings (combine-strategy general))
 //! (parameters (param "L" "40 mm") ...)
 //! (features (feature 1 "plate" false (extrude ...)) ...)
 //! (next-id 3)
@@ -13,15 +14,24 @@
 //! canonical: one fixed field order and a deterministic line layout.
 //! [`parse_document`] reports malformed input as a typed [`ParseError`]
 //! with line and column and never panics.
+//!
+//! Versions: 2 adds the `settings` list, sketch features, sketch profiles,
+//! and sketch face roles (see [`sketch`](self) for their syntax). Version
+//! 1 texts still parse; they have no settings and regenerate with
+//! [`CombineStrategy::Certified`], the only Boolean behavior version 1
+//! had. The writer always emits the current version.
 
 mod decode;
 mod encode;
 pub mod sexpr;
+mod sketch;
 #[cfg(test)]
 mod tests;
 
 use std::fmt;
 
+#[cfg(doc)]
+use crate::document::CombineStrategy;
 use crate::document::{DocError, Document};
 use crate::expr::ExprError;
 use crate::params::ParamError;
@@ -29,7 +39,9 @@ use crate::params::ParamError;
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// Oldest version this reader accepts.
+pub const OLDEST_VERSION: u32 = 1;
 
 /// What is wrong with a document text.
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +73,9 @@ pub enum ParseErrorKind {
     Expr(ExprError),
     /// A parameter definition is invalid.
     Param(ParamError),
+    /// A sketch description is invalid (rebuilt through
+    /// `Sketch::from_snapshot`).
+    Sketch(ksketch::SketchError),
     /// The assembled document is inconsistent.
     Document(DocError),
 }

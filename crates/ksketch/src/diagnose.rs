@@ -30,7 +30,7 @@
 //! Already-satisfied components are never moved, so diagnosing a solved
 //! sketch costs one zero-step solve plus the rank pass.
 
-use crate::id::{ConstraintId, PointId};
+use crate::id::{CircleId, ConstraintId, PointId};
 use crate::linalg::RowBasis;
 use crate::solve::{SolveOptions, SolveStatus, eval_active, solve_system};
 use crate::system::{Owner, System};
@@ -76,6 +76,9 @@ pub struct Diagnostics {
     pub conflicting: Vec<ConstraintId>,
     /// Per-point freedom in point id order.
     pub points: Vec<(PointId, PointFreedom)>,
+    /// Per-circle radius freedom in circle id order: [`PointFreedom::Fixed`]
+    /// when the radius unknown is determined to first order.
+    pub circles: Vec<(CircleId, PointFreedom)>,
 }
 
 /// Runs the diagnostic procedure at configuration `x`.
@@ -175,24 +178,44 @@ fn rank_pass(
     }
     let rank = basis.rank();
     let dof = n.saturating_sub(rank);
+    let freedom = |var: usize| {
+        let mut e = vec![0.0; n];
+        if let Some(slot) = e.get_mut(var) {
+            *slot = 1.0;
+        }
+        basis.contains(&e)
+    };
     let points = sys
         .points
         .iter()
         .enumerate()
         .map(|(k, &id)| {
-            let fixed = [2 * k, 2 * k + 1].iter().all(|&var| {
-                let mut e = vec![0.0; n];
-                if let Some(slot) = e.get_mut(var) {
-                    *slot = 1.0;
-                }
-                basis.contains(&e)
-            });
-            let freedom = if fixed {
-                PointFreedom::Fixed
-            } else {
-                PointFreedom::Free
-            };
-            (id, freedom)
+            let fixed = [2 * k, 2 * k + 1].iter().all(|&var| freedom(var));
+            (
+                id,
+                if fixed {
+                    PointFreedom::Fixed
+                } else {
+                    PointFreedom::Free
+                },
+            )
+        })
+        .collect();
+    let base = 2 * sys.points.len();
+    let circles = sys
+        .circles
+        .iter()
+        .enumerate()
+        .map(|(k, &id)| {
+            let fixed = freedom(base + k);
+            (
+                id,
+                if fixed {
+                    PointFreedom::Fixed
+                } else {
+                    PointFreedom::Free
+                },
+            )
         })
         .collect();
     let status = if !redundant.is_empty() || !conflicting.is_empty() {
@@ -210,6 +233,7 @@ fn rank_pass(
         redundant,
         conflicting,
         points,
+        circles,
     }
 }
 

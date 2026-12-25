@@ -385,8 +385,9 @@ fn blind_hole_and_extruded_boss_match_closed_form() {
             mode: CombineMode::Add(BodyRef::first(other)),
         },
     );
-    // Drilling the stepped union is refused by today's facade Boolean.
-    let refused = doc.add_feature(
+    // Drilling the stepped union: refused by the certified pipelines, built
+    // by the general engine (the default strategy).
+    let boss_pocket = doc.add_feature(
         "boss pocket",
         FeatureKind::Hole {
             target: BodyRef::first(boss),
@@ -399,12 +400,7 @@ fn blind_hole_and_extruded_boss_match_closed_form() {
     let model = doc.regenerate();
     assert_eq!(model.status(pocket), Some(&FeatureStatus::Ok));
     assert_eq!(model.status(boss), Some(&FeatureStatus::Ok));
-    assert!(matches!(
-        model.status(refused),
-        Some(FeatureStatus::Failed(
-            crate::FeatureFailure::BooleanRefused { .. }
-        ))
-    ));
+    assert_eq!(model.status(boss_pocket), Some(&FeatureStatus::Ok));
     let pi = core::f64::consts::PI;
     let body = BodyRef::first(pocket);
     assert_volume(&model, body, 16.0 - pi * 0.25 * 0.4);
@@ -416,8 +412,13 @@ fn blind_hole_and_extruded_boss_match_closed_form() {
         .resolve_face(body, &FaceName::new(pocket, FaceRole::CylinderSide))
         .expect("hole wall");
     assert_cylinder(&model, &wall, (1.0, 1.0), 0.5);
-    let boss_body = BodyRef::first(boss);
-    assert_volume(&model, boss_body, 16.0 + 4.0);
+    // The boss union was consumed by its pocket and deleted.
+    assert!(matches!(
+        model.measure(BodyRef::first(boss)),
+        Err(crate::QueryError::NotLive(_))
+    ));
+    let boss_body = BodyRef::first(boss_pocket);
+    assert_volume(&model, boss_body, 16.0 + 4.0 - pi * 0.25 * 0.4);
     let boss_top = model
         .resolve_face(boss_body, &FaceName::new(boss, FaceRole::CapEnd))
         .expect("boss top");

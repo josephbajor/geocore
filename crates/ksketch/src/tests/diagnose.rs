@@ -238,6 +238,41 @@ fn per_point_freedom() {
 }
 
 #[test]
+fn per_circle_radius_freedom() {
+    let mut s = Sketch::new();
+    let (a, b) = (pt(&mut s, 0.0, 0.0), pt(&mut s, 4.0, 0.0));
+    s.fix_point(a).unwrap();
+    s.fix_point(b).unwrap();
+    let free = s.add_circle(a, 1.0, false).unwrap();
+    let sized = s.add_circle(b, 2.0, false).unwrap();
+    s.add_constraint(Constraint::Radius {
+        curve: CurveId::Circle(sized),
+        value: 2.0,
+    })
+    .unwrap();
+    let d = s.diagnose(&SolveOptions::default()).unwrap();
+    // Centers are fixed either way; only one radius is dimensioned.
+    assert_eq!(
+        d.points,
+        vec![(a, PointFreedom::Fixed), (b, PointFreedom::Fixed)]
+    );
+    assert_eq!(
+        d.circles,
+        vec![(free, PointFreedom::Free), (sized, PointFreedom::Fixed)]
+    );
+    assert_eq!(d.dof, 1);
+    // An equal-radius tie determines the other radius too.
+    s.add_constraint(Constraint::EqualRadius {
+        a: CurveId::Circle(free),
+        b: CurveId::Circle(sized),
+    })
+    .unwrap();
+    let d = s.diagnose(&SolveOptions::default()).unwrap();
+    assert_eq!(d.circles[0], (free, PointFreedom::Fixed));
+    assert_eq!(d.status, ConstraintStatus::FullyConstrained);
+}
+
+#[test]
 fn several_conflicts_are_all_reported_in_id_order() {
     let mut s = Sketch::new();
     let (a, b) = (pt(&mut s, 0.0, 0.0), pt(&mut s, 1.0, 0.0));

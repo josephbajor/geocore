@@ -1,29 +1,38 @@
 //! The execution seam: every feature kind maps to facade calls here.
 //!
-//! Adding a feature kind (revolve, fillet, sketch-profile extrude, ...)
-//! means one new match arm in [`execute`] plus, for tool-producing kinds,
-//! one arm in [`tools::build_tool`]. Nothing else in the crate calls the
-//! modeling facade.
+//! Adding a feature kind (revolve, fillet, ...) means one new match arm in
+//! [`execute`] plus, for tool-producing kinds, one arm in
+//! [`tools::build_tools`]. Nothing else in the crate calls the modeling
+//! facade.
+//!
+//! Body lifecycle: tool bodies built inside a feature (hole cylinders,
+//! extrusion tools, pattern intermediates) are deleted as soon as the
+//! combine that consumed them commits. Document-level bodies consumed by a
+//! feature may still be read by later placements, so regeneration deletes
+//! them, and anything a failed feature left behind, once history is done
+//! ([`sweep_part`]).
 
 mod placement;
+mod region;
 mod tools;
 
 use std::collections::BTreeMap;
 
 use kernel::{
-    BodyId, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanResult, CopyBodyRequest,
-    PartId, Session,
+    BodyId, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanRefusal, BooleanResult,
+    CopyBodyRequest, DeleteBodyRequest, MeasureBodyRequest, Part, PartId, Session,
 };
 
 pub use placement::MAX_PATTERN_COUNT;
 
-use crate::document::Document;
+use crate::document::{CombineStrategy, Document};
 use crate::expr::Scope;
-use crate::failure::{FeatureFailure, InputError, kernel};
+use crate::failure::{FeatureFailure, GeneralBooleanReason, InputError, kernel};
 use crate::feature::{BodyRef, BooleanOp, Feature, FeatureId, FeatureKind, PatternLayout};
-use crate::geom::Rigid;
+use crate::geom::{GeomError, Rigid, lexicographic};
 use crate::naming::propagate::propagate;
 use crate::naming::{FaceNames, NameStep};
+use crate::sketch::{SolveError, SolvedSketch};
 
 /// One live body with its face names.
 #[derive(Debug, Clone)]
@@ -41,6 +50,16 @@ pub(crate) struct Context<'a> {
     pub scope: &'a Scope,
     pub document: &'a Document,
     pub bodies: &'a BTreeMap<BodyRef, BuiltBody>,
+    pub sketches: &'a BTreeMap<FeatureId, SolvedSketch>,
+    pub strategy: CombineStrategy,
+}
+
+/// What one feature produced.
+pub(crate) enum Built {
+    /// Output bodies in output order.
+    Bodies(Vec<BuiltBody>),
+    /// A solved sketch (no body).
+    Sketch(Box<SolvedSketch>),
 }
 
 impl Context<'_> {
@@ -53,50 +72,54 @@ impl Context<'_> {
 }
 
 /// Build one (unsuppressed, reference-checked) feature.
-pub(crate) fn execute(
-    ctx: &mut Context<'_>,
-    feature: &Feature,
-) -> Result<Vec<BuiltBody>, FeatureFailure> {
+pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built, FeatureFailure> {
     let id = feature.id();
-    match &feature.kind {
-        FeatureKind::Block { .. } | FeatureKind::Cylinder { .. } => Ok(vec![tools::build_tool(
-            ctx,
-            &feature.kind,
-            id,
-            0,
-            None,
-            None,
-        )?]),
+    let bodies = match &feature.kind {
+        FeatureKind::Sketch(def) => {
+            let frame = ctx.frame(&def.placement)?;
+            return match crate::sketch::solve(def, ctx.scope, frame) {
+                Ok(solved) => Ok(Built::Sketch(Box::new(solved))),
+                Err(SolveError::Expression(expr, error)) => Err(FeatureFailure::Expression {
+                    source: expr.source().to_owned(),
+                    error,
+                }),
+                Err(SolveError::Sketch(failure)) => Err(FeatureFailure::Sketch(failure)),
+            };
+        }
+        FeatureKind::Block { .. } | FeatureKind::Cylinder { .. } => {
+            vec![tools::build_tool(ctx, &feature.kind, id, 0, None, None)?]
+        }
         FeatureKind::Extrude { mode, .. } => match (mode.op(), mode.target()) {
             (Some(op), Some(target)) => {
                 let target_body = ctx.input(target)?.clone();
-                let tool = tools::build_tool(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
-                combine(ctx, op, &target_body, &tool, 0)
+                let tools =
+                    tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
+                apply_tools(ctx, op, (target_body, false), tools, 0)?
             }
-            _ => Ok(vec![tools::build_tool(
-                ctx,
-                &feature.kind,
-                id,
-                0,
-                None,
-                None,
-            )?]),
+            _ => tools::build_tools(ctx, &feature.kind, id, 0, None, None)?,
         },
         FeatureKind::Hole { target, .. } => {
             let target_body = ctx.input(*target)?.clone();
             let tool = tools::build_tool(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
-            combine(ctx, BooleanOp::Subtract, &target_body, &tool, 0)
+            combine(
+                ctx,
+                BooleanOp::Subtract,
+                &target_body,
+                &tool,
+                0,
+                &[&tool.body],
+            )?
         }
         FeatureKind::Boolean { op, target, tool } => {
             let target = ctx.input(*target)?.clone();
             let tool = ctx.input(*tool)?.clone();
-            combine(ctx, *op, &target, &tool, 0)
+            combine(ctx, *op, &target, &tool, 0, &[])?
         }
         FeatureKind::Pattern {
             seed,
             target,
             layout,
-        } => pattern(ctx, id, *seed, *target, layout),
+        } => pattern(ctx, id, *seed, *target, layout)?,
         FeatureKind::Transform {
             source,
             motion,
@@ -125,21 +148,60 @@ pub(crate) fn execute(
                 &[&source.names],
                 step,
             )?;
-            Ok(vec![BuiltBody {
+            vec![BuiltBody {
                 body: created.body(),
                 names: named.names,
-            }])
+            }]
         }
-    }
+    };
+    Ok(Built::Bodies(bodies))
 }
 
-/// Facade Boolean of two named bodies, naming every result body.
+/// Combine `tools` into `target` one after another with `op`. `target.1`
+/// says whether the target body is internal to the feature (deleted once
+/// consumed). Every step but the last must leave exactly one body; the last
+/// may split it.
+fn apply_tools(
+    ctx: &mut Context<'_>,
+    op: BooleanOp,
+    target: (BuiltBody, bool),
+    tools: Vec<BuiltBody>,
+    instance: u32,
+) -> Result<Vec<BuiltBody>, FeatureFailure> {
+    if op == BooleanOp::Intersect && tools.len() != 1 {
+        return Err(InputError::IntersectNeedsOneProfile { count: tools.len() }.into());
+    }
+    let (target, mut internal) = target;
+    let mut current = vec![target];
+    for (profile, tool) in tools.into_iter().enumerate() {
+        let [body] = current.as_slice() else {
+            return Err(FeatureFailure::ProfileBodyCount {
+                profile,
+                count: current.len(),
+            });
+        };
+        let consumed: Vec<&BodyId> = std::iter::once(&tool.body)
+            .chain(internal.then_some(&body.body))
+            .collect();
+        let next = combine(ctx, op, body, &tool, instance, &consumed)?;
+        current = next;
+        internal = true;
+    }
+    Ok(current)
+}
+
+/// Facade Boolean of two named bodies with the document's strategy,
+/// naming every result body. Result bodies are ordered by their centroid
+/// (lexicographic `x, y, z`), so output indices follow geometry rather than
+/// engine order. On success the bodies in `consumed` (feature-internal
+/// operands) are deleted.
 pub(crate) fn combine(
     ctx: &mut Context<'_>,
     op: BooleanOp,
     target: &BuiltBody,
     tool: &BuiltBody,
     instance: u32,
+    consumed: &[&BodyId],
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     let operation = match op {
         BooleanOp::Unite => BooleanOperation::Unite,
@@ -151,17 +213,29 @@ pub(crate) fn combine(
         .edit_part(ctx.part.clone())
         .map_err(kernel("edit_part"))?;
     let outcome = edit
-        .boolean_bodies(BooleanBodiesRequest::new(
-            operation,
-            target.body.clone(),
-            tool.body.clone(),
-        ))
+        .boolean_bodies(
+            BooleanBodiesRequest::new(operation, target.body.clone(), tool.body.clone())
+                .with_strategy(ctx.strategy.kernel()),
+        )
         .map_err(kernel("boolean_bodies"))?
         .into_result()
         .map_err(kernel("boolean_bodies"))?;
     let created = match outcome {
         BooleanOutcome::Success(BooleanResult::Created(created)) => created,
-        BooleanOutcome::Success(BooleanResult::ProvenEmpty) => return Ok(Vec::new()),
+        BooleanOutcome::Success(BooleanResult::ProvenEmpty) => {
+            delete_bodies(ctx.session, &ctx.part, consumed)?;
+            return Ok(Vec::new());
+        }
+        BooleanOutcome::Refused(BooleanRefusal::General(refusal)) => {
+            let (reason, at) = GeneralBooleanReason::of(&refusal);
+            return Err(FeatureFailure::GeneralBooleanRefused {
+                op,
+                instance,
+                reason,
+                at,
+                refusal,
+            });
+        }
         BooleanOutcome::Refused(refusal) => {
             return Err(FeatureFailure::BooleanRefused {
                 op,
@@ -181,12 +255,85 @@ pub(crate) fn combine(
             &[&target.names, &tool.names],
             None,
         )?;
-        out.push(BuiltBody {
-            body: body.clone(),
-            names: named.names,
-        });
+        let key = body_key(&part, body)?;
+        out.push((
+            key,
+            BuiltBody {
+                body: body.clone(),
+                names: named.names,
+            },
+        ));
     }
-    Ok(out)
+    out.sort_by(|a, b| lexicographic(&a.0, &b.0));
+    delete_bodies(ctx.session, &ctx.part, consumed)?;
+    Ok(out.into_iter().map(|(_, body)| body).collect())
+}
+
+/// Geometric order key of a result body: its closed-form centroid, else
+/// its lexicographically smallest vertex.
+fn body_key(part: &Part<'_>, body: &BodyId) -> Result<[f64; 3], GeomError> {
+    let measured = part
+        .measure_body(MeasureBodyRequest::new(body.clone()))
+        .ok()
+        .and_then(|outcome| outcome.into_result().ok())
+        .and_then(|outcome| outcome.measure().and_then(|m| m.centroid()));
+    if let Some(c) = measured {
+        return Ok([c.x, c.y, c.z]);
+    }
+    let mut key = [f64::INFINITY; 3];
+    for vertex in part.body(body.clone())?.vertices()? {
+        let p = part.vertex(vertex)?.position()?;
+        if lexicographic(&[p.x, p.y, p.z], &key).is_lt() {
+            key = [p.x, p.y, p.z];
+        }
+    }
+    Ok(key)
+}
+
+/// Delete bodies with the facade.
+pub(crate) fn delete_bodies(
+    session: &mut Session,
+    part: &PartId,
+    bodies: &[&BodyId],
+) -> Result<(), FeatureFailure> {
+    if bodies.is_empty() {
+        return Ok(());
+    }
+    let mut edit = session
+        .edit_part(part.clone())
+        .map_err(kernel("edit_part"))?;
+    for body in bodies {
+        edit.delete_body(DeleteBodyRequest::new((*body).clone()))
+            .map_err(kernel("delete_body"))?
+            .into_result()
+            .map_err(kernel("delete_body"))?;
+    }
+    Ok(())
+}
+
+/// Delete every body of the part that is not in `keep`; returns the number
+/// deleted and the first facade error (deletion continues past it).
+pub(crate) fn sweep_part(
+    session: &mut Session,
+    part: &PartId,
+    keep: &[BodyId],
+) -> (usize, Option<kernel::Error>) {
+    let doomed: Vec<BodyId> = match session.part(part.clone()) {
+        Ok(view) => view.bodies().filter(|body| !keep.contains(body)).collect(),
+        Err(error) => return (0, Some(error)),
+    };
+    let mut deleted = 0;
+    let mut first_error = None;
+    for body in &doomed {
+        match delete_bodies(session, part, &[body]) {
+            Ok(()) => deleted += 1,
+            Err(FeatureFailure::Kernel { error, .. }) => {
+                first_error.get_or_insert(error);
+            }
+            Err(_) => {}
+        }
+    }
+    (deleted, first_error)
 }
 
 fn pattern(
@@ -243,17 +390,12 @@ fn pattern(
     let mut current = ctx.input(target)?.clone();
     for instance in 1..count {
         let motion = motion_of(instance);
-        let tool = tools::build_tool(ctx, seed_kind, id, instance, Some(motion), Some(&current))?;
-        let mut result = combine(ctx, op, &current, &tool, instance)?;
-        if result.len() != 1 {
-            return Err(FeatureFailure::PatternBodyCount {
-                instance,
-                count: result.len(),
-            });
-        }
-        if let Some(next) = result.pop() {
-            current = next;
-        }
+        let tools = tools::build_tools(ctx, seed_kind, id, instance, Some(motion), Some(&current))?;
+        let result = apply_tools(ctx, op, (current, instance > 1), tools, instance)?;
+        let count = result.len();
+        let [next] = <[BuiltBody; 1]>::try_from(result)
+            .map_err(|_| FeatureFailure::PatternBodyCount { instance, count })?;
+        current = next;
     }
     Ok(vec![current])
 }

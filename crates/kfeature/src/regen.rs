@@ -5,17 +5,21 @@
 //! inputs are the evaluated parameter scope plus the bodies produced
 //! earlier; a per-feature cache keyed by those inputs could later skip
 //! rebuilding unchanged prefixes without changing this structure.
+//!
+//! After the last feature, every body of the part that is not a final body
+//! is deleted through the facade, so the part holds exactly the document's
+//! result; queries on consumed bodies report [`QueryError::NotLive`].
 
 use std::collections::BTreeMap;
 
 use kernel::{
-    BodyId, BodyMesh, BodyPropertiesOutcome, BodyPropertiesRefusal, BodyPropertiesRequest, EdgeId,
-    ExportXtRequest, FaceId, Kernel, PartId, ScalarEnclosure, Session, TessOptions,
-    TessellateBodyRequest, VertexId,
+    BodyId, BodyMeasureRefusal, BodyMesh, BodyPropertiesOutcome, BodyPropertiesRefusal,
+    BodyPropertiesRequest, EdgeId, ExportXtRequest, FaceId, Kernel, MeasureBodyRequest, PartId,
+    Point3, ScalarEnclosure, Session, TessOptions, TessellateBodyRequest, VertexId,
 };
 
 use crate::document::{Document, IssueKind};
-use crate::exec::{BuiltBody, Context, execute};
+use crate::exec::{Built, BuiltBody, Context, execute, sweep_part};
 use crate::expr::Scope;
 use crate::failure::FeatureFailure;
 use crate::feature::{BodyRef, BodyUse, Feature, FeatureId};
@@ -23,6 +27,7 @@ use crate::geom::GeomError;
 use crate::naming::topology::{edge_names, resolve_unique, vertex_names};
 use crate::naming::{EdgeName, FaceName, FaceNames, NameError, VertexName};
 use crate::params::ParamError;
+use crate::sketch::SolvedSketch;
 
 /// Regeneration status of one feature.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +70,22 @@ pub enum QueryError {
     Name(NameError),
     /// A geometric read failed.
     Geometry(GeomError),
+    /// The body was consumed by a later feature and deleted after
+    /// regeneration; only final bodies stay live.
+    NotLive(BodyRef),
+    /// Closed-form measurement was refused.
+    MeasureRefused(BodyMeasureRefusal),
+}
+
+/// Closed-form measurement of one body (no Full proof needed).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Measurement {
+    /// Enclosed volume.
+    pub volume: f64,
+    /// Total boundary area.
+    pub surface_area: f64,
+    /// Centroid of the volume, absent for zero volume.
+    pub centroid: Option<Point3>,
 }
 
 impl From<kernel::Error> for QueryError {
@@ -95,7 +116,11 @@ pub struct RegenResult {
     parameter_errors: BTreeMap<String, ParamError>,
     records: Vec<FeatureRecord>,
     bodies: BTreeMap<BodyRef, BuiltBody>,
+    sketches: BTreeMap<FeatureId, SolvedSketch>,
     final_bodies: Vec<BodyRef>,
+    live: Vec<BodyId>,
+    deleted: usize,
+    lifecycle_error: Option<kernel::Error>,
 }
 
 impl Document {
@@ -111,6 +136,7 @@ impl Document {
         let evaluation = self.parameters().evaluate();
         let issues = self.check();
         let mut bodies: BTreeMap<BodyRef, BuiltBody> = BTreeMap::new();
+        let mut sketches: BTreeMap<FeatureId, SolvedSketch> = BTreeMap::new();
         let mut records: Vec<FeatureRecord> = Vec::with_capacity(self.features().len());
         let mut consumed: Vec<BodyRef> = Vec::new();
         for (index, feature) in self.features().iter().enumerate() {
@@ -126,7 +152,9 @@ impl Document {
                 pass_through(feature, &mut bodies)
             } else if let Some(kind) = structural {
                 FeatureStatus::Failed(FeatureFailure::Reference(kind))
-            } else if let Some(status) = unavailable_input(self, index, &refs, &records, &bodies) {
+            } else if let Some(status) = unavailable_input(self, index, &refs, &records, &bodies)
+                .or_else(|| unavailable_sketch(self, feature, &records, &sketches))
+            {
                 status
             } else {
                 let mut ctx = Context {
@@ -135,9 +163,15 @@ impl Document {
                     scope: &evaluation.scope,
                     document: self,
                     bodies: &bodies,
+                    sketches: &sketches,
+                    strategy: self.combine_strategy(),
                 };
                 match execute(&mut ctx, feature) {
-                    Ok(outputs) => {
+                    Ok(Built::Sketch(solved)) => {
+                        sketches.insert(feature.id(), *solved);
+                        FeatureStatus::Ok
+                    }
+                    Ok(Built::Bodies(outputs)) => {
                         for (output, built) in outputs.into_iter().enumerate() {
                             let output = u32::try_from(output).unwrap_or(u32::MAX);
                             bodies.insert(
@@ -174,11 +208,18 @@ impl Document {
                 outputs,
             });
         }
-        let final_bodies = records
+        let final_bodies: Vec<BodyRef> = records
             .iter()
             .flat_map(|record| record.outputs.iter().copied())
             .filter(|body| !consumed.contains(body))
             .collect();
+        let mut live: Vec<BodyId> = Vec::with_capacity(final_bodies.len());
+        for body in final_bodies.iter().filter_map(|r| bodies.get(r)) {
+            if !live.contains(&body.body) {
+                live.push(body.body.clone());
+            }
+        }
+        let (deleted, lifecycle_error) = sweep_part(&mut session, &part, &live);
         RegenResult {
             session,
             part,
@@ -186,7 +227,11 @@ impl Document {
             parameter_errors: evaluation.errors,
             records,
             bodies,
+            sketches,
             final_bodies,
+            live,
+            deleted,
+            lifecycle_error,
         }
     }
 }
@@ -233,6 +278,26 @@ fn unavailable_input(
     None
 }
 
+/// The status of a feature whose profile sketch (own or pattern seed's) did
+/// not regenerate, if any.
+fn unavailable_sketch(
+    document: &Document,
+    feature: &Feature,
+    records: &[FeatureRecord],
+    sketches: &BTreeMap<FeatureId, SolvedSketch>,
+) -> Option<FeatureStatus> {
+    document
+        .sketch_refs(feature)
+        .into_iter()
+        .find(|id| !sketches.contains_key(id))
+        .map(|input| match records.iter().find(|r| r.id == input) {
+            Some(_) => FeatureStatus::Skipped { input },
+            None => {
+                FeatureStatus::Failed(FeatureFailure::Reference(IssueKind::UnknownFeature(input)))
+            }
+        })
+}
+
 impl RegenResult {
     /// Per-feature records in history order.
     pub fn records(&self) -> &[FeatureRecord] {
@@ -247,10 +312,11 @@ impl RegenResult {
             .map(|record| &record.status)
     }
 
-    /// Whether every feature is `Ok` or `Suppressed` and every parameter
-    /// evaluated.
+    /// Whether every feature is `Ok` or `Suppressed`, every parameter
+    /// evaluated, and the part was cleaned up.
     pub fn is_clean(&self) -> bool {
         self.parameter_errors.is_empty()
+            && self.lifecycle_error.is_none()
             && self
                 .records
                 .iter()
@@ -272,14 +338,37 @@ impl RegenResult {
         &self.final_bodies
     }
 
-    /// Facade identity of a produced body.
+    /// Facade identity of a live (final) body.
     pub fn body(&self, body: BodyRef) -> Option<BodyId> {
-        self.bodies.get(&body).map(|built| built.body.clone())
+        self.built(body).ok().map(|built| built.body.clone())
     }
 
-    /// Face names of a produced body.
+    /// Face names of a live (final) body.
     pub fn face_names(&self, body: BodyRef) -> Option<&FaceNames> {
-        self.bodies.get(&body).map(|built| &built.names)
+        self.built(body).ok().map(|built| &built.names)
+    }
+
+    /// Facade identities of the live bodies, in final-body order: after
+    /// regeneration these are exactly the bodies of the part.
+    pub fn live_bodies(&self) -> &[BodyId] {
+        &self.live
+    }
+
+    /// Number of bodies deleted after the last feature (consumed operands
+    /// and leftovers of failed features).
+    pub const fn deleted_after_regeneration(&self) -> usize {
+        self.deleted
+    }
+
+    /// Facade error met while deleting non-final bodies, if any.
+    pub const fn lifecycle_error(&self) -> Option<&kernel::Error> {
+        self.lifecycle_error.as_ref()
+    }
+
+    /// A regenerated sketch feature: its frame, solved geometry, profiles,
+    /// and diagnosis.
+    pub fn sketch(&self, id: FeatureId) -> Option<&SolvedSketch> {
+        self.sketches.get(&id)
     }
 
     /// The live facade session holding every body built.
@@ -303,7 +392,52 @@ impl RegenResult {
     }
 
     fn built(&self, body: BodyRef) -> Result<&BuiltBody, QueryError> {
-        self.bodies.get(&body).ok_or(QueryError::UnknownBody(body))
+        let built = self
+            .bodies
+            .get(&body)
+            .ok_or(QueryError::UnknownBody(body))?;
+        if self.live.contains(&built.body) {
+            Ok(built)
+        } else {
+            Err(QueryError::NotLive(body))
+        }
+    }
+
+    /// Closed-form volume, area, and centroid of a live body, through the
+    /// facade's `measure_body` (no Full proof needed).
+    pub fn measure(&self, body: BodyRef) -> Result<Measurement, QueryError> {
+        let built = self.built(body)?;
+        let part = self.session.part(self.part.clone())?;
+        let outcome = part
+            .measure_body(MeasureBodyRequest::new(built.body.clone()))?
+            .into_result()?;
+        match (outcome.measure(), outcome.refusal()) {
+            (Some(m), _) => Ok(Measurement {
+                volume: m.volume(),
+                surface_area: m.surface_area(),
+                centroid: m.centroid(),
+            }),
+            (None, Some(refusal)) => Err(QueryError::MeasureRefused(*refusal)),
+            (None, None) => Err(QueryError::MeasureRefused(
+                BodyMeasureRefusal::OutsideDomain,
+            )),
+        }
+    }
+
+    /// [`Self::measure`] of every final body, in final-body order.
+    pub fn final_measurements(&self) -> Vec<(BodyRef, Result<Measurement, QueryError>)> {
+        self.final_bodies
+            .iter()
+            .map(|body| (*body, self.measure(*body)))
+            .collect()
+    }
+
+    /// Sum of the closed-form volumes of the final bodies.
+    pub fn total_volume(&self) -> Result<f64, QueryError> {
+        self.final_bodies
+            .iter()
+            .map(|body| self.measure(*body).map(|m| m.volume))
+            .sum()
     }
 
     /// Resolve a face name within one body.
