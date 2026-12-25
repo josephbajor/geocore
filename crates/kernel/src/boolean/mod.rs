@@ -16,6 +16,7 @@ use crate::operation::{
 use crate::{BodyId, PartEdit};
 
 pub use general::{BooleanStrategy, GeneralBooleanRefusal};
+pub(crate) use pipeline::validate_operand;
 
 #[allow(dead_code)]
 mod axial_contact_adapter;

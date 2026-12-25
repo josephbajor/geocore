@@ -20,6 +20,7 @@ KERNEL_PACKAGE_FILES = {
     "Cargo.toml.orig",
     "README.md",
     "examples/boolean_xt_oracle.rs",
+    "src/blend.rs",
     "src/boolean/boundary_select.rs",
     "src/boolean/curved_pipeline.rs",
     "src/boolean/curved_realize.rs",

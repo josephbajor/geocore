@@ -6,6 +6,7 @@
 //! every topological question with certified tolerant predicates and refuse
 //! what they cannot decide, and lowered back through checked transactions.
 
+pub mod blend;
 pub mod boolean;
 pub mod brep;
 pub mod build;

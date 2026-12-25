@@ -91,7 +91,7 @@ pub enum GeneralBooleanRefusal {
 }
 
 impl GeneralBooleanRefusal {
-    fn from_engine(error: BooleanError) -> Self {
+    pub(crate) fn from_engine(error: BooleanError) -> Self {
         let point = |at: [f64; 3]| Point3::new(at[0], at[1], at[2]);
         match error {
             BooleanError::InvalidOperand { operand, .. } => Self::OperandInvalid {

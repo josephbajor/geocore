@@ -19,6 +19,14 @@ remain fail-closed. No X_T result is materialized by this slice; licensed-host r
 
 ## Entries
 
+### BLEND
+
+Pin: `crates/kernel/src/blend.rs` and `crates/kmodel/src/blend/tests.rs`. Missing: fillets that meet at a vertex (corner patch), blends along chains of smoothly joined edges, edges beside spheres/tori, curved end faces. Dependencies: tangency and smooth-junction handling in the general Boolean engine.
+- [open] <!-- frontier-key: variant::BlendRefusal::BodyOutsideDomain --> `variant::BlendRefusal::BodyOutsideDomain` @ `crates/kernel/src/blend.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::CandidateTopologyInvalid --> `variant::BlendRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/blend.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::DuplicateEdge --> `variant::BlendRefusal::DuplicateEdge` @ `crates/kernel/src/blend.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::EdgeNotOnBody --> `variant::BlendRefusal::EdgeNotOnBody` @ `crates/kernel/src/blend.rs`; [open] <!-- frontier-key: variant::BlendRefusal::EdgeOutsideDomain --> `variant::BlendRefusal::EdgeOutsideDomain` @ `crates/kernel/src/blend.rs`; [open] <!-- frontier-key: variant::BlendRefusal::EngineRefused --> `variant::BlendRefusal::EngineRefused` @ `crates/kernel/src/blend.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::FullValidationRejected --> `variant::BlendRefusal::FullValidationRejected` @ `crates/kernel/src/blend.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::Interference --> `variant::BlendRefusal::Interference` @ `crates/kernel/src/blend.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::InvalidSize --> `variant::BlendRefusal::InvalidSize` @ `crates/kernel/src/blend.rs`
+- [open] <!-- frontier-key: variant::BlendRefusal::LoweringRejected --> `variant::BlendRefusal::LoweringRejected` @ `crates/kernel/src/blend.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::NoEdges --> `variant::BlendRefusal::NoEdges` @ `crates/kernel/src/blend.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::BlendRefusal::ToolRejected --> `variant::BlendRefusal::ToolRejected` @ `crates/kernel/src/blend.rs`
+
 ### BOOLEAN
 
 Pin: Boolean owner tests and `crates/kernel/tests/lifecycle/*`. Missing: exact selection/materialization evidence consumed by existing shell theorems. Dependencies: complete Section and oracle-grounded representation when result shape changes.

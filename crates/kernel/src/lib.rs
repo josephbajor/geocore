@@ -260,6 +260,7 @@
 //! }
 //! ```
 
+mod blend;
 mod boolean;
 mod classify;
 mod delete;
@@ -282,6 +283,9 @@ mod step;
 mod tessellation;
 mod view;
 
+pub use blend::{
+    BlendCreated, BlendEdgeFault, BlendEdgesRequest, BlendOutcome, BlendRefusal, EdgeBlendShape,
+};
 pub use boolean::{
     BOOLEAN_BSP_FRAGMENTS, BOOLEAN_BSP_WORK, BOOLEAN_POST_SELECTION_WORK,
     BOOLEAN_REALIZED_VERTICES, BOOLEAN_SOURCE_EXTRACTION_WORK, BooleanBodiesRequest,

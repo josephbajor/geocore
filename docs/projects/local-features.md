@@ -1,0 +1,62 @@
+# Local features (rung 6)
+
+Operations that change a solid near chosen edges or faces. They are written
+once against the neutral form (`kmodel::brep`) and reach the store through
+the facade's lowering path, like the general Boolean.
+
+## Edge blends: chamfer and fillet
+
+### Contract
+
+- `kmodel::blend::blend_edges(brep, edges, EdgeBlend::{Chamfer{distance},
+  Fillet{radius}}) -> Result<Brep, BlendError>`. For each edge a tool solid
+  is generated that fills the region between the edge and the blend face;
+  the general Boolean engine subtracts it (convex edge) or unites it
+  (concave edge). All tools come from the input; they are applied in order.
+- Cross-section: chamfer, the triangle `E, E + d·b₁, E + d·b₂`; fillet, the
+  region between `E` and the circle of radius `r` tangent to both faces at
+  `E + (r / tan(θ/2))·bᵢ`, where `bᵢ` leave the edge inside each face.
+- Supported edges: a straight edge between two planar faces (tool extruded;
+  it stops flat where the edge continues smoothly or meets a perpendicular
+  plane, and on the plane of an oblique third face); a circle or circular
+  arc between faces of revolution about its axis — plane normal to the
+  axis, coaxial cylinder or cone (tool revolved through the edge's angle).
+- Interference is decided exactly in volume: applied to the input alone, a
+  tool must change the volume by its own, to `1e-9` of the solid. A blend
+  wider than a neighbouring face, or running into a hole, is refused.
+- Edges meeting at a vertex are blended independently: chamfers mitre.
+- Facade: `PartEdit::blend_edges(BlendEdgesRequest::new(body, edges,
+  EdgeBlendShape))` creates a new body (source stays live) and returns its
+  Full reports; store edges map to neutral edges through `sources`.
+  Refusals are `BlendRefusal` values; the part is unchanged.
+
+### Evidence
+
+- `crates/kmodel/src/blend/tests.rs`, world and tilted frames, volume and
+  area to `1e-10` against section closed forms (triangle; kite less sector)
+  swept straight or by Pappus: one block edge; four upright edges (rounded
+  prism); all twelve cube edges (`s³ − 6sd² + 6d³`); rims of a cylinder, a
+  frustum (both), a drilled hole, and the foot of a boss (concave);
+  the inner corner of an L prism; an edge with oblique end faces; an arc
+  over a half cylinder; four top edges of a block; edges of an earlier
+  chamfer (135°); both rims at once; refusals; determinism.
+- `crates/kernel/src/blend.rs`: block edge chamfer/fillet with Fast check
+  and tessellated volume; drilled plate with chamfered rims, then filleted
+  corners, then STEP export and import with equal measures; refusals leave
+  the part unchanged.
+
+### Open items
+
+- Fillets that meet at a vertex need a spherical corner patch; today the
+  engine refuses the crossing cylinders (`fillets_that_meet_are_refused_by_the_engine`).
+- Chains of smoothly joined edges (the top loop of a rounded prism): a tool
+  touches the next face at one point where the carriers meet in a curve the
+  engine does not represent (same test). Needs the engine's touching-faces
+  proof and smooth-junction handling.
+- A fillet over an arc that ends on a face through the axis is refused by
+  the engine (tangency at a smooth junction of the tool; pinned in
+  `an_arc_edge_is_blended_through_its_angle`).
+- Neighbours on spheres or tori, straight edges beside cylinders, curved
+  third faces at an edge's end, variable radius, setbacks: not supported.
+- The interference test does not detect a blend that stays inside the
+  solid but swallows a whole neighbouring face of equal extent.
