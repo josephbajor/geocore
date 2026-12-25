@@ -7,7 +7,9 @@
 use core::ops::Range;
 use std::collections::{HashMap, HashSet};
 
-use kcore::operation::OperationScope;
+use kcore::operation::{
+    AccountingMode, BudgetPlan, LimitSpec, OperationScope, ResourceKind, StageId, WorkLedger,
+};
 use kmodel::brep::{Brep, FaceIx};
 use kmodel::tess::TessError;
 
@@ -301,6 +303,16 @@ impl MeshOptions {
     }
 }
 
+/// Work of [`Part::mesh_body`]: one unit for every face and edge of the
+/// body, charged before meshing, and one for every triangle of the mesh.
+///
+/// Unlimited by default, since [`MeshOptions::max_triangles`] already bounds
+/// the mesh; a session policy or the request's settings can limit it.
+pub const MESH_BODY_WORK: StageId = match StageId::new("kernel.mesh-body.work") {
+    Ok(stage) => stage,
+    Err(_) => panic!("invalid built-in mesh stage identifier"),
+};
+
 /// Typed request for a display or export mesh of one solid.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeshBodyRequest {
@@ -443,6 +455,10 @@ impl Part<'_> {
     /// solids bounded by planes, cylinders, cones, spheres and tori along
     /// lines, circles and ellipses; everything else is refused. The
     /// guarantees are those of [`kmodel::tess`].
+    ///
+    /// The work is charged to [`MESH_BODY_WORK`]. A limit there, or on the
+    /// operation's total work, stops the mesher at the triangle that would
+    /// exceed it and is reported as `LimitReached`.
     pub fn mesh_body(&self, request: MeshBodyRequest) -> Result<OperationOutcome<BodyMeshOutcome>> {
         let MeshBodyRequest {
             body,
@@ -450,14 +466,49 @@ impl Part<'_> {
             settings,
         } = request;
         let view = self.body(body.clone())?;
-        let context = settings.context(self.policy)?;
-        let scope = OperationScope::new(&context);
+        let unlimited = LimitSpec::new(
+            MESH_BODY_WORK,
+            ResourceKind::Work,
+            AccountingMode::Cumulative,
+            u64::MAX,
+        );
+        let context = settings
+            .context(self.policy)?
+            .with_family_budget_defaults(BudgetPlan::new([unlimited])?);
+        context.effective_budget().require_limit(
+            unlimited.stage,
+            unlimited.resource,
+            unlimited.mode,
+        )?;
+        let mut scope = OperationScope::new(&context);
         let result = (|| -> Result<BodyMeshOutcome> {
             let Ok(brep) = kmodel::extract::extract_solid(&self.state.store, body.raw()) else {
                 return Ok(BodyMeshOutcome::Refused(MeshRefusal::OutsideDomain));
             };
-            let mesh = match kmodel::tess::Mesh::of(&brep, &options.lower) {
-                Ok(mesh) => mesh,
+            let ledger = scope.ledger_mut();
+            ledger.charge(MESH_BODY_WORK, (brep.faces.len() + brep.edges.len()) as u64)?;
+            // The mesher stops at the smaller of the requested triangle
+            // budget and what the remaining work pays for.
+            let requested = options.lower.max_triangles;
+            let mut lower = options.lower;
+            if (1..=kmodel::tess::LARGEST_MAX_TRIANGLES).contains(&requested) {
+                let affordable = affordable_work(ledger, requested);
+                if affordable == 0 {
+                    ledger.charge(MESH_BODY_WORK, 1)?;
+                }
+                lower.max_triangles = affordable;
+            }
+            let mesh = match kmodel::tess::Mesh::of(&brep, &lower) {
+                Ok(mesh) => {
+                    ledger.charge(MESH_BODY_WORK, mesh.triangles.len() as u64)?;
+                    mesh
+                }
+                Err(TessError::TriangleBudget { limit }) if limit < requested => {
+                    ledger.charge(MESH_BODY_WORK, limit as u64 + 1)?;
+                    return Ok(BodyMeshOutcome::Refused(MeshRefusal::TriangleBudget {
+                        limit,
+                    }));
+                }
                 Err(error) => {
                     return Ok(BodyMeshOutcome::Refused(mesh_refusal(
                         &self.id, &brep, error,
@@ -471,6 +522,21 @@ impl Part<'_> {
         })();
         Ok(scope.finish_typed(result))
     }
+}
+
+/// Largest number of work units up to `wanted` that every limit in force
+/// still allows.
+fn affordable_work(ledger: &WorkLedger, wanted: usize) -> usize {
+    let (mut fits, mut exceeds) = (0, wanted + 1);
+    while exceeds - fits > 1 {
+        let middle = fits + (exceeds - fits) / 2;
+        if ledger.check_charge(MESH_BODY_WORK, middle as u64).is_ok() {
+            fits = middle;
+        } else {
+            exceeds = middle;
+        }
+    }
+    fits
 }
 
 /// The facade refusal of a neutral one, located by lineage.
@@ -1153,5 +1219,23 @@ mod mesh_tests {
                 .mesh_body(MeshBodyRequest::new(block, MeshOptions::new(0.1))),
             Err(KernelError::WrongPart { .. })
         ));
+    }
+
+    #[test]
+    fn tessellation_of_a_perforated_plate_stays_within_default_budgets() {
+        let mut session = Kernel::new().create_session();
+        let (part, body) = crate::solid::tests_large::perforated(&mut session, 12);
+        let options = TessOptions {
+            chord_tol: 1.0e-2,
+            max_edge_len: None,
+        };
+        let mesh = session
+            .part(part)
+            .unwrap()
+            .tessellate_body(TessellateBodyRequest::new(body, options))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        crate::solid::tests_large::assert_faceted(&mesh, 12, 1.0e-2);
     }
 }

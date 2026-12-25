@@ -3,8 +3,9 @@
 //! Export reads bodies into the neutral boundary form and writes one AP214
 //! file; import parses a file, verifies each solid against the file's own
 //! tolerance, lowers it into topology, and commits all solids atomically.
-//! The supported subset is solids bounded by planes and cylinders with line
-//! and circle edges. Model coordinates are metres.
+//! The supported subset is the neutral form's: solids bounded by planes,
+//! cylinders, cones, spheres and tori along lines, circles and ellipses.
+//! Model coordinates are metres.
 
 use kcore::operation::OperationScope;
 use kgraph::EvalLimits;

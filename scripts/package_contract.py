@@ -102,6 +102,8 @@ KERNEL_PACKAGE_FILES = {
     "src/shell.rs",
     "src/query.rs",
     "src/solid.rs",
+    "src/solid/tests_generators.rs",
+    "src/solid/tests_large.rs",
     "src/stack_budget.rs",
     "src/step.rs",
     "src/sweep.rs",

@@ -8,11 +8,13 @@
 use kcore::operation::OperationScope;
 use kgeom::vec::Vec2;
 use kgraph::{EvalBudgetProfile, EvalLimits};
-use kmodel::brep::Brep;
-use kmodel::build::{self, BuildError, Profile, ProfileSegment, RevolveAxis, RevolveSweep};
+use kmodel::build::{
+    self, BuildError, Draft, EdgeSource, ExtrudeExtent, Extrusion, FaceSource, Generated,
+    OffsetRegion, Profile, ProfileSegment, RevolveAxis, RevolveSweep,
+};
 
 use crate::operation::{BodyCreated, ChangeJournal, OperationOutcome, OperationSettings};
-use crate::{BodyId, Error, Frame, PartEdit, Point2, Result};
+use crate::{BodyId, EdgeId, Error, FaceId, Frame, PartEdit, Point2, Result};
 
 /// One segment of a closed planar boundary loop.
 ///
@@ -98,26 +100,96 @@ impl PlanarRegion {
         &self.holes
     }
 
-    fn lower(&self) -> Profile {
-        let lower_loop = |segments: &[RegionSegment]| {
+    /// Grow the region by `distance`, or erode it when negative, into the
+    /// connected regions of the result.
+    ///
+    /// The new boundary lies at exactly that distance: corners that open
+    /// are rounded about the corner, corners that close are trimmed, and
+    /// features too small to survive disappear. An offset at which features
+    /// just touch or vanish is refused.
+    pub fn offset(&self, distance: f64) -> core::result::Result<Vec<Self>, RegionFault> {
+        build::offset_profile(&self.lower(), distance)
+            .map(Self::all_of)
+            .map_err(RegionFault::from_build)
+    }
+
+    /// Shift every segment outward by `distance` (inward when negative),
+    /// keeping sharp corners sharp and every segment in its place.
+    ///
+    /// Refused when an arc meets its neighbour at an angle, and when a
+    /// segment would vanish or meet another one on the way.
+    pub fn offset_mitred(&self, distance: f64) -> core::result::Result<Self, RegionFault> {
+        build::mitre_profile(&self.lower(), distance)
+            .map(Self::of)
+            .map_err(RegionFault::from_build)
+    }
+
+    /// Everything within `half_width` of the open path of lines and arcs
+    /// from `start`: a slot or a rib with round ends.
+    pub fn stroke(
+        start: Point2,
+        path: &[RegionSegment],
+        half_width: f64,
+    ) -> core::result::Result<Vec<Self>, RegionFault> {
+        build::stroke_profile(start, &lower_loop(path), half_width)
+            .map(Self::all_of)
+            .map_err(RegionFault::from_build)
+    }
+
+    /// The walls along the region's outline, reaching `outward` from it away
+    /// from the region and `inward` into it: one around the outside and one
+    /// around each hole, unless they merge.
+    pub fn walls(&self, outward: f64, inward: f64) -> core::result::Result<Vec<Self>, RegionFault> {
+        build::wall_profiles(&self.lower(), outward, inward)
+            .map(Self::all_of)
+            .map_err(RegionFault::from_build)
+    }
+
+    fn all_of(regions: Vec<OffsetRegion>) -> Vec<Self> {
+        regions
+            .into_iter()
+            .map(|region| Self::of(region.profile))
+            .collect()
+    }
+
+    fn of(profile: Profile) -> Self {
+        let lift = |segments: Vec<ProfileSegment>| {
             segments
-                .iter()
-                .map(|segment| match *segment {
-                    RegionSegment::Line { to } => ProfileSegment::Line { to },
-                    RegionSegment::Arc { to, center, ccw } => {
-                        ProfileSegment::Arc { to, center, ccw }
+                .into_iter()
+                .map(|segment| match segment {
+                    ProfileSegment::Line { to } => RegionSegment::Line { to },
+                    ProfileSegment::Arc { to, center, ccw } => {
+                        RegionSegment::Arc { to, center, ccw }
                     }
-                    RegionSegment::Circle { center, radius } => {
-                        ProfileSegment::Circle { center, radius }
+                    ProfileSegment::Circle { center, radius } => {
+                        RegionSegment::Circle { center, radius }
                     }
                 })
                 .collect()
         };
+        Self {
+            outer: lift(profile.outer),
+            holes: profile.holes.into_iter().map(lift).collect(),
+        }
+    }
+
+    pub(crate) fn lower(&self) -> Profile {
         Profile {
             outer: lower_loop(&self.outer),
             holes: self.holes.iter().map(|hole| lower_loop(hole)).collect(),
         }
     }
+}
+
+fn lower_loop(segments: &[RegionSegment]) -> Vec<ProfileSegment> {
+    segments
+        .iter()
+        .map(|segment| match *segment {
+            RegionSegment::Line { to } => ProfileSegment::Line { to },
+            RegionSegment::Arc { to, center, ccw } => ProfileSegment::Arc { to, center, ccw },
+            RegionSegment::Circle { center, radius } => ProfileSegment::Circle { center, radius },
+        })
+        .collect()
 }
 
 fn polygon_loop(points: &[Point2]) -> Vec<RegionSegment> {
@@ -163,6 +235,20 @@ pub enum RegionFaultKind {
     HoleOutsideOuter,
     /// One hole lies inside another.
     NestedHoles,
+    /// Whether one loop lies inside another could not be certified.
+    UndecidedNesting,
+    /// An arc meets its neighbour at an angle where a draft or a mitred
+    /// offset needs a straight or tangent corner; the named segment starts
+    /// at the corner.
+    CornerNotMitred,
+    /// Along a draft or a mitred offset, a segment vanishes or meets
+    /// another part of the outline.
+    SectionCollapses,
+    /// The trim of an offset outline could not be certified: features
+    /// touch, coincide, or have only just vanished.
+    OffsetUndecided,
+    /// Nothing is left of the eroded region.
+    OffsetVanishes,
     /// Placing the region in model space produced invalid geometry.
     Placement,
     /// The two points of a revolve axis coincide or are not finite.
@@ -207,7 +293,7 @@ impl RegionFault {
         self.segments
     }
 
-    fn from_build(error: BuildError) -> Self {
+    pub(crate) fn from_build(error: BuildError) -> Self {
         use RegionFaultKind as Kind;
         let fault = |kind, loops: [Option<usize>; 2], segments: [Option<usize>; 2]| Self {
             kind,
@@ -274,6 +360,23 @@ impl RegionFault {
                 [Some(1 + first), Some(1 + second)],
                 [None; 2],
             ),
+            BuildError::UndecidedNesting {
+                first_loop,
+                second_loop,
+            } => fault(
+                Kind::UndecidedNesting,
+                [Some(first_loop), Some(second_loop)],
+                [None; 2],
+            ),
+            BuildError::CornerNotMitred { loop_index, vertex } => {
+                one(Kind::CornerNotMitred, loop_index, vertex)
+            }
+            BuildError::SectionCollapses {
+                loop_index,
+                segment,
+            } => one(Kind::SectionCollapses, loop_index, segment),
+            BuildError::OffsetUndecided => fault(Kind::OffsetUndecided, [None; 2], [None; 2]),
+            BuildError::OffsetVanishes => fault(Kind::OffsetVanishes, [None; 2], [None; 2]),
             BuildError::InvalidAxis => fault(Kind::InvalidAxis, [None; 2], [None; 2]),
             BuildError::CrossesAxis => fault(Kind::CrossesAxis, [None; 2], [None; 2]),
             BuildError::AxisContact { loop_index } => {
@@ -296,6 +399,13 @@ impl RegionFault {
 pub enum SolidRefusal {
     /// The region or sweep violates a construction rule.
     InvalidRegion(RegionFault),
+    /// The wall along a region with holes is this many separate solids: one
+    /// around the outside and one around each hole. Extrude the
+    /// [`PlanarRegion::walls`] one by one instead.
+    SeveralSolids {
+        /// Number of solids.
+        count: usize,
+    },
     /// The boundary could not be lowered into checked topology.
     AssemblyRejected,
     /// The assembled candidate failed Fast validation and was rolled back.
@@ -341,16 +451,80 @@ impl SolidOutcome {
     }
 }
 
+/// The region feature each face and edge of a generated solid comes from.
+///
+/// Loop `0` is the region's outer loop and `1 + k` its hole `k`; segments
+/// and path pieces have the indices of the request, whatever orientation or
+/// merging the generator applied. Vertex `i` of a loop is the start of its
+/// segment `i`. A face joined from several segments or pieces has a source
+/// for each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedLineage {
+    faces: Vec<(FaceId, Vec<FaceSource>)>,
+    edges: Vec<(EdgeId, Vec<EdgeSource>)>,
+}
+
+impl GeneratedLineage {
+    /// Every face of the solid with its sources, in the generator's order.
+    pub fn faces(&self) -> &[(FaceId, Vec<FaceSource>)] {
+        &self.faces
+    }
+
+    /// Every edge of the solid with its sources, in the generator's order.
+    /// The edges of a wall have none.
+    pub fn edges(&self) -> &[(EdgeId, Vec<EdgeSource>)] {
+        &self.edges
+    }
+
+    /// The face made from `source`; `None` for a source that makes no face,
+    /// such as a segment on a revolve's axis.
+    pub fn face(&self, source: FaceSource) -> Option<FaceId> {
+        self.faces
+            .iter()
+            .find(|(_, sources)| sources.contains(&source))
+            .map(|(face, _)| face.clone())
+    }
+
+    /// The edge made from `source`; `None` for a source that leaves no
+    /// edge, such as a junction inside a joined face.
+    pub fn edge(&self, source: EdgeSource) -> Option<EdgeId> {
+        self.edges
+            .iter()
+            .find(|(_, sources)| sources.contains(&source))
+            .map(|(edge, _)| edge.clone())
+    }
+
+    /// Sources of a face; empty for a face of another body.
+    pub fn sources_of_face(&self, face: &FaceId) -> &[FaceSource] {
+        self.faces
+            .iter()
+            .find(|(candidate, _)| candidate == face)
+            .map_or(&[], |(_, sources)| sources)
+    }
+
+    /// Sources of an edge; empty for an edge of another body.
+    pub fn sources_of_edge(&self, edge: &EdgeId) -> &[EdgeSource] {
+        self.edges
+            .iter()
+            .find(|(candidate, _)| candidate == edge)
+            .map_or(&[], |(_, sources)| sources)
+    }
+}
+
 /// Typed request to sweep a planar line/arc/circle region into a solid.
 ///
 /// The region lies in the frame's `(x, y)` plane and is swept by `height`
-/// along the frame's positive `z` axis. Lines become planar side faces, arcs
-/// partial cylindrical faces, and whole circles complete cylindrical faces.
+/// along the frame's positive `z` axis, or over another
+/// [`extent`](Self::with_extent). Lines become planar side faces, arcs
+/// partial cylindrical faces, and whole circles complete cylindrical faces;
+/// under a [`draft`](Self::with_draft) lines become leaning planes and arcs
+/// and circles cones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtrudeRegionRequest {
     frame: Frame,
     region: PlanarRegion,
-    height: f64,
+    extrusion: Extrusion,
+    wall: Option<[f64; 2]>,
     settings: OperationSettings,
 }
 
@@ -360,9 +534,35 @@ impl ExtrudeRegionRequest {
         Self {
             frame,
             region,
-            height,
+            extrusion: Extrusion {
+                extent: ExtrudeExtent::Forward(height),
+                draft: None,
+            },
+            wall: None,
             settings: OperationSettings::default(),
         }
+    }
+
+    /// Replace the height by an extent on either side of the region's
+    /// plane.
+    pub const fn with_extent(mut self, extent: ExtrudeExtent) -> Self {
+        self.extrusion.extent = extent;
+        self
+    }
+
+    /// Lean the sides by a draft angle.
+    pub const fn with_draft(mut self, draft: Draft) -> Self {
+        self.extrusion.draft = Some(draft);
+        self
+    }
+
+    /// Extrude only a wall along the region's outline, reaching `outward`
+    /// from it away from the region and `inward` into it; its corners are
+    /// those of [`PlanarRegion::offset`]. A region with holes is refused as
+    /// [`SolidRefusal::SeveralSolids`] unless its walls merge.
+    pub const fn with_wall(mut self, outward: f64, inward: f64) -> Self {
+        self.wall = Some([outward, inward]);
+        self
     }
 
     /// Replace contextual operation settings.
@@ -381,9 +581,27 @@ impl ExtrudeRegionRequest {
         &self.region
     }
 
-    /// Sweep distance along the frame's `z` axis.
+    /// Total sweep distance along the frame's `z` axis.
     pub const fn height(&self) -> f64 {
-        self.height
+        match self.extrusion.extent {
+            ExtrudeExtent::Forward(height) | ExtrudeExtent::Symmetric(height) => height,
+            ExtrudeExtent::TwoSided { forward, backward } => forward + backward,
+        }
+    }
+
+    /// Reach on either side of the region's plane.
+    pub const fn extent(&self) -> ExtrudeExtent {
+        self.extrusion.extent
+    }
+
+    /// Lean of the sides, if any.
+    pub const fn draft(&self) -> Option<Draft> {
+        self.extrusion.draft
+    }
+
+    /// Outward and inward reach of a wall, if only a wall is extruded.
+    pub const fn wall(&self) -> Option<[f64; 2]> {
+        self.wall
     }
 
     /// Contextual operation settings.
@@ -476,7 +694,8 @@ impl PartEdit<'_> {
     /// The candidate is Fast-checked and committed atomically; an invalid
     /// region or axis, an assembly rejection, or a Fast fault is returned
     /// as a refusal value and leaves the part unchanged. The journal
-    /// records the created topology.
+    /// records the created topology and [`BodyCreated::lineage`] the region
+    /// feature each face and edge comes from.
     pub fn revolve_region(
         &mut self,
         request: RevolveRegionRequest,
@@ -496,8 +715,8 @@ impl PartEdit<'_> {
             RevolveExtent::Full => RevolveSweep::Full,
             RevolveExtent::Angle(angle) => RevolveSweep::Angle(angle),
         };
-        self.commit_built(settings, || {
-            build::revolve_profile(&frame, &region.lower(), axis, sweep)
+        self.commit_solid(settings, || {
+            build::revolve_traced(&frame, &region.lower(), axis, sweep).map_err(invalid_region)
         })
     }
 
@@ -506,7 +725,8 @@ impl PartEdit<'_> {
     /// The candidate is Fast-checked and committed atomically; an invalid
     /// region, an assembly rejection, or a Fast fault is returned as a
     /// refusal value and leaves the part unchanged. The journal records the
-    /// created topology.
+    /// created topology and [`BodyCreated::lineage`] the region feature each
+    /// face and edge comes from.
     pub fn extrude_region(
         &mut self,
         request: ExtrudeRegionRequest,
@@ -514,21 +734,49 @@ impl PartEdit<'_> {
         let ExtrudeRegionRequest {
             frame,
             region,
-            height,
+            extrusion,
+            wall,
             settings,
         } = request;
-        self.commit_built(settings, || {
-            build::extrude_profile(&frame, &region.lower(), height)
+        self.commit_solid(settings, || {
+            let profile = region.lower();
+            let Some([outward, inward]) = wall else {
+                return build::extrude_traced(&frame, &profile, &extrusion).map_err(invalid_region);
+            };
+            let mut walls =
+                build::extrude_wall_traced(&frame, &profile, outward, inward, &extrusion)
+                    .map_err(invalid_region)?;
+            match (walls.pop(), walls.len()) {
+                (Some(solid), 0) => Ok(solid),
+                (_, others) => Err(SolidRefusal::SeveralSolids { count: others + 1 }),
+            }
         })
     }
 
-    /// Lower a generated boundary into topology, Fast-check it, and commit
-    /// it as one solid, or return the reason nothing was built.
-    fn commit_built(
+    fn commit_solid(
         &mut self,
         settings: OperationSettings,
-        generate: impl FnOnce() -> core::result::Result<Brep, BuildError>,
+        generate: impl FnOnce() -> core::result::Result<Generated, SolidRefusal>,
     ) -> Result<OperationOutcome<SolidOutcome>> {
+        let outcome = self.commit_generated(settings, generate)?;
+        Ok(outcome.map(|built| match built {
+            Ok(created) => SolidOutcome::Created(created),
+            Err(NotBuilt::Refused(refusal)) => SolidOutcome::Refused(refusal),
+            Err(NotBuilt::Assembly) => SolidOutcome::Refused(SolidRefusal::AssemblyRejected),
+            Err(NotBuilt::Faults(fault_count)) => {
+                SolidOutcome::Refused(SolidRefusal::CandidateTopologyInvalid { fault_count })
+            }
+        }))
+    }
+
+    /// Lower a generated boundary into topology, Fast-check it, and commit
+    /// it as one solid with its lineage, or return the reason nothing was
+    /// built.
+    pub(crate) fn commit_generated<R>(
+        &mut self,
+        settings: OperationSettings,
+        generate: impl FnOnce() -> core::result::Result<Generated, R>,
+    ) -> Result<OperationOutcome<core::result::Result<BodyCreated, NotBuilt<R>>>> {
         let tolerances = settings.tolerances();
         let context = settings.context(self.policy)?.with_family_budget_defaults(
             crate::lower::general_budget_defaults(&EvalBudgetProfile::v1_defaults()),
@@ -536,40 +784,74 @@ impl PartEdit<'_> {
         EvalLimits::from_budget_plan(&context.effective_budget())?;
         let mut scope = OperationScope::new(&context);
         let part = self.id.clone();
-        let result = (|| -> kcore::error::Result<SolidOutcome> {
-            let brep = match generate() {
-                Ok(brep) => brep,
-                Err(error) => {
-                    return Ok(SolidOutcome::Refused(SolidRefusal::InvalidRegion(
-                        RegionFault::from_build(error),
-                    )));
-                }
+        let result = (|| -> kcore::error::Result<_> {
+            let Generated { brep, lineage } = match generate() {
+                Ok(generated) => generated,
+                Err(refusal) => return Ok(Err(NotBuilt::Refused(refusal))),
             };
             let mut transaction = self.state.store.transaction()?;
             let Ok(bodies) = kmodel::materialize::materialize(&mut transaction, &brep, tolerances)
             else {
                 transaction.rollback()?;
-                return Ok(SolidOutcome::Refused(SolidRefusal::AssemblyRejected));
+                return Ok(Err(NotBuilt::Assembly));
             };
             let [body] = bodies[..] else {
                 transaction.rollback()?;
-                return Ok(SolidOutcome::Refused(SolidRefusal::AssemblyRejected));
+                return Ok(Err(NotBuilt::Assembly));
             };
-            match transaction.commit_checked_in_scope(&[body], &mut scope, 0) {
-                Ok(journal) => Ok(SolidOutcome::Created(BodyCreated::new(
-                    BodyId::new(part.clone(), body),
-                    ChangeJournal::from_raw(part.clone(), journal),
-                ))),
-                Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => Ok(
-                    SolidOutcome::Refused(SolidRefusal::CandidateTopologyInvalid { fault_count }),
-                ),
-                Err(error) => Err(error),
-            }
+            let journal = match transaction.commit_checked_in_scope(&[body], &mut scope, 0) {
+                Ok(journal) => journal,
+                Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => {
+                    return Ok(Err(NotBuilt::Faults(fault_count)));
+                }
+                Err(error) => return Err(error),
+            };
+            let lineage = build::lowered_entities(&brep, &self.state.store, body).map(|lowered| {
+                GeneratedLineage {
+                    faces: lowered
+                        .faces
+                        .into_iter()
+                        .map(|face| FaceId::new(part.clone(), face))
+                        .zip(lineage.faces)
+                        .collect(),
+                    edges: lowered
+                        .edges
+                        .into_iter()
+                        .map(|edge| EdgeId::new(part.clone(), edge))
+                        .zip(lineage.edges)
+                        .collect(),
+                }
+            });
+            debug_assert!(lineage.is_some(), "a generated solid lost its lineage");
+            Ok(Ok(BodyCreated::new(
+                BodyId::new(part.clone(), body),
+                ChangeJournal::from_raw(part.clone(), journal),
+            )
+            .with_lineage(lineage)))
         })()
         .map_err(Error::from);
         Ok(scope.finish_typed(result))
     }
 }
+
+/// Why [`PartEdit::commit_generated`] committed nothing.
+pub(crate) enum NotBuilt<R> {
+    /// The generator refused its input.
+    Refused(R),
+    /// The boundary could not be lowered.
+    Assembly,
+    /// The candidate had this many Fast faults and was rolled back.
+    Faults(usize),
+}
+
+fn invalid_region(error: BuildError) -> SolidRefusal {
+    SolidRefusal::InvalidRegion(RegionFault::from_build(error))
+}
+
+#[cfg(test)]
+mod tests_generators;
+#[cfg(test)]
+pub(crate) mod tests_large;
 
 #[cfg(test)]
 mod tests {

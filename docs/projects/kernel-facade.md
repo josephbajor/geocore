@@ -264,6 +264,7 @@ signatures naming `Store`, `AssemblyStore`, `Entity`, raw entities, graph handle
 `OperationScope`, `EvalContext`, or `repr(C)`.
 
 - Facade crate + lifecycle/adoption: `crates/kernel/src/{lib,session,operation,primitive,properties,edit,error,id,interchange,intersection,iter,tessellation}.rs`, `crates/kernel/src/view/`, `crates/kernel/tests/lifecycle.rs`, `examples/kernel-lifecycle`, `scripts/package_contract.py`.
+- Region solids: `BodyCreated::lineage` maps every face and edge of `extrude_region`/`revolve_region`/`sweep_region` to (loop, segment, path piece) of the request (`region_operations_return_the_source_of_every_face_and_edge`); extents, drafts, walls, `PlanarRegion::{offset,offset_mitred,stroke,walls}` (`extents_drafts_and_walls_have_closed_form_volume`, `outlines_offset_and_stroke_or_are_refused_with_the_rule`); default budgets on perforated plates and `MESH_BODY_WORK` (`solid/tests_large.rs`, `tessellation_of_a_perforated_plate_stays_within_default_budgets`).
 - Rigid copy + certificate reissuance: `crates/ktopo/tests/body_copy.rs`, `crates/kgraph/tests/{intersection_curve_certificate,transmitted_plane_offset_nurbs}.rs`.
 - Transmitted-proof / interchange atomicity: `crates/kxt/tests/{finite_open_two_sample_dual_offset,finite_open_cubic_dual_offset,finite_open_five_sample_dual_offset,finite_open_seven_sample_dual_offset,offset_nurbs_intersection,intersection_chart}.rs`.
 - Edit / journal / tolerance families: `crates/ktopo/tests/{euler_transactions,builders,tolerance_budgets,transactions,pcurves}.rs`.
@@ -296,4 +297,4 @@ signatures naming `Store`, `AssemblyStore`, `Entity`, raw entities, graph handle
   replace cross-crate raw assembly with a sealed reconstruction seam; `cargo package -p kernel` full
   creation still blocked by versionless direct path dependencies; `xt_inspect`/`xt_oracle` stay
   reviewed trusted raw-assembly seams, not ordinary clients.
-- Future C ABI (`kcapi`) and scoped disjoint-part concurrency remain unstarted.
+- Future C ABI (`kcapi`) and scoped disjoint-part concurrency remain unstarted. Region solids: wall edges have no sources; drafts whose corners are conics are refused; `tessellate_body` and Full checks are far from linear in the holes of a face.

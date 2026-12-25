@@ -826,11 +826,27 @@ impl fmt::Debug for ChangeJournal {
 pub struct BodyCreated {
     body: BodyId,
     journal: ChangeJournal,
+    lineage: Option<Box<crate::GeneratedLineage>>,
 }
 
 impl BodyCreated {
     pub(crate) const fn new(body: BodyId, journal: ChangeJournal) -> Self {
-        Self { body, journal }
+        Self {
+            body,
+            journal,
+            lineage: None,
+        }
+    }
+
+    pub(crate) fn with_lineage(mut self, lineage: Option<crate::GeneratedLineage>) -> Self {
+        self.lineage = lineage.map(Box::new);
+        self
+    }
+
+    /// Region features every face and edge was swept from; present for the
+    /// region operations (extrude, revolve, sweep).
+    pub fn lineage(&self) -> Option<&crate::GeneratedLineage> {
+        self.lineage.as_deref()
     }
 
     /// Created body identity.
@@ -1329,10 +1345,10 @@ impl PartEdit<'_> {
         let result = ktopo::make::block_with_journal(&mut self.state.store, &frame, extents)
             .map(|creation| {
                 let (raw_body, inner) = creation.into_parts();
-                BodyCreated {
-                    body: BodyId::new(part.clone(), raw_body),
-                    journal: ChangeJournal::from_raw(part.clone(), inner),
-                }
+                BodyCreated::new(
+                    BodyId::new(part.clone(), raw_body),
+                    ChangeJournal::from_raw(part.clone(), inner),
+                )
             })
             .map_err(Error::from);
         Ok(scope.finish_typed(result))
@@ -1385,10 +1401,10 @@ impl PartEdit<'_> {
             let mut transaction = self.state.store.transaction()?;
             let copied = transaction.copy_body_rigid_with_source(body.raw(), placement)?;
             let raw_journal = transaction.commit_checked_body_in_scope(copied, &mut scope, 0)?;
-            Ok(BodyCreated {
-                body: BodyId::new(part.clone(), copied),
-                journal: ChangeJournal::from_raw(part, raw_journal),
-            })
+            Ok(BodyCreated::new(
+                BodyId::new(part.clone(), copied),
+                ChangeJournal::from_raw(part, raw_journal),
+            ))
         })()
         .map_err(Error::from_body_copy);
         Ok(scope.finish_typed(result))
@@ -1426,10 +1442,10 @@ impl PartEdit<'_> {
                 })
                 .map(|creation| {
                     let (raw_body, inner) = creation.into_parts();
-                    BodyCreated {
-                        body: BodyId::new(part.clone(), raw_body),
-                        journal: ChangeJournal::from_raw(part, inner),
-                    }
+                    BodyCreated::new(
+                        BodyId::new(part.clone(), raw_body),
+                        ChangeJournal::from_raw(part, inner),
+                    )
                 })
                 .map_err(Error::from);
         Ok(scope.finish_typed(result))
@@ -1466,10 +1482,10 @@ impl PartEdit<'_> {
                 })
                 .map(|creation| {
                     let (raw_body, inner) = creation.into_parts();
-                    BodyCreated {
-                        body: BodyId::new(part.clone(), raw_body),
-                        journal: ChangeJournal::from_raw(part, inner),
-                    }
+                    BodyCreated::new(
+                        BodyId::new(part.clone(), raw_body),
+                        ChangeJournal::from_raw(part, inner),
+                    )
                 })
                 .map_err(Error::from);
         Ok(scope.finish_typed(result))

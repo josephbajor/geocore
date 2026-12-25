@@ -764,6 +764,12 @@ fn closed_paths_close_the_sweep_without_caps() {
     let circle = circle_shape((0.1, 0.05), 0.3);
     expect("racetrack", &circle, &racetrack(), 4, [0, 2, 0, 0, 2]);
     expect("frame", &circle, &rounded_frame(), 8, [0, 4, 0, 0, 4]);
+    // A pipe's bore is closed too: a cavity.
+    let pipe = tube_shape((0.1, 0.05), 0.3, 0.2);
+    expect("racetrack", &pipe, &racetrack(), 8, [0, 4, 0, 0, 4]);
+    let brep = sweep_profile(&Frame::world(), &pipe.profile, &racetrack()).unwrap();
+    assert_eq!(brep.solids[0].outer.faces.len(), 4);
+    assert_eq!(brep.solids[0].cavities[0].faces.len(), 4);
     // The L's three sides along x sweep planar rings with two loops each.
     expect("racetrack", &l_shape(), &racetrack(), 15, [9, 6, 0, 0, 0]);
     expect("frame", &l_shape(), &rounded_frame(), 27, [15, 12, 0, 0, 0]);
@@ -976,4 +982,51 @@ fn sweeps_that_cannot_be_built_are_refused() {
         sweep_profile(&broken, &square, &[line_piece(1.0)]).map(|_| ()),
         Err(BuildError::InvalidFrame)
     );
+}
+
+/// Sweeps whose solids intersect or touch themselves and are built today:
+/// no carried interior point enters the common volume. A general embedding
+/// check on the result must refuse every one; then this test becomes the
+/// list of those refusals.
+#[test]
+fn self_intersecting_sweeps_that_are_still_built() {
+    let round = circle_shape((0.0, 0.0), 0.3).profile;
+    let square = polygon_shape(
+        "square",
+        &[(-0.3, -0.3), (0.3, -0.3), (0.3, 0.3), (-0.3, 0.3)],
+    );
+    let foil = tube_shape((0.0, 0.0), 0.3, 0.299).profile;
+    let toward = (1.0, 0.0);
+    // Up, over and down, under and up again at `x = 2 - 2 r`.
+    let beside = |r: f64| {
+        vec![
+            line_piece(4.0),
+            arc_piece(1.0, PI, toward),
+            line_piece(6.0),
+            arc_piece(r, PI, toward),
+            line_piece(4.0),
+        ]
+    };
+    // Up, three quarters around, and back toward the first leg.
+    let into = |length: f64| {
+        vec![
+            line_piece(4.0),
+            arc_piece(1.0, 1.5 * PI, toward),
+            line_piece(length),
+        ]
+    };
+    // A racetrack whose third straight is short by a millimetre.
+    let mut past_the_start = racetrack();
+    past_the_start[2] = line_piece(1.999);
+    for (what, profile, path) in [
+        ("legs overlapping by 0.01", &round, beside(1.295)),
+        ("legs in line contact", &round, beside(1.3)),
+        ("end 0.01 inside the first leg", &square.profile, into(0.71)),
+        ("end cap flat on the first leg", &square.profile, into(0.7)),
+        ("end 0.001 past the start cap", &round, past_the_start),
+        ("a foil pipe through itself", &foil, into(3.0)),
+    ] {
+        let built = sweep_profile(&Frame::world(), profile, &path);
+        assert!(built.is_ok(), "{what}: {:?}", built.map(|_| ()));
+    }
 }

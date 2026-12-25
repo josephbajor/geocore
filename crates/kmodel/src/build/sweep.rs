@@ -17,7 +17,7 @@
 //! a bar bent in its own plane, a sphere swept by two pieces about axes
 //! through its centre) are joined into one face. The two ends are planar
 //! caps; a path that returns to its start with the same frame closes the
-//! sweep with no cap.
+//! sweep with no cap, and each hole of the profile is then a cavity.
 //!
 //! The path is normalized first: consecutive lines (always collinear) and
 //! consecutive arcs about the same axis are merged, and on a closed path
@@ -56,15 +56,18 @@ use kgeom::frame::Frame;
 use kgeom::vec::{Point2, Point3, Vec2, Vec3};
 use ktopo::entity::Sense;
 
+use super::planar::winding;
 use super::profile::angle_of;
 use super::{
-    BuildError, Profile, RevolveAxis, RevolveSweep, Seg, extrude_profile, profile, revolve_profile,
+    BuildError, EdgeSource, FaceSource, Generated, Lineage, Profile, RevolveAxis, RevolveSweep,
+    Seg, extrude_straight, profile, revolve_traced,
 };
 use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::check::{FULL_TURN, check_brep, directed_ends, eval_curve};
+use crate::numeric::EPS_ON;
 
 /// Smallest arc angle, and smallest gap an arc leaves to a full turn.
 const MIN_ANGLE: f64 = 1.0e-9;
@@ -118,11 +121,13 @@ enum Step {
     },
 }
 
-/// A normalized piece and the index of the first caller piece it covers.
+/// A normalized piece and the caller pieces it covers: `count` of them from
+/// `index` on, going round on a closed path.
 #[derive(Debug, Clone, Copy)]
 struct Piece {
     step: Step,
     index: usize,
+    count: usize,
 }
 
 /// The moving frame: origin on the path, profile axes `u`, `v`, heading `t`.
@@ -217,6 +222,17 @@ pub fn sweep_profile(
     profile: &Profile,
     path: &[PathPiece],
 ) -> Result<Brep, BuildError> {
+    Ok(sweep_traced(frame, profile, path)?.brep)
+}
+
+/// [`sweep_profile`] with the sources of the faces and edges, by the
+/// caller's own path pieces: a face joined across junctions, or swept by
+/// several consecutive pieces on one carrier, has a source for each.
+pub fn sweep_traced(
+    frame: &Frame,
+    profile: &Profile,
+    path: &[PathPiece],
+) -> Result<Generated, BuildError> {
     if !crate::check::finite_point(frame.origin())
         || !crate::check::finite_point(frame.x())
         || !crate::check::finite_point(frame.z())
@@ -247,9 +263,10 @@ pub fn sweep_profile(
                 && let Some(step) = merged(last.step, first.step)
             {
                 let index = last.index;
+                let count = last.count + first.count;
                 check_turn(step, index)?;
                 start = stations[pieces.len() - 1];
-                pieces[0] = Piece { step, index };
+                pieces[0] = Piece { step, index, count };
                 pieces.pop();
                 stations = self::stations(start, &pieces);
             }
@@ -268,12 +285,12 @@ pub fn sweep_profile(
     for (k, piece) in pieces.iter().enumerate() {
         let frame = stations[k].frame()?;
         parts.push(match piece.step {
-            Step::Line { length } => extrude_profile(&frame, profile, length)?,
+            Step::Line { length } => extrude_straight(&frame, profile, length)?,
             Step::Arc {
                 radius,
                 angle,
                 toward,
-            } => revolve_profile(
+            } => revolve_traced(
                 &frame,
                 profile,
                 RevolveAxis {
@@ -284,14 +301,94 @@ pub fn sweep_profile(
             )?,
         });
     }
+    for (k, (part, piece)) in parts.iter_mut().zip(&pieces).enumerate() {
+        let first = !closed && k == 0;
+        let last = !closed && k + 1 == pieces.len();
+        let next = pieces[(k + 1) % pieces.len()].index;
+        place_lineage(&mut part.lineage, piece, path.len(), [!first, !last], next);
+    }
     if parts.len() == 1 && !closed {
         return parts.pop().ok_or(BuildError::Geometry("empty sweep"));
     }
     check_overlaps(&loops, &pieces, &stations, scale)?;
-    let brep = Glue::assemble(&parts, &loops, &stations, closed, scale)?;
-    check_brep(&brep, Tolerances::default())
+    let swept = Glue::assemble(&parts, &loops, &stations, closed, scale)?;
+    check_brep(&swept.brep, Tolerances::default())
         .map_err(|_| BuildError::Geometry("swept boundary violates the neutral form"))?;
-    Ok(brep)
+    Ok(swept)
+}
+
+/// Rewrite the lineage of one part in terms of the caller's path: `joined`
+/// says whether the part's start and end sections are junctions, and
+/// `next` is the piece beginning at its end.
+fn place_lineage(
+    lineage: &mut Lineage,
+    piece: &Piece,
+    path_len: usize,
+    joined: [bool; 2],
+    next: usize,
+) {
+    let covered = || (0..piece.count).map(|k| (piece.index + k) % path_len.max(1));
+    for sources in &mut lineage.faces {
+        *sources = sources
+            .iter()
+            .flat_map(|source| match *source {
+                FaceSource::Side {
+                    loop_index,
+                    segment,
+                    ..
+                } => covered()
+                    .map(|piece| FaceSource::Side {
+                        loop_index,
+                        segment,
+                        piece,
+                    })
+                    .collect(),
+                cap => vec![cap],
+            })
+            .collect();
+        sources.sort_unstable();
+    }
+    for sources in &mut lineage.edges {
+        *sources = sources
+            .iter()
+            .flat_map(|source| match *source {
+                EdgeSource::Lateral {
+                    loop_index, vertex, ..
+                } => covered()
+                    .map(|piece| EdgeSource::Lateral {
+                        loop_index,
+                        vertex,
+                        piece,
+                    })
+                    .collect(),
+                EdgeSource::Start {
+                    loop_index,
+                    segment,
+                } if joined[0] => vec![EdgeSource::Junction {
+                    loop_index,
+                    segment,
+                    piece: piece.index,
+                }],
+                EdgeSource::End {
+                    loop_index,
+                    segment,
+                } if joined[1] => vec![EdgeSource::Junction {
+                    loop_index,
+                    segment,
+                    piece: next,
+                }],
+                other => vec![other],
+            })
+            .collect();
+        sources.sort_unstable();
+    }
+}
+
+/// Sorted union of two source lists.
+fn join_sources<T: Ord>(into: &mut Vec<T>, more: Vec<T>) {
+    into.extend(more);
+    into.sort_unstable();
+    into.dedup();
 }
 
 /// Stations at the start of every piece and at the path's end.
@@ -393,9 +490,14 @@ fn normalize_path(path: &[PathPiece]) -> Result<Vec<Piece>, BuildError> {
         {
             check_turn(step, index)?;
             previous.step = step;
+            previous.count += 1;
             continue;
         }
-        out.push(Piece { step, index });
+        out.push(Piece {
+            step,
+            index,
+            count: 1,
+        });
     }
     Ok(out)
 }
@@ -470,11 +572,6 @@ fn extent_along(loops: &[Vec<Seg>], d: Vec2) -> f64 {
     most
 }
 
-/// Signed angle from `a` to `b` in `(-π, π]`.
-fn turn_between(a: Vec2, b: Vec2) -> f64 {
-    atan2(a.cross(b), a.dot(b))
-}
-
 /// Distance from `p` to one segment.
 fn distance_to(seg: Seg, p: Point2) -> f64 {
     match seg {
@@ -500,43 +597,6 @@ fn distance_to(seg: Seg, p: Point2) -> f64 {
     }
 }
 
-/// Winding number of the profile (outer loop counter-clockwise, holes
-/// clockwise) about `p`, which must not lie on the boundary.
-fn winding(loops: &[Vec<Seg>], p: Point2) -> i64 {
-    let mut total = 0.0;
-    for seg in loops.iter().flatten() {
-        match *seg {
-            Seg::Line { a, b } => total += turn_between(a - p, b - p),
-            Seg::Arc {
-                a,
-                b,
-                center,
-                radius,
-                ccw,
-                ..
-            } => {
-                total += turn_between(a - p, b - p);
-                // Inside the circular segment between chord and arc, the
-                // arc turns a whole revolution more than its chord.
-                let right = (b - a).cross(p - a) < 0.0;
-                if (p - center).norm() < radius && right == ccw {
-                    total += if ccw { FULL_TURN } else { -FULL_TURN };
-                }
-            }
-            Seg::Circle {
-                center,
-                radius,
-                ccw,
-            } => {
-                if (p - center).norm() < radius {
-                    total += if ccw { FULL_TURN } else { -FULL_TURN };
-                }
-            }
-        }
-    }
-    (total / FULL_TURN).round() as i64
-}
-
 /// Distance from `p` to the boundary when `p` lies strictly inside the
 /// profile.
 fn clearance(loops: &[Vec<Seg>], p: Point2) -> Option<f64> {
@@ -545,7 +605,10 @@ fn clearance(loops: &[Vec<Seg>], p: Point2) -> Option<f64> {
         .flatten()
         .map(|seg| distance_to(*seg, p))
         .fold(f64::INFINITY, f64::min);
-    (distance > 0.0 && distance.is_finite() && winding(loops, p) == 1).then_some(distance)
+    (distance > EPS_ON
+        && distance.is_finite()
+        && winding(loops.iter().flatten(), p, 0.5 * distance) == Some(1))
+    .then_some(distance)
 }
 
 /// A few points strictly inside the profile with their clearances, best
@@ -670,6 +733,7 @@ fn check_overlaps(
 /// Assembly of the pieces' boundaries into one solid.
 struct Glue {
     brep: Brep,
+    lineage: Lineage,
     alive: Vec<bool>,
     tolerance: f64,
 }
@@ -682,21 +746,28 @@ struct Junction {
 
 impl Glue {
     fn assemble(
-        parts: &[Brep],
+        parts: &[Generated],
         loops: &[Vec<Seg>],
         stations: &[Station],
         closed: bool,
         scale: f64,
-    ) -> Result<Brep, BuildError> {
+    ) -> Result<Generated, BuildError> {
         let mut glue = Glue {
             brep: Brep::default(),
+            lineage: Lineage::default(),
             alive: Vec::new(),
             tolerance: MATCH * scale,
         };
         let mut ranges = Vec::with_capacity(parts.len());
         for part in parts {
             let first = glue.brep.faces.len();
-            glue.brep.append(part);
+            glue.brep.append(&part.brep);
+            glue.lineage
+                .faces
+                .extend(part.lineage.faces.iter().cloned());
+            glue.lineage
+                .edges
+                .extend(part.lineage.edges.iter().cloned());
             ranges.push(first..glue.brep.faces.len());
         }
         glue.alive = vec![true; glue.brep.faces.len()];
@@ -725,7 +796,7 @@ impl Glue {
         for edge in shared {
             glue.merge_across(edge)?;
         }
-        Ok(glue.compact())
+        Ok(glue.compact(closed))
     }
 
     /// The planar cap among `faces` at `station` whose outward normal is
@@ -879,6 +950,10 @@ impl Glue {
             }
             edge_map.push((start, end, same));
         }
+        for &(start, end, _) in &edge_map {
+            let more = core::mem::take(&mut self.lineage.edges[start.0]);
+            join_sources(&mut self.lineage.edges[end.0], more);
+        }
         self.alive[junction.end.0] = false;
         self.alive[junction.start.0] = false;
         for (index, face) in self.brep.faces.iter_mut().enumerate() {
@@ -1019,6 +1094,8 @@ impl Glue {
         let mut other = core::mem::take(&mut self.brep.faces[fb].loops);
         other.remove(lb);
         self.alive[fb] = false;
+        let more = core::mem::take(&mut self.lineage.faces[fb]);
+        join_sources(&mut self.lineage.faces[fa], more);
         let face = &mut self.brep.faces[fa];
         face.loops.remove(la);
         face.loops.extend(other);
@@ -1029,10 +1106,12 @@ impl Glue {
     }
 
     /// The live faces and the entities they use, renumbered in order, as
-    /// one solid.
-    fn compact(self) -> Brep {
+    /// one solid. On a closed path nothing joins the walls of the profile's
+    /// loops, so each hole bounds a cavity of its own.
+    fn compact(self, closed: bool) -> Generated {
         let brep = self.brep;
         let mut out = Brep::default();
+        let mut lineage = Lineage::default();
         let mut surfaces = vec![None; brep.surfaces.len()];
         let mut edges = vec![None; brep.edges.len()];
         let mut curves = vec![None; brep.curves.len()];
@@ -1081,6 +1160,9 @@ impl Glue {
                                 span,
                                 sources: Vec::new(),
                             });
+                            lineage
+                                .edges
+                                .push(self.lineage.edges[edge_use.edge.0].clone());
                             let new_edge = EdgeIx(out.edges.len() - 1);
                             edges[edge_use.edge.0] = Some(new_edge);
                             new_edge
@@ -1099,13 +1181,26 @@ impl Glue {
                 loops,
                 sources: Vec::new(),
             });
+            lineage.faces.push(self.lineage.faces[index].clone());
             faces.push(FaceIx(out.faces.len() - 1));
         }
+        let mut shells: Vec<Vec<FaceIx>> = Vec::new();
+        for face in faces {
+            let shell = match lineage.faces[face.0].first() {
+                Some(FaceSource::Side { loop_index, .. }) if closed => *loop_index,
+                _ => 0,
+            };
+            if shells.len() <= shell {
+                shells.resize(shell + 1, Vec::new());
+            }
+            shells[shell].push(face);
+        }
+        let mut shells = shells.into_iter().map(|faces| BrepShell { faces });
         out.solids.push(BrepSolid {
-            outer: BrepShell { faces },
-            cavities: Vec::new(),
+            outer: shells.next().unwrap_or(BrepShell { faces: Vec::new() }),
+            cavities: shells.collect(),
         });
-        out
+        Generated { brep: out, lineage }
     }
 }
 

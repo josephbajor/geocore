@@ -8,14 +8,11 @@
 //! before it becomes visible; a request that cannot be built is a typed
 //! refusal value and commits nothing.
 
-use kcore::operation::OperationScope;
-use kgraph::{EvalBudgetProfile, EvalLimits};
-use kmodel::build::{self, BuildError, PathPiece, Profile, ProfileSegment};
+use kmodel::build::{self, BuildError, PathPiece};
 
-use crate::operation::{BodyCreated, ChangeJournal, OperationOutcome, OperationSettings};
-use crate::{
-    BodyId, Error, Frame, PartEdit, PlanarRegion, Point2, RegionFaultKind, RegionSegment, Result,
-};
+use crate::operation::{BodyCreated, OperationOutcome, OperationSettings};
+use crate::solid::NotBuilt;
+use crate::{BodyId, Frame, PartEdit, PlanarRegion, Point2, RegionFaultKind, Result};
 
 /// One segment of a sweep path, continuing tangentially from the previous
 /// segment (the first starts at the frame origin heading along frame `z`).
@@ -190,25 +187,6 @@ impl SweepOutcome {
     }
 }
 
-fn lower_region(region: &PlanarRegion) -> Profile {
-    let lower_loop = |segments: &[RegionSegment]| {
-        segments
-            .iter()
-            .map(|segment| match *segment {
-                RegionSegment::Line { to } => ProfileSegment::Line { to },
-                RegionSegment::Arc { to, center, ccw } => ProfileSegment::Arc { to, center, ccw },
-                RegionSegment::Circle { center, radius } => {
-                    ProfileSegment::Circle { center, radius }
-                }
-            })
-            .collect()
-    };
-    Profile {
-        outer: lower_loop(region.outer()),
-        holes: region.holes().iter().map(|hole| lower_loop(hole)).collect(),
-    }
-}
-
 fn lower_path(path: &[SweepPathSegment]) -> Vec<PathPiece> {
     path.iter()
         .map(|segment| match *segment {
@@ -289,6 +267,14 @@ fn refusal_of(error: BuildError) -> SweepRefusal {
             [Some(1 + first), Some(1 + second)],
             [None; 2],
         ),
+        BuildError::UndecidedNesting {
+            first_loop,
+            second_loop,
+        } => region(
+            Kind::UndecidedNesting,
+            [Some(first_loop), Some(second_loop)],
+            [None; 2],
+        ),
         BuildError::SpindleTorus { loop_index } => in_loop(Kind::SpindleTorus, loop_index),
         BuildError::CrossesAxis => region(Kind::CrossesAxis, [None; 2], [None; 2]),
         BuildError::AxisContact { loop_index } => in_loop(Kind::AxisContact, loop_index),
@@ -317,7 +303,9 @@ impl PartEdit<'_> {
     /// The candidate is Fast-checked and committed atomically; an invalid
     /// region or path, a certified self-intersection, an assembly
     /// rejection, or a Fast fault is returned as a refusal value and leaves
-    /// the part unchanged. The journal records the created topology.
+    /// the part unchanged. The journal records the created topology and
+    /// [`BodyCreated::lineage`] the region feature and path segment each
+    /// face and edge comes from.
     pub fn sweep_region(
         &mut self,
         request: SweepRegionRequest,
@@ -328,51 +316,28 @@ impl PartEdit<'_> {
             path,
             settings,
         } = request;
-        let tolerances = settings.tolerances();
-        let context = settings.context(self.policy)?.with_family_budget_defaults(
-            crate::lower::general_budget_defaults(&EvalBudgetProfile::v1_defaults()),
-        );
-        EvalLimits::from_budget_plan(&context.effective_budget())?;
-        let mut scope = OperationScope::new(&context);
-        let part = self.id.clone();
-        let result = (|| -> kcore::error::Result<SweepOutcome> {
-            let brep =
-                match build::sweep_profile(&frame, &lower_region(&region), &lower_path(&path)) {
-                    Ok(brep) => brep,
-                    Err(error) => return Ok(SweepOutcome::Refused(refusal_of(error))),
-                };
-            let mut transaction = self.state.store.transaction()?;
-            let Ok(bodies) = kmodel::materialize::materialize(&mut transaction, &brep, tolerances)
-            else {
-                transaction.rollback()?;
-                return Ok(SweepOutcome::Refused(SweepRefusal::AssemblyRejected));
-            };
-            let [body] = bodies[..] else {
-                transaction.rollback()?;
-                return Ok(SweepOutcome::Refused(SweepRefusal::AssemblyRejected));
-            };
-            match transaction.commit_checked_in_scope(&[body], &mut scope, 0) {
-                Ok(journal) => Ok(SweepOutcome::Created(BodyCreated::new(
-                    BodyId::new(part.clone(), body),
-                    ChangeJournal::from_raw(part.clone(), journal),
-                ))),
-                Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => Ok(
-                    SweepOutcome::Refused(SweepRefusal::CandidateTopologyInvalid { fault_count }),
-                ),
-                Err(error) => Err(error),
+        let outcome = self.commit_generated(settings, || {
+            build::sweep_traced(&frame, &region.lower(), &lower_path(&path)).map_err(refusal_of)
+        })?;
+        Ok(outcome.map(|built| match built {
+            Ok(created) => SweepOutcome::Created(created),
+            Err(NotBuilt::Refused(refusal)) => SweepOutcome::Refused(refusal),
+            Err(NotBuilt::Assembly) => SweepOutcome::Refused(SweepRefusal::AssemblyRejected),
+            Err(NotBuilt::Faults(fault_count)) => {
+                SweepOutcome::Refused(SweepRefusal::CandidateTopologyInvalid { fault_count })
             }
-        })()
-        .map_err(Error::from);
-        Ok(scope.finish_typed(result))
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kmodel::build::{Profile, ProfileSegment};
+
     use crate::{
         CheckBodyRequest, CheckLevel, CheckOutcome, ExportStepRequest, ImportStepRequest, Kernel,
-        MeasureBodyRequest, PartId, Point3, Session, Vec3,
+        MeasureBodyRequest, PartId, Point3, RegionSegment, Session, Vec3,
     };
 
     const PI: f64 = core::f64::consts::PI;

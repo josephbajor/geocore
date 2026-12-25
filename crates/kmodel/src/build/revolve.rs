@@ -36,7 +36,9 @@ use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::{Point2, Point3, Vec2, Vec3};
 use ktopo::entity::Sense;
 
-use super::{BuildError, Profile, Seg, profile};
+use super::lineage::LoopOrder;
+use super::profile::Outline;
+use super::{BuildError, EdgeSource, FaceSource, Generated, Lineage, Profile, Seg, profile};
 use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
@@ -158,6 +160,17 @@ pub fn revolve_profile(
     axis: RevolveAxis,
     sweep: RevolveSweep,
 ) -> Result<Brep, BuildError> {
+    Ok(revolve_traced(frame, profile, axis, sweep)?.brep)
+}
+
+/// [`revolve_profile`] with the sources of the faces and edges. The start
+/// cap lies in the profile's plane; a complete turn has no cap.
+pub fn revolve_traced(
+    frame: &Frame,
+    profile: &Profile,
+    axis: RevolveAxis,
+    sweep: RevolveSweep,
+) -> Result<Generated, BuildError> {
     if !crate::check::finite_point(frame.origin())
         || !crate::check::finite_point(frame.x())
         || !crate::check::finite_point(frame.z())
@@ -192,8 +205,9 @@ pub fn revolve_profile(
             Some(size)
         }
     };
-    let loops = profile::normalize(profile)?;
-    let (loops, side) = meridian_loops(&loops, axis.origin, along)?;
+    let outlines = profile::outlines(profile)?;
+    let (loops, side) = meridian_loops(&outlines, axis.origin, along)?;
+    let orders = LoopOrder::of(&outlines, side < 0.0);
     for (loop_index, segs) in loops.iter().enumerate() {
         check_axis_contacts(segs, loop_index)?;
     }
@@ -207,17 +221,21 @@ pub fn revolve_profile(
         radial: [frame.x(), frame.x()],
         turning: [frame.y(), frame.y()],
         brep: Brep::default(),
+        lineage: Lineage::default(),
     };
     match angle {
-        None => builder.full(&loops)?,
+        None => builder.full(&loops, &orders)?,
         Some(angle) => {
             let (sin, cos) = sincos(angle);
             builder.radial[1] = frame.x() * cos + frame.y() * sin;
             builder.turning[1] = frame.y() * cos - frame.x() * sin;
-            builder.partial(&loops, angle)?;
+            builder.partial(&loops, &orders, angle)?;
         }
     }
-    Ok(builder.brep)
+    Ok(Generated {
+        brep: builder.brep,
+        lineage: builder.lineage,
+    })
 }
 
 /// Map validated profile loops into the meridian half plane, snapping
@@ -225,7 +243,7 @@ pub fn revolve_profile(
 /// material on its left, and the side (`±1`, along the right-hand normal
 /// of the axis direction) the profile lies on.
 fn meridian_loops(
-    loops: &[Vec<Seg>],
+    loops: &[Outline],
     origin: Point2,
     along: Vec2,
 ) -> Result<(Vec<Vec<Mer>>, f64), BuildError> {
@@ -240,7 +258,7 @@ fn meridian_loops(
         distance = (distance.0.min(p.x), distance.1.max(p.x));
         height = (height.0.min(p.y), height.1.max(p.y));
     };
-    for seg in loops.iter().flatten() {
+    for seg in loops.iter().flat_map(|outline| &outline.segs) {
         match *seg {
             Seg::Line { a, b } => {
                 note(raw(a));
@@ -299,7 +317,7 @@ fn meridian_loops(
         Point2::new(snap(q.x * side), q.y)
     };
     let mut out = Vec::with_capacity(loops.len());
-    for (loop_index, segs) in loops.iter().enumerate() {
+    for (loop_index, Outline { segs, .. }) in loops.iter().enumerate() {
         let mut mapped = Vec::with_capacity(segs.len());
         for seg in segs {
             // A reflection reverses orientation; traversing the loop
@@ -441,6 +459,7 @@ struct Builder {
     /// Direction of rotation at the start and end meridian planes.
     turning: [Vec3; 2],
     brep: Brep,
+    lineage: Lineage,
 }
 
 fn use_of(edge: EdgeIx, sense: Sense) -> EdgeUse {
@@ -471,7 +490,8 @@ impl Builder {
         VertexIx(self.brep.vertices.len() - 1)
     }
 
-    fn edge(&mut self, curve: BrepCurve, span: EdgeSpan) -> EdgeIx {
+    fn edge(&mut self, curve: BrepCurve, span: EdgeSpan, source: EdgeSource) -> EdgeIx {
+        self.lineage.edges.push(vec![source]);
         self.brep.curves.push(curve);
         self.brep.edges.push(BrepEdge {
             curve: CurveIx(self.brep.curves.len() - 1),
@@ -481,7 +501,14 @@ impl Builder {
         EdgeIx(self.brep.edges.len() - 1)
     }
 
-    fn face(&mut self, surface: SurfaceIx, sense: Sense, loops: Vec<Vec<EdgeUse>>) -> FaceIx {
+    fn face(
+        &mut self,
+        source: FaceSource,
+        surface: SurfaceIx,
+        sense: Sense,
+        loops: Vec<Vec<EdgeUse>>,
+    ) -> FaceIx {
+        self.lineage.faces.push(vec![source]);
         self.brep.faces.push(BrepFace {
             surface,
             sense,
@@ -569,16 +596,16 @@ impl Builder {
 
     /// A complete turn: one ring per vertex off the axis, one face per
     /// segment off the axis, one shell per chain of such segments.
-    fn full(&mut self, loops: &[Vec<Mer>]) -> Result<(), BuildError> {
+    fn full(&mut self, loops: &[Vec<Mer>], orders: &[LoopOrder]) -> Result<(), BuildError> {
         let mut shells: Vec<(f64, Vec<FaceIx>)> = Vec::new();
-        for segs in loops {
+        for (segs, order) in loops.iter().zip(orders) {
             let count = segs.len();
             let mut rings = Vec::with_capacity(count);
-            for seg in segs {
+            for (index, seg) in segs.iter().enumerate() {
                 rings.push(match seg.ends() {
                     Some((a, _)) if a.x > 0.0 => {
                         let circle = self.swept_circle(a)?;
-                        Some(self.edge(circle, EdgeSpan::Ring))
+                        Some(self.edge(circle, EdgeSpan::Ring, order.lateral(index, 0)))
                     }
                     _ => None,
                 });
@@ -608,7 +635,9 @@ impl Builder {
                     }
                 }
                 chain.0 = chain.0.max(seg.reach());
-                chain.1.push(self.face(surface, sense, bounds));
+                chain
+                    .1
+                    .push(self.face(order.side(index, 0), surface, sense, bounds));
             }
             if !chain.1.is_empty() {
                 shells.push(chain);
@@ -648,6 +677,7 @@ impl Builder {
         k: usize,
         from: VertexIx,
         to: VertexIx,
+        source: EdgeSource,
     ) -> Result<(EdgeIx, Sense), BuildError> {
         // In a meridian plane, counter-clockwise in `(ρ, h)` is
         // counter-clockwise about `-turning`.
@@ -668,7 +698,10 @@ impl Builder {
                     range: (0.0, (end - start).norm()),
                     vertices: [from, to],
                 };
-                Ok((self.edge(BrepCurve::Line(line), span), Sense::Forward))
+                Ok((
+                    self.edge(BrepCurve::Line(line), span, source),
+                    Sense::Forward,
+                ))
             }
             Mer::Arc {
                 center,
@@ -693,7 +726,7 @@ impl Builder {
                     range: (low, low + sweep),
                     vertices,
                 };
-                Ok((self.edge(BrepCurve::Circle(circle), span), sense))
+                Ok((self.edge(BrepCurve::Circle(circle), span, source), sense))
             }
             Mer::Circle {
                 center,
@@ -703,21 +736,29 @@ impl Builder {
                 let circle = Circle::new(in_plane(self, center)?, radius)
                     .map_err(|_| BuildError::Geometry("degenerate meridian circle"))?;
                 let sense = if ccw { Sense::Forward } else { Sense::Reversed };
-                Ok((self.edge(BrepCurve::Circle(circle), EdgeSpan::Ring), sense))
+                Ok((
+                    self.edge(BrepCurve::Circle(circle), EdgeSpan::Ring, source),
+                    sense,
+                ))
             }
         }
     }
 
     /// A partial turn of `angle`: swept faces bounded by swept arcs and by
     /// the profile's copies in the two meridian planes, and the two caps.
-    fn partial(&mut self, loops: &[Vec<Mer>], angle: f64) -> Result<(), BuildError> {
+    fn partial(
+        &mut self,
+        loops: &[Vec<Mer>],
+        orders: &[LoopOrder],
+        angle: f64,
+    ) -> Result<(), BuildError> {
         let mut faces = Vec::new();
         let mut start_cap = Vec::with_capacity(loops.len());
         let mut end_cap = Vec::with_capacity(loops.len());
-        for segs in loops {
+        for (segs, order) in loops.iter().zip(orders) {
             let count = segs.len();
             let mut corners: Vec<Corner> = Vec::with_capacity(count);
-            for seg in segs {
+            for (index, seg) in segs.iter().enumerate() {
                 let Some((a, _)) = seg.ends() else { continue };
                 corners.push(if a.x > 0.0 {
                     let vertices = [self.vertex(self.at(a, 0)), self.vertex(self.at(a, 1))];
@@ -728,7 +769,7 @@ impl Builder {
                     };
                     Corner {
                         vertices,
-                        arc: Some(self.edge(circle, span)),
+                        arc: Some(self.edge(circle, span, order.lateral(index, 0))),
                     }
                 } else {
                     let vertex = self.vertex(self.at(a, 0));
@@ -749,12 +790,15 @@ impl Builder {
                         corners[(index + 1) % count].vertices,
                     ),
                 };
-                let (start_edge, sense) = self.meridian_edge(seg, 0, from[0], to[0])?;
+                let (start_edge, sense) =
+                    self.meridian_edge(seg, 0, from[0], to[0], order.start(index))?;
                 // A stretch of the axis is one edge shared by both caps.
                 let end_edge = if seg.on_axis() {
+                    self.lineage.edges[start_edge.0].push(order.end(index));
                     start_edge
                 } else {
-                    self.meridian_edge(seg, 1, from[1], to[1])?.0
+                    self.meridian_edge(seg, 1, from[1], to[1], order.end(index))?
+                        .0
                 };
                 start_uses.push(use_of(start_edge, sense));
                 end_uses.push(use_of(end_edge, sense.flipped()));
@@ -778,7 +822,7 @@ impl Builder {
                     uses.push(use_of(start_edge, sense.flipped()));
                     vec![uses]
                 };
-                faces.push(self.face(surface, face_sense, bounds));
+                faces.push(self.face(order.side(index, 0), surface, face_sense, bounds));
             }
             // Seen from outside, the end cap shows the profile mirrored.
             end_uses.reverse();
@@ -799,8 +843,13 @@ impl Builder {
         let end_plane = cap(self, 1)?;
         let end_plane = self.surface(end_plane);
         // Material lies ahead of the start plane and behind the end plane.
-        faces.push(self.face(start_plane, Sense::Reversed, start_cap));
-        faces.push(self.face(end_plane, Sense::Forward, end_cap));
+        faces.push(self.face(
+            FaceSource::StartCap,
+            start_plane,
+            Sense::Reversed,
+            start_cap,
+        ));
+        faces.push(self.face(FaceSource::EndCap, end_plane, Sense::Forward, end_cap));
         self.brep.solids.push(BrepSolid {
             outer: BrepShell { faces },
             cavities: Vec::new(),

@@ -15,6 +15,20 @@
 //! [`sweep_profile`] carries the profile along a tangent-continuous path of
 //! lines and circular arcs, one extrusion or partial revolve per piece,
 //! assembled into one solid.
+//!
+//! [`extrude_traced`] adds two-sided and symmetric extents and drafted
+//! sides (planes and cones) to the extrusion, and [`extrude_wall_traced`]
+//! extrudes a wall along the outline. The profile operations under them are
+//! [`mitre_profile`], which keeps every segment and its corners, and
+//! [`offset_profile`] and [`stroke_profile`], which round the corners that
+//! open and trim the ones that close.
+//!
+//! The `_traced` generators also return the [`Lineage`] of the solid: the
+//! profile segment and path piece every face and edge comes from.
+//!
+//! A profile is accepted only when certified distances between its actual
+//! curves separate its loops and segments, and certified winding numbers
+//! nest its holes; inside the numerical guard band it is refused.
 
 use core::fmt;
 
@@ -29,21 +43,40 @@ use crate::brep::{
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 
+mod draft;
+mod lineage;
+mod offset;
+mod planar;
 mod profile;
 mod revolve;
 mod revolved;
 mod sweep;
 
-pub use revolve::{RevolveAxis, RevolveSweep, revolve_profile};
+pub use draft::{Draft, DraftPlane, ExtrudeExtent, Extrusion, extrude_traced, mitre_profile};
+pub use lineage::{EdgeSource, FaceSource, Generated, Lineage, Lowering, lowered_entities};
+pub use offset::{
+    OffsetOrigin, OffsetRegion, extrude_wall_traced, offset_profile, stroke_profile, wall_profiles,
+};
+pub use revolve::{RevolveAxis, RevolveSweep, revolve_profile, revolve_traced};
 pub use revolved::{cone, sphere, torus};
-pub use sweep::{PathPiece, sweep_profile};
+pub use sweep::{PathPiece, sweep_profile, sweep_traced};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_draft;
+#[cfg(test)]
+mod tests_lineage;
+#[cfg(test)]
+mod tests_offset;
+#[cfg(test)]
+mod tests_profile;
 #[cfg(test)]
 mod tests_revolve;
 #[cfg(test)]
 mod tests_sweep;
 
+use lineage::LoopOrder;
+use profile::Outline;
 pub(crate) use profile::Seg;
 
 /// One segment of a closed profile loop, starting where the previous
@@ -143,7 +176,8 @@ pub enum BuildError {
         /// Offending loop.
         loop_index: usize,
     },
-    /// Two segments of one loop cross, touch, or overlap.
+    /// Two segments of one loop cross, touch, overlap, or come closer than
+    /// the modelling guard band away from a shared vertex.
     SelfIntersection {
         /// Offending loop.
         loop_index: usize,
@@ -152,7 +186,8 @@ pub enum BuildError {
         /// Second segment.
         second: usize,
     },
-    /// Two different loops cross or touch.
+    /// Two different loops cross, touch, or come closer than the modelling
+    /// guard band.
     LoopsIntersect {
         /// First loop.
         first_loop: usize,
@@ -171,6 +206,35 @@ pub enum BuildError {
         /// Second hole.
         second: usize,
     },
+    /// Whether one loop lies inside another could not be certified.
+    UndecidedNesting {
+        /// First loop.
+        first_loop: usize,
+        /// Second loop.
+        second_loop: usize,
+    },
+    /// An arc meets its neighbour at an angle where a mitred offset was
+    /// asked for: the edge swept by the corner of a drafted extrusion would
+    /// not be a line.
+    CornerNotMitred {
+        /// Offending loop.
+        loop_index: usize,
+        /// Vertex of the loop: the start of the segment of that index.
+        vertex: usize,
+    },
+    /// Along a mitred offset or a draft, a segment shrinks to nothing or
+    /// meets another part of the outline.
+    SectionCollapses {
+        /// Offending loop.
+        loop_index: usize,
+        /// Offending segment.
+        segment: usize,
+    },
+    /// The trim of an offset outline could not be certified: at this
+    /// distance features touch, coincide, or have only just vanished.
+    OffsetUndecided,
+    /// Nothing is left of a region eroded by this distance.
+    OffsetVanishes,
     /// The frame-to-model construction produced invalid geometry.
     Geometry(&'static str),
     /// A revolve axis has a non-finite point or a direction that is not
@@ -292,6 +356,15 @@ pub fn cylinder(frame: &Frame, radius: f64, height: f64) -> Result<Brep, BuildEr
 
 /// Sweep `profile` by `height` along `frame.z` into one solid.
 pub fn extrude_profile(frame: &Frame, profile: &Profile, height: f64) -> Result<Brep, BuildError> {
+    Ok(extrude_straight(frame, profile, height)?.brep)
+}
+
+/// [`extrude_profile`] with the sources of the faces and edges.
+fn extrude_straight(
+    frame: &Frame,
+    profile: &Profile,
+    height: f64,
+) -> Result<Generated, BuildError> {
     let height = positive(height, "extrusion height")?;
     if !crate::check::finite_point(frame.origin())
         || !crate::check::finite_point(frame.x())
@@ -299,15 +372,19 @@ pub fn extrude_profile(frame: &Frame, profile: &Profile, height: f64) -> Result<
     {
         return Err(BuildError::InvalidFrame);
     }
-    let loops = profile::normalize(profile)?;
+    let loops = profile::outlines(profile)?;
     let mut builder = Builder {
         frame: *frame,
         height,
         brep: Brep::default(),
+        lineage: Lineage::default(),
         cylinders: Vec::new(),
     };
     builder.sweep(&loops)?;
-    Ok(builder.brep)
+    Ok(Generated {
+        brep: builder.brep,
+        lineage: builder.lineage,
+    })
 }
 
 /// Edges generated for one profile segment.
@@ -322,6 +399,7 @@ struct Builder {
     frame: Frame,
     height: f64,
     brep: Brep,
+    lineage: Lineage,
     /// Interned cylinders by exact `(cx, cy, r)` bits.
     cylinders: Vec<([u64; 3], SurfaceIx)>,
 }
@@ -349,7 +427,8 @@ impl Builder {
         VertexIx(self.brep.vertices.len() - 1)
     }
 
-    fn edge(&mut self, curve: BrepCurve, span: EdgeSpan) -> EdgeIx {
+    fn edge(&mut self, curve: BrepCurve, span: EdgeSpan, source: EdgeSource) -> EdgeIx {
+        self.lineage.edges.push(vec![source]);
         let curve = self.curve(curve);
         self.brep.edges.push(BrepEdge {
             curve,
@@ -359,7 +438,14 @@ impl Builder {
         EdgeIx(self.brep.edges.len() - 1)
     }
 
-    fn face(&mut self, surface: SurfaceIx, sense: Sense, loops: Vec<Vec<EdgeUse>>) -> FaceIx {
+    fn face(
+        &mut self,
+        source: FaceSource,
+        surface: SurfaceIx,
+        sense: Sense,
+        loops: Vec<Vec<EdgeUse>>,
+    ) -> FaceIx {
+        self.lineage.faces.push(vec![source]);
         self.brep.faces.push(BrepFace {
             surface,
             sense,
@@ -374,6 +460,7 @@ impl Builder {
         a: Point3,
         b: Point3,
         ends: [VertexIx; 2],
+        source: EdgeSource,
     ) -> Result<EdgeIx, BuildError> {
         let line = Line::new(a, b - a).map_err(|_| BuildError::Geometry("degenerate line edge"))?;
         let length = (b - a).norm();
@@ -383,6 +470,7 @@ impl Builder {
                 range: (0.0, length),
                 vertices: ends,
             },
+            source,
         ))
     }
 
@@ -403,66 +491,75 @@ impl Builder {
         Ok(surface)
     }
 
+    /// Edge of a segment at height `level` between vertices `ends`, and the
+    /// sense in which the profile traverses it.
+    fn level_edge(
+        &mut self,
+        seg: Seg,
+        level: f64,
+        ends: [VertexIx; 2],
+        source: EdgeSource,
+    ) -> Result<(EdgeIx, Sense), BuildError> {
+        let forward = |ccw: bool| if ccw { Sense::Forward } else { Sense::Reversed };
+        match seg {
+            Seg::Line { a, b } => Ok((
+                self.line_edge(self.at(a, level), self.at(b, level), ends, source)?,
+                Sense::Forward,
+            )),
+            Seg::Arc {
+                center,
+                radius,
+                ccw,
+                start: angle,
+                sweep,
+                ..
+            } => {
+                let circle = self.circle_at(center, radius, level)?;
+                let (lo, vertices) = if ccw {
+                    (angle, ends)
+                } else {
+                    let lo = angle - sweep;
+                    let lo = if lo < 0.0 {
+                        lo + crate::check::FULL_TURN
+                    } else {
+                        lo
+                    };
+                    (lo, [ends[1], ends[0]])
+                };
+                let span = EdgeSpan::Bounded {
+                    range: (lo, lo + sweep),
+                    vertices,
+                };
+                Ok((
+                    self.edge(BrepCurve::Circle(circle), span, source),
+                    forward(ccw),
+                ))
+            }
+            Seg::Circle {
+                center,
+                radius,
+                ccw,
+            } => {
+                let circle = self.circle_at(center, radius, level)?;
+                Ok((
+                    self.edge(BrepCurve::Circle(circle), EdgeSpan::Ring, source),
+                    forward(ccw),
+                ))
+            }
+        }
+    }
+
     /// Bottom and top edges of one segment between vertex pairs.
     fn segment_edges(
         &mut self,
         seg: Seg,
         start: [VertexIx; 2],
         end: [VertexIx; 2],
+        sources: [EdgeSource; 2],
     ) -> Result<SegmentEdges, BuildError> {
-        let mut edges = [EdgeIx(0); 2];
-        let mut sense = Sense::Forward;
-        for (level_index, level) in [0.0, self.height].into_iter().enumerate() {
-            edges[level_index] = match seg {
-                Seg::Line { a, b } => {
-                    let ends = [start[level_index], end[level_index]];
-                    self.line_edge(self.at(a, level), self.at(b, level), ends)?
-                }
-                Seg::Arc {
-                    center,
-                    radius,
-                    ccw,
-                    start: angle,
-                    sweep,
-                    ..
-                } => {
-                    let circle = self.circle_at(center, radius, level)?;
-                    let (lo, ends) = if ccw {
-                        (angle, [start[level_index], end[level_index]])
-                    } else {
-                        let lo = angle - sweep;
-                        let lo = if lo < 0.0 {
-                            lo + crate::check::FULL_TURN
-                        } else {
-                            lo
-                        };
-                        (lo, [end[level_index], start[level_index]])
-                    };
-                    sense = if ccw { Sense::Forward } else { Sense::Reversed };
-                    self.edge(
-                        BrepCurve::Circle(circle),
-                        EdgeSpan::Bounded {
-                            range: (lo, lo + sweep),
-                            vertices: ends,
-                        },
-                    )
-                }
-                Seg::Circle {
-                    center,
-                    radius,
-                    ccw,
-                } => {
-                    let circle = self.circle_at(center, radius, level)?;
-                    sense = if ccw { Sense::Forward } else { Sense::Reversed };
-                    self.edge(BrepCurve::Circle(circle), EdgeSpan::Ring)
-                }
-            };
-        }
-        Ok(SegmentEdges {
-            bottom: edges[0],
-            top: edges[1],
-            sense,
-        })
+        let (bottom, sense) = self.level_edge(seg, 0.0, [start[0], end[0]], sources[0])?;
+        let (top, _) = self.level_edge(seg, self.height, [start[1], end[1]], sources[1])?;
+        Ok(SegmentEdges { bottom, top, sense })
     }
 
     fn side_surface(&mut self, seg: Seg) -> Result<(SurfaceIx, Sense), BuildError> {
@@ -497,7 +594,7 @@ impl Builder {
         }
     }
 
-    fn sweep(&mut self, loops: &[Vec<Seg>]) -> Result<(), BuildError> {
+    fn sweep(&mut self, loops: &[Outline]) -> Result<(), BuildError> {
         let bottom_plane = self.surface(BrepSurface::Plane(Plane::new(self.frame)));
         let top_frame = self
             .frame
@@ -505,8 +602,9 @@ impl Builder {
         let top_plane = self.surface(BrepSurface::Plane(Plane::new(top_frame)));
         let mut top_loops = Vec::with_capacity(loops.len());
         let mut bottom_loops = Vec::with_capacity(loops.len());
-        let mut side_faces: Vec<(SurfaceIx, Sense, Vec<Vec<EdgeUse>>)> = Vec::new();
-        for segs in loops {
+        let mut side_faces: Vec<(FaceSource, SurfaceIx, Sense, Vec<Vec<EdgeUse>>)> = Vec::new();
+        for (order, outline) in LoopOrder::of(loops, false).into_iter().zip(loops) {
+            let segs = &outline.segs;
             // Vertex pair (bottom, top) at the start of each segment.
             let starts: Vec<[VertexIx; 2]> = segs
                 .iter()
@@ -533,6 +631,7 @@ impl Builder {
                         range: (0.0, self.height),
                         vertices: [bottom, top],
                     },
+                    order.lateral(index, 0),
                 ));
             }
             let mut top_uses = Vec::with_capacity(segs.len());
@@ -548,7 +647,8 @@ impl Builder {
                         verticals.get(next).copied(),
                     )
                 };
-                let edges = self.segment_edges(*seg, start, end)?;
+                let edges =
+                    self.segment_edges(*seg, start, end, [order.start(index), order.end(index)])?;
                 let (surface, sense) = self.side_surface(*seg)?;
                 let use_ = |edge, sense| EdgeUse { edge, sense };
                 let side_loops = match (vertical_start, vertical_end) {
@@ -563,18 +663,23 @@ impl Builder {
                         vec![use_(edges.top, edges.sense.flipped())],
                     ],
                 };
-                side_faces.push((surface, sense, side_loops));
+                side_faces.push((order.side(index, 0), surface, sense, side_loops));
                 top_uses.push(use_(edges.top, edges.sense));
                 bottom_loops_push(&mut bottom_loops, index, edges.bottom, edges.sense);
             }
             top_loops.push(top_uses);
         }
         let mut faces = vec![
-            self.face(bottom_plane, Sense::Reversed, bottom_loops),
-            self.face(top_plane, Sense::Forward, top_loops),
+            self.face(
+                FaceSource::StartCap,
+                bottom_plane,
+                Sense::Reversed,
+                bottom_loops,
+            ),
+            self.face(FaceSource::EndCap, top_plane, Sense::Forward, top_loops),
         ];
-        for (surface, sense, side_loops) in side_faces {
-            faces.push(self.face(surface, sense, side_loops));
+        for (source, surface, sense, side_loops) in side_faces {
+            faces.push(self.face(source, surface, sense, side_loops));
         }
         self.brep.solids.push(BrepSolid {
             outer: BrepShell { faces },

@@ -220,7 +220,7 @@ Pin: Section owner tests and `crates/kernel/tests/lifecycle/*`. Missing: public 
 
 Pin: `crates/kernel/src/solid.rs` owner tests. Missing: lowering of every valid neutral solid (rotated frames, tangent arc joins, loops winding a cylinder). Dependencies: the general materialization path in `crates/kmodel`.
 - [open] <!-- frontier-key: variant::SolidRefusal::AssemblyRejected --> `variant::SolidRefusal::AssemblyRejected` @ `crates/kernel/src/solid.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::CandidateTopologyInvalid --> `variant::SolidRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/solid.rs`
-- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::InvalidRegion --> `variant::SolidRefusal::InvalidRegion` @ `crates/kernel/src/solid.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::InvalidRegion --> `variant::SolidRefusal::InvalidRegion` @ `crates/kernel/src/solid.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::SeveralSolids --> `variant::SolidRefusal::SeveralSolids` @ `crates/kernel/src/solid.rs`
 
 ### STEP
 

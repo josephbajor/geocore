@@ -338,6 +338,10 @@ pub use iter::{
     BodyIds, CurveIds, EdgeIds, FaceIds, FinIds, LoopIds, PartIds, PcurveIds, RegionIds, ShellIds,
     SurfaceIds, VertexIds,
 };
+pub use kmodel::build::{
+    Draft as ExtrudeDraft, DraftPlane, EdgeSource as GeneratedEdgeSource, ExtrudeExtent,
+    FaceSource as GeneratedFaceSource, OffsetOrigin as OutlineFeature,
+};
 pub use localop::{
     DraftFacesRequest, LocalOpCreated, LocalOpOutcome, LocalOpRefusal, MoveFacesRequest,
     ReplaceFaceRequest,
@@ -394,8 +398,8 @@ pub use shell::{
     OffsetFacesRequest, ShellBodyRequest, ShellCreated, ShellOutcome, ShellRefusal, ShellSide,
 };
 pub use solid::{
-    ExtrudeRegionRequest, PlanarRegion, RegionFault, RegionFaultKind, RegionSegment, RevolveExtent,
-    RevolveRegionRequest, SolidOutcome, SolidRefusal,
+    ExtrudeRegionRequest, GeneratedLineage, PlanarRegion, RegionFault, RegionFaultKind,
+    RegionSegment, RevolveExtent, RevolveRegionRequest, SolidOutcome, SolidRefusal,
 };
 pub use step::{
     ExportStepRequest, ExportStepResult, ImportStepRequest, ImportStepResult, StepExportOutcome,
@@ -405,8 +409,8 @@ pub use sweep::{
     SweepOutcome, SweepPathFaultKind, SweepPathSegment, SweepRefusal, SweepRegionRequest,
 };
 pub use tessellation::{
-    BodyMesh, BodyMeshOutcome, EdgePolyline, FaceTriangleRange, MeshBodyRequest, MeshOptions,
-    MeshRefusal, MeshedBody, TessellateBodyRequest,
+    BodyMesh, BodyMeshOutcome, EdgePolyline, FaceTriangleRange, MESH_BODY_WORK, MeshBodyRequest,
+    MeshOptions, MeshRefusal, MeshedBody, TessellateBodyRequest,
 };
 pub use transform::{
     CircularPatternRequest, LinearPatternRequest, MAX_PATTERN_INSTANCES, MirrorBodyRequest,

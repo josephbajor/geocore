@@ -489,28 +489,3 @@ fn loops_that_leave_their_planar_face_are_refused() {
         ));
     }
 }
-
-/// Reproducer for `build::profile`: a hole whose test point (its rightmost
-/// one) lies exactly on the chord of an outer arc is inside the outline but
-/// refused, because the arc's half turn there takes the sign of a zero.
-/// When the builder is fixed this test fails and should be deleted.
-#[test]
-fn the_profile_builder_refuses_a_hole_on_an_arcs_chord() {
-    let arc = |x: f64, y: f64| ProfileSegment::Arc {
-        to: Point2::new(x, 0.0),
-        center: Point2::new(0.0, y),
-        ccw: true,
-    };
-    let plate = |y: f64| Profile {
-        outer: vec![arc(-3.0, 0.0), arc(3.0, 1.0)],
-        holes: vec![vec![ProfileSegment::Circle {
-            center: Point2::new(0.0, y),
-            radius: 0.5,
-        }]],
-    };
-    assert!(build::extrude_profile(&Frame::world(), &plate(-0.01), 1.0).is_ok());
-    assert_eq!(
-        build::extrude_profile(&Frame::world(), &plate(0.0), 1.0),
-        Err(build::BuildError::HoleOutsideOuter { hole: 0 })
-    );
-}
