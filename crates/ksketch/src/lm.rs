@@ -38,6 +38,34 @@ pub(crate) struct Outcome {
     pub(crate) flips: Vec<BranchFlip>,
 }
 
+impl Outcome {
+    /// The present configuration, with its residuals.
+    pub(crate) fn solved(sys: &System) -> Self {
+        let rows = eval_active(sys, &vec![true; sys.groups.len()], &sys.x0);
+        let (max_residual, residual_norm) =
+            rows.map_or((f64::INFINITY, f64::INFINITY), |r| residual_stats(&r));
+        Self {
+            max_residual,
+            residual_norm,
+            ..Self::nothing(sys)
+        }
+    }
+
+    /// The present configuration before anything was evaluated.
+    pub(crate) fn nothing(sys: &System) -> Self {
+        Self {
+            x: sys.x0.clone(),
+            status: SolveStatus::Solved,
+            iterations: 0,
+            max_residual: 0.0,
+            residual_norm: 0.0,
+            ops: 0,
+            substeps: 0,
+            flips: Vec::new(),
+        }
+    }
+}
+
 /// Per-row residual offsets: the solved system is `F(x) - shift = 0`.
 /// Indexed by group, then row within the group; empty means no shift.
 pub(crate) type Shift = [[f64; 2]];
@@ -206,17 +234,48 @@ pub(crate) enum Mode {
     Predict,
 }
 
-/// Solves `F(x) - shift = 0` over the active groups from `x0`. Unknowns
-/// outside any unsatisfied component are returned bit-identical.
-pub(crate) fn solve_system(
-    sys: &System,
+/// A system with the options it is solved under, and the factorizations of
+/// its components, whose order and pattern the next solve reuses.
+pub(crate) struct Solver<'a> {
+    sys: &'a System,
+    opts: &'a SolveOptions,
+    factors: Vec<Option<Kkt>>,
+}
+
+impl<'a> Solver<'a> {
+    pub(crate) fn new(sys: &'a System, opts: &'a SolveOptions) -> Self {
+        Self {
+            sys,
+            opts,
+            factors: Vec::new(),
+        }
+    }
+
+    /// Solves `F(x) - shift = 0` over the active groups from `x0`. Unknowns
+    /// outside any unsatisfied component are returned bit-identical.
+    pub(crate) fn solve(
+        &mut self,
+        active: &[bool],
+        x0: &[f64],
+        shift: &Shift,
+        mode: Mode,
+    ) -> Outcome {
+        solve_system(self, active, x0, shift, mode)
+    }
+}
+
+fn solve_system(
+    solver: &mut Solver<'_>,
     active: &[bool],
     x0: &[f64],
-    weights: Option<&[f64]>,
-    opts: &SolveOptions,
     shift: &Shift,
     mode: Mode,
 ) -> Outcome {
+    let Solver {
+        sys,
+        opts,
+        ref mut factors,
+    } = *solver;
     let tol = opts.residual_tolerance * sys.scale;
     let fail = |cause, x: &[f64], iterations| Outcome {
         x: x.to_vec(),
@@ -250,7 +309,9 @@ pub(crate) fn solve_system(
     let mut iterations = 0;
     let mut ops = 0;
     let mut status = SolveStatus::Solved;
-    for (groups, vars) in components(sys, active, &rows) {
+    let parts = components(sys, active, &rows);
+    factors.resize_with(parts.len(), || None);
+    for ((groups, vars), factor) in parts.into_iter().zip(factors) {
         let satisfied = groups
             .iter()
             .flat_map(|&gi| rows.get(ranges.of(gi)).unwrap_or(&[]))
@@ -262,11 +323,10 @@ pub(crate) fn solve_system(
             sys,
             groups: &groups,
             vars: &vars,
-            weights,
             tol,
             shift,
         };
-        let (result, used, spent) = comp.run(&mut x, limit);
+        let (result, used, spent) = comp.run(&mut x, limit, factor);
         iterations += used;
         ops += spent;
         if let Err(cause) = result {
@@ -299,14 +359,43 @@ pub(crate) fn solve_system(
 }
 
 fn radii_positive(sys: &System, x: &[f64]) -> bool {
-    x.iter().skip(2 * sys.points.len()).all(|&r| r > 0.0)
+    let at = |v: &usize| x.get(*v).is_some_and(|r| *r > 0.0);
+    sys.positive.iter().all(at)
+}
+
+/// Size of the displacement of [`nudged`], relative to the coordinates'
+/// spread.
+const NUDGE: f64 = 1e-2;
+
+/// `x` with every coordinate displaced a little, by a fixed pattern without
+/// symmetry: a start off any singular configuration (points in a line)
+/// that `x` may be on exactly.
+pub(crate) fn nudged(sys: &System, x: &[f64]) -> Vec<f64> {
+    let mut length = vec![false; x.len()];
+    for &v in &sys.positive {
+        if let Some(slot) = length.get_mut(v) {
+            *slot = true;
+        }
+    }
+    let coordinates = || x.iter().zip(&length).filter(|(_, l)| !**l).map(|(v, _)| *v);
+    let low = coordinates().fold(f64::INFINITY, f64::min);
+    let high = coordinates().fold(f64::NEG_INFINITY, f64::max);
+    let size = NUDGE * if high > low { high - low } else { sys.scale };
+    let mut state = 0x9E37_79B9_u32;
+    x.iter()
+        .zip(&length)
+        .map(|(v, l)| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = f64::from(state >> 8) / f64::from(1_u32 << 24) - 0.5;
+            if *l { *v } else { v + size * r }
+        })
+        .collect()
 }
 
 struct Component<'a> {
     sys: &'a System,
     groups: &'a [usize],
     vars: &'a [usize],
-    weights: Option<&'a [f64]>,
     tol: f64,
     shift: &'a Shift,
 }
@@ -385,37 +474,23 @@ impl Component<'_> {
         Some(Linearization { f, rows })
     }
 
-    fn sqrt_weight(&self, j: usize) -> f64 {
-        let var = self.vars.get(j).copied().unwrap_or(usize::MAX);
-        self.weights
-            .and_then(|w| w.get(var))
-            .copied()
-            .unwrap_or(1.0)
-            .sqrt()
-    }
-
-    /// Rows with columns divided by the square-root weights.
-    fn scaled_rows(&self, lin: &Linearization) -> Vec<SparseRow> {
-        lin.rows
-            .iter()
-            .map(|r| SparseRow {
-                cols: r.cols.clone(),
-                vals: r
-                    .cols
-                    .iter()
-                    .zip(&r.vals)
-                    .map(|(&c, v)| v / self.sqrt_weight(c))
-                    .collect(),
-            })
-            .collect()
-    }
-
-    fn step(&self, lin: &Linearization, lambda: f64, sparse: bool, ops: &mut u64) -> Vec<f64> {
+    fn step(
+        &self,
+        lin: &Linearization,
+        lambda: f64,
+        factor: &mut Option<Kkt>,
+        ops: &mut u64,
+    ) -> Vec<f64> {
         let n = self.vars.len();
-        let scaled = self.scaled_rows(lin);
-        let dz = match sparse {
+        match self.sparse() {
             true => {
-                let mut factor = Kkt::new(&scaled, n, lambda, SPARSE_DROP_TOLERANCE, &[]);
+                let again = factor
+                    .as_ref()
+                    .and_then(|f| f.again(&lin.rows, lambda, &[]));
+                let factor = factor.insert(match again {
+                    Some(again) => again,
+                    None => Kkt::new(&lin.rows, n, lambda, SPARSE_DROP_TOLERANCE, &[]),
+                });
                 let mut x = vec![0.0; n];
                 x.extend(lin.f.iter().map(|v| -v));
                 factor.solve(&mut x);
@@ -427,7 +502,7 @@ impl Component<'_> {
                 let m = lin.f.len();
                 let mut b: Vec<f64> = lin.f.iter().map(|v| -v).collect();
                 let mut cols = vec![vec![0.0; m]; n];
-                for (i, row) in scaled.iter().enumerate() {
+                for (i, row) in lin.rows.iter().enumerate() {
                     for (&c, v) in row.cols.iter().zip(&row.vals) {
                         if let Some(entry) = cols.get_mut(c).and_then(|col| col.get_mut(i)) {
                             *entry = *v;
@@ -448,28 +523,31 @@ impl Component<'_> {
                 *ops += spent;
                 dz
             }
-        };
-        dz.iter()
-            .enumerate()
-            .map(|(j, v)| v / self.sqrt_weight(j))
-            .collect()
+        }
+    }
+
+    fn sparse(&self) -> bool {
+        self.vars.len() > STEP_DENSE_LIMIT
     }
 
     /// Runs LM in place on `x`; returns the result, steps used, and ops.
-    fn run(&self, x: &mut [f64], max_iterations: usize) -> (Result<(), StallCause>, usize, u64) {
+    fn run(
+        &self,
+        x: &mut [f64],
+        max_iterations: usize,
+        factor: &mut Option<Kkt>,
+    ) -> (Result<(), StallCause>, usize, u64) {
         let Some(mut lin) = self.linearize(x) else {
             return (Err(StallCause::NonFinite), 0, 0);
         };
-        let sparse = self.vars.len() > STEP_DENSE_LIMIT;
         let mut ops = 0;
         let mut cost: f64 = lin.f.iter().map(|v| v * v).sum();
         let mut lambda = 0.0;
         let mut col_norms = vec![0.0; self.vars.len()];
         for row in &lin.rows {
             for (&c, v) in row.cols.iter().zip(&row.vals) {
-                let sw = self.sqrt_weight(c);
                 if let Some(slot) = col_norms.get_mut(c) {
-                    *slot += (v / sw) * (v / sw);
+                    *slot += v * v;
                 }
             }
         }
@@ -488,14 +566,14 @@ impl Component<'_> {
                 return (Err(StallCause::IterationLimit), used, ops);
             }
             used += 1;
-            let dx = self.step(&lin, lambda, sparse, &mut ops);
+            let dx = self.step(&lin, lambda, factor, &mut ops);
             if lambda == 0.0 && lin.predicted_decrease(&dx) <= STATIONARY_DECREASE * cost {
                 // Gauss-Newton predicts no progress with the residual above
                 // tolerance. The dense step is a least-squares step, so this
                 // is a least-squares minimum of an unsatisfiable system; the
                 // sparse step ignores dropped (dependent) rows, so it only
                 // stops at a stationary point and otherwise damps.
-                if !sparse || lin.stationary(self.vars.len()) {
+                if !self.sparse() || lin.stationary(self.vars.len()) {
                     return (Err(StallCause::NoDescent), used, ops);
                 }
                 lambda = lambda0;

@@ -5,10 +5,11 @@ parametric sketch, geometric constraint solver, and closed-profile
 extraction feeding extrude/revolve.
 
 Status: 26 base + 21 extended constraint kinds on lines, arcs, circles,
-ellipses, and splines; fillets, chamfers, chain offsets, patterns, driven
-dimensions; branch-preserving min-norm LM with sparse steps; rank-certified
-diagnosis; certified profile extraction. `kfeature` sketch features take
-lines, arcs, and circles and refuse the rest typed.
+ellipses, and splines; certified curve intersections; split, trim, extend,
+fillets, chamfers, (self-trimming) chain offsets, patterns, driven
+dimensions; branch-preserving min-norm LM, decomposed into parts and
+clusters; dragging to the nearest admissible configuration; rank-certified
+diagnosis; certified profile extraction.
 
 ## Contract — model
 
@@ -29,6 +30,21 @@ lines, arcs, and circles and refuse the rest typed.
   adds one dimension per run of tangent joints. All are atomic and add as
   many equations as unknowns. Refusals: `NoDerivedGeometry`,
   `UnsupportedEntity`.
+- `ksketch::loops`: `offset_loops` is `offset_chain` for offsets that cross
+  themselves: the parallels are cut where they meet and what is nearer to
+  the chain than the distance goes; one `OffsetLoop` per part left, each
+  editable by `set_chain_offset` (which keeps the topology).
+- `ksketch::intersect`: `intersections(a, b)` returns every `Meeting` of two
+  curves' spans, each with a point, a proven bound, its parameters, the curve
+  ends it lies on, and its kind (crossing or contact). Subdivision proves
+  each cell apart, one crossing (disjoint direction cones), or one contact
+  (disjoint curvature ranges); the rest is `AmbiguousIntersection`.
+- `ksketch::recut`: `split`, `trim`, `extend` keep the id of the surviving
+  piece, carry constraints along (those measuring the old extent move to a
+  construction stand-in), pin new ends to the cutting curve, and add as many
+  equations as unknowns; `CurveEdit` lists what was added and removed.
+  Splines split at interior through-points only. Refusals:
+  `NoIntersection`, `AmbiguousIntersection`, `UnsupportedEntity`.
 - `space_on_circle`, `space_evenly`: chains of `Rotated` / `EqualOffset`.
 - Edits are atomic and typed (`SketchError`, `ClassifiedError`, codes in
   `ksketch::error_code::ALL`). Removing an entity cascades its constraints;
@@ -75,8 +91,17 @@ lines, arcs, and circles and refuse the rest typed.
   are positive; otherwise `NotConverged { IterationLimit | NoDescent |
   NonFinite | NonPositiveRadius | BranchFlip }` with the sketch
   bit-identical.
-- `drag` weights the dragged point by `DRAG_WEIGHT` and moves its target
-  from the current position to the requested one.
+- Decomposition: independent parts are solved and diagnosed on their own;
+  within a part, clusters are eliminated orthogonally before the coupled
+  rest; the elimination order is kept between iterations.
+- `drag_points` (`ksketch::drag`): `Reached` with the targets as equations
+  (least motion of the rest), else `Nearest`: a constrained local minimum of
+  the distance to the targets (inertia-checked), else `Stopped` at the last
+  admissible place or `Unsolved`. Branch rules 1-3 hold throughout.
+- Recoveries (`ksketch::solve`): violated span conditions are first solved
+  as equations (the point lands on the end); a failed solve is retried from a
+  displaced start (singular starts); a failure whose only solution has a
+  tangency or distance on its other side becomes `BranchFlip::Side`.
 - Components above 64 unknowns take the min-norm step from a sparse
   `L D L^T` of the saddle matrix `[I J^T; J -lambda]` in minimum-degree
   order (dependent rows dropped); `SolveReport::factorization_ops` counts
@@ -153,21 +178,19 @@ Unit tests in `cargo test -p ksketch` (lib target, ~10 s debug):
 - Linear algebra: `tests::linalg::min_norm_solutions_match_closed_form`,
   `tests::linalg::zero_columns_get_bit_exact_zero_steps`,
   `tests::linalg::row_basis_rank_and_membership`.
-- Closed-form solves: `tests::solve::triangle_from_three_sides_matches_law_of_cosines`,
-  `tests::solve::rectangle_corners_are_exact_and_fully_constrained`,
-  `tests::solve::line_tangent_to_circle_from_external_point`,
-  `tests::solve::tangent_circles_external_and_internal`,
-  `tests::solve::slot_with_radius_and_length_dimensions`,
-  `tests::solve::symmetric_point_is_the_reflection`,
-  `tests::solve::angle_dimension_across_the_range`,
-  `tests::solve::single_constraint_closed_forms`,
-  `tests::solve::equal_radius_and_diameter_set_radii`.
-- Movement and atomicity: `tests::solve::length_edit_moves_only_along_the_null_space_minimum`,
-  `tests::solve::drag_projects_onto_the_constraint_set`,
-  `tests::solve::drag_prefers_moving_other_geometry`,
-  `tests::solve::unsolvable_sketch_leaves_coordinates_bit_identical`,
-  `tests::solve::degenerate_direction_fails_closed_without_moving`,
-  `tests::solve::already_satisfied_sketch_takes_no_steps_and_does_not_move`.
+- Closed-form solves, movement, atomicity: `tests::solve::*` (law of cosines,
+  tangents from a point, slot, reflection, angles across the range; least
+  motion along the null space; failed solves bit-identical).
+- Intersections: `tests::intersect::*` (closed forms;
+  `random_pairs_hide_nothing_and_invent_nothing` against dense sampling).
+- Split, trim, extend: `tests::recut::*` (hand-computed ends, areas, random
+  edits re-solved). Self-crossing offsets: `tests::loops::*` (areas, and
+  `random_stars_keep_exactly_what_is_far_enough_inside`).
+- Dragging: `tests::drag::*` (four-bar coupler curve, nearest points,
+  `random_frameworks_hold_and_end_nearest`; times: `drag_times`, ignored).
+- Decomposition: `tests::decompose::*` (verdicts against one dense basis),
+  `tests::large::*` (known coordinates; times: `family_times`,
+  `conflict_times`, ignored). Recoveries: `tests::recovery::*`.
 - Determinism: `tests::solve::solving_is_bit_deterministic_and_survives_snapshot_rebuild`.
 - Extended kinds: `tests::constraints::*` (span clamping, segment
   clamping, arc length, equal angle, signed distance and offset, sided
@@ -211,21 +234,23 @@ Unit tests in `cargo test -p ksketch` (lib target, ~10 s debug):
 
 ## Open items
 
-- Conflict verdicts are first-order at the reached least-squares point: a
-  satisfiable sketch stuck on a singular manifold (e.g. an exactly
-  collinear start) can still be reported conflicting.
-- Conflict sets are minimal to first order: for a contradiction of several
-  percent, dropping a weakly coupled member may not make the rest solvable.
+- Conflict verdicts are first-order at the reached least-squares point,
+  sought from the start and from one displaced start only.
+- Conflict sets lose members without which the rest still fails, tested by
+  solving; a local solve that stalls keeps a member that is not needed.
 - Large-component (> 200 unknowns) rank and freedom compare squared
-  distances (looser tolerances). No rigid-cluster (DR-plan) decomposition.
+  distances (looser tolerances). The residual tolerance is relative to the
+  extent, so error builds up along long strips (5e-4 at the far end of a
+  20,000-unknown truss). Dense two-dimensional meshes grow faster than
+  linearly.
 - The branch rule is a set of witnesses, not a certified path tracker: two
   flips inside one block at once pass, and components that are under- or
   over-determined or hold a point on a spline have rules 1-3 only. Edits
   that start or end within about 1e-3 of a singular configuration can stall.
-- Hinge (span) rows may stop up to one step's overshoot inside the span.
-- `kfeature` has no text form for the free-form entities, driven dimensions,
-  and the 14 newer extended kinds (saved text refuses to load), and no sweep
-  of free-form segments (`ProfileError::Unsupported`).
-- No fillet, chamfer, or offset of ellipses and splines; no trimming of
-  offset chains against themselves; no rational or higher-degree splines, no
+- `Nearest` is a local minimum. At most 16 sides are tried to explain a
+  failed solve.
+- `kfeature` does not call split, trim, extend, `offset_loops` or
+  `drag_points` yet.
+- No fillet, chamfer, or offset of ellipses and splines; no trim or extend
+  of splines; `offset_loops` refuses touching or overlapping parallels; no rational or higher-degree splines, no
   tangency inside a spline. Profile tolerance is one relative band per call.

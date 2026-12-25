@@ -44,11 +44,11 @@ pub(crate) enum Piece {
     Cubic([Pt; 4]),
 }
 
-fn along(a: Pt, k: f64, d: Pt) -> Pt {
+pub(crate) fn along(a: Pt, k: f64, d: Pt) -> Pt {
     [a[0] + k * d[0], a[1] + k * d[1]]
 }
 
-fn length(v: Pt) -> f64 {
+pub(crate) fn length(v: Pt) -> f64 {
     dot(v, v).sqrt()
 }
 
@@ -71,7 +71,7 @@ impl Piece {
     }
 
     /// Bound on the distance of any point over `[u0, u1]` from the chord.
-    fn deviation(&self, u0: f64, u1: f64) -> f64 {
+    pub(crate) fn deviation(&self, u0: f64, u1: f64) -> f64 {
         match self {
             Self::Line(..) => 0.0,
             Self::Conic { a, b, turn, .. } => {
@@ -84,7 +84,7 @@ impl Piece {
     }
 
     /// Vectors whose cone holds every derivative over `[u0, u1]`.
-    fn directions(&self, u0: f64, u1: f64) -> Vec<Pt> {
+    pub(crate) fn directions(&self, u0: f64, u1: f64) -> Vec<Pt> {
         match self {
             Self::Line(a, b) => vec![sub(*b, *a)],
             Self::Conic {
@@ -246,7 +246,7 @@ pub(crate) fn second_axis(axis: Pt, minor: f64) -> Pt {
     [-axis[1] * k, axis[0] * k]
 }
 
-fn point_chord(p: Pt, a: Pt, b: Pt) -> f64 {
+pub(crate) fn point_chord(p: Pt, a: Pt, b: Pt) -> f64 {
     let d = sub(b, a);
     let len2 = dot(d, d);
     if len2 == 0.0 {
@@ -264,7 +264,7 @@ fn sides(a: Pt, b: Pt, p: Pt, q: Pt) -> [f64; 2] {
 
 /// Distance of two chords, and by how much they cross (each chord's ends on
 /// both sides of the other's carrier), zero if they do not.
-fn chords(a: [Pt; 2], b: [Pt; 2]) -> (f64, f64) {
+pub(crate) fn chords(a: [Pt; 2], b: [Pt; 2]) -> (f64, f64) {
     let [s0, s1] = sides(a[0], a[1], b[0], b[1]);
     let [t0, t1] = sides(b[0], b[1], a[0], a[1]);
     if s0 * s1 < 0.0 && t0 * t1 < 0.0 {
@@ -283,7 +283,7 @@ const CONE_SLACK: f64 = 1e-12;
 
 /// Boundary rays `(clockwise, counter-clockwise)` of the cone spanned by
 /// `v`; `None` unless it is narrower than a half turn.
-fn cone(v: &[Pt]) -> Option<(Pt, Pt)> {
+pub(crate) fn cone(v: &[Pt]) -> Option<(Pt, Pt)> {
     let after = |a: Pt, b: Pt| cross(a, b) >= -CONE_SLACK * length(a) * length(b);
     let extreme = |ahead: &dyn Fn(Pt, Pt) -> bool| {
         v.iter()
@@ -299,7 +299,7 @@ fn cone(v: &[Pt]) -> Option<(Pt, Pt)> {
 }
 
 /// Whether two cones meet at zero only.
-fn disjoint(a: (Pt, Pt), b: (Pt, Pt)) -> bool {
+pub(crate) fn disjoint(a: (Pt, Pt), b: (Pt, Pt)) -> bool {
     let inside = |x: Pt, (r, l): (Pt, Pt)| {
         let slack = |v: Pt| CONE_SLACK * length(x) * length(v);
         // A cone of one ray holds only that direction, not its opposite.
@@ -330,7 +330,7 @@ impl Span {
 }
 
 /// Interval halvings tried before a junction or a self-check gives up.
-const MAX_HALVINGS: usize = 40;
+pub(crate) const MAX_HALVINGS: usize = 40;
 
 /// Interval pairs examined before a pair of segments counts as unresolved.
 const MAX_CELLS: usize = 200_000;
@@ -447,7 +447,7 @@ fn chains(a: &[Piece], b: &[Piece], joints: &[(bool, bool)], tol: f64, noise: f6
 /// Rounding allowance of one evaluated point, relative to its magnitude.
 const POINT_NOISE: f64 = 32.0 * f64::EPSILON;
 
-fn noise(chains: &[&[Piece]]) -> f64 {
+pub(crate) fn noise(chains: &[&[Piece]]) -> f64 {
     let reach = chains
         .iter()
         .flat_map(|c| c.iter())

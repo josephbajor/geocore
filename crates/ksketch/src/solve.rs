@@ -16,11 +16,11 @@
 //! Unknowns are partitioned into connected components through the
 //! equations; a component whose rows already satisfy `tol` is not touched,
 //! and unknowns no equation references never move. Each remaining component
+//! is solved on its own (its continuation substeps are not held up by the
+//! others; the first that fails ends the solve) and
 //! runs Levenberg-Marquardt: the step minimizes
-//! `|J dx + F|^2 + lambda |W^(1/2) dx|^2` where `W` is a diagonal weight
-//! (all ones except a dragged point). With `lambda = 0` the step is the
-//! weighted *minimum-norm* Gauss-Newton step from
-//! a complete orthogonal decomposition (column-pivoted Householder QR,
+//! `|J dx + F|^2 + lambda |dx|^2`. With `lambda = 0` the step is the
+//! *minimum-norm* Gauss-Newton step from a complete orthogonal decomposition (column-pivoted Householder QR,
 //! pivot ties to the smallest column index, rank cut at
 //! [`crate::STEP_RANK_TOLERANCE`]), so under-constrained sketches move as
 //! little as possible. A step is accepted only if it strictly lowers
@@ -29,7 +29,7 @@
 //! once below its start value). Every attempted step counts as an iteration.
 //!
 //! Components with more than 64 unknowns take the same step from a sparse
-//! `L D L^T` of the saddle matrix `[I A^T; A -lambda]`, `A = J W^(-1/2)`,
+//! `L D L^T` of the saddle matrix `[I J^T; J -lambda]`,
 //! in minimum-degree order (rows whose pivot falls below `1e-12` of their
 //! squared norm are dropped as dependent; if that step predicts no progress
 //! away from a least-squares stationary point the iteration damps instead
@@ -41,8 +41,7 @@
 //!
 //! With [`SolveOptions::continuation`] (the default) a solve whose start
 //! violates constraints follows the homotopy `F(x) - (1 - t) F(x0) = 0`
-//! from `t = 0` (the start) to `t = 1`; a drag moves the target from the
-//! point's position to the requested one. Each substep runs one damped
+//! from `t = 0` (the start) to `t = 1`. Each substep runs one damped
 //! Gauss-Newton step (predictor) and then LM (corrector) and is accepted
 //! only if it converges, no unknown moves more than
 //! [`MAX_SUBSTEP_MOTION`]` * S` from the previous solution, and the
@@ -59,10 +58,22 @@
 //! [`SolveReport::flips`] says what would have flipped. When continuation
 //! fails from a start that violates more than dimensions (a rough sketch),
 //! one direct solve is tried and accepted under the same choices.
+//!
+//! A one-sided condition (a point kept within a segment or an arc's span)
+//! that the start violates is first solved as an equation, which puts the
+//! point exactly at the end it is past. When everything else has failed the
+//! solve is repeated once from a slightly displaced start: a start exactly
+//! on a singular configuration (points in line that must not be) has no
+//! direction to leave it in. And a failure that is not already a branch
+//! flip is explained: if a solution exists with the center of a tangency or
+//! the point of a distance on the other side of its line, the cause is
+//! [`StallCause::BranchFlip`] and names that constraint.
 
 use crate::branch::{BranchFlip, Witnesses};
 use crate::diagnose::Diagnostics;
-use crate::lm::{Mode, Outcome, solve_system};
+use crate::drag::DragOutcome;
+use crate::lm::{Mode, Outcome, Solver, nudged};
+use crate::parts::split;
 use crate::system::System;
 
 /// Solver limits and tolerances.
@@ -140,8 +151,8 @@ pub struct SolveReport {
     pub tolerance: f64,
     /// Constraint diagnostics, when requested.
     pub diagnostics: Option<Diagnostics>,
-    /// Accepted continuation substeps (1 for a direct solve, 0 when the
-    /// start already satisfied every constraint).
+    /// Accepted continuation substeps, the most any component took (1 for a
+    /// direct solve, 0 when the start already satisfied every constraint).
     pub substeps: usize,
     /// Multiply-adds spent in step factorizations and solves (a
     /// timing-independent cost measure).
@@ -194,8 +205,8 @@ type Stage<'a> = dyn Fn(f64, &[f64]) -> (Vec<f64>, Vec<[f64; 2]>) + 'a;
 /// Adaptive predictor-corrector continuation over `t` in `[0, 1]`.
 fn track(
     sys: &System,
+    solver: &mut Solver<'_>,
     x0: &[f64],
-    weights: Option<&[f64]>,
     opts: &SolveOptions,
     stage: &Stage<'_>,
     witnesses: Option<&Witnesses>,
@@ -239,8 +250,8 @@ fn track(
         let t1 = if t + h >= goal { goal } else { t + h };
         let (start, shift) = stage(t1, &x);
         // Predictor: one damped Gauss-Newton step; corrector: LM from it.
-        let pred = solve_system(sys, &active, &start, weights, opts, &shift, Mode::Predict);
-        let corr = solve_system(sys, &active, &pred.x, weights, opts, &shift, Mode::Solve);
+        let pred = solver.solve(&active, &start, &shift, Mode::Predict);
+        let corr = solver.solve(&active, &pred.x, &shift, Mode::Solve);
         iterations += pred.iterations + corr.iterations;
         ops += pred.ops + corr.ops;
         let dist = |a: &[f64], b: &[f64]| {
@@ -248,8 +259,6 @@ fn track(
                 .zip(b)
                 .fold(0.0_f64, |m, (p, q)| m.max((p - q).abs()))
         };
-        // Measured from the previous solution: a drag start (the target)
-        // need not be near the constraint set.
         let motion = dist(&corr.x, &x);
         let predicted = dist(&pred.x, &x);
         let correction = dist(&corr.x, &pred.x);
@@ -279,7 +288,7 @@ fn track(
             h *= 0.5;
         }
     }
-    let mut out = solve_system(sys, &active, &x, weights, opts, &[], Mode::Solve);
+    let mut out = solver.solve(&active, &x, &[], Mode::Solve);
     out.iterations += iterations;
     out.ops += ops;
     out.substeps = substeps;
@@ -308,10 +317,6 @@ fn initial_residuals(sys: &System, x: &[f64]) -> Option<Vec<[f64; 2]>> {
     Some(f)
 }
 
-/// Weight of a dragged point's coordinates in the step metric: moving the
-/// dragged point costs this much more than moving any other unknown.
-pub const DRAG_WEIGHT: f64 = 1e3;
-
 impl crate::Sketch {
     /// Solves all constraints from the current configuration.
     ///
@@ -321,16 +326,13 @@ impl crate::Sketch {
         let Some(sys) = System::build(self) else {
             return internal_failure(opts);
         };
-        let out = solve_from(&sys, &sys.x0, None, opts);
+        let out = solve_parts(&sys, opts);
         self.finish(&sys, out, opts)
     }
 
-    /// Pulls `point` toward `(x, y)` while satisfying every constraint.
-    ///
-    /// The solve starts from the current configuration with `point` moved to
-    /// the target and uses the step metric weighted by [`DRAG_WEIGHT`] on the
-    /// dragged point, so the constraints are restored mainly by moving other
-    /// geometry. Failure-atomic like [`Self::solve`].
+    /// Drags one point toward `(x, y)` ([`Self::drag_points`]) and reports
+    /// like [`Self::solve`]: `Solved` whenever the constraints hold
+    /// afterwards, wherever the point ended up.
     pub fn drag(
         &mut self,
         point: crate::PointId,
@@ -338,62 +340,20 @@ impl crate::Sketch {
         y: f64,
         opts: &SolveOptions,
     ) -> Result<SolveReport, crate::SketchError> {
-        self.point(point)?;
-        for v in [x, y] {
-            if !v.is_finite() {
-                return Err(crate::SketchError::InvalidValue { value: v });
-            }
-        }
+        let dragged = self.drag_points(&[(point, [x, y])], opts)?;
+        let status = match dragged.outcome {
+            DragOutcome::Unsolved(cause) => SolveStatus::NotConverged { cause },
+            _ => SolveStatus::Solved,
+        };
         let Some(sys) = System::build(self) else {
             return Ok(internal_failure(opts));
         };
-        let Some(k) = sys.points.iter().position(|&p| p == point) else {
-            return Err(crate::SketchError::UnknownPoint(point));
-        };
-        let mut weights = vec![1.0; sys.x0.len()];
-        for offset in [0, 1] {
-            if let Some(slot) = weights.get_mut(2 * k + offset) {
-                *slot = DRAG_WEIGHT;
-            }
-        }
-        let from = [
-            sys.x0.get(2 * k).copied().unwrap_or(x),
-            sys.x0.get(2 * k + 1).copied().unwrap_or(y),
-        ];
-        let place = |t: f64, prev: &[f64]| {
-            let mut start = prev.to_vec();
-            for (offset, (a, b)) in [(0, (from[0], x)), (1, (from[1], y))] {
-                if let Some(slot) = start.get_mut(2 * k + offset) {
-                    *slot = if t >= 1.0 { b } else { a + t * (b - a) };
-                }
-            }
-            (start, Vec::new())
-        };
-        let witnesses = take_witnesses(&sys, opts);
-        let out = if opts.continuation {
-            track(
-                &sys,
-                &sys.x0,
-                Some(&weights),
-                opts,
-                &place,
-                witnesses.as_ref(),
-                false,
-            )
-        } else {
-            let (start, _) = place(1.0, &sys.x0);
-            let active = vec![true; sys.groups.len()];
-            let out = solve_system(
-                &sys,
-                &active,
-                &start,
-                Some(&weights),
-                opts,
-                &[],
-                Mode::Solve,
-            );
-            checked(&sys, &sys.x0, out, witnesses.as_ref())
-        };
+        let mut out = Outcome::solved(&sys);
+        out.status = status;
+        out.iterations = dragged.iterations;
+        out.ops = dragged.factorization_ops;
+        out.flips = dragged.flips;
+        out.substeps = 1;
         Ok(self.finish(&sys, out, opts))
     }
 
@@ -413,7 +373,7 @@ impl crate::Sketch {
         rep
     }
 
-    fn write_back(&mut self, x: &[f64]) {
+    pub(crate) fn write_back(&mut self, x: &[f64]) {
         let point_ids: Vec<crate::PointId> = self.points().map(|(id, _)| id).collect();
         for (k, id) in point_ids.into_iter().enumerate() {
             if let (Some(&px), Some(&py), Some(p)) =
@@ -440,25 +400,129 @@ impl crate::Sketch {
     }
 }
 
+/// Solves every independent part on its own, up to the first that fails.
+fn solve_parts(sys: &System, opts: &SolveOptions) -> Outcome {
+    let mut whole = Outcome::nothing(sys);
+    for part in split(sys) {
+        let out = solve_part(&part.sys, opts);
+        whole.iterations += out.iterations;
+        whole.ops += out.ops;
+        whole.substeps = whole.substeps.max(out.substeps);
+        whole.max_residual = whole.max_residual.max(out.max_residual);
+        let (a, b) = (whole.residual_norm, out.residual_norm);
+        whole.residual_norm = (a * a + b * b).sqrt();
+        if out.status != SolveStatus::Solved {
+            whole.status = out.status;
+            whole.flips = out.flips;
+            whole.x = sys.x0.clone();
+            break;
+        }
+        part.scatter(&out.x, &mut whole.x);
+    }
+    whole
+}
+
+/// Solves one part, with the recoveries the module documents.
+fn solve_part(sys: &System, opts: &SolveOptions) -> Outcome {
+    let x0 = &sys.x0;
+    let (mut iterations, mut ops) = (0, 0);
+    let mut count = |out: &mut Outcome| {
+        iterations += out.iterations;
+        ops += out.ops;
+        (out.iterations, out.ops) = (iterations, ops);
+    };
+    let tol = opts.residual_tolerance * sys.scale;
+    let f0 = initial_residuals(sys, x0);
+    if let Some(at_limit) = f0.as_ref().and_then(|f| with_limits(sys, f, tol)) {
+        let mut out = solve_from(&at_limit, x0, opts);
+        count(&mut out);
+        if out.status == SolveStatus::Solved {
+            return out;
+        }
+    }
+    let mut out = solve_from(sys, x0, opts);
+    count(&mut out);
+    let flip = StallCause::BranchFlip;
+    let failed = |out: &Outcome| match out.status {
+        SolveStatus::Solved => false,
+        SolveStatus::NotConverged { cause } => cause != flip,
+    };
+    if !failed(&out) || f0.is_none() {
+        return out;
+    }
+    let active = vec![true; sys.groups.len()];
+    let witnesses = take_witnesses(sys, opts);
+    let mut from = |x: &[f64]| {
+        let solved = Solver::new(sys, opts).solve(&active, x, &[], Mode::Solve);
+        let mut solved = checked(sys, x0, solved, witnesses.as_ref());
+        count(&mut solved);
+        solved
+    };
+    let mut starts = vec![nudged(sys, x0)];
+    if let Some(w) = &witnesses {
+        starts.push(x0.clone());
+        starts.extend(w.reflected(sys, x0));
+    }
+    for (k, start) in starts.iter().enumerate() {
+        let again = from(start);
+        let kept = k == 0 && again.status == SolveStatus::Solved;
+        let explained = again.flips.iter().any(|f| matches!(f, BranchFlip::Side(_)));
+        (out.iterations, out.ops) = (again.iterations, again.ops);
+        if kept {
+            return again;
+        }
+        if explained {
+            return Outcome {
+                status: again.status,
+                flips: again.flips,
+                ..out
+            };
+        }
+    }
+    out
+}
+
+/// The system with the one-sided conditions that are violated held at their
+/// limits; `None` if there are none.
+fn with_limits(sys: &System, f: &[[f64; 2]], tol: f64) -> Option<System> {
+    let violated = |gi: usize| {
+        let eq = sys.groups.get(gi).map(|g| g.eq);
+        let row = eq
+            .filter(|e| e.can_close())
+            .and_then(|e| e.inequality_row());
+        let value = row.and_then(|k| f.get(gi)?.get(k).copied());
+        value.is_some_and(|v| v > tol)
+    };
+    if !(0..sys.groups.len()).any(violated) {
+        return None;
+    }
+    let mut out = sys.clone();
+    for (gi, group) in out.groups.iter_mut().enumerate() {
+        group.closed = violated(gi);
+    }
+    Some(out)
+}
+
 /// Solves from `x0`, by continuation when requested and the start is not
 /// already a solution.
-fn solve_from(sys: &System, x0: &[f64], weights: Option<&[f64]>, opts: &SolveOptions) -> Outcome {
+fn solve_from(sys: &System, x0: &[f64], opts: &SolveOptions) -> Outcome {
     let active = vec![true; sys.groups.len()];
-    let solved = || solve_system(sys, &active, x0, weights, opts, &[], Mode::Solve);
+    let solved = |solver: &mut Solver<'_>| solver.solve(&active, x0, &[], Mode::Solve);
+    let mut solver = Solver::new(sys, opts);
     let tol = opts.residual_tolerance * sys.scale;
     let f0 = initial_residuals(sys, x0);
     if let Some(f0) = &f0
         && f0.iter().flatten().all(|v| v.abs() <= tol)
     {
         // Nothing moves, so nothing can flip.
-        let mut out = solved();
+        let mut out = solved(&mut solver);
         out.substeps = 0;
         return out;
     }
     let witnesses = take_witnesses(sys, opts);
-    let direct = || checked(sys, x0, solved(), witnesses.as_ref());
+    let direct = |solver: &mut Solver<'_>| checked(sys, x0, solved(solver), witnesses.as_ref());
     let Some(f0) = f0.filter(|_| opts.continuation) else {
-        return direct();
+        return direct(&mut solver);
     };
     let shifted = |t: f64, prev: &[f64]| {
         let keep = 1.0 - t;
@@ -478,12 +542,20 @@ fn solve_from(sys: &System, x0: &[f64], weights: Option<&[f64]>, opts: &SolveOpt
         let row = g.eq.inequality_row();
         row.and_then(|k| f.get(k)).is_some_and(|v| *v > tol)
     });
-    let out = track(sys, x0, weights, opts, &shifted, witnesses.as_ref(), hinged);
+    let out = track(
+        sys,
+        &mut solver,
+        x0,
+        opts,
+        &shifted,
+        witnesses.as_ref(),
+        hinged,
+    );
     let rough = witnesses.as_ref().is_some_and(|w| !w.edit);
     if out.status == SolveStatus::Solved || !rough {
         return out;
     }
-    let mut second = direct();
+    let mut second = direct(&mut solver);
     second.iterations += out.iterations;
     second.ops += out.ops;
     if second.status == SolveStatus::Solved {

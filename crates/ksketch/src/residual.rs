@@ -97,6 +97,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) vars: [usize; SLOTS],
     pub(crate) n: usize,
     pub(crate) overflow: bool,
+    /// One-sided rows are evaluated as equations.
+    closed: bool,
 }
 
 /// Slots standing for Bézier points of one spline piece.
@@ -114,7 +116,7 @@ pub(crate) struct Pull {
 pub(crate) const PSEUDO: usize = usize::MAX;
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(x: &'a [f64], splines: &'a [SplineVars]) -> Self {
+    pub(crate) fn new(x: &'a [f64], splines: &'a [SplineVars], closed: bool) -> Self {
         Self {
             x,
             splines,
@@ -122,6 +124,17 @@ impl<'a> Ctx<'a> {
             vars: [0; SLOTS],
             n: 0,
             overflow: false,
+            closed,
+        }
+    }
+
+    /// One-sided hinge `max(0, g)` with a zero gradient on the inactive
+    /// side; `g` itself in a closed equation.
+    fn hinge(&self, g: Dual) -> Dual {
+        if g.v > 0.0 || self.closed {
+            g
+        } else {
+            Dual::constant(0.0)
         }
     }
 
@@ -491,15 +504,21 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
             let u = p.sub(c);
             let ra = a.norm();
-            two(u.norm() - ra, hinge(beyond_span(a, b, u) * ra))
+            let beyond = ctx.hinge(beyond_span(a, b, u) * ra);
+            two(u.norm() - ra, beyond)
         }),
         Eq::PointOnSegment(p, l) => apart(|| {
             let p = ctx.p(p);
             let (a, d) = ctx.line(l);
             let n = d.norm();
             let along = d.dot(p.sub(a)) / n;
-            let beyond = if along.v < 0.0 { -along } else { along - n };
-            two(d.cross(p.sub(a)) / n, hinge(beyond))
+            // Past the nearer end.
+            let beyond = if along.v < 0.5 * n.v {
+                -along
+            } else {
+                along - n
+            };
+            two(d.cross(p.sub(a)) / n, ctx.hinge(beyond))
         }),
         Eq::ArcLength {
             center,
@@ -666,7 +685,7 @@ fn evaluate_more(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             let on = ctx.ellipse_distance(p, ellipse);
             let [a, b, u] = [a, b, p].map(|q| ctx.on_unit(q, ellipse));
             let (_, _, na, _) = ctx.ellipse(ellipse);
-            two(on, hinge(beyond_span(a, b, u) * na))
+            two(on, ctx.hinge(beyond_span(a, b, u) * na))
         }),
         Eq::EllipticConsistency {
             ellipse,
@@ -725,11 +744,6 @@ fn evaluate_more(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
 /// Floor for `(1 + cos e) / 2` in the angle residual. Reached only within
 /// about `2e-4` rad of the antipodal configuration `e = π`.
 const ANGLE_HALF_COS_FLOOR: f64 = 1e-8;
-
-/// One-sided hinge `max(0, g)` with a zero gradient on the inactive side.
-fn hinge(g: Dual) -> Dual {
-    if g.v > 0.0 { g } else { Dual::constant(0.0) }
-}
 
 /// `sin e / sqrt((1 + cos e) / 2) = 2 sin(e / 2)` (times `norm`) from
 /// `norm sin e` and `norm cos e`, `norm > 0`: smooth on `(-π, π)` with the

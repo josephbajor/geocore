@@ -55,8 +55,8 @@
 //!   are listed in discovery order.
 
 mod contact;
-mod free;
-mod geom;
+pub(crate) mod free;
+pub(crate) mod geom;
 
 use std::collections::BTreeSet;
 use std::rc::Rc;

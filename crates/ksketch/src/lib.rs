@@ -10,12 +10,19 @@
 //!   access, and exact rebuild through [`SketchSnapshot`].
 //! * [`Constraint`] and [`ExtendedConstraint`] - constraint kinds;
 //!   residuals are documented in [`residual`].
-//! * [`Sketch::solve`] / [`Sketch::drag`] - failure-atomic minimum-norm
-//!   Levenberg-Marquardt ([`solve`] documents the convergence contract)
-//!   that keeps the solution branch it starts on ([`branch`]).
+//! * [`Sketch::solve`] - failure-atomic minimum-norm Levenberg-Marquardt
+//!   ([`solve`] documents the convergence contract) that keeps the solution
+//!   branch it starts on ([`branch`]).
+//! * [`Sketch::drag_points`] - moves points toward targets as far as the
+//!   constraints allow ([`drag`]).
 //! * [`Sketch::fillet`], [`Sketch::chamfer`], [`Sketch::offset_chain`] -
 //!   derived geometry held by ordinary constraints ([`derive`]);
+//!   [`Sketch::offset_loops`] - offsets trimmed against themselves
+//!   ([`loops`]);
 //!   [`Sketch::space_on_circle`] and [`Sketch::space_evenly`] - patterns.
+//! * [`Sketch::intersections`] - all meeting points of two curves, with
+//!   proven bounds ([`intersect`]); [`Sketch::split`], [`Sketch::trim`],
+//!   [`Sketch::extend`] - edits that carry constraints along ([`recut`]).
 //! * [`Sketch::measure`] and driven dimensions
 //!   ([`Sketch::add_driven_dimension`]) - values that constrain nothing.
 //! * [`Sketch::diagnose`] - DOF, redundant and conflicting constraints
@@ -65,20 +72,26 @@
 //! ```
 
 pub mod branch;
+mod clusters;
 mod constraint;
 pub mod derive;
 pub mod diagnose;
+pub mod drag;
 mod dual;
 mod entity;
 mod error;
 mod id;
 mod incidence;
+pub mod intersect;
 mod kkt;
 mod linalg;
 mod lm;
+pub mod loops;
 mod measure;
+mod parts;
 mod pattern;
 pub mod profile;
+pub mod recut;
 pub mod residual;
 mod sketch;
 pub mod solve;
@@ -94,6 +107,7 @@ pub use derive::{Chamfer, Fillet, OffsetChain};
 pub use diagnose::{
     ConstraintStatus, Dependency, Diagnostics, EntityFreedom, PointFreedom, SketchEntity,
 };
+pub use drag::{DragOutcome, DragReport};
 pub use entity::{
     Arc, Circle, CurveId, Ellipse, EllipticArc, Line, MAX_SPLINE_POINTS, Point, Spline, SplineKind,
 };
@@ -102,13 +116,15 @@ pub use id::{
     ArcId, CircleId, ConstraintId, DrivenId, EllipseId, EllipticArcId, ID_LIMIT, LineId, PointId,
     SplineId,
 };
+pub use intersect::{CurveEnd, INTERSECTION_TOLERANCE, Meeting, MeetingKind};
 pub use linalg::{RANK_TOLERANCE, STEP_RANK_TOLERANCE};
+pub use loops::OffsetLoop;
 pub use profile::{
     PROFILE_TOLERANCE, Profile, ProfileLoop, ProfileOptions, ProfileSegment, ProfileSource,
 };
+pub use recut::{CurveEdit, SplitAt};
 pub use sketch::{Sketch, SketchSnapshot};
 pub use solve::{
-    DRAG_WEIGHT, MAX_SUBSTEP_MOTION, MIN_SUBSTEP, SolveOptions, SolveReport, SolveStatus,
-    StallCause,
+    MAX_SUBSTEP_MOTION, MIN_SUBSTEP, SolveOptions, SolveReport, SolveStatus, StallCause,
 };
 pub use spline::{BSplineForm, SplineCurve};

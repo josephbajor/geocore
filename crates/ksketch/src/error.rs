@@ -44,6 +44,11 @@ pub mod error_code {
     pub const NO_DERIVED_GEOMETRY: ErrorCode = known_error_code("ksketch.edit.no-derived-geometry");
     /// A derived operation does not support the given entities.
     pub const UNSUPPORTED_ENTITY: ErrorCode = known_error_code("ksketch.edit.unsupported-entity");
+    /// Two curves overlap or touch too closely to tell where they meet.
+    pub const AMBIGUOUS_INTERSECTION: ErrorCode =
+        known_error_code("ksketch.edit.ambiguous-intersection");
+    /// No other curve bounds the piece to trim, or meets the extension.
+    pub const NO_INTERSECTION: ErrorCode = known_error_code("ksketch.edit.no-intersection");
     /// The per-kind id space is exhausted.
     pub const ID_SPACE_EXHAUSTED: ErrorCode = known_error_code("ksketch.limit.id-space");
     /// A snapshot is not a valid sketch description.
@@ -82,6 +87,8 @@ pub mod error_code {
         NOT_AT_SPLINE_END,
         NO_DERIVED_GEOMETRY,
         UNSUPPORTED_ENTITY,
+        AMBIGUOUS_INTERSECTION,
+        NO_INTERSECTION,
         ID_SPACE_EXHAUSTED,
         INVALID_SNAPSHOT,
         OPEN_CHAIN,
@@ -154,6 +161,19 @@ pub enum SketchError {
     NoDerivedGeometry,
     /// The derived operation handles lines and arcs only.
     UnsupportedEntity(ProfileSource),
+    /// Two curves overlap, or touch with equal curvature, near this place:
+    /// where they meet cannot be told.
+    AmbiguousIntersection {
+        /// The first curve.
+        first: ProfileSource,
+        /// The second curve.
+        second: ProfileSource,
+        /// A place that could not be decided.
+        near: [f64; 2],
+    },
+    /// Nothing bounds the piece of this curve to trim, or meets its
+    /// extension.
+    NoIntersection(ProfileSource),
     /// The snapshot has unordered, duplicate, or out-of-range ids.
     InvalidSnapshot,
 }
@@ -178,6 +198,15 @@ impl fmt::Display for SketchError {
             }
             Self::NoDerivedGeometry => f.write_str("the derived geometry does not fit"),
             Self::UnsupportedEntity(source) => write!(f, "unsupported entity {source:?}"),
+            Self::AmbiguousIntersection {
+                first,
+                second,
+                near: [x, y],
+            } => write!(
+                f,
+                "cannot tell where {first:?} and {second:?} meet near ({x}, {y})"
+            ),
+            Self::NoIntersection(source) => write!(f, "nothing meets {source:?} there"),
             Self::InvalidValue { value } => write!(f, "invalid value {value}"),
             Self::DegenerateReference => f.write_str("entity repeats a point"),
             Self::NotDimensional(id) => write!(f, "constraint {id} has no dimension"),
@@ -216,6 +245,8 @@ impl ClassifiedError for SketchError {
             Self::NotAtSplineEnd { .. } => error_code::NOT_AT_SPLINE_END,
             Self::NoDerivedGeometry => error_code::NO_DERIVED_GEOMETRY,
             Self::UnsupportedEntity(_) => error_code::UNSUPPORTED_ENTITY,
+            Self::AmbiguousIntersection { .. } => error_code::AMBIGUOUS_INTERSECTION,
+            Self::NoIntersection(_) => error_code::NO_INTERSECTION,
             Self::InvalidValue { .. } => error_code::INVALID_VALUE,
             Self::DegenerateReference => error_code::DEGENERATE_REFERENCE,
             Self::NotDimensional(_) => error_code::NOT_DIMENSIONAL,

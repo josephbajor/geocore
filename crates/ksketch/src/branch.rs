@@ -63,6 +63,9 @@ const EDIT_TOLERANCE: f64 = 1e-6;
 /// Search steps per Jacobian entry before the block analysis gives up.
 const MATCHING_BUDGET: usize = 200;
 
+/// Side witnesses tried one by one to explain a failure.
+const MAX_REFLECTIONS: usize = 16;
+
 struct Block {
     /// Group and row within the group.
     rows: Vec<(usize, usize)>,
@@ -162,7 +165,17 @@ fn height(x: &[f64], [a, b, c]: [P; 3]) -> f64 {
 }
 
 impl Witnesses {
+    /// The witnesses that can change along a motion that keeps every
+    /// constraint: all but the blocks (nothing fully constrained moves).
+    pub(crate) fn of_motion(sys: &System, x: &[f64], tol: f64) -> Self {
+        Self::collect(sys, x, tol, false)
+    }
+
     pub(crate) fn take(sys: &System, x: &[f64], tol: f64) -> Self {
+        Self::collect(sys, x, tol, true)
+    }
+
+    fn collect(sys: &System, x: &[f64], tol: f64, with_blocks: bool) -> Self {
         let mut sides = Vec::new();
         for (gi, group) in sys.groups.iter().enumerate() {
             let s = choice(&group.eq, x).map_or(0, |v| sign(v, tol));
@@ -191,7 +204,9 @@ impl Witnesses {
                 _ => {}
             }
         }
-        let rows = eval_active(sys, &vec![true; sys.groups.len()], x);
+        let rows = with_blocks
+            .then(|| eval_active(sys, &vec![true; sys.groups.len()], x))
+            .flatten();
         let edit = rows.as_ref().is_some_and(|rows| {
             rows.iter().all(|(gi, r)| {
                 r.value.abs() <= EDIT_TOLERANCE * sys.scale
@@ -210,6 +225,30 @@ impl Witnesses {
             edit,
             tol,
         }
+    }
+
+    /// Starts with the point of one side witness each, mirrored in its line.
+    pub(crate) fn reflected(&self, sys: &System, x: &[f64]) -> Vec<Vec<f64>> {
+        let mirror = |&(gi, _): &(usize, i8)| {
+            let (p, l) = match sys.groups.get(gi)?.eq {
+                Eq::DistancePointLine(p, l, _) => (p, l),
+                Eq::TangentLineCurve(l, c) | Eq::TangentLineCurveAt(l, _, c) => (c.center, l),
+                Eq::TangentLineEllipse(l, e) => (e.center, l),
+                _ => return None,
+            };
+            let h = side(x, p, l);
+            let d = sub(at(x, l.b), at(x, l.a));
+            let k = 2.0 * h / norm(d);
+            let mut out = x.to_vec();
+            *out.get_mut(p.0)? += k * d[1];
+            *out.get_mut(p.0 + 1)? -= k * d[0];
+            Some(out)
+        };
+        self.sides
+            .iter()
+            .filter_map(mirror)
+            .take(MAX_REFLECTIONS)
+            .collect()
     }
 
     /// What differs between the start and `next`, reached in one step from
@@ -322,6 +361,13 @@ fn blocks(sys: &System, rows: &[(usize, Row)]) -> Vec<Block> {
             .iter()
             .flat_map(|g| of_group.get(g).into_iter().flatten().copied())
             .filter(|&k| rows.get(k).is_some_and(|(_, r)| !r.inequality))
+            .filter(|&k| {
+                let at = index.get(k);
+                at.is_some_and(|&(gi, r)| {
+                    let group = sys.groups.get(gi);
+                    group.is_some_and(|g| g.implied.get(r) != Some(&true))
+                })
+            })
             .collect();
         if equations.len() != vars.len() {
             continue;

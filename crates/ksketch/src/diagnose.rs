@@ -40,28 +40,41 @@
 //!    the projector onto the Jacobian's null space restricted to the
 //!    entity's unknowns ([`EntityFreedom`]).
 //!
-//! Components with at most `200` unknowns use a modified Gram-Schmidt basis
-//! (relative tolerance [`crate::RANK_TOLERANCE`]; a point or radius is
-//! fixed when the null-space projector's diagonal there is at most
-//! `RANK_TOLERANCE^2`). Larger components use the sparse factorization of
-//! the saddle matrix `[I J^T; J 0]`: a row is dependent when its squared
-//! distance from the others is at most [`SPARSE_RANK_TOLERANCE`]`^2` times
-//! its squared norm, the relations are then reduced to the ones the
-//! canonical order would find, and the null-space projector is read off the
-//! inverse (freedom threshold [`SPARSE_FREEDOM_TOLERANCE`]). Squared
-//! distances square the condition number, hence the looser tolerances.
+//! Independent parts of the sketch go through the procedure one by one. The
+//! final analysis of step 4 decides at relative tolerance
+//! [`crate::RANK_TOLERANCE`] whatever the size: up to 48 unknowns by one
+//! orthonormal basis of the rows, above by orthogonal elimination over
+//! nested clusters (dense blocks of the unknowns that meet when one is
+//! eliminated), which measures the same distances without squaring them. A
+//! point or radius is fixed when the null-space projector's diagonal there
+//! is at most `RANK_TOLERANCE^2`. Only where one curve ties hundreds of
+//! unknowns into every cluster (splines of many points with many
+//! constraints) does the squared-distance analysis below remain
+//! ([`SPARSE_RANK_TOLERANCE`], [`SPARSE_FREEDOM_TOLERANCE`]). The search
+//! for candidates in step 2 may use it too, since it is loose on purpose:
+//! a row is dependent when its squared distance from the others, a pivot
+//! of the saddle matrix `[I J^T; J 0]`, is at most the squared tolerance
+//! times its squared norm.
+//!
+//! Before anything is set aside, the solve is repeated from a slightly
+//! displaced start, so that a satisfiable sketch drawn exactly on a singular
+//! configuration is not called contradictory. A conflict's circuit is then
+//! reduced to constraints none of which can be left out: without any one of
+//! them the others solve.
 //!
 //! One-sided hinge rows (point on an arc span or segment) that are inactive
 //! constrain nothing and are skipped.
 
 use std::collections::BTreeMap;
 
+use crate::clusters::{Clusters, Relation};
 use crate::id::{
     ArcId, CircleId, ConstraintId, EllipseId, EllipticArcId, LineId, PointId, SplineId,
 };
 use crate::kkt::{Inverse, Kkt, SparseRow};
 use crate::linalg::{RANK_TOLERANCE, TrackedBasis};
-use crate::lm::{DENSE_LIMIT, GroupRanges, Mode, components, eval_active, solve_system};
+use crate::lm::{DENSE_LIMIT, GroupRanges, Mode, Solver, components, eval_active, nudged};
+use crate::parts::split;
 use crate::solve::{SolveOptions, SolveStatus};
 use crate::system::{Owner, Row, System};
 
@@ -75,6 +88,14 @@ pub const CONFLICT_RANK_TOLERANCE: f64 = 1e-3;
 
 /// Smallest projector eigenvalue counted as a freedom in large components.
 pub const SPARSE_FREEDOM_TOLERANCE: f64 = 1e-8;
+
+/// Components with more unknowns than this get their final analysis from
+/// nested clusters instead of one dense basis (same tolerance and verdicts).
+const CLUSTER_FROM: usize = 48;
+
+/// Multiply-adds up to which a component without small clusters still gets
+/// a dense basis.
+const DENSE_WORK: u64 = 2_000_000_000;
 
 /// Overall constraint status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +211,7 @@ pub struct Diagnostics {
 }
 
 /// One analysed dependent row.
+#[derive(Debug, Clone)]
 struct DependentRow {
     group: usize,
     /// Groups of the circuit's other rows (sorted, deduplicated): those
@@ -206,6 +228,8 @@ enum Projector {
     },
     /// Holds `I - J^+ J` (read off the inverse of the saddle matrix).
     Sparse(Box<Inverse>),
+    /// Holds factors of `I - J^+ J`.
+    Clusters(Box<Clusters>),
 }
 
 /// Result of one rank analysis.
@@ -234,6 +258,9 @@ impl Analysis {
                 .sum(),
             Some((Projector::Sparse(null), _)) => {
                 (if lv == lw { 1.0 } else { 0.0 }) - null.get(*lv, *lw)
+            }
+            Some((Projector::Clusters(null), _)) => {
+                (if lv == lw { 1.0 } else { 0.0 }) - null.null(*lv, *lw)
             }
             None => 0.0,
         }
@@ -360,7 +387,14 @@ fn analyse_sparse(
     rank_tol: f64,
     out: &mut Vec<DependentRow>,
 ) -> (usize, Projector) {
-    let mut factor = Kkt::new(&cr.rows, n, 0.0, rank_tol * rank_tol, couplings);
+    let mut pairs = Vec::new();
+    for set in couplings {
+        for (k, &a) in set.iter().enumerate() {
+            let later = set.iter().skip(k + 1).filter(|&&b| b != a);
+            pairs.extend(later.map(|&b| (a, b, 0.0)));
+        }
+    }
+    let mut factor = Kkt::new(&cr.rows, n, 0.0, rank_tol * rank_tol, &pairs);
     let norms: Vec<f64> = cr.rows.iter().map(|r| r.norm2().sqrt()).collect();
     let mut relations = Vec::new();
     for (k, row) in cr.rows.iter().enumerate() {
@@ -387,19 +421,70 @@ fn analyse_sparse(
         relations.push(relation);
     }
     let rank = cr.rows.len() - relations.len();
+    blame(cr, relations, &norms, rank_tol, out);
+    (rank, Projector::Sparse(Box::new(factor.inverse())))
+}
+
+/// Turns relations into dependent rows, each the last of its relation.
+fn blame(
+    cr: &CompRows,
+    relations: Vec<Relation>,
+    norms: &[f64],
+    rank_tol: f64,
+    out: &mut Vec<DependentRow>,
+) {
     for (k, relation) in canonical_relations(relations) {
         let coefficients: Vec<(usize, f64)> = relation
             .into_iter()
             .filter(|(s, _)| *s != k)
             .map(|(s, c)| (s, -c))
             .collect();
-        out.extend(dependent_row(cr, k, &coefficients, &norms, rank_tol));
+        out.extend(dependent_row(cr, k, &coefficients, norms, rank_tol));
     }
-    (rank, Projector::Sparse(Box::new(factor.inverse())))
 }
 
-/// A linear relation `sum_s c_s a_s = 0` between rows.
-type Relation = BTreeMap<usize, f64>;
+/// How the final rank analysis of a component is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    /// One orthogonal basis of the whole row space (the tests' reference).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Dense,
+    /// Orthogonal elimination over nested clusters.
+    Clusters,
+    /// By size ([`CLUSTER_FROM`]).
+    Best,
+}
+
+/// Final analysis at [`RANK_TOLERANCE`]; its freedom threshold comes last.
+fn analyse_final(
+    cr: &CompRows,
+    n: usize,
+    couplings: &[Vec<usize>],
+    method: Method,
+    out: &mut Vec<DependentRow>,
+) -> (usize, Projector, f64) {
+    let exact = RANK_TOLERANCE * RANK_TOLERANCE;
+    if method == Method::Clusters || (method == Method::Best && n > CLUSTER_FROM) {
+        if let Some(mut clusters) = Clusters::new(&cr.rows, n, couplings) {
+            let norms: Vec<f64> = cr.rows.iter().map(|r| r.norm2().sqrt()).collect();
+            let relations = std::mem::take(&mut clusters.relations);
+            blame(cr, relations, &norms, RANK_TOLERANCE, out);
+            return (
+                clusters.rank,
+                Projector::Clusters(Box::new(clusters)),
+                exact,
+            );
+        }
+        // One curve ties everything together (a spline of many points).
+        let m = cr.rows.len() as u64;
+        if m * m * n as u64 > DENSE_WORK {
+            let (rank, p) = analyse_sparse(cr, n, couplings, SPARSE_RANK_TOLERANCE, out);
+            return (rank, p, SPARSE_FREEDOM_TOLERANCE);
+        }
+    }
+    let (rank, p) = analyse_dense(cr, n, RANK_TOLERANCE, out);
+    (rank, p, exact)
+}
 
 /// Relative size below which an entry of a combined relation is rounding.
 const RELATION_NOISE: f64 = 1e-9;
@@ -479,7 +564,7 @@ fn canonical_relations(relations: Vec<Relation>) -> Vec<(usize, Relation)> {
 /// Rank analysis of the active groups at `x`.
 /// `relaxed` analyses a least-squares point for conflict candidates with
 /// [`CONFLICT_RANK_TOLERANCE`].
-fn analyse(sys: &System, active: &[bool], x: &[f64], relaxed: bool) -> Analysis {
+fn analyse(sys: &System, active: &[bool], x: &[f64], relaxed: bool, method: Method) -> Analysis {
     let all = eval_active(sys, active, x).unwrap_or_default();
     let ranges = GroupRanges::new(&all, sys.groups.len());
     let mut analysis = Analysis {
@@ -511,21 +596,14 @@ fn analyse(sys: &System, active: &[bool], x: &[f64], relaxed: bool) -> Analysis 
     }
     for ((groups, vars), couplings) in parts.iter().zip(&couplings) {
         let cr = comp_rows(&all, &ranges, groups, vars);
-        let (rank, projector, threshold) = if vars.len() <= DENSE_LIMIT {
-            let tol = if relaxed {
-                CONFLICT_RANK_TOLERANCE
-            } else {
-                RANK_TOLERANCE
-            };
-            let (r, p) = analyse_dense(&cr, vars.len(), tol, &mut analysis.dependents);
+        let (n, found) = (vars.len(), &mut analysis.dependents);
+        let (rank, projector, threshold) = if !relaxed {
+            analyse_final(&cr, n, couplings, method, found)
+        } else if n <= DENSE_LIMIT {
+            let (r, p) = analyse_dense(&cr, n, CONFLICT_RANK_TOLERANCE, found);
             (r, p, RANK_TOLERANCE * RANK_TOLERANCE)
         } else {
-            let tol = if relaxed {
-                CONFLICT_RANK_TOLERANCE
-            } else {
-                SPARSE_RANK_TOLERANCE
-            };
-            let (r, p) = analyse_sparse(&cr, vars.len(), couplings, tol, &mut analysis.dependents);
+            let (r, p) = analyse_sparse(&cr, n, couplings, CONFLICT_RANK_TOLERANCE, found);
             (r, p, SPARSE_FREEDOM_TOLERANCE)
         };
         analysis.rank += rank;
@@ -584,37 +662,44 @@ fn per_group(rows: Vec<DependentRow>) -> Vec<DependentRow> {
     out
 }
 
-/// Runs the diagnostic procedure at configuration `x`.
-pub(crate) fn diagnose_system(sys: &System, x: &[f64], opts: &SolveOptions) -> Diagnostics {
-    let inner = SolveOptions {
-        diagnose: false,
-        continuation: false,
-        ..*opts
-    };
+/// What the procedure found out about one part.
+struct Verdict {
+    active: Vec<bool>,
+    /// Where the accepted equations were analysed.
+    x: Vec<f64>,
+    solved: bool,
+    conflicts: Vec<DependentRow>,
+}
+
+/// Steps 1 to 3 of the procedure for one part.
+fn examine(sys: &System, x: &[f64], opts: &SolveOptions) -> Verdict {
     let tol = opts.residual_tolerance * sys.scale;
-    let n = sys.groups.len();
-    let mut active = vec![true; n];
-    let solve = |active: &[bool], from: &[f64]| {
-        let out = solve_system(sys, active, from, None, &inner, &[], Mode::Every);
+    let mut active = vec![true; sys.groups.len()];
+    let mut solver = Solver::new(sys, opts);
+    let mut solve = |active: &[bool], from: &[f64]| {
+        let out = solver.solve(active, from, &[], Mode::Every);
         (out.status == SolveStatus::Solved, out.x)
     };
     let (mut solved, mut running) = solve(&active, x);
     // Set-aside groups with the circuit found when they were set aside.
     let mut aside: Vec<DependentRow> = Vec::new();
     while !solved {
-        let candidates: Vec<DependentRow> =
-            per_group(analyse(sys, &active, &running, true).dependents)
-                .into_iter()
-                .filter(|d| {
-                    is_conflict(d, tol)
-                        && matches!(
-                            sys.groups.get(d.group).map(|g| g.owner),
-                            Some(Owner::Constraint(_))
-                        )
-                })
-                .collect();
+        let found = analyse(sys, &active, &running, true, Method::Best).dependents;
+        let candidates: Vec<DependentRow> = per_group(found)
+            .into_iter()
+            .filter(|d| is_conflict(d, tol) && is_constraint(sys, d.group))
+            .collect();
         if candidates.is_empty() {
             break;
+        }
+        if aside.is_empty() {
+            // The equations may only look contradictory because the start is
+            // singular (three points of a triangle in a line).
+            let (ok, at) = solve(&active, &nudged(sys, x));
+            if ok {
+                (solved, running) = (true, at);
+                break;
+            }
         }
         for d in candidates {
             if let Some(slot) = active.get_mut(d.group) {
@@ -626,7 +711,7 @@ pub(crate) fn diagnose_system(sys: &System, x: &[f64], opts: &SolveOptions) -> D
     }
     aside.sort_by_key(|d| d.group);
     let mut conflicts = Vec::new();
-    for d in aside {
+    for mut d in aside {
         if solved {
             let mut trial = active.clone();
             if let Some(slot) = trial.get_mut(d.group) {
@@ -639,36 +724,135 @@ pub(crate) fn diagnose_system(sys: &System, x: &[f64], opts: &SolveOptions) -> D
                 continue;
             }
         }
-        conflicts.extend(dependency(sys, &d));
+        shrink(sys, x, opts, &mut d);
+        conflicts.push(d);
     }
-    finish(sys, &active, &running, conflicts, solved, tol)
+    Verdict {
+        active,
+        x: running,
+        solved,
+        conflicts,
+    }
+}
+
+fn is_constraint(sys: &System, group: usize) -> bool {
+    let owner = sys.groups.get(group).map(|g| g.owner);
+    matches!(owner, Some(Owner::Constraint(_)))
+}
+
+/// Largest circuit whose members are checked one by one.
+const MAX_SHRINK: usize = 48;
+
+/// Removes from a conflicting circuit every constraint without which the
+/// rest still cannot be solved. The circuit was found to first order; a
+/// contradiction of several percent can carry members that only bend it.
+fn shrink(sys: &System, x: &[f64], opts: &SolveOptions, d: &mut DependentRow) {
+    if d.circuit.len() > MAX_SHRINK {
+        return;
+    }
+    let holds = |skip: Option<usize>, circuit: &[usize]| {
+        let mut active = vec![false; sys.groups.len()];
+        for &g in circuit.iter().chain([&d.group]) {
+            if let Some(slot) = active.get_mut(g) {
+                *slot = Some(g) != skip;
+            }
+        }
+        [x.to_vec(), nudged(sys, x)].iter().any(|from| {
+            let out = Solver::new(sys, opts).solve(&active, from, &[], Mode::Solve);
+            out.status == SolveStatus::Solved
+        })
+    };
+    let mut circuit = d.circuit.clone();
+    if holds(None, &circuit) {
+        return;
+    }
+    for g in d.circuit.clone() {
+        if is_constraint(sys, g) && !holds(Some(g), &circuit) {
+            circuit.retain(|&c| c != g);
+        }
+    }
+    d.circuit = circuit;
+}
+
+/// Runs the diagnostic procedure at configuration `x`.
+pub(crate) fn diagnose_system(sys: &System, x: &[f64], opts: &SolveOptions) -> Diagnostics {
+    diagnose_with(sys, x, opts, Method::Best)
+}
+
+/// [`diagnose_system`] with a given final rank analysis.
+pub(crate) fn diagnose_with(
+    sys: &System,
+    x: &[f64],
+    opts: &SolveOptions,
+    method: Method,
+) -> Diagnostics {
+    let inner = SolveOptions {
+        diagnose: false,
+        continuation: false,
+        ..*opts
+    };
+    let tol = opts.residual_tolerance * sys.scale;
+    let mut active = vec![true; sys.groups.len()];
+    let mut at = x.to_vec();
+    let mut solved = true;
+    let mut conflicts: Vec<DependentRow> = Vec::new();
+    let mut analysis = Analysis {
+        rank: 0,
+        dependents: Vec::new(),
+        local: vec![None; sys.x0.len()],
+        projectors: Vec::new(),
+    };
+    for part in split(sys) {
+        let global = |g: usize| part.groups.get(g).copied().unwrap_or(usize::MAX);
+        let restore = |mut d: DependentRow| {
+            d.group = global(d.group);
+            d.circuit = d.circuit.into_iter().map(global).collect();
+            d
+        };
+        let verdict = examine(&part.sys, &part.gather(x), &inner);
+        solved &= verdict.solved;
+        part.scatter(&verdict.x, &mut at);
+        for (&g, &a) in part.groups.iter().zip(&verdict.active) {
+            if let Some(slot) = active.get_mut(g) {
+                *slot = a;
+            }
+        }
+        conflicts.extend(verdict.conflicts.into_iter().map(restore));
+        let found = analyse(&part.sys, &verdict.active, &verdict.x, false, method);
+        let base = analysis.projectors.len();
+        for (&v, place) in part.vars.iter().zip(&found.local) {
+            if let (Some(slot), Some((c, l))) = (analysis.local.get_mut(v), place) {
+                *slot = Some((base + c, *l));
+            }
+        }
+        analysis.rank += found.rank;
+        analysis.projectors.extend(found.projectors);
+        let found = found.dependents.into_iter().map(restore);
+        analysis.dependents.extend(found);
+    }
+    conflicts.sort_by_key(|d| d.group);
+    analysis.dependents.sort_by_key(|d| d.group);
+    let conflict_sets = conflicts
+        .iter()
+        .filter_map(|d| dependency(sys, d))
+        .collect();
+    finish(sys, &active, &at, &analysis, conflict_sets, solved, tol)
 }
 
 fn finish(
     sys: &System,
     active: &[bool],
     x: &[f64],
+    analysis: &Analysis,
     conflict_sets: Vec<Dependency>,
     solved: bool,
     tol: f64,
 ) -> Diagnostics {
     let n = sys.x0.len();
-    let analysis = analyse(sys, active, x, false);
-    let redundancy_sets: Vec<Dependency> = per_group(
-        analysis
-            .dependents
-            .iter()
-            .map(|d| DependentRow {
-                group: d.group,
-                circuit: d.circuit.clone(),
-                delta: d.delta,
-                coefficient_sum: d.coefficient_sum,
-            })
-            .collect(),
-    )
-    .iter()
-    .filter_map(|d| dependency(sys, d))
-    .collect();
+    let redundancy_sets: Vec<Dependency> = per_group(analysis.dependents.clone())
+        .iter()
+        .filter_map(|d| dependency(sys, d))
+        .collect();
     let mut unsatisfied = Vec::new();
     if !solved {
         let rows = eval_active(sys, active, x).unwrap_or_default();
@@ -714,7 +898,7 @@ fn finish(
     let entities = sys
         .entities
         .iter()
-        .filter_map(|(entity, vars)| entity_freedom(&analysis, *entity, vars))
+        .filter_map(|(entity, vars)| entity_freedom(analysis, *entity, vars))
         .collect();
     let redundant: Vec<ConstraintId> = redundancy_sets.iter().map(|d| d.constraint).collect();
     let conflicting: Vec<ConstraintId> = conflict_sets.iter().map(|d| d.constraint).collect();

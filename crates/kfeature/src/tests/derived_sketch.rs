@@ -351,6 +351,7 @@ fn standing_disc() -> SketchDef {
 fn an_edit_that_would_flip_a_sketch_is_a_typed_failure() {
     let (slice, arc) = slice(|_, line, value| X::Direction { line, value });
     let disc = standing_disc();
+    let [touch, radius, reach] = [2, 3, 5].map(ksketch::ConstraintId::from_raw);
     let slice_area = |t: f64| 0.05 * 0.05 * t / 2.0;
     let disc_area = |_: f64| PI * 0.02 * 0.02;
     type Case<'a> = (
@@ -372,13 +373,13 @@ fn an_edit_that_would_flip_a_sketch_is_a_typed_failure() {
         ),
         (
             disc,
-            vec![],
+            vec![
+                BranchFlip::Side(touch),
+                BranchFlip::Block(vec![touch, radius, reach]),
+            ],
             &disc_area,
             [0.02, 0.065, -0.025],
-            // Only a disc hanging from the line reaches this low. The
-            // sketcher follows the standing one to where it ends and
-            // stalls there, on this side: it does not name the side as a
-            // flip (`BranchFlip::Side`) after a gradual approach.
+            // Only a disc hanging from the line reaches this low.
             [-0.05, -0.065],
         ),
     ];

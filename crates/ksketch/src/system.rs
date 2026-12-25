@@ -9,6 +9,8 @@
 //! implicit group per elliptical arc (both ends on the ellipse), then one
 //! group per constraint (constraint id order).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::constraint::{AnyConstraint, Constraint, ExtendedConstraint, TangencyKind};
 use crate::diagnose::SketchEntity;
 use crate::entity::{CurveId, SplineKind};
@@ -95,6 +97,13 @@ impl SplineVars {
             self.points.iter().map(|&p| at(p)).collect(),
             self.handles.map(|h| h.map(at)),
         )
+    }
+
+    /// Every point and handle.
+    pub(crate) fn unknowns_mut(&mut self) -> impl Iterator<Item = &mut P> {
+        self.points
+            .iter_mut()
+            .chain(self.handles.iter_mut().flatten())
     }
 
     fn var(&self, source: Source) -> Option<usize> {
@@ -221,6 +230,33 @@ impl Eq {
         }
     }
 
+    /// Whether every row is linear in the unknowns.
+    pub(crate) fn is_linear(&self) -> bool {
+        matches!(
+            self,
+            Eq::Coincident(..)
+                | Eq::Midpoint(..)
+                | Eq::Horizontal(..)
+                | Eq::Vertical(..)
+                | Eq::HorizontalPoints(..)
+                | Eq::VerticalPoints(..)
+                | Eq::Concentric(..)
+                | Eq::Fix(..)
+                | Eq::HorizontalDistance(..)
+                | Eq::VerticalDistance(..)
+                | Eq::Rotated(..)
+                | Eq::EqualOffset(..)
+                | Eq::MidpointOf(..)
+                | Eq::MinorSemiAxis(..)
+        )
+    }
+
+    /// Whether the one-sided row can be held as an equation. (A spline's
+    /// exists only past an end.)
+    pub(crate) fn can_close(&self) -> bool {
+        self.inequality_row().is_some() && !matches!(self, Eq::PointOnSpline(..))
+    }
+
     /// Index of the row that is a one-sided (inequality) hinge, if any: it
     /// is zero with a zero gradient while the inequality holds strictly.
     pub(crate) fn inequality_row(&self) -> Option<usize> {
@@ -252,6 +288,11 @@ pub(crate) struct Group {
     pub(crate) eq: Eq,
     /// Whether the equation carries a value the user edits.
     pub(crate) valued: bool,
+    /// Rows (of an implicit arc equation) that equations before it imply:
+    /// consecutive arcs of one circle or ellipse share their ends.
+    pub(crate) implied: [bool; 2],
+    /// Whether its one-sided row is held at zero as an equation.
+    pub(crate) closed: bool,
 }
 
 /// One scalar Jacobian row in sparse form.
@@ -278,6 +319,8 @@ pub(crate) struct System {
     pub(crate) circles: Vec<CircleId>,
     /// Ellipse ids in var order (after the circles).
     pub(crate) ellipses: Vec<EllipseId>,
+    /// Unknowns that must stay positive (radii, second semi-axes).
+    pub(crate) positive: Vec<usize>,
     /// Splines in id order.
     pub(crate) splines: Vec<SplineVars>,
     /// Equation groups in canonical order.
@@ -308,6 +351,21 @@ impl Layout {
 }
 
 impl System {
+    /// A system without unknowns.
+    pub(crate) fn empty(scale: f64) -> Self {
+        Self {
+            x0: Vec::new(),
+            points: Vec::new(),
+            circles: Vec::new(),
+            ellipses: Vec::new(),
+            positive: Vec::new(),
+            splines: Vec::new(),
+            groups: Vec::new(),
+            scale,
+            entities: Vec::new(),
+        }
+    }
+
     /// Builds the system. Returns `None` only if the sketch violates its own
     /// reference invariants (which the editing API prevents).
     pub(crate) fn build(sketch: &Sketch) -> Option<Self> {
@@ -356,35 +414,15 @@ impl System {
         }
         let mut groups = Vec::new();
         let incidence = Incidence::build(sketch);
-        for (id, arc) in sketch.arcs() {
-            let eq = Eq::ArcConsistency {
-                center: layout.p(arc.center)?,
-                start: layout.p(arc.start)?,
-                end: layout.p(arc.end)?,
-            };
-            groups.push(Group {
-                owner: Owner::Arc(id),
-                eq,
-                valued: false,
-            });
-        }
-        for (id, arc) in sketch.elliptic_arcs() {
-            groups.push(Group {
-                owner: Owner::EllipticArc(id),
-                eq: Eq::EllipticConsistency {
-                    ellipse: resolve_ellipse(sketch, &layout, arc.ellipse)?,
-                    start: layout.p(arc.start)?,
-                    end: layout.p(arc.end)?,
-                },
-                valued: false,
-            });
-        }
+        implicit_groups(sketch, &layout, &mut groups)?;
         for (id, constraint) in sketch.all_constraints() {
             groups.push(Group {
                 owner: Owner::Constraint(id),
                 eq: resolve(sketch, &layout, &incidence, &constraint)?,
                 valued: constraint.dimension().is_some()
                     || matches!(constraint, AnyConstraint::Base(Constraint::Fix { .. })),
+                closed: false,
+                implied: [false; 2],
             });
         }
         let scale = sketch_scale(sketch);
@@ -440,9 +478,11 @@ impl System {
             vars.dedup();
             entities.push((SketchEntity::Spline(id), vars));
         }
+        let positive = (2 * points.len()..x0.len()).collect();
         Some(Self {
             x0,
             points,
+            positive,
             circles,
             ellipses,
             splines,
@@ -452,10 +492,18 @@ impl System {
         })
     }
 
+    /// Largest residual at `x`; infinite on non-finite data.
+    pub(crate) fn max_residual(&self, x: &[f64]) -> f64 {
+        let mut rows = Vec::new();
+        let ok = self.groups.iter().all(|g| self.eval_group(g, x, &mut rows));
+        let worst = rows.iter().fold(0.0, |m, r| f64::max(m, r.value.abs()));
+        if ok { worst } else { f64::INFINITY }
+    }
+
     /// Evaluates one group's rows at `x`, appending to `out`. Returns `false`
     /// when a value or derivative is non-finite or a row exceeds its slots.
     pub(crate) fn eval_group(&self, group: &Group, x: &[f64], out: &mut Vec<Row>) -> bool {
-        let mut ctx = Ctx::new(x, &self.splines);
+        let mut ctx = Ctx::new(x, &self.splines, group.closed);
         let (values, count) = evaluate(&group.eq, &mut ctx, self.scale);
         if ctx.overflow {
             return false;
@@ -467,7 +515,7 @@ impl System {
             }
             let mut row = Row {
                 value: value.v,
-                inequality: hinge == Some(k),
+                inequality: hinge == Some(k) && !group.closed,
                 vars: Vec::with_capacity(ctx.n),
                 grad: Vec::with_capacity(ctx.n),
             };
@@ -505,10 +553,70 @@ impl System {
     }
 }
 
+/// The equations arcs and elliptical arcs carry by themselves.
+fn implicit_groups(sketch: &Sketch, layout: &Layout, groups: &mut Vec<Group>) -> Option<()> {
+    let mut round = Joined::default();
+    for (id, arc) in sketch.arcs() {
+        let implied = !round.join(arc.center, arc.start, arc.end);
+        let eq = Eq::ArcConsistency {
+            center: layout.p(arc.center)?,
+            start: layout.p(arc.start)?,
+            end: layout.p(arc.end)?,
+        };
+        groups.push(Group {
+            owner: Owner::Arc(id),
+            eq,
+            valued: false,
+            closed: false,
+            implied: [implied, false],
+        });
+    }
+    let mut on_ellipse = BTreeSet::new();
+    for (id, arc) in sketch.elliptic_arcs() {
+        let implied = [arc.start, arc.end].map(|p| !on_ellipse.insert((arc.ellipse, p)));
+        groups.push(Group {
+            owner: Owner::EllipticArc(id),
+            eq: Eq::EllipticConsistency {
+                ellipse: resolve_ellipse(sketch, layout, arc.ellipse)?,
+                start: layout.p(arc.start)?,
+                end: layout.p(arc.end)?,
+            },
+            valued: false,
+            closed: false,
+            implied,
+        });
+    }
+    Some(())
+}
+
+/// Points joined by "at the same distance from this center".
+#[derive(Default)]
+struct Joined {
+    class: BTreeMap<(PointId, PointId), PointId>,
+}
+
+impl Joined {
+    fn root(&self, center: PointId, mut p: PointId) -> PointId {
+        while let Some(&q) = self.class.get(&(center, p)) {
+            p = q;
+        }
+        p
+    }
+
+    /// Joins two points; whether they were not joined before.
+    fn join(&mut self, center: PointId, a: PointId, b: PointId) -> bool {
+        let (a, b) = (self.root(center, a), self.root(center, b));
+        if a != b {
+            self.class.insert((center, a.max(b)), a.min(b));
+        }
+        a != b
+    }
+}
+
 /// Characteristic length: the larger of the bounding-box extent of all
 /// points (inflated by circle radii) and the largest length dimension,
 /// floored at `1e-6`.
-fn sketch_scale(sketch: &Sketch) -> f64 {
+pub(crate) fn sketch_scale(sketch: &Sketch) -> f64 {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for (_, p) in sketch.points() {

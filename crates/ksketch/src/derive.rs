@@ -19,12 +19,12 @@
 //! the partners' tangency carries it on, which is what keeps the equations
 //! independent. Joints that are tangent when the chain is offset are taken
 //! to be tangent by design. Whether the result crosses other geometry is
-//! for profile extraction to decide.
+//! for profile extraction to decide; [`Sketch::offset_loops`] trims one that
+//! crosses itself ([`crate::loops`]).
 
 use kcore::math::{atan2, sincos};
 
 use crate::constraint::{AnyConstraint, Constraint, ExtendedConstraint, TangencyKind};
-use crate::entity::Arc;
 use crate::error::SketchError;
 use crate::id::{ArcId, ConstraintId, LineId, PointId};
 use crate::incidence::Incidence;
@@ -107,7 +107,7 @@ fn unit(a: Pt) -> Option<Pt> {
 
 /// A line or circle carrier with a direction of travel.
 #[derive(Debug, Clone, Copy)]
-enum Carrier {
+pub(crate) enum Carrier {
     Line {
         at: Pt,
         dir: Pt,
@@ -122,7 +122,7 @@ enum Carrier {
 
 impl Carrier {
     /// The parallel carrier at `distance` to the left.
-    fn offset(self, distance: f64) -> Option<Self> {
+    pub(crate) fn offset(self, distance: f64) -> Option<Self> {
         match self {
             Self::Line { at, dir } => Some(Self::Line {
                 at: add(at, distance, left(dir)),
@@ -144,7 +144,7 @@ impl Carrier {
     }
 
     /// Unit direction of travel at a point of the carrier.
-    fn direction(self, p: Pt) -> Option<Pt> {
+    pub(crate) fn direction(self, p: Pt) -> Option<Pt> {
         match self {
             Self::Line { dir, .. } => Some(dir),
             Self::Circle { center, turn, .. } => {
@@ -154,8 +154,20 @@ impl Carrier {
         }
     }
 
+    /// Signed distance of a point, positive to the left.
+    pub(crate) fn left_of(self, p: Pt) -> f64 {
+        match self {
+            Self::Line { at, dir } => cross(dir, sub(p, at)),
+            Self::Circle {
+                center,
+                radius,
+                turn,
+            } => turn * (radius - norm(sub(p, center))),
+        }
+    }
+
     /// The closest point of the carrier.
-    fn foot(self, p: Pt) -> Option<Pt> {
+    pub(crate) fn foot(self, p: Pt) -> Option<Pt> {
         match self {
             Self::Line { at, dir } => Some(add(at, dot(sub(p, at), dir), dir)),
             Self::Circle { center, radius, .. } => Some(add(center, radius, unit(sub(p, center))?)),
@@ -164,7 +176,7 @@ impl Carrier {
 }
 
 /// The common point of two carriers nearest to `near`.
-fn meet(a: Carrier, b: Carrier, near: Pt) -> Option<Pt> {
+pub(crate) fn meet(a: Carrier, b: Carrier, near: Pt) -> Option<Pt> {
     let nearer = |p: Pt, q: Pt| {
         if norm(sub(p, near)) <= norm(sub(q, near)) {
             p
@@ -209,13 +221,13 @@ fn meet(a: Carrier, b: Carrier, near: Pt) -> Option<Pt> {
 
 /// A line or arc traveled from `from` to `to`.
 #[derive(Debug, Clone, Copy)]
-struct Travel {
-    source: ProfileSource,
-    from: PointId,
-    to: PointId,
+pub(crate) struct Travel {
+    pub(crate) source: ProfileSource,
+    pub(crate) from: PointId,
+    pub(crate) to: PointId,
     /// Traveled against its own direction.
     reversed: bool,
-    carrier: Carrier,
+    pub(crate) carrier: Carrier,
     /// Center point of an arc.
     center: Option<PointId>,
 }
@@ -227,7 +239,7 @@ impl Travel {
 
     /// Distance traveled from `p` to `q` on the carrier: a length on a
     /// line, an angle in `[0, 2π)` on an arc.
-    fn progress(&self, p: Pt, q: Pt) -> f64 {
+    pub(crate) fn progress(&self, p: Pt, q: Pt) -> f64 {
         match self.carrier {
             Carrier::Line { dir, .. } => dot(sub(q, p), dir),
             Carrier::Circle { center, turn, .. } => {
@@ -246,7 +258,7 @@ impl Travel {
 const REFUSED: SketchError = SketchError::NoDerivedGeometry;
 
 impl Sketch {
-    fn xy(&self, p: PointId) -> Result<Pt, SketchError> {
+    pub(crate) fn xy(&self, p: PointId) -> Result<Pt, SketchError> {
         self.point(p).map(|p| [p.x, p.y])
     }
 
@@ -386,7 +398,7 @@ impl Sketch {
             *slot = leg.carrier.foot(center).ok_or(REFUSED)?;
         }
         let mut next = self.clone();
-        let contacts = next.trim(&legs, touch)?;
+        let contacts = next.trim_corner(&legs, touch)?;
         let c = next.add_point(center[0], center[1])?;
         let (start, end) = if turn > 0.0 {
             (contacts[1], contacts[0])
@@ -451,7 +463,7 @@ impl Sketch {
             };
         }
         let mut next = self.clone();
-        let contacts = next.trim(&legs, touch)?;
+        let contacts = next.trim_corner(&legs, touch)?;
         let line = next.add_line(contacts[0], contacts[1], false)?;
         let mut dims = Vec::new();
         for ((leg, contact), value) in legs.iter().zip(contacts).zip(setbacks) {
@@ -475,7 +487,11 @@ impl Sketch {
 
     /// Gives both legs a new end at `touch`, keeps the old one on their
     /// carriers, and moves constraints that measure to it.
-    fn trim(&mut self, legs: &[Travel; 2], touch: [Pt; 2]) -> Result<[PointId; 2], SketchError> {
+    fn trim_corner(
+        &mut self,
+        legs: &[Travel; 2],
+        touch: [Pt; 2],
+    ) -> Result<[PointId; 2], SketchError> {
         let mut contacts = Vec::new();
         for (leg, at) in legs.iter().zip(touch) {
             let (from, to) = (self.xy(leg.from)?, self.xy(leg.to)?);
@@ -485,7 +501,10 @@ impl Sketch {
                 return Err(REFUSED);
             }
             let contact = self.add_point(at[0], at[1])?;
-            let reach = self.keep_extent(leg)?;
+            let reach = self.measures_span(leg.source);
+            if reach {
+                self.stand_in(leg.source)?;
+            }
             match leg.source {
                 ProfileSource::Line(id) => {
                     if let Some(l) = self.lines.get_mut(id) {
@@ -526,38 +545,6 @@ impl Sketch {
         }
     }
 
-    /// Moves every constraint that depends on a segment's ends to a new
-    /// construction segment with the present ends; whether there was any.
-    fn keep_extent(&mut self, leg: &Travel) -> Result<bool, SketchError> {
-        let measures = |c: &AnyConstraint| c.on_extent_of(leg.source, leg.source).is_some();
-        let any = self.constraints.values_mut().any(|c| measures(c))
-            || self.driven.values_mut().any(|c| measures(c));
-        if !any {
-            return Ok(false);
-        }
-        let stand_in = match leg.source {
-            ProfileSource::Line(id) => {
-                let l = self.line(id)?;
-                ProfileSource::Line(self.add_line(l.start, l.end, true)?)
-            }
-            ProfileSource::Arc(id) => {
-                let Arc {
-                    center, start, end, ..
-                } = self.arc(id)?;
-                ProfileSource::Arc(self.add_arc(center, start, end, true)?)
-            }
-            other => return Err(SketchError::UnsupportedEntity(other)),
-        };
-        for arena in [&mut self.constraints, &mut self.driven] {
-            for c in arena.values_mut() {
-                if let Some(moved) = c.on_extent_of(leg.source, stand_in) {
-                    *c = moved;
-                }
-            }
-        }
-        Ok(true)
-    }
-
     /// Tangency of two segments with a shared end.
     fn add_tangency(
         &mut self,
@@ -586,7 +573,7 @@ impl Sketch {
 impl AnyConstraint {
     /// The constraint with `to` for `from` if it depends on where the
     /// segment `from` ends (and not only on its carrier).
-    fn on_extent_of(&self, from: ProfileSource, to: ProfileSource) -> Option<Self> {
+    pub(crate) fn on_extent_of(&self, from: ProfileSource, to: ProfileSource) -> Option<Self> {
         use Constraint as K;
         use ExtendedConstraint as X;
         let mut out = *self;
@@ -612,6 +599,11 @@ impl AnyConstraint {
                 ProfileSource::Arc(from),
                 ProfileSource::Arc(to),
             ) => replace(arc, from, to),
+            (
+                Self::Extended(X::PointOnEllipticArc { arc, .. }),
+                ProfileSource::EllipticArc(from),
+                ProfileSource::EllipticArc(to),
+            ) => replace(arc, from, to),
             _ => false,
         };
         hit.then_some(out)
@@ -627,15 +619,15 @@ fn replace<T: PartialEq>(slot: &mut T, from: T, to: T) -> bool {
 }
 
 /// How an offset chain treats its joints and segments.
-struct Plan {
-    legs: Vec<Travel>,
-    closed: bool,
+pub(crate) struct Plan {
+    pub(crate) legs: Vec<Travel>,
+    pub(crate) closed: bool,
     /// Whether the joint before each leg is tangent (the first leg's only
     /// in a closed chain).
-    smooth: Vec<bool>,
+    pub(crate) smooth: Vec<bool>,
     /// Leg whose own shape follows from tangency at both ends (a closed
     /// chain without corners has one condition too many).
-    slack: Option<usize>,
+    pub(crate) slack: Option<usize>,
 }
 
 impl Plan {
@@ -713,7 +705,7 @@ impl Sketch {
         Ok(())
     }
 
-    fn plan(&self, chain: &[ProfileSource]) -> Result<Plan, SketchError> {
+    pub(crate) fn plan(&self, chain: &[ProfileSource]) -> Result<Plan, SketchError> {
         let incidence = Incidence::build(self);
         let ends = |source: ProfileSource| self.travel(source, |_| true).map(|t| [t.from, t.to]);
         let mut seen = chain.to_vec();
@@ -845,7 +837,7 @@ impl Sketch {
         Ok(at)
     }
 
-    fn build_offset(
+    pub(crate) fn build_offset(
         &mut self,
         plan: &Plan,
         at: &[Pt],
