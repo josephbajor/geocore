@@ -52,6 +52,7 @@
 //! - Shells containing unclassifiable faces are exempt from the Euler
 //!   identity (they still get all local checks).
 
+use crate::candidates::OrderedSet;
 use crate::entity::{
     Body, BodyId, BodyKind, Edge, EdgeId, EntityRef, Face, FaceId, Fin, FinId, LoopId, RegionId,
     RegionKind, SeamSide, ShellId, VertexId,
@@ -81,6 +82,7 @@ use kcore::tolerance::{LINEAR_RESOLUTION, SIZE_BOX_HALF, Tolerances};
 use kgeom::param::ParamRange;
 use kgeom::surface_point::distance_to_surface;
 use kgraph::{EvalBudgetProfile, EvalError, EvalLimits, SurfaceDerivativeOrder};
+use std::collections::{HashMap, HashSet};
 
 /// What is wrong, attached to the offending entity in a [`Fault`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,7 +546,7 @@ fn collect_full_verification(
                 );
             }
             match certify_loop_simplicity(store, loop_id)? {
-                LoopSimplicity::Certified => {}
+                LoopSimplicity::Certified | LoopSimplicity::TouchesAtVertices => {}
                 LoopSimplicity::SelfIntersecting => faults.push(Fault {
                     entity: EntityRef::Loop(loop_id),
                     kind: FaultKind::LoopSelfIntersection,
@@ -706,6 +708,31 @@ struct EdgeUse {
     wire_only: bool,
 }
 
+/// What the walk over the faces has met, and the edges in walk order.
+#[derive(Default)]
+struct SeenUses {
+    loops: HashSet<LoopId>,
+    /// The first loop that lists each fin.
+    fins: HashMap<FinId, LoopId>,
+    edges: Vec<EdgeUse>,
+    edge_positions: HashMap<EdgeId, usize>,
+}
+
+impl SeenUses {
+    /// The record of `edge`, made with the given flag when it is new.
+    fn edge_use(&mut self, edge: EdgeId, wire_only: bool) -> &mut EdgeUse {
+        let position = *self.edge_positions.entry(edge).or_insert(self.edges.len());
+        if position == self.edges.len() {
+            self.edges.push(EdgeUse {
+                edge,
+                faces: Vec::new(),
+                wire_only,
+            });
+        }
+        &mut self.edges[position]
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     fn fault(&mut self, entity: EntityRef, kind: FaultKind) {
         self.faults.push(Fault { entity, kind });
@@ -813,10 +840,8 @@ impl<'a> Checker<'a, '_> {
         }
 
         // Faces, loops, and the edge/vertex closure.
-        let mut seen_faces: Vec<FaceId> = Vec::new();
-        let mut seen_loops: Vec<LoopId> = Vec::new();
-        let mut seen_fins: Vec<FinId> = Vec::new();
-        let mut edge_uses: Vec<EdgeUse> = Vec::new();
+        let mut seen_faces = OrderedSet::new();
+        let mut seen = SeenUses::default();
         let mut shell_faces: Vec<(ShellId, Vec<FaceId>)> = Vec::new();
         for &sid in &shells {
             let Ok(shell) = self.store.get(sid) else {
@@ -827,61 +852,44 @@ impl<'a> Checker<'a, '_> {
                 let Some(face) = self.live(fid, EntityRef::Face(fid)) else {
                     continue;
                 };
-                if seen_faces.contains(&fid) {
+                if !seen_faces.insert(fid) {
                     self.fault(EntityRef::Face(fid), FaultKind::BackPointerMismatch);
                     continue;
                 }
-                seen_faces.push(fid);
                 faces_here.push(fid);
-                self.check_face(
-                    fid,
-                    face,
-                    sid,
-                    &mut seen_loops,
-                    &mut seen_fins,
-                    &mut edge_uses,
-                );
+                self.check_face(fid, face, sid, &mut seen);
             }
             for &eid in &shell.edges {
-                if self.live(eid, EntityRef::Shell(sid)).is_some()
-                    && !edge_uses.iter().any(|u| u.edge == eid)
-                {
-                    edge_uses.push(EdgeUse {
-                        edge: eid,
-                        faces: Vec::new(),
-                        wire_only: true,
-                    });
+                if self.live(eid, EntityRef::Shell(sid)).is_some() {
+                    seen.edge_use(eid, true);
                 }
             }
             shell_faces.push((sid, faces_here));
         }
 
         // Edges (deduplicated), then vertices (deduplicated).
-        let mut vertices: Vec<VertexId> = Vec::new();
-        for use_ in &edge_uses {
-            self.check_edge(use_, body.kind);
+        let mut vertices = OrderedSet::new();
+        for use_ in &seen.edges {
+            self.check_edge(use_, body.kind, &seen.fins);
             if let Ok(edge) = self.store.get(use_.edge) {
                 for v in edge.vertices.into_iter().flatten() {
-                    if !vertices.contains(&v) {
-                        vertices.push(v);
-                    }
+                    vertices.insert(v);
                 }
             }
         }
         for &sid in &shells {
             if let Ok(shell) = self.store.get(sid)
                 && let Some(v) = shell.vertex
-                && !vertices.contains(&v)
             {
-                vertices.push(v);
+                vertices.insert(v);
             }
         }
-        for &vid in &vertices {
+        for &vid in vertices.as_slice() {
             self.check_vertex(vid);
         }
 
         // Loop orientation, then the Euler identity per shell.
-        for &fid in &seen_faces {
+        for &fid in seen_faces.as_slice() {
             self.check_face_orientation(fid);
         }
         if body.kind == BodyKind::Solid {
@@ -921,15 +929,7 @@ impl<'a> Checker<'a, '_> {
         }
     }
 
-    fn check_face(
-        &mut self,
-        fid: FaceId,
-        face: &'a Face,
-        sid: ShellId,
-        seen_loops: &mut Vec<LoopId>,
-        seen_fins: &mut Vec<FinId>,
-        edge_uses: &mut Vec<EdgeUse>,
-    ) {
+    fn check_face(&mut self, fid: FaceId, face: &'a Face, sid: ShellId, seen: &mut SeenUses) {
         if face.shell != sid {
             self.fault(EntityRef::Face(fid), FaultKind::BackPointerMismatch);
         }
@@ -974,12 +974,11 @@ impl<'a> Checker<'a, '_> {
             if lp.face != fid {
                 self.fault(EntityRef::Loop(lid), FaultKind::BackPointerMismatch);
             }
-            if seen_loops.contains(&lid) {
+            if !seen.loops.insert(lid) {
                 self.fault(EntityRef::Loop(lid), FaultKind::BackPointerMismatch);
                 continue;
             }
-            seen_loops.push(lid);
-            self.check_loop(lid, lp, fid, seen_fins, edge_uses);
+            self.check_loop(lid, lp, fid, seen);
         }
     }
 
@@ -988,8 +987,7 @@ impl<'a> Checker<'a, '_> {
         lid: LoopId,
         lp: &'a crate::entity::Loop,
         fid: FaceId,
-        seen_fins: &mut Vec<FinId>,
-        edge_uses: &mut Vec<EdgeUse>,
+        seen: &mut SeenUses,
     ) {
         if lp.fins.is_empty() {
             self.fault(EntityRef::Loop(lid), FaultKind::EmptyLoop);
@@ -998,6 +996,7 @@ impl<'a> Checker<'a, '_> {
         // (tail, head) per fin; None where the fin or its edge is unusable.
         let mut ends: Vec<Option<(Option<VertexId>, Option<VertexId>)>> = Vec::new();
         let mut ring_in_long_ring = false;
+        let mut seen_here = HashSet::with_capacity(lp.fins.len());
         for &fin_id in &lp.fins {
             let Some(fin) = self.live(fin_id, EntityRef::Loop(lid)) else {
                 ends.push(None);
@@ -1006,10 +1005,8 @@ impl<'a> Checker<'a, '_> {
             if fin.parent != lid {
                 self.fault(EntityRef::Fin(fin_id), FaultKind::BackPointerMismatch);
             }
-            if seen_fins.contains(&fin_id) {
+            if *seen.fins.entry(fin_id).or_insert(lid) != lid || !seen_here.insert(fin_id) {
                 self.fault(EntityRef::Fin(fin_id), FaultKind::BackPointerMismatch);
-            } else {
-                seen_fins.push(fin_id);
             }
             let Some(edge) = self.live(fin.edge, EntityRef::Fin(fin_id)) else {
                 ends.push(None);
@@ -1019,18 +1016,10 @@ impl<'a> Checker<'a, '_> {
                 self.fault(EntityRef::Fin(fin_id), FaultKind::BackPointerMismatch);
             }
             self.check_fin_pcurve(fin_id, fin, edge, fid);
-            match edge_uses.iter_mut().find(|u| u.edge == fin.edge) {
-                Some(use_) => {
-                    use_.wire_only = false;
-                    if !use_.faces.contains(&fid) {
-                        use_.faces.push(fid);
-                    }
-                }
-                None => edge_uses.push(EdgeUse {
-                    edge: fin.edge,
-                    faces: vec![fid],
-                    wire_only: false,
-                }),
+            let use_ = seen.edge_use(fin.edge, false);
+            use_.wire_only = false;
+            if !use_.faces.contains(&fid) {
+                use_.faces.push(fid);
             }
             let is_ring = edge.bounds.is_none() && edge.vertices == [None, None];
             if is_ring && lp.fins.len() > 1 {
@@ -1252,7 +1241,7 @@ impl<'a> Checker<'a, '_> {
         true
     }
 
-    fn check_edge(&mut self, use_: &EdgeUse, kind: BodyKind) {
+    fn check_edge(&mut self, use_: &EdgeUse, kind: BodyKind, fin_loops: &HashMap<FinId, LoopId>) {
         let eid = use_.edge;
         let at = EntityRef::Edge(eid);
         let Ok(edge) = self.store.get(eid) else {
@@ -1318,7 +1307,7 @@ impl<'a> Checker<'a, '_> {
             }
             match self.store.get(fin.parent) {
                 Ok(lp) => {
-                    if !lp.fins.contains(&fin_id) {
+                    if fin_loops.get(&fin_id) != Some(&fin.parent) && !lp.fins.contains(&fin_id) {
                         self.fault(EntityRef::Fin(fin_id), FaultKind::BackPointerMismatch);
                     }
                 }
@@ -1660,8 +1649,8 @@ impl<'a> Checker<'a, '_> {
             return;
         }
         let mut chi: i64 = 0;
-        let mut edges: Vec<EdgeId> = Vec::new();
-        let mut verts: Vec<VertexId> = Vec::new();
+        let mut edges = OrderedSet::new();
+        let mut verts = HashSet::new();
         for &fid in faces {
             let Ok(face) = self.store.get(fid) else {
                 return;
@@ -1682,24 +1671,18 @@ impl<'a> Checker<'a, '_> {
                     let Ok(fin) = self.store.get(fin_id) else {
                         return;
                     };
-                    if !edges.contains(&fin.edge) {
-                        edges.push(fin.edge);
-                    }
+                    edges.insert(fin.edge);
                 }
             }
         }
-        for &eid in &edges {
+        for &eid in edges.as_slice() {
             let Ok(edge) = self.store.get(eid) else {
                 return;
             };
             if edge.bounds.is_some() {
                 chi -= 1; // interval edge; ring edges (circles) contribute 0
             }
-            for v in edge.vertices.into_iter().flatten() {
-                if !verts.contains(&v) {
-                    verts.push(v);
-                }
-            }
+            verts.extend(edge.vertices.into_iter().flatten());
         }
         chi += verts.len() as i64;
         // Closed orientable boundary: χ = 2 − 2G, G ≥ 0.

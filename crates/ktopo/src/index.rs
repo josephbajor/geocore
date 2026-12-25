@@ -671,8 +671,8 @@ fn add_dependency<T>(
             .position(|candidate| body_ranks.get(candidate).copied().unwrap_or(usize::MAX) > rank)
             .unwrap_or(bodies.len());
         bodies.insert(position, body);
-    }
-    if !footprint.contains(&handle) {
+        // A body's dependencies are removed with its footprint before both
+        // are rebuilt, so the handle is in both or in neither.
         footprint.push(handle);
     }
 }

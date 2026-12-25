@@ -14,6 +14,7 @@ use kgeom::vec::Point2;
 #[cfg(test)]
 mod certified_join_tests;
 pub(super) mod crossing_parity;
+pub(super) mod touching_cycles;
 
 const MAX_SAFE_SCALAR: f64 = f64::from_bits(((1023 + 450) as u64) << 52);
 const MIN_SAFE_SCALAR: f64 = f64::from_bits(((1023 - 450) as u64) << 52);
@@ -26,6 +27,9 @@ pub(crate) struct BoundedLoopSpan<'a, K> {
     tail: K,
     head: K,
     head_join: Option<CertifiedBoundedLoopJoin>,
+    /// Chart distance under which two carriers leaving one shared vertex are
+    /// not told apart; zero demands an exact decision.
+    contact_tolerance: f64,
 }
 
 /// Proof token minted only after topology-owned identity, whole-fin
@@ -52,7 +56,13 @@ impl<'a, K: Copy> BoundedLoopSpan<'a, K> {
             tail,
             head,
             head_join: None,
+            contact_tolerance: 0.0,
         }
+    }
+
+    pub(super) const fn with_contact_tolerance(mut self, tolerance: f64) -> Self {
+        self.contact_tolerance = tolerance;
+        self
     }
 
     pub(super) const fn with_head_join(mut self, evidence: CertifiedBoundedLoopJoin) -> Self {
@@ -271,12 +281,31 @@ fn pair_relation<K: Copy + Eq>(
     let right = spans[right_index];
     let shared = shared_endpoint_parameters(left, right);
     let certified_joins = certified_shared_joins(left, right);
-    match (left.geometry.curve(), right.geometry.curve()) {
+    let tolerance = left.contact_tolerance.min(right.contact_tolerance);
+    span_relation(
+        left.geometry,
+        right.geometry,
+        &shared,
+        &certified_joins,
+        tolerance,
+    )
+}
+
+/// Relation of two spans whose common vertices are the `shared` parameter
+/// pairs, with join evidence for those that need it.
+fn span_relation(
+    left: BoundedPcurveSpan<'_>,
+    right: BoundedPcurveSpan<'_>,
+    shared: &[(f64, f64)],
+    certified_joins: &[CertifiedSharedJoin],
+    tolerance: f64,
+) -> core::result::Result<PairRelation, ()> {
+    match (left.curve(), right.curve()) {
         (crate::geom::Curve2dGeom::Line(_), crate::geom::Curve2dGeom::Line(_)) => {
-            line_line_relation(left.geometry, right.geometry, &shared, &certified_joins)
+            line_line_relation(left, right, shared, certified_joins)
         }
         (crate::geom::Curve2dGeom::Line(_), crate::geom::Curve2dGeom::Circle(_)) => {
-            line_circle_relation(left.geometry, right.geometry, &shared, &certified_joins)
+            line_circle_relation(left, right, shared, certified_joins, tolerance)
         }
         (crate::geom::Curve2dGeom::Circle(_), crate::geom::Curve2dGeom::Line(_)) => {
             let reversed = shared
@@ -291,10 +320,10 @@ fn pair_relation<K: Copy + Eq>(
                     evidence: join.evidence,
                 })
                 .collect::<Vec<_>>();
-            line_circle_relation(right.geometry, left.geometry, &reversed, &reversed_joins)
+            line_circle_relation(right, left, &reversed, &reversed_joins, tolerance)
         }
         (crate::geom::Curve2dGeom::Circle(_), crate::geom::Curve2dGeom::Circle(_)) => {
-            circle_circle_relation(left.geometry, right.geometry, &shared, &certified_joins)
+            circle_circle_relation(left, right, shared, certified_joins, tolerance)
         }
         _ => Err(()),
     }
@@ -544,6 +573,7 @@ fn line_circle_relation(
     circle_span: BoundedPcurveSpan<'_>,
     shared: &[(f64, f64)],
     certified_joins: &[CertifiedSharedJoin],
+    tolerance: f64,
 ) -> core::result::Result<PairRelation, ()> {
     if !circle_span_is_injective(circle_span)? {
         return Ok(PairRelation::ForbiddenIntersection);
@@ -620,6 +650,16 @@ fn line_circle_relation(
             circle_use.parameter,
             &ordinary_shared,
         ) {
+            PairRelation::ForbiddenIntersection
+                if contact_belongs_to_shared_vertex(
+                    [line_span, circle_span],
+                    [line_root, circle_use.parameter],
+                    shared,
+                    tolerance,
+                ) =>
+            {
+                uncertain = true;
+            }
             PairRelation::ForbiddenIntersection => {
                 return Ok(PairRelation::ForbiddenIntersection);
             }
@@ -640,6 +680,7 @@ fn circle_circle_relation(
     right: BoundedPcurveSpan<'_>,
     shared: &[(f64, f64)],
     certified_joins: &[CertifiedSharedJoin],
+    tolerance: f64,
 ) -> core::result::Result<PairRelation, ()> {
     if !circle_span_is_injective(left)? || !circle_span_is_injective(right)? {
         return Ok(PairRelation::ForbiddenIntersection);
@@ -692,6 +733,7 @@ fn circle_circle_relation(
         right,
         shared,
         certified_joins,
+        tolerance,
         &left_center,
         &left_cosine,
         &left_sine,
@@ -720,6 +762,7 @@ fn match_circle_roots(
     right: BoundedPcurveSpan<'_>,
     shared: &[(f64, f64)],
     certified_joins: &[CertifiedSharedJoin],
+    tolerance: f64,
     left_center: &[Exact; 2],
     left_cosine: &[Exact; 2],
     left_sine: &[Exact; 2],
@@ -781,6 +824,16 @@ fn match_circle_roots(
             Ok(Some(_)) | Ok(None) => {}
         }
         match classify_root_pair(left, left_root, right, right_root, &ordinary_shared) {
+            PairRelation::ForbiddenIntersection
+                if contact_belongs_to_shared_vertex(
+                    [left, right],
+                    [left_root, right_root],
+                    shared,
+                    tolerance,
+                ) =>
+            {
+                uncertain = true;
+            }
             PairRelation::ForbiddenIntersection => {
                 return Ok(PairRelation::ForbiddenIntersection);
             }
@@ -894,6 +947,38 @@ fn classify_root_pair(
     } else {
         PairRelation::Indeterminate
     }
+}
+
+/// Whether two carriers stay within `tolerance` of each other all the way
+/// from a shared vertex to the crossing `roots`.
+///
+/// Two carriers meant to be tangent at their common vertex cross a second
+/// time close to it once their coefficients are rounded, at a distance that
+/// grows with the square root of the rounding. An arc over parameter width
+/// `w` leaves its chord by at most `r w^2 / 8`; both chords run from the
+/// vertex to the crossing, so the sum of the two sagittas bounds how far the
+/// spans separate in between. Below the tolerance the crossing is not proven
+/// distinct from the vertex, and it is not proven absent either.
+fn contact_belongs_to_shared_vertex(
+    spans: [BoundedPcurveSpan<'_>; 2],
+    roots: [Interval; 2],
+    shared: &[(f64, f64)],
+    tolerance: f64,
+) -> bool {
+    let sagitta = |span: BoundedPcurveSpan<'_>, root: Interval, vertex: f64| {
+        span.curve()
+            .as_circle()
+            .map_or(Interval::point(0.0), |circle| {
+                (root - Interval::point(vertex)).square()
+                    * Interval::point(circle.radius())
+                    * Interval::point(0.125)
+            })
+    };
+    tolerance > 0.0
+        && shared.iter().any(|&(left, right)| {
+            let gap = sagitta(spans[0], roots[0], left) + sagitta(spans[1], roots[1], right);
+            finite_interval(gap) && gap.hi() <= tolerance
+        })
 }
 
 fn exact_matching_endpoint_touch(
@@ -1409,8 +1494,7 @@ mod tests {
                     Point2::default(),
                 ),
                 &[],
-                &[],
-            )
+                &[], 0.0)
             .unwrap(),
             PairRelation::ForbiddenIntersection
         );
@@ -1419,11 +1503,11 @@ mod tests {
         let line_use = BoundedPcurveSpan::new(&endpoint_tangent, 0.0, 1.0, Point2::default());
         let circle_use = BoundedPcurveSpan::new(&unit_circle, 0.0, 1.0, Point2::default());
         assert_eq!(
-            line_circle_relation(line_use, circle_use, &[(0.0, 0.0)], &[]).unwrap(),
+            line_circle_relation(line_use, circle_use, &[(0.0, 0.0)], &[], 0.0).unwrap(),
             PairRelation::Disjoint
         );
         assert_eq!(
-            line_circle_relation(line_use, circle_use, &[], &[]).unwrap(),
+            line_circle_relation(line_use, circle_use, &[], &[], 0.0).unwrap(),
             PairRelation::ForbiddenIntersection
         );
 
@@ -1461,6 +1545,7 @@ mod tests {
                 ),
                 &[],
                 &[],
+                0.0
             )
             .unwrap(),
             PairRelation::ForbiddenIntersection
@@ -1472,6 +1557,7 @@ mod tests {
                 BoundedPcurveSpan::new(&unit_circle, 1.0, 2.0, Point2::default()),
                 &[(1.0, 1.0)],
                 &[],
+                0.0
             )
             .unwrap(),
             PairRelation::Disjoint
@@ -1482,6 +1568,7 @@ mod tests {
                 BoundedPcurveSpan::new(&unit_circle, 1.0, 3.0, Point2::default()),
                 &[],
                 &[],
+                0.0
             )
             .unwrap(),
             PairRelation::ForbiddenIntersection
@@ -1495,6 +1582,7 @@ mod tests {
                 BoundedPcurveSpan::new(&rephased, 0.0, 1.0, Point2::default()),
                 &[],
                 &[],
+                0.0
             )
             .unwrap(),
             PairRelation::Coincident
@@ -1545,6 +1633,7 @@ mod tests {
                 ),
                 &[],
                 &[],
+                0.0
             )
             .unwrap(),
             PairRelation::Disjoint,
@@ -1566,6 +1655,7 @@ mod tests {
                 span(&second),
                 &[],
                 &[],
+                0.0,
                 &center,
                 &cosine,
                 &sine,

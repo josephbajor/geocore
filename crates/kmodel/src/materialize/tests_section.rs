@@ -260,10 +260,6 @@ fn stored_splines_keep_the_stated_accuracy() {
 #[test]
 fn lowered_fixtures_tessellate() {
     for solid in fixtures(0, 0..11) {
-        // Reported defect of the trim triangulator, not of the lowering.
-        if solid.name == "cone cut parallel to its axis below the top" {
-            continue;
-        }
         let (store, body) = lower(&solid.brep);
         let volume = mesh_volume(&store, body, 1e-2);
         let error = (volume / solid.mass.volume - 1.0).abs();

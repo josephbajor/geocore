@@ -19,6 +19,7 @@ use crate::analytic_tangency::{
     circles_are_exactly_internal_tangent, point_is_within_circle_endpoint_envelope,
 };
 use kgeom::curve::Circle;
+use std::collections::HashMap;
 
 #[path = "shell_surgery/cap_reaching.rs"]
 mod cap_reaching;
@@ -37,6 +38,8 @@ mod cylindrical_host;
 #[cfg(test)]
 #[path = "shell_surgery/cylindrical_host_tests.rs"]
 mod cylindrical_host_tests;
+#[path = "shell_surgery/near_sweeps.rs"]
+mod near_sweeps;
 #[path = "shell_surgery/periodic_host_sweep.rs"]
 mod periodic_host_sweep;
 #[path = "shell_surgery/portal_cylinder.rs"]
@@ -892,34 +895,39 @@ fn verify_pairwise_relations(
     features: &[VerifiedSweep],
     evidence: &[PairwiseRelationEvidence],
 ) -> Result<bool> {
-    let expected = features
-        .len()
-        .checked_mul(features.len().saturating_sub(1))
-        .map(|ordered| ordered / 2);
-    if expected != Some(evidence.len()) {
+    let sweeps = features
+        .iter()
+        .map(|feature| {
+            let centers = feature.boundaries.map(|boundary| boundary.center);
+            (feature.evidence.cylinder, centers)
+        })
+        .collect::<Vec<_>>();
+    let pairs = near_sweeps::pairs_to_separate(&sweeps);
+    if pairs.len() != evidence.len() {
         return Ok(false);
     }
-    for first in 0..features.len() {
-        for second in first + 1..features.len() {
-            let matching = evidence
-                .iter()
-                .copied()
-                .filter(|relation| relation.pair() == (first, second))
-                .collect::<Vec<_>>();
-            let [relation] = matching.as_slice() else {
-                return Ok(false);
-            };
-            let valid = match relation {
-                PairwiseRelationEvidence::Strict(relation) => {
-                    verify_strict_separation(features[first], features[second], *relation)
-                }
-                PairwiseRelationEvidence::Tangent(relation) => {
-                    verify_exact_tangency(store, features[first], features[second], *relation)?
-                }
-            };
-            if !valid {
-                return Ok(false);
+    // `None` marks a pair that is claimed more than once.
+    let mut claims = HashMap::with_capacity(evidence.len());
+    for relation in evidence {
+        claims
+            .entry(relation.pair())
+            .and_modify(|claim| *claim = None)
+            .or_insert(Some(relation));
+    }
+    for (first, second) in pairs {
+        let Some(Some(relation)) = claims.get(&(first, second)) else {
+            return Ok(false);
+        };
+        let valid = match relation {
+            PairwiseRelationEvidence::Strict(relation) => {
+                verify_strict_separation(features[first], features[second], *relation)
             }
+            PairwiseRelationEvidence::Tangent(relation) => {
+                verify_exact_tangency(store, features[first], features[second], *relation)?
+            }
+        };
+        if !valid {
+            return Ok(false);
         }
     }
     Ok(true)

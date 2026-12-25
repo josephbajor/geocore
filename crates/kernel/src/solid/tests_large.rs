@@ -1,9 +1,6 @@
-//! Every operation of the facade's solid modules on plates of up to two
-//! hundred holes, with the default budgets.
-//!
-//! What is Full-checked (transforms, `import_step`) takes time far beyond
-//! linear in the holes and runs on a smaller plate here, and so does
-//! `tessellate_body`, tested beside it.
+//! Every operation of the facade's solid modules on plates of two hundred
+//! holes, with the default budgets, including what is Full-checked
+//! (transforms, `import_step`).
 
 use core::f64::consts::PI;
 
@@ -97,7 +94,7 @@ fn reads_of_a_plate_with_two_hundred_holes_stay_within_default_budgets() {
     let mesh = mesh.meshed().unwrap().mesh();
     assert_faceted(mesh, HOLES, tolerance);
 
-    // Written as is; read back, which Full-checks, from a smaller plate.
+    // Written as is and read back, which Full-checks.
     let export = |session: &Session, part: &PartId, body: BodyId| {
         let written = session
             .part(part.clone())
@@ -110,8 +107,6 @@ fn reads_of_a_plate_with_two_hundred_holes_stay_within_default_budgets() {
     };
     let text = export(&session, &part, body);
     assert_eq!(text.matches("ADVANCED_FACE").count(), HOLES + 6);
-    let (part, body) = perforated(&mut session, 60);
-    let text = export(&session, &part, body);
     let part = session.create_part();
     let read = session
         .edit_part(part.clone())
@@ -124,7 +119,7 @@ fn reads_of_a_plate_with_two_hundred_holes_stay_within_default_budgets() {
         panic!("one solid was written");
     };
     let found = measured(&session, &part, copy.clone());
-    assert!((found - volume(60)).abs() < 1.0e-12 * volume(60));
+    assert!((found - volume(HOLES)).abs() < 1.0e-12 * volume(HOLES));
 }
 
 /// Apply each operation and compare count and volume of its bodies.
@@ -133,7 +128,7 @@ fn transforms_of_perforated_plates_stay_within_default_budgets() {
     let axis = Vec3::new(0.6, 0.0, 0.8);
     let up = Vec3::new(0.0, 0.0, 1.0);
     let far = Point3::new(-100.0, 0.0, 0.0);
-    for (holes, checked) in [(HOLES, false), (60, true)] {
+    for (holes, checked) in [(HOLES, false), (HOLES, true)] {
         let mut session = Kernel::new().create_session();
         let (part, body) = perforated(&mut session, holes);
         let mut edit = session.edit_part(part.clone()).unwrap();

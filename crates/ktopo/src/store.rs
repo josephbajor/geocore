@@ -12,6 +12,7 @@
 //! and may assemble through [`crate::transaction::AssemblyStore`]; those seams
 //! are explicitly subject to a later breaking encapsulation pass.
 
+use crate::candidates::OrderedSet;
 use crate::entity::{
     Body, BodyId, Curve2dId, CurveId, Edge, EdgeId, EntityRef, Face, FaceId, Fin, FinId, Loop,
     PointId, Region, Shell, SurfaceId, Vertex, VertexId,
@@ -654,50 +655,41 @@ impl Store {
     /// All edges of a body: face-loop edges first (deduplicated, first-
     /// traversal order), then shell wireframe edges. Deterministic.
     pub fn edges_of_body(&self, body: BodyId) -> Result<Vec<EdgeId>> {
-        let mut out = Vec::new();
-        let push = |e: EdgeId, out: &mut Vec<EdgeId>| {
-            if !out.contains(&e) {
-                out.push(e);
-            }
-        };
+        let mut out = OrderedSet::new();
         for face in self.faces_of_body(body)? {
             for &lp in &self.get(face)?.loops {
                 for &fin in &self.get(lp)?.fins {
-                    push(self.get(fin)?.edge, &mut out);
+                    out.insert(self.get(fin)?.edge);
                 }
             }
         }
         for &region in &self.get(body)?.regions {
             for &shell in &self.get(region)?.shells {
                 for &e in &self.get(shell)?.edges {
-                    push(e, &mut out);
+                    out.insert(e);
                 }
             }
         }
-        Ok(out)
+        Ok(out.into_vec())
     }
 
     /// All vertices of a body, deduplicated, in [`Self::edges_of_body`]
     /// order (plus any acorn shell vertex). Deterministic.
     pub fn vertices_of_body(&self, body: BodyId) -> Result<Vec<VertexId>> {
-        let mut out = Vec::new();
+        let mut out = OrderedSet::new();
         for edge in self.edges_of_body(body)? {
             for v in self.get(edge)?.vertices.into_iter().flatten() {
-                if !out.contains(&v) {
-                    out.push(v);
-                }
+                out.insert(v);
             }
         }
         for &region in &self.get(body)?.regions {
             for &shell in &self.get(region)?.shells {
-                if let Some(v) = self.get(shell)?.vertex
-                    && !out.contains(&v)
-                {
-                    out.push(v);
+                if let Some(v) = self.get(shell)?.vertex {
+                    out.insert(v);
                 }
             }
         }
-        Ok(out)
+        Ok(out.into_vec())
     }
 
     /// The vertex a fin starts from: the edge's start vertex for a

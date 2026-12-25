@@ -17,6 +17,8 @@ mod general_plane_layout_tests;
 #[cfg(test)]
 mod periodic_lift_tests;
 mod periodic_line_loop;
+mod segment_rings;
+mod vertex_touch;
 
 #[cfg(test)]
 pub(crate) use analytic_face_layout::FACE_LOOP_CONTAINMENT_WORK;
@@ -38,6 +40,9 @@ use self::periodic_line_loop::certify_piecewise_periodic_line_loop;
 pub(crate) use self::periodic_line_loop::{
     certify_piecewise_periodic_line_spans, periodic_line_loop_proof_work,
 };
+use self::segment_rings::{
+    Segment2, certify_segment_ring, containment_outer_index, strict_ring_orientation,
+};
 use crate::analytic_tangency::{
     circles_are_exactly_internal_tangent, point_is_within_circle_endpoint_envelope,
 };
@@ -55,7 +60,7 @@ pub(crate) use analytic_face_layout::{
 use kcore::error::Result;
 use kcore::expansion;
 use kcore::interval::Interval;
-use kcore::predicates::{Orientation, orient2d, polygon_orientation2d_iter};
+use kcore::predicates::{Orientation, orient2d};
 use kcore::tolerance::LINEAR_RESOLUTION;
 use kgeom::curve::Curve;
 use kgeom::curve2d::Circle2d;
@@ -71,6 +76,12 @@ pub(crate) enum LoopSimplicity {
     /// A proper crossing, non-adjacent touch, or positive-length adjacent
     /// overlap was proven.
     SelfIntersecting,
+    /// The loop passes some vertices twice, meets itself nowhere else, does
+    /// not cross itself there, and bounds a connected region of its face.
+    ///
+    /// Such a loop is a legitimate face boundary but not a simple curve, so
+    /// proofs that need a simple loop must not read this as `Certified`.
+    TouchesAtVertices,
     /// The loop contains a representation not covered by this proof slice.
     Indeterminate,
 }
@@ -219,8 +230,17 @@ pub(crate) fn prepare_bounded_analytic_loop<'a>(
     face_id: crate::entity::FaceId,
     loop_id: LoopId,
 ) -> Result<Option<Vec<BoundedLoopSpan<'a, VertexId>>>> {
-    let loop_ = store.get(loop_id)?;
-    if loop_.face != face_id || loop_.fins.len() < 2 {
+    prepare_bounded_analytic_fins(store, face_id, loop_id, &store.get(loop_id)?.fins)
+}
+
+/// The spans of consecutive fins of one loop that close up among themselves.
+fn prepare_bounded_analytic_fins<'a>(
+    store: &'a Store,
+    face_id: crate::entity::FaceId,
+    loop_id: LoopId,
+    fins: &[FinId],
+) -> Result<Option<Vec<BoundedLoopSpan<'a, VertexId>>>> {
+    if store.get(loop_id)?.face != face_id || fins.len() < 2 {
         return Ok(None);
     }
     let face = store.get(face_id)?;
@@ -232,8 +252,8 @@ pub(crate) fn prepare_bounded_analytic_loop<'a>(
         return Ok(None);
     };
     let periods = leaf_surface.periodicity();
-    let mut spans = Vec::with_capacity(loop_.fins.len());
-    for &fin_id in &loop_.fins {
+    let mut spans = Vec::with_capacity(fins.len());
+    for &fin_id in fins {
         if certify_whole_fin_incidence(store, face_id, loop_id, fin_id, LINEAR_RESOLUTION)
             != WholeFinIncidence::Certified
         {
@@ -407,7 +427,9 @@ fn certify_bounded_chart_lifts<K: Copy + Eq>(
             lifts[span_index],
             span_index,
         )?;
-        *span = span.with_geometry(geometry.with_chart_offset(chart_offset));
+        *span = span
+            .with_geometry(geometry.with_chart_offset(chart_offset))
+            .with_contact_tolerance(0.5 * chart_neighborhood);
     }
 
     // Whole-period propagation establishes a coherent chart. Rounded f64
@@ -599,12 +621,6 @@ fn traversal_orientation(factors: [f64; 2], sense: Sense) -> Option<Orientation>
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Segment2 {
-    start: Point2,
-    end: Point2,
-}
-
 /// Certify that `loop_id` has no self-intersection.
 pub(crate) fn certify_loop_simplicity(store: &Store, loop_id: LoopId) -> Result<LoopSimplicity> {
     let loop_ = store.get(loop_id)?;
@@ -624,19 +640,8 @@ pub(crate) fn certify_loop_simplicity(store: &Store, loop_id: LoopId) -> Result<
     if certify_internal_tangent_circle_pair_loop(store, loop_.face, loop_id)?.is_some() {
         return Ok(LoopSimplicity::Certified);
     }
-    let mut tails = Vec::with_capacity(loop_.fins.len());
-    for (index, &fin_id) in loop_.fins.iter().enumerate() {
-        let Some(tail) = store.fin_tail(fin_id)? else {
-            return Ok(LoopSimplicity::Indeterminate);
-        };
-        if let Some(previous) = tails.iter().position(|&seen| seen == tail) {
-            let cyclically_adjacent =
-                index == previous + 1 || previous == 0 && index + 1 == loop_.fins.len();
-            if !cyclically_adjacent {
-                return Ok(LoopSimplicity::SelfIntersecting);
-            }
-        }
-        tails.push(tail);
+    if let Some(verdict) = vertex_touch::certify_repeated_vertices(store, loop_id)? {
+        return Ok(verdict);
     }
     let Some(segments) = planar_segment_ring(store, loop_id)? else {
         let face_id = loop_.face;
@@ -1053,94 +1058,6 @@ fn strict_planar_ring(
     Ok(Some((segments, orientation)))
 }
 
-fn strict_ring_orientation(segments: &[Segment2]) -> Option<Orientation> {
-    if !strict_segment_ring(segments) {
-        return None;
-    }
-    match polygon_orientation2d_iter(
-        segments
-            .iter()
-            .map(|segment| [segment.start.x, segment.start.y]),
-    ) {
-        Orientation::Zero => None,
-        orientation => Some(orientation),
-    }
-}
-
-fn strict_segment_ring(segments: &[Segment2]) -> bool {
-    if segments.len() < 3 {
-        return false;
-    }
-    for (index, segment) in segments.iter().enumerate() {
-        let next = segments[(index + 1) % segments.len()];
-        if !finite_point(segment.start)
-            || !finite_point(segment.end)
-            || segment.start == segment.end
-            || !points_bit_equal(segment.end, next.start)
-        {
-            return false;
-        }
-    }
-    for left in 0..segments.len() {
-        for right in left + 1..segments.len() {
-            let adjacent = right == left + 1 || left == 0 && right + 1 == segments.len();
-            if adjacent {
-                if adjacent_overlap(segments[left], segments[right], 0.0) {
-                    return false;
-                }
-            } else if segments_intersect(segments[left], segments[right]) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn points_bit_equal(first: Point2, second: Point2) -> bool {
-    first.x.to_bits() == second.x.to_bits() && first.y.to_bits() == second.y.to_bits()
-}
-
-fn containment_outer_index(rings: &[Vec<Segment2>]) -> Option<usize> {
-    for first in 0..rings.len() {
-        for second in first + 1..rings.len() {
-            if rings[first].iter().any(|&left| {
-                rings[second]
-                    .iter()
-                    .any(|&right| segments_intersect(left, right))
-            }) {
-                return None;
-            }
-        }
-    }
-
-    let mut containers = vec![Vec::new(); rings.len()];
-    for inner in 0..rings.len() {
-        let witness = rings[inner][0].start;
-        for (outer, ring) in rings.iter().enumerate() {
-            if inner != outer && point_location(witness, ring) == PointLocation::Inside {
-                containers[inner].push(outer);
-            }
-        }
-    }
-    let outers: Vec<_> = containers
-        .iter()
-        .enumerate()
-        .filter_map(|(index, containers)| containers.is_empty().then_some(index))
-        .collect();
-    let [outer] = outers.as_slice() else {
-        return None;
-    };
-    if containers
-        .iter()
-        .enumerate()
-        .all(|(index, containers)| index == *outer || containers.as_slice() == [*outer])
-    {
-        Some(*outer)
-    } else {
-        None
-    }
-}
-
 fn planar_segment_ring(store: &Store, loop_id: LoopId) -> Result<Option<Vec<Segment2>>> {
     let loop_ = store.get(loop_id)?;
     if loop_.fins.len() < 2 {
@@ -1327,120 +1244,6 @@ fn certify_single_fin_loop(store: &Store, fin_id: crate::entity::FinId) -> Resul
         return Ok(LoopSimplicity::Indeterminate);
     }
     Ok(LoopSimplicity::Certified)
-}
-
-fn certify_segment_ring(segments: &[Segment2]) -> LoopSimplicity {
-    let scale = segments
-        .iter()
-        .flat_map(|segment| [segment.start, segment.end])
-        .flat_map(|point| [point.x.abs(), point.y.abs()])
-        .fold(0.0, f64::max);
-    let join_tolerance = LINEAR_RESOLUTION.max(4096.0 * f64::EPSILON * (1.0 + scale));
-    for (index, segment) in segments.iter().enumerate() {
-        if !finite_point(segment.start)
-            || !finite_point(segment.end)
-            || segment.start.dist(segment.end) <= join_tolerance
-        {
-            return LoopSimplicity::Indeterminate;
-        }
-        let next = segments[(index + 1) % segments.len()];
-        if segment.end.dist(next.start) > join_tolerance {
-            return LoopSimplicity::Indeterminate;
-        }
-    }
-
-    for left in 0..segments.len() {
-        for right in left + 1..segments.len() {
-            let adjacent = right == left + 1 || left == 0 && right + 1 == segments.len();
-            if adjacent {
-                if adjacent_overlap(segments[left], segments[right], join_tolerance) {
-                    return LoopSimplicity::SelfIntersecting;
-                }
-            } else if segments_intersect(segments[left], segments[right]) {
-                return LoopSimplicity::SelfIntersecting;
-            }
-        }
-    }
-    LoopSimplicity::Certified
-}
-
-fn finite_point(point: Point2) -> bool {
-    point.x.is_finite() && point.y.is_finite()
-}
-
-fn adjacent_overlap(left: Segment2, right: Segment2, tolerance: f64) -> bool {
-    if orient(left.start, left.end, right.start) != Orientation::Zero
-        || orient(left.start, left.end, right.end) != Orientation::Zero
-    {
-        return false;
-    }
-    let (left_lo, left_hi, right_lo, right_hi) =
-        if (left.end.x - left.start.x).abs() >= (left.end.y - left.start.y).abs() {
-            ordered_intervals(left.start.x, left.end.x, right.start.x, right.end.x)
-        } else {
-            ordered_intervals(left.start.y, left.end.y, right.start.y, right.end.y)
-        };
-    left_hi.min(right_hi) - left_lo.max(right_lo) > tolerance
-}
-
-fn ordered_intervals(a: f64, b: f64, c: f64, d: f64) -> (f64, f64, f64, f64) {
-    (a.min(b), a.max(b), c.min(d), c.max(d))
-}
-
-fn segments_intersect(left: Segment2, right: Segment2) -> bool {
-    let o1 = orient(left.start, left.end, right.start);
-    let o2 = orient(left.start, left.end, right.end);
-    let o3 = orient(right.start, right.end, left.start);
-    let o4 = orient(right.start, right.end, left.end);
-    if o1.as_i8() * o2.as_i8() < 0 && o3.as_i8() * o4.as_i8() < 0 {
-        return true;
-    }
-    (o1 == Orientation::Zero && point_on_segment(right.start, left))
-        || (o2 == Orientation::Zero && point_on_segment(right.end, left))
-        || (o3 == Orientation::Zero && point_on_segment(left.start, right))
-        || (o4 == Orientation::Zero && point_on_segment(left.end, right))
-}
-
-fn orient(a: Point2, b: Point2, c: Point2) -> Orientation {
-    orient2d([a.x, a.y], [b.x, b.y], [c.x, c.y])
-}
-
-fn point_on_segment(point: Point2, segment: Segment2) -> bool {
-    point.x >= segment.start.x.min(segment.end.x)
-        && point.x <= segment.start.x.max(segment.end.x)
-        && point.y >= segment.start.y.min(segment.end.y)
-        && point.y <= segment.start.y.max(segment.end.y)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PointLocation {
-    Outside,
-    Boundary,
-    Inside,
-}
-
-fn point_location(point: Point2, segments: &[Segment2]) -> PointLocation {
-    let mut winding = 0_i32;
-    for &segment in segments {
-        if orient(segment.start, segment.end, point) == Orientation::Zero
-            && point_on_segment(point, segment)
-        {
-            return PointLocation::Boundary;
-        }
-        let side = orient(segment.start, segment.end, point);
-        if segment.start.y <= point.y {
-            if segment.end.y > point.y && side == Orientation::Positive {
-                winding += 1;
-            }
-        } else if segment.end.y <= point.y && side == Orientation::Negative {
-            winding -= 1;
-        }
-    }
-    if winding == 0 {
-        PointLocation::Outside
-    } else {
-        PointLocation::Inside
-    }
 }
 
 /// The unique outer loop of a strictly contained analytic planar layout.

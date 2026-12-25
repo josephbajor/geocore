@@ -114,53 +114,60 @@ pub(super) fn discover(store: &Store, shell_id: ShellId) -> Result<Vec<ShellSurg
     }
 
     let mut relations = Vec::new();
-    for first in 0..features.len() {
-        for second in first + 1..features.len() {
-            let direction = features[first].cylinder.frame().z();
-            let origin = features[first].profiles[0].profile.frame().origin();
-            let range = |feature: &ProductSweepEvidence| {
-                let values = feature
-                    .profiles
-                    .map(|profile| (profile.profile.frame().origin() - origin).dot(direction));
-                [values[0].min(values[1]), values[0].max(values[1])]
+    let sweeps = features
+        .iter()
+        .map(|feature| {
+            let centers = feature
+                .profiles
+                .map(|profile| profile.profile.frame().origin());
+            (feature.cylinder, centers)
+        })
+        .collect::<Vec<_>>();
+    for (first, second) in near_sweeps::pairs_to_separate(&sweeps) {
+        let direction = features[first].cylinder.frame().z();
+        let origin = features[first].profiles[0].profile.frame().origin();
+        let range = |feature: &ProductSweepEvidence| {
+            let values = feature
+                .profiles
+                .map(|profile| (profile.profile.frame().origin() - origin).dot(direction));
+            [values[0].min(values[1]), values[0].max(values[1])]
+        };
+        let mut evidence = StrictSeparationEvidence {
+            first,
+            second,
+            direction,
+            origin,
+            first_range: range(&features[first]),
+            second_range: range(&features[second]),
+        };
+        if !(evidence.first_range[1] < evidence.second_range[0]
+            || evidence.second_range[1] < evidence.first_range[0])
+        {
+            let direction = features[second].profiles[0].profile.frame().origin() - origin;
+            let projected = |feature: &ProductSweepEvidence| {
+                projected_sweep_range(
+                    feature.cylinder,
+                    feature
+                        .profiles
+                        .map(|profile| profile.profile.frame().origin()),
+                    direction,
+                    origin,
+                )
             };
-            let mut evidence = StrictSeparationEvidence {
-                first,
-                second,
-                direction,
-                origin,
-                first_range: range(&features[first]),
-                second_range: range(&features[second]),
-            };
-            if !(evidence.first_range[1] < evidence.second_range[0]
-                || evidence.second_range[1] < evidence.first_range[0])
+            if let (Some(first_range), Some(second_range)) =
+                (projected(&features[first]), projected(&features[second]))
             {
-                let direction = features[second].profiles[0].profile.frame().origin() - origin;
-                let projected = |feature: &ProductSweepEvidence| {
-                    projected_sweep_range(
-                        feature.cylinder,
-                        feature
-                            .profiles
-                            .map(|profile| profile.profile.frame().origin()),
-                        direction,
-                        origin,
-                    )
+                evidence = StrictSeparationEvidence {
+                    first,
+                    second,
+                    direction,
+                    origin,
+                    first_range,
+                    second_range,
                 };
-                if let (Some(first_range), Some(second_range)) =
-                    (projected(&features[first]), projected(&features[second]))
-                {
-                    evidence = StrictSeparationEvidence {
-                        first,
-                        second,
-                        direction,
-                        origin,
-                        first_range,
-                        second_range,
-                    };
-                }
             }
-            relations.push(PairwiseRelationEvidence::Strict(evidence));
         }
+        relations.push(PairwiseRelationEvidence::Strict(evidence));
     }
 
     Ok(vec![ShellSurgeryEvidence {

@@ -73,6 +73,7 @@ pub mod body_distance;
 pub mod body_properties;
 pub mod bounded_trim;
 pub mod btess;
+pub(crate) mod candidates;
 pub mod check;
 pub(crate) mod convex_containment;
 pub mod convex_multishell;

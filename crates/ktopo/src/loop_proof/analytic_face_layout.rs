@@ -26,6 +26,7 @@ use super::{
     certify_convex_polygon_circle_containment, certify_loop_orientation, certify_loop_simplicity,
     is_one_vertex_full_period_circle_edge, prepare_bounded_analytic_loop, strict_planar_ring,
 };
+use crate::candidates::{BoxIndex, planar_box};
 use crate::entity::{EdgeId, LoopId};
 use crate::geom::{Curve2dGeom, SurfaceGeom};
 use crate::incidence_authority::{WholeFinIncidence, certify_whole_fin_incidence};
@@ -39,7 +40,7 @@ use kcore::operation::{
 };
 use kcore::predicates::{Orientation, orient2d};
 use kcore::tolerance::LINEAR_RESOLUTION;
-use kgeom::aabb::Aabb2;
+use kgeom::aabb::{Aabb2, Aabb3};
 use kgeom::curve2d::Circle2d;
 use kgeom::param::ParamRange;
 use kgeom::vec::Point2;
@@ -181,17 +182,9 @@ pub(super) fn certify_plane_layout(
     let Some(outer) = outer else {
         return Ok(None);
     };
-    for left in 0..envelopes.len() {
-        if left == outer {
-            continue;
-        }
-        for right in left + 1..envelopes.len() {
-            if right != outer && !plane_envelopes_separated(envelopes[left], envelopes[right]) {
-                return Ok(None);
-            }
-        }
-    }
-    Ok(Some(face.loops[outer]))
+    let outer_loop = face.loops[outer];
+    envelopes.remove(outer);
+    Ok(plane_holes_separated(&envelopes).then_some(outer_loop))
 }
 
 /// The `S1 x R` band layout on a cylinder, a cone, or a sphere (whose
@@ -298,14 +291,79 @@ fn certify_periodic_band_layout(ring_heights: [Interval; 2], holes: &[Box2], per
             return false;
         }
     }
-    for left in 0..holes.len() {
-        for right in left + 1..holes.len() {
-            if !periodic_envelopes_separated(holes[left], holes[right], period) {
+    periodic_holes_separated(holes, period)
+}
+
+/// Whether every two of the envelopes satisfy [`plane_envelopes_separated`].
+///
+/// Only pairs whose boxes come within `margin` of each other are put to the
+/// predicate; it holds for every other one. For two boxes it is their strict
+/// separation. Two circles whose boxes are more than `margin` apart along an
+/// axis have centers further apart than the sum of the radii by a relative
+/// `5e-10`, far more than the few rounding units by which the outward
+/// intervals of the predicate widen either side.
+fn plane_holes_separated(holes: &[LoopEnvelope]) -> bool {
+    let scale = holes
+        .iter()
+        .flat_map(|hole| [hole.bounds.u, hole.bounds.v])
+        .fold(0.0_f64, |scale, range| {
+            scale.max(range.lo().abs()).max(range.hi().abs())
+        });
+    let margin = 1.0e-9 * scale;
+    let candidates_only = margin > 1.0e-100;
+    let boxes = holes
+        .iter()
+        .map(|hole| envelope_box(hole.bounds))
+        .collect::<Vec<_>>();
+    let index = BoxIndex::new(&boxes);
+    (0..holes.len()).all(|left| {
+        let near = if candidates_only {
+            index.meeting(boxes[left].inflated(margin))
+        } else {
+            (left + 1..holes.len()).collect()
+        };
+        near.into_iter()
+            .filter(|&right| right > left)
+            .all(|right| plane_envelopes_separated(holes[left], holes[right]))
+    })
+}
+
+/// Whether every two of the holes satisfy [`periodic_envelopes_separated`].
+///
+/// That predicate holds exactly when no box of one hole, cut at the seam of
+/// the canonical period, meets one of the other. A hole that has no canonical
+/// pieces must be separated from every other one along `v`.
+fn periodic_holes_separated(holes: &[Box2], period: f64) -> bool {
+    let mut owners = Vec::with_capacity(holes.len());
+    let mut boxes = Vec::with_capacity(holes.len());
+    for (hole, bounds) in holes.iter().enumerate() {
+        let Some(pieces) = canonical_periodic_pieces(bounds.u, period) else {
+            if holes.iter().enumerate().any(|(other, value)| {
+                other != hole && !intervals_strictly_separated(bounds.v, value.v)
+            }) {
                 return false;
             }
+            continue;
+        };
+        for u in pieces {
+            owners.push(hole);
+            boxes.push(envelope_box(Box2 { u, v: bounds.v }));
         }
     }
-    true
+    let index = BoxIndex::new(&boxes);
+    (0..boxes.len()).all(|left| {
+        index.meeting(boxes[left]).into_iter().all(|right| {
+            owners[left] >= owners[right]
+                || periodic_envelopes_separated(holes[owners[left]], holes[owners[right]], period)
+        })
+    })
+}
+
+fn envelope_box(bounds: Box2) -> Aabb3 {
+    planar_box(
+        Point2::new(bounds.u.lo(), bounds.v.lo()),
+        Point2::new(bounds.u.hi(), bounds.v.hi()),
+    )
 }
 
 fn prepare_plane_envelope(
@@ -841,6 +899,67 @@ fn finite_interval(value: Interval) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both index passes answer as their predicate does over all pairs, for
+    /// circles and boxes that touch, overlap and lie across the seam.
+    #[test]
+    fn indexed_hole_separation_equals_that_over_all_pairs() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut separated = [0; 2];
+        for round in 0..600 {
+            let pitch = 1.0 + 0.02 * random();
+            let holes = (0..36_u32)
+                .map(|cell| {
+                    let radius = if random() < 0.9 { 0.5 } else { 0.51 };
+                    let u = f64::from(cell % 6) * pitch;
+                    let v = f64::from(cell / 6) * pitch;
+                    let interval = |c: f64| Interval::new(c - radius, c + radius);
+                    let circle =
+                        Circle2d::new(Point2::new(u, v), radius, kgeom::vec::Vec2::new(1.0, 0.0));
+                    let full_circle = (round % 3 != 0).then(|| FullCircle {
+                        circle: circle.unwrap(),
+                        center: Point2::new(u, v),
+                    });
+                    LoopEnvelope {
+                        bounds: Box2 {
+                            u: interval(u),
+                            v: interval(v),
+                        },
+                        full_circle,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let all = |predicate: &dyn Fn(usize, usize) -> bool| {
+                (0..36).all(|left| (left + 1..36).all(|right| predicate(left, right)))
+            };
+            let plane = all(&|a, b| plane_envelopes_separated(holes[a], holes[b]));
+            assert_eq!(plane_holes_separated(&holes), plane);
+            // The period closes the row of six onto itself, or nearly.
+            let period = 6.0 * pitch + 0.02 * (random() - 0.5);
+            let shift = Interval::point(8.0 * random() - 4.0);
+            let boxes = holes
+                .iter()
+                .map(|hole| Box2 {
+                    u: hole.bounds.u + shift,
+                    v: hole.bounds.v,
+                })
+                .collect::<Vec<_>>();
+            let around = all(&|a, b| periodic_envelopes_separated(boxes[a], boxes[b], period));
+            assert_eq!(periodic_holes_separated(&boxes, period), around);
+            separated[0] += usize::from(plane);
+            separated[1] += usize::from(around);
+        }
+        assert!(
+            separated.iter().all(|&count| (20..580).contains(&count)),
+            "{separated:?}"
+        );
+    }
 
     fn session_with_limit(allowed: u64) -> kcore::operation::SessionPolicy {
         let budget = BudgetPlan::new([LimitSpec::new(

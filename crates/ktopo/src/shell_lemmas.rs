@@ -3,9 +3,12 @@
 use super::*;
 use crate::entity::{EdgeId, FinId};
 use kcore::math;
+use kgeom::aabb::Aabb3;
 use kgeom::curve::{Circle, Line};
 use kgeom::param::ParamRange;
+use std::collections::HashSet;
 
+use crate::candidates::BoxIndex;
 use crate::semantic_planar_math::{
     IntervalVec3, cross as interval_cross, dot as interval_dot, point as interval_point,
     sub as interval_sub,
@@ -164,6 +167,8 @@ fn prepare_cap_loops(
     })?;
     let mut vertices = Vec::with_capacity(capacity);
     let mut uses = Vec::with_capacity(capacity);
+    let mut seen_vertices = HashSet::with_capacity(capacity);
+    let mut seen_edges = HashSet::with_capacity(capacity);
     for &loop_id in loop_ids {
         let loop_ = store.get(loop_id)?;
         if loop_.face != face_id || loop_.fins.len() < 2 {
@@ -190,7 +195,7 @@ fn prepare_cap_loops(
                 || !hi.is_finite()
                 || lo >= hi
                 || edge.fins.len() != 2
-                || uses.iter().any(|use_: &CapUse| use_.edge == fin.edge)
+                || !seen_edges.insert(fin.edge)
             {
                 return Ok(None);
             }
@@ -207,7 +212,7 @@ fn prepare_cap_loops(
             };
             if certify_edge_surface_incidence(store, fin.edge, face.surface, LINEAR_RESOLUTION)?
                 != IncidenceCertification::Certified
-                || vertices.contains(&tail)
+                || !seen_vertices.insert(tail)
             {
                 return Ok(None);
             }
@@ -222,7 +227,10 @@ fn prepare_cap_loops(
             });
         }
     }
-    if uses.iter().any(|use_| !vertices.contains(&use_.head)) {
+    if uses
+        .iter()
+        .any(|use_: &CapUse| !seen_vertices.contains(&use_.head))
+    {
         return Ok(None);
     }
     Ok(Some(Cap {
@@ -260,10 +268,22 @@ fn translated_vertices_impl(
     second: &Cap,
     require_normal_translation: bool,
 ) -> Result<Option<Translation>> {
-    let anchor = store.vertex_position(first.vertices[0])?;
+    let positions = |vertices: &[VertexId]| {
+        vertices
+            .iter()
+            .map(|&vertex| store.vertex_position(vertex))
+            .collect::<Result<Vec<_>>>()
+    };
+    let (sources, targets) = (positions(&first.vertices)?, positions(&second.vertices)?);
+    // `certified_close` bounds the exact distance, hence every coordinate
+    // difference, by the resolution; targets off this box cannot match.
+    let boxes = targets.iter().copied().map(Aabb3::from_point);
+    let index = BoxIndex::new(&boxes.collect::<Vec<_>>());
+    let anchor = sources[0];
+    let (source_box, target_box) = (Aabb3::from_points(&sources), Aabb3::from_points(&targets));
     let mut translations = Vec::new();
-    for &candidate in &second.vertices {
-        let vector = store.vertex_position(candidate)? - anchor;
+    for &candidate in &targets {
+        let vector = candidate - anchor;
         if !certified_nonzero(vector)
             || require_normal_translation
                 && (!certified_parallel(vector, first.plane.frame().z())
@@ -271,24 +291,35 @@ fn translated_vertices_impl(
         {
             continue;
         }
+        // A translation that matches every vertex matches the extremes too:
+        // rounded addition is monotone, so the extreme moved vertices are the
+        // moved extremes, and each lies within the resolution of its target.
+        let apart = |moved: Vec3, extreme: Vec3| {
+            let gap = moved - extreme;
+            gap.x.abs().max(gap.y.abs()).max(gap.z.abs()) > 2.0 * LINEAR_RESOLUTION
+        };
+        if apart(source_box.min + vector, target_box.min)
+            || apart(source_box.max + vector, target_box.max)
+        {
+            continue;
+        }
         let mut map = Vec::with_capacity(first.vertices.len());
-        let mut used = Vec::with_capacity(second.vertices.len());
-        for &source in &first.vertices {
-            let expected = store.vertex_position(source)? + vector;
-            let mut matches = Vec::new();
-            for &target in &second.vertices {
-                if !used.contains(&target)
-                    && certified_close(expected, store.vertex_position(target)?)
-                {
-                    matches.push(target);
-                }
-            }
-            let [target] = matches.as_slice() else {
+        let mut used = HashSet::with_capacity(second.vertices.len());
+        for (&source, &position) in first.vertices.iter().zip(&sources) {
+            let expected = position + vector;
+            let near = Aabb3::from_point(expected).inflated(LINEAR_RESOLUTION);
+            let mut matches = index
+                .meeting(near)
+                .into_iter()
+                .filter(|&target| certified_close(expected, targets[target]))
+                .map(|target| second.vertices[target])
+                .filter(|target| !used.contains(target));
+            let (Some(target), None) = (matches.next(), matches.next()) else {
                 map.clear();
                 break;
             };
-            used.push(*target);
-            map.push((source, *target));
+            used.insert(target);
+            map.push((source, target));
         }
         if map.len() == first.vertices.len() && used.len() == second.vertices.len() {
             translations.push(Translation {
@@ -1181,11 +1212,11 @@ pub(crate) fn all_shell_faces_consumed(
     faces: &[FaceId],
 ) -> Result<bool> {
     let expected = &store.get(shell_id)?.faces;
-    let unique = !faces
-        .iter()
-        .enumerate()
-        .any(|(index, face)| faces[index + 1..].contains(face));
-    Ok(unique && faces.len() == expected.len() && faces.iter().all(|face| expected.contains(face)))
+    let given = faces.iter().collect::<HashSet<_>>();
+    let expected_faces = expected.iter().collect::<HashSet<_>>();
+    Ok(given.len() == faces.len()
+        && faces.len() == expected.len()
+        && given.is_subset(&expected_faces))
 }
 
 pub(crate) fn peer_fin(store: &Store, fin_id: FinId) -> Result<Option<FinId>> {
@@ -1248,8 +1279,8 @@ pub(crate) fn shell_proof_size(store: &Store, shell_id: ShellId) -> Result<Optio
     let shell = store.get(shell_id)?;
     let mut loops = 0_u64;
     let mut fins = 0_u64;
-    let mut edges = Vec::new();
-    let mut vertices = Vec::new();
+    let mut edges = HashSet::new();
+    let mut vertices = HashSet::new();
     for &face_id in &shell.faces {
         for &loop_id in &store.get(face_id)?.loops {
             loops = match loops.checked_add(1) {
@@ -1262,13 +1293,8 @@ pub(crate) fn shell_proof_size(store: &Store, shell_id: ShellId) -> Result<Optio
                     None => return Ok(None),
                 };
                 let edge_id = store.get(fin_id)?.edge;
-                if !edges.contains(&edge_id) {
-                    edges.push(edge_id);
-                    for vertex in store.get(edge_id)?.vertices.into_iter().flatten() {
-                        if !vertices.contains(&vertex) {
-                            vertices.push(vertex);
-                        }
-                    }
+                if edges.insert(edge_id) {
+                    vertices.extend(store.get(edge_id)?.vertices.into_iter().flatten());
                 }
             }
         }

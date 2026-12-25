@@ -501,10 +501,18 @@ fn prepare_portal(
         let Curve2dGeom::Line(line2d) = store.get(use_.curve())? else {
             return Ok(None);
         };
-        let mapped = ParamRange::new(use_.edge_to_pcurve().map(lo), use_.edge_to_pcurve().map(hi));
+        // The map may reverse the edge (an orientation-reversing image of the
+        // body does), so its two values are endpoints, not an ordered range.
+        let map = use_.edge_to_pcurve();
         let chart_u = f64::from(use_.chart().period_shifts()[0]) * core::f64::consts::TAU;
-        let first = line2d.eval(mapped.lo) + Vec2::new(chart_u, 0.0);
-        let second = line2d.eval(mapped.hi) + Vec2::new(chart_u, 0.0);
+        let first = line2d.eval(map.map(lo)) + Vec2::new(chart_u, 0.0);
+        let second = line2d.eval(map.map(hi)) + Vec2::new(chart_u, 0.0);
+        if [first.x, first.y, second.x, second.y]
+            .iter()
+            .any(|value| !value.is_finite())
+        {
+            return Ok(None);
+        }
         match store.get(curve_id)? {
             CurveGeom::Circle(circle)
                 if line2d.dir().x != 0.0

@@ -22,7 +22,10 @@
 //!   ring starts are fixed by their carriers' parameter origins, so this
 //!   happens whenever a hole sits at a ring's origin — both chains are
 //!   rotated to start at existing frozen samples whose seam is clear of
-//!   every hole, the clearest such pair first. Rotation only relabels which
+//!   every hole, the clearest such pair first. The segment must not meet
+//!   either chain away from its own ends (exact orientation signs decide),
+//!   as it does when a boundary rises and falls beside a ring start; a
+//!   default seam that does is replaced by the same search. Rotation only relabels which
 //!   frozen vertex starts the closed chain; samples before the new start
 //!   move by one winding period.
 //! * **Bands winding in `v`** (a torus cut by planes through its axis). The
@@ -34,6 +37,7 @@
 use core::any::Any;
 
 use kcore::interval::Interval;
+use kcore::predicates::{Orientation, orient2d};
 use kgeom::aabb::Aabb3;
 use kgeom::curve2d::Curve2d;
 use kgeom::param::ParamRange;
@@ -243,16 +247,16 @@ fn rotate(chain: &mut UvChain, start: usize, period: f64) {
 }
 
 /// Rotate the band's chains so the seam from the `+1` chain's start to the
-/// `-1` chain's start clears every hole in `u` (see the module docs). The
-/// chains are left unchanged when the default seam is already clear or no
-/// clear pair of samples exists.
+/// `-1` chain's start clears every hole in `u` and meets neither chain on
+/// its way (see the module docs). The chains are left unchanged when the
+/// default seam already does or no pair of samples gives such a seam.
 pub(super) fn clear_seam(bottom: &mut UvChain, top: &mut UvChain, holes: &[UvChain], period: f64) {
     let spans: Vec<(f64, f64)> = holes
         .iter()
         .map(u_extent)
         .filter(|(lo, hi)| hi - lo < period)
         .collect();
-    if spans.is_empty() || bottom.uvs.is_empty() || top.uvs.is_empty() {
+    if bottom.uvs.is_empty() || top.uvs.is_empty() {
         return;
     }
     let seam = |ub: f64, ut: f64| {
@@ -265,26 +269,106 @@ pub(super) fn clear_seam(bottom: &mut UvChain, top: &mut UvChain, holes: &[UvCha
             .map(|&span| circular_gap(segment, span, period))
             .fold(f64::INFINITY, f64::min)
     };
-    if clearance(seam(bottom.uvs[0].x, top.uvs[0].x)) > 0.0 {
+    if clearance(seam(bottom.uvs[0].x, top.uvs[0].x)) > 0.0
+        && !seam_meets_chains(bottom, top, [0, 0], period)
+    {
         return;
     }
-    let mut best: Option<(f64, usize, usize)> = None;
-    for (kb, b) in bottom.uvs.iter().enumerate() {
-        let nearest = top.uvs.iter().enumerate().min_by(|(_, p), (_, q)| {
-            let dp = (p.x - b.x - period * ((p.x - b.x) / period).round()).abs();
-            let dq = (q.x - b.x - period * ((q.x - b.x) / period).round()).abs();
-            dp.total_cmp(&dq)
-        });
-        let Some((kt, t)) = nearest else { continue };
-        let score = clearance(seam(b.x, t.x));
-        if score > 0.0 && best.is_none_or(|(known, ..)| score > known) {
-            best = Some((score, kb, kt));
+    let offset = |b: Vec2, t: Vec2| {
+        let du = t.x - b.x;
+        Vec2::new(du - period * (du / period).round(), t.y - b.y)
+    };
+    // The partner nearest in `u` keeps the seam narrow between holes; the
+    // nearest one in the chart is in sight where a chain folds over itself.
+    let measures: [fn(Vec2) -> f64; 2] = [|offset| offset.x.abs(), |offset| offset.dot(offset)];
+    for measure in measures {
+        let mut candidates = Vec::with_capacity(bottom.uvs.len());
+        for (kb, &b) in bottom.uvs.iter().enumerate() {
+            let nearest = top
+                .uvs
+                .iter()
+                .enumerate()
+                .map(|(kt, &t)| (measure(offset(b, t)), kt))
+                .min_by(|p, q| p.0.total_cmp(&q.0));
+            let Some((_, kt)) = nearest else { continue };
+            let score = clearance(seam(b.x, top.uvs[kt].x));
+            if score > 0.0 {
+                let length = offset(b, top.uvs[kt]);
+                let length = if spans.is_empty() {
+                    length.dot(length)
+                } else {
+                    0.0
+                };
+                candidates.push((score, length, [kb, kt]));
+            }
+        }
+        candidates.sort_by(|p, q| q.0.total_cmp(&p.0).then(p.1.total_cmp(&q.1)));
+        let clear = candidates
+            .iter()
+            .find(|(.., starts)| !seam_meets_chains(bottom, top, *starts, period));
+        if let Some(&(.., [kb, kt])) = clear {
+            rotate(bottom, kb, period);
+            rotate(top, kt, period);
+            return;
         }
     }
-    if let Some((_, kb, kt)) = best {
-        rotate(bottom, kb, period);
-        rotate(top, kt, period);
+}
+
+/// Whether the seam between two samples meets either chain, or a copy of it
+/// some periods away, anywhere but at the sample it starts from.
+fn seam_meets_chains(bottom: &UvChain, top: &UvChain, starts: [usize; 2], period: f64) -> bool {
+    let at = |uv: Vec2, periods: f64| Vec2::new(uv.x + periods * period, uv.y);
+    let (from, to) = (bottom.uvs[starts[0]], top.uvs[starts[1]]);
+    // The branch on which the band places the end of the `-1` chain.
+    let to = at(to, ((from.x - (to.x - period)) / period).round() - 1.0);
+    let (lo, hi) = (from.x.min(to.x), from.x.max(to.x));
+    [bottom, top].into_iter().any(|chain| {
+        let count = chain.uvs.len();
+        (0..count).any(|index| {
+            // The closing segment ends at the first sample, one winding on.
+            let next = (index + 1) % count;
+            let lift = if next == 0 {
+                chain.winding[0] as f64
+            } else {
+                0.0
+            };
+            let (p, q) = (chain.uvs[index], chain.uvs[next]);
+            let end = q.x + lift * period;
+            let first = ((lo - p.x.max(end)) / period).floor();
+            let last = ((hi - p.x.min(end)) / period).ceil();
+            let mut copy = first;
+            while copy <= last {
+                if segment_blocks(from, to, at(p, copy), at(q, copy + lift)) {
+                    return true;
+                }
+                copy += 1.0;
+            }
+            false
+        })
+    })
+}
+
+/// Whether the chain segment `p q` meets the seam `from to` other than in a
+/// shared end point.
+fn segment_blocks(from: Vec2, to: Vec2, p: Vec2, q: Vec2) -> bool {
+    let side = |a: Vec2, b: Vec2, c: Vec2| orient2d([a.x, a.y], [b.x, b.y], [c.x, c.y]);
+    for (end, other) in [(p, q), (q, p)] {
+        if end == from || end == to {
+            let along = if end == from { to - from } else { from - to };
+            return side(from, to, other) == Orientation::Zero && (other - end).dot(along) > 0.0;
+        }
     }
+    let (p_side, q_side) = (side(from, to, p), side(from, to, q));
+    if p_side == Orientation::Zero && q_side == Orientation::Zero {
+        let along = to - from;
+        let (p, q, end) = (
+            (p - from).dot(along),
+            (q - from).dot(along),
+            along.dot(along),
+        );
+        return p.max(q) >= 0.0 && p.min(q) <= end;
+    }
+    p_side != q_side && side(p, q, from) != side(p, q, to)
 }
 
 /// Whether every winding loop winds in `v` only (and at least one winds).
@@ -444,6 +528,46 @@ mod tests {
         let far = chain(&[(2.0, 0.0), (2.5, -0.3), (3.0, 0.0)], (2.0, 0.0), [0, 0]);
         clear_seam(&mut clear, &mut ring(1.0, -1), &[far], tau);
         assert_eq!(clear.uvs[0].x, 0.0);
+    }
+
+    /// A lower boundary that steps up and down over its own ring start: the
+    /// default seam runs through or along it, and the one chosen does not.
+    #[test]
+    fn seam_moves_off_the_bands_own_boundary() {
+        let tau = core::f64::consts::TAU;
+        let low = |points: &[(f64, f64)]| {
+            let (u, v) = points[0];
+            chain(points, (u + tau, v), [1, 0])
+        };
+        let folded = [(0.0, 0.0), (0.4, 0.0), (0.4, 0.5), (-0.4, 0.5), (-0.4, 0.8)];
+        let mut over = folded.to_vec();
+        over.extend([(1.0, 0.8), (2.0, 0.0), (4.0, 0.0), (5.0, 0.0)]);
+        let step = [
+            (0.0, 0.0),
+            (0.0, 0.7),
+            (1.0, 0.7),
+            (1.0, 0.0),
+            (3.0, 0.0),
+            (5.0, 0.0),
+        ];
+        for points in [&over[..], &step[..]] {
+            for branch in [-3.0, 0.0, 2.0] {
+                let mut bottom = low(points);
+                let high =
+                    [(0.0, 1.0), (-2.0, 1.0), (-4.0, 1.0)].map(|(u, v)| (u + branch * tau, v));
+                let mut top = chain(&high, (high[0].0 - tau, 1.0), [-1, 0]);
+                assert!(seam_meets_chains(&bottom, &top, [0, 0], tau));
+                clear_seam(&mut bottom, &mut top, &[], tau);
+                assert!(!seam_meets_chains(&bottom, &top, [0, 0], tau));
+                assert_eq!(bottom.uvs.len(), points.len());
+                assert!((bottom.close_uv.x - bottom.uvs[0].x - tau).abs() < 1.0e-12);
+            }
+        }
+        // Touching the seam in its own first sample does not block it.
+        let mut plain = low(&[(0.0, 0.0), (2.0, 0.5), (4.0, 0.0)]);
+        let mut top = chain(&[(0.5, 1.0), (-2.0, 1.0)], (0.5 - tau, 1.0), [-1, 0]);
+        clear_seam(&mut plain, &mut top, &[], tau);
+        assert_eq!((plain.uvs[0].x, top.uvs[0].x), (0.0, 0.5));
     }
 
     #[test]

@@ -1304,4 +1304,90 @@ mod tests {
             }
         }
     }
+
+    /// A 40 x 40 block of the given height about `(0, y, z)` united with a
+    /// cylinder along Z, committed.
+    fn block_with_cylinder(
+        edit: &mut PartEdit<'_>,
+        (at, height): (Vec3, f64),
+        (base, radius, length): (Vec3, f64, f64),
+    ) -> BodyId {
+        let block = crate::BlockRequest::new(Frame::world().with_origin(at), [40.0, 40.0, height]);
+        let block = edit.create_block(block).unwrap().into_result().unwrap();
+        let rod = Frame::world().with_origin(base);
+        let rod = crate::CylinderRequest::new(rod, radius, length);
+        let rod = edit.create_cylinder(rod).unwrap().into_result().unwrap();
+        let unite = BooleanBodiesRequest::new(BooleanOperation::Unite, block.body(), rod.body())
+            .with_strategy(BooleanStrategy::General);
+        let outcome = edit.boolean_bodies(unite).unwrap().into_result().unwrap();
+        let BooleanOutcome::Success(BooleanResult::Created(created)) = outcome else {
+            panic!("unite: {outcome:?}");
+        };
+        created.bodies()[0].clone()
+    }
+
+    /// Volumes of the body, its half-size and turned images, and its mirror
+    /// image in the plane `z = 22`, each in the units of the body.
+    fn image_volumes(session: &mut Session, part: &PartId, body: BodyId) -> [f64; 4] {
+        let far = v3(-100.0, 0.0, 0.0);
+        let turn = Transform::rotation(far, v3(0.6, 0.0, 0.8), 0.7).unwrap();
+        let mut edit = session.edit_part(part.clone()).unwrap();
+        let half = edit.scale_body(ScaleBodyRequest::new(body.clone(), far, 0.5));
+        let turned = edit.transform_body(TransformBodyRequest::new(body.clone(), turn));
+        let plane = (v3(0.0, 0.0, 22.0), v3(0.0, 0.0, 1.0));
+        let mirrored = edit.mirror_body(MirrorBodyRequest::new(body.clone(), plane.0, plane.1));
+        let image = |outcome: Result<OperationOutcome<TransformOutcome>>| {
+            created(outcome.unwrap().into_result().unwrap()).bodies()[0].clone()
+        };
+        let images = [image(half), image(turned), image(mirrored)];
+        let volume = |body: &BodyId| measure(session, part, body).0;
+        let [half, turned, mirrored] = images.each_ref().map(volume);
+        [volume(&body), 8.0 * half, turned, mirrored]
+    }
+
+    /// The mirror reverses the edge maps of the window that the block cuts
+    /// into the cylinder wall.
+    #[test]
+    fn a_cylinder_with_a_block_through_its_wall_mirrors() {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let mut edit = session.edit_part(part.clone()).unwrap();
+        let rod = (v3(0.0, 0.0, -5.0), 60.0, 52.0);
+        let body = block_with_cylinder(&mut edit, (v3(0.0, 60.0, 11.0), 22.0), rod);
+        // The block reaches from the circle to y = 80 over |x| < 20.
+        let under = 20.0 * 3200.0_f64.sqrt() + 3600.0 * kcore::math::atan2(20.0, 3200.0_f64.sqrt());
+        let expected = PI * 3600.0 * 52.0 + 22.0 * (40.0 * 80.0 - under);
+        for found in image_volumes(&mut session, &part, body) {
+            assert!(close(found, expected, 1.0e-12), "{found} {expected}");
+        }
+    }
+
+    /// The top of the block is one loop that passes the vertex under the
+    /// tangent ruling twice; a protruding boss and one in a corner are its
+    /// neighbours without such a vertex.
+    #[test]
+    fn a_boss_flush_with_a_side_wall_commits_and_transforms() {
+        for (at, radius, length) in [
+            ([15.0, 0.0, 10.0], 5.0, 10.0),
+            ([15.0, 3.7, 10.0], 5.0, 10.0),
+            ([15.0, 15.0, 10.0], 5.0, 10.0),
+            ([10.0, 0.0, 10.0], 10.0, 10.0),
+            ([15.0, 0.0, -20.0], 5.0, 40.0),
+            ([15.0, 0.0, 10.0], 5.01, 10.0),
+        ] {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let rod = (Vec3::from_array(at), radius, length);
+            let body = block_with_cylinder(&mut edit, (Vec3::default(), 20.0), rod);
+            let outside = if at[2] < 0.0 { length - 20.0 } else { length };
+            let expected = 32_000.0 + PI * radius * radius * outside;
+            for found in image_volumes(&mut session, &part, body) {
+                assert!(
+                    close(found, expected, 1.0e-11),
+                    "{at:?}: {found} {expected}"
+                );
+            }
+        }
+    }
 }

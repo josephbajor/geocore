@@ -15,13 +15,14 @@
 //! returns no theorem.
 
 use super::shell_lemmas::{
-    certified_parallel, certify_sweep_support, edge_has_vertices, mapped_vertex, oriented_dot_sign,
-    peer_face, prepare_profile_cap, prepare_side, ruling_connects, translated_carrier,
+    certified_parallel, certify_sweep_support, edge_has_vertices, oriented_dot_sign, peer_face,
+    prepare_profile_cap, prepare_side, ruling_connects, translated_carrier,
     translated_profile_vertices,
 };
 use super::shell_lemmas::{indeterminate, proof_work_budget};
 use super::shell_lemmas::{proof_work as quadratic_proof_work, shell_proof_size};
 use super::*;
+use std::collections::{HashMap, HashSet};
 
 /// Cumulative deterministic work for mixed analytic profile-prism proofs.
 pub(crate) const MIXED_PROFILE_PRISM_WORK: StageId =
@@ -189,15 +190,25 @@ fn certify_cap_pair(
     let mut orientation_signs = vec![first_sign, second_sign];
     let mut orientation_invalid = !first.local_orientation_valid || !second.local_orientation_valid;
 
-    let second_edges = second.uses.iter().map(|use_| use_.edge).collect::<Vec<_>>();
     let side_faces = shell
         .faces
         .iter()
         .copied()
         .filter(|face| *face != first.face && *face != second.face)
-        .collect::<Vec<_>>();
-    let mut used_sides = Vec::with_capacity(side_faces.len());
-    let mut used_second_edges = Vec::with_capacity(second_edges.len());
+        .collect::<HashSet<_>>();
+    let mut used_sides = HashSet::with_capacity(side_faces.len());
+    let mut used_second_edges = HashSet::with_capacity(second.uses.len());
+    let mapped = translation
+        .vertices
+        .iter()
+        .copied()
+        .collect::<HashMap<_, _>>();
+    // A prepared cap starts at most one edge at each vertex.
+    let second_by_tail = second
+        .uses
+        .iter()
+        .map(|use_| (use_.tail, use_))
+        .collect::<HashMap<_, _>>();
     for boundary in &first.uses {
         let Some(side_face_id) = peer_face(store, *boundary)? else {
             return Ok(None);
@@ -208,14 +219,16 @@ fn certify_cap_pair(
         let Some(side) = prepare_side(store, side_face_id)? else {
             return Ok(None);
         };
-        let Some(mapped_tail) = mapped_vertex(&translation.vertices, boundary.tail) else {
+        let Some(mapped_tail) = mapped.get(&boundary.tail).copied() else {
             return Ok(None);
         };
-        let Some(mapped_head) = mapped_vertex(&translation.vertices, boundary.head) else {
+        let Some(mapped_head) = mapped.get(&boundary.head).copied() else {
             return Ok(None);
         };
         let mut matching_top = Vec::new();
-        for candidate in &second.uses {
+        let ends = [mapped_tail, mapped_head];
+        let ends = &ends[..if mapped_tail == mapped_head { 1 } else { 2 }];
+        for &candidate in ends.iter().filter_map(|end| second_by_tail.get(end)) {
             if edge_has_vertices(store, candidate.edge, mapped_tail, mapped_head)?
                 && translated_carrier(*boundary, *candidate, translation.vector)
             {
@@ -274,8 +287,8 @@ fn certify_cap_pair(
             return Ok(None);
         };
         orientation_signs.push(side_sign);
-        used_sides.push(side.face);
-        used_second_edges.push(mapped_top.edge);
+        used_sides.insert(side.face);
+        used_second_edges.insert(mapped_top.edge);
     }
     let Some(ring_sides) =
         certify_ring_sweeps(store, shell_id, &first, &second, translation.vector)?
@@ -283,13 +296,12 @@ fn certify_cap_pair(
         return Ok(None);
     };
     for (side, sign) in ring_sides {
-        if !side_faces.contains(&side) || used_sides.contains(&side) {
+        if !side_faces.contains(&side) || !used_sides.insert(side) {
             return Ok(None);
         }
-        used_sides.push(side);
         orientation_signs.push(sign);
     }
-    if used_sides.len() != side_faces.len() || used_second_edges.len() != second_edges.len() {
+    if used_sides.len() != side_faces.len() || used_second_edges.len() != second.uses.len() {
         return Ok(None);
     }
     orientation_invalid |= orientation_signs
@@ -320,7 +332,8 @@ fn certify_ring_sweeps(
     translation: Vec3,
 ) -> Result<Option<Vec<(FaceId, i8)>>> {
     use super::shell_lemmas::{CylinderRingBoundaryMode, certified_close, cylinder_ring_boundary};
-    let mut used = Vec::new();
+    let second_rings = second.rings.iter().copied().collect::<HashSet<_>>();
+    let mut used = HashSet::new();
     let mut sides = Vec::new();
     for &loop_id in &first.rings {
         let [fin_id] = store.get(loop_id)?.fins.as_slice() else {
@@ -372,7 +385,7 @@ fn certify_ring_sweeps(
         };
         let Some(top) = boundaries
             .iter()
-            .find(|b| b.face == second.face && second.rings.contains(&b.loop_id))
+            .find(|b| b.face == second.face && second_rings.contains(&b.loop_id))
         else {
             return Ok(None);
         };
@@ -395,7 +408,7 @@ fn certify_ring_sweeps(
         let Some(sign) = oriented_dot_sign(actual, expected) else {
             return Ok(None);
         };
-        used.push(top.loop_id);
+        used.insert(top.loop_id);
         sides.push((side_id, sign));
     }
     Ok((used.len() == second.rings.len()).then_some(sides))

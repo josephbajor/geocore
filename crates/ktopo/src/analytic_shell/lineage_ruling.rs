@@ -299,6 +299,9 @@ fn source_line_axis_witness(
             let Some(bounds) = edge.bounds else {
                 continue;
             };
+            if !(bounds.0.is_finite() && bounds.1.is_finite() && bounds.0 <= bounds.1) {
+                continue;
+            }
             let range = ParamRange::new(bounds.0, bounds.1);
             let Some(axis_residual) = source_line_axis_residual(*line, range, axis) else {
                 continue;

@@ -43,11 +43,11 @@ fn certified_near_line_circle_join_is_local_and_does_not_hide_second_root() {
     };
 
     assert_eq!(
-        line_circle_relation(line_use, quarter_arc, &[(2.0 + epsilon, 0.0)], &[join]).unwrap(),
+        line_circle_relation(line_use, quarter_arc, &[(2.0 + epsilon, 0.0)], &[join], 0.0).unwrap(),
         PairRelation::Disjoint
     );
     assert_eq!(
-        line_circle_relation(line_use, quarter_arc, &[(2.0 + epsilon, 0.0)], &[]).unwrap(),
+        line_circle_relation(line_use, quarter_arc, &[(2.0 + epsilon, 0.0)], &[], 0.0).unwrap(),
         PairRelation::Indeterminate
     );
 
@@ -55,7 +55,14 @@ fn certified_near_line_circle_join_is_local_and_does_not_hide_second_root() {
         BoundedPcurveSpan::new(&unit_circle, 0.0, core::f64::consts::PI, Point2::default());
     let full_diameter = BoundedPcurveSpan::new(&diameter, 0.0, 2.0 + epsilon, Point2::default());
     assert_ne!(
-        line_circle_relation(full_diameter, semicircle, &[(2.0 + epsilon, 0.0)], &[join],).unwrap(),
+        line_circle_relation(
+            full_diameter,
+            semicircle,
+            &[(2.0 + epsilon, 0.0)],
+            &[join],
+            0.0
+        )
+        .unwrap(),
         PairRelation::Disjoint
     );
 
@@ -71,7 +78,14 @@ fn certified_near_line_circle_join_is_local_and_does_not_hide_second_root() {
         evidence: CertifiedBoundedLoopJoin::new(0.1).unwrap(),
     };
     assert_eq!(
-        line_circle_relation(tangent_window, arc_window, &[(1.0, 0.0)], &[tangent_join],).unwrap(),
+        line_circle_relation(
+            tangent_window,
+            arc_window,
+            &[(1.0, 0.0)],
+            &[tangent_join],
+            0.0
+        )
+        .unwrap(),
         PairRelation::ForbiddenIntersection
     );
 }
