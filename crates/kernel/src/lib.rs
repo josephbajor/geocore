@@ -278,6 +278,7 @@ mod primitive;
 mod properties;
 mod section;
 mod session;
+mod shell;
 mod solid;
 mod step;
 mod tessellation;
@@ -373,6 +374,9 @@ pub use section::{
     SectionUvCircle, SectionUvCurve, SectionUvLine, SectionUvParameterInterval, SectionVertex,
 };
 pub use session::{Kernel, Part, PartEdit, Session};
+pub use shell::{
+    OffsetFacesRequest, ShellBodyRequest, ShellCreated, ShellOutcome, ShellRefusal, ShellSide,
+};
 pub use solid::{
     ExtrudeRegionRequest, PlanarRegion, RegionFault, RegionFaultKind, RegionSegment, RevolveExtent,
     RevolveRegionRequest, SolidOutcome, SolidRefusal,

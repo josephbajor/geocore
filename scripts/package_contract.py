@@ -98,6 +98,7 @@ KERNEL_PACKAGE_FILES = {
     "src/session.rs",
     "src/lower.rs",
     "src/measure.rs",
+    "src/shell.rs",
     "src/solid.rs",
     "src/step.rs",
     "src/tessellation.rs",
