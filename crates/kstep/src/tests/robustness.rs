@@ -168,15 +168,6 @@ fn malformed_inputs_yield_specific_errors() {
         matches!(e, Err(StepReadError::NotText { offset: 13 })),
         "{e:?}"
     );
-
-    let e = read(&edit(
-        "#10 = ADVANCED_BREP_SHAPE_REPRESENTATION",
-        "#10 = MAPPED_ITEM('',#9001,#11);\n#9001 = REPRESENTATION_MAP(#11,#9002);\n#9002 = ADVANCED_BREP_SHAPE_REPRESENTATION",
-    ));
-    assert!(
-        matches!(&e, Err(StepReadError::Unsupported { entity, .. }) if entity == "MAPPED_ITEM"),
-        "{e:?}"
-    );
 }
 
 /// `fixture` with one exact substring replaced.

@@ -78,11 +78,17 @@ Product structure (`read/tree.rs`, `read/placement.rs`, `write/document.rs`):
   occurrence attached to a transformed relationship says which side is the
   component; two items listed only by each other's representation are
   exchanged. Without an occurrence `rep_1` is the component.
+- A `MAPPED_ITEM` of a shape representation places the representation of its
+  `REPRESENTATION_MAP`, origin onto target, and gives its name; it also
+  accounts for one occurrence of that component without a placement of its
+  own. Items of presentations (drawings, views) place nothing.
 - Refused in the tree: an occurrence without a placement or against its
   relationship, one coordinate space shaping several products, cycles.
-- Colours: `COLOUR_RGB` reached from the surface styles of a `STYLED_ITEM` on
-  a solid, its shell or a face; an `OVER_RIDING_STYLED_ITEM` goes first.
-  Others are noted (`IgnoredColour`).
+- Colours: `COLOUR_RGB` or `DRAUGHTING_PRE_DEFINED_COLOUR` reached from the
+  surface styles of a `STYLED_ITEM` on a solid, its shell or a face; an
+  `OVER_RIDING_STYLED_ITEM` goes first. Others are noted (`IgnoredColour`),
+  also those of one occurrence (`PRESENTATION_STYLE_BY_CONTEXT`), which the
+  shared solid must not take.
 
 Intersection-curve edges:
 
@@ -143,7 +149,9 @@ Writer bounds: on planes the loop with positive signed area is
 (`write/seam.rs`, `write/plan.rs`): the carrier is re-framed so its seam sits
 on `u = 0` (for spheres on the axis with the fewest seams, then the largest
 pole clearance), loops are classified by their (u, v) winding, seam edges
-join them, and edges and rings are split where seams meet them. A whole
+join them, and edges and rings are split where seams meet them. A seam end
+within the linear resolution of a vertex (`SNAP`: 1e-8 m, the uncertainty the
+file states and the reader's least tolerance) is that vertex. A whole
 sphere is a `VERTEX_LOOP` at its pole, a whole torus a two-seam loop.
 
 ## Supported entity subset
@@ -183,8 +191,8 @@ sphere is a `VERTEX_LOOP` at its pole, a whole torus a two-seam loop.
 Refused (typed, naming instance and line): any other class inside a solid
 (`POLY_LOOP`, `DEGENERATE_TOROIDAL_SURFACE`, spindle and horn tori,
 `AXIS2_PLACEMENT_2D`), cone semi-angles outside (0, 90°), non-positive radii,
-faces reaching a cone apex (fixture `cone_full`), `MAPPED_ITEM`s mapping
-solids, other transformation kinds, vertices off curves or curves off
+faces reaching a cone apex (fixture `cone_full`), transformation kinds other
+than two placements (operators may scale), vertices off curves or curves off
 surfaces beyond the tolerance, edges whose vertex order contradicts
 `same_sense`, coincident distinct vertices, flags contradicting geometry,
 non-manifold boundaries, unknown units, solids in several unrelated
@@ -238,14 +246,18 @@ Fixtures are under `crates/kstep/tests/fixtures`, their generators
   OpenCascade assemblies read into the tree it reads, and it reads our 4
   alike (names, colours, volume, area, centroid, box of 24 + 24 solids).
   OpenCascade shows a product's own solids beside components as one
-  component more.
+  component more. The cart with `MAPPED_ITEM`s for its placements, with and
+  without occurrences, gives the same tree; OpenCascade's plain reader finds
+  its solids there. The cart with colours of single occurrences keeps the
+  parts' own, as OpenCascade reads it.
 - Facade (`kernel` `step::tests*`): the files above into parts and out again;
   the 4 assemblies become 1 or 3 parts and the tree of the manifest; written
   from the session with a spline cam, OpenCascade reads the same 27 placed
   solids (`assembly/facade.tsv`); all 23 spline files round trip (1e-10), and
   OpenCascade measures the example part `cam` as the kernel does.
 - Rims touching an outline (`tests::touching::*`): 7 kernel bodies in 2
-  frames read back within 1e-10, OpenCascade agreeing.
+  frames read back within 1e-10, OpenCascade agreeing. Seams ending 1e-10 to
+  9.9e-9 m from a vertex add none.
 - Damage and size (`tests::damage::*`, `tests::scale::*`): typed errors with
   a line of the file; 100 000 entities read in 0.2 s, 0.6 s sewn (release).
 
@@ -260,9 +272,8 @@ Fixtures are under `crates/kstep/tests/fixtures`, their generators
   is refused (in a solid the file's curve is kept).
 - An edge between two distinct vertices at one point is refused (OpenCascade
   writes one where a seam starts at a contact: `seam_at_contact`).
-- `MAPPED_ITEM`s and predefined colours (`DRAUGHTING_PRE_DEFINED_COLOUR`) are
-  not read, and a colour of one occurrence (`PRESENTATION_STYLE_BY_CONTEXT`)
-  is taken for the shared solid's.
+- Colours of an occurrence are not kept: a file states them per solid below
+  it, so one colour per component would not hold them.
 - R5 licensed-host replay of written files (SolidWorks/Onshape/NX import).
 - Cone apices: the neutral form has no apex vertex, so a full cone (or any
   face through an apex) is refused on read.

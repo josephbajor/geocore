@@ -201,13 +201,14 @@ diagnostic, not a correctness threshold.
   20,930 steps in the three campaigns, 19,047 agree (16,774 on `e705b2d`);
   no step that agreed is refused on the same operands. All 74 WRONG
   candidates are classified and none is a wrong Boolean result. Open
-  kernel defects: a STEP file with two vertices closer than the tolerance
-  (the writer's `SNAP`; 4 steps, two recipes in `wrong.txt`); four shells
-  that hit the 120 s limit (not timed again after the shell fix); two
-  fillets at a corner of a scaled block refused (`pending`). Fixed since
+  kernel defects: four shells that hit the 120 s limit (not timed again
+  after the shell fix); two fillets at a corner of a scaled block refused
+  (`pending`). `wrong.txt` is empty. Fixed since
   `e705b2d`: the draft that dropped a fillet, the slotted shells that took
   minutes, and the plug touching a rim and the blind hole touching a wall
-  (now refused as `NonManifoldResult`).
+  (now refused as `NonManifoldResult`), and the STEP files with two
+  vertices closer than the tolerance (the writer's snap distance is the
+  linear resolution now; campaign steps s4006/7 and s4368 not re-run).
 - Refusal groups: `NonRepresentableIntersection` 396 (2,580 before),
   `AmbiguousGeometry` 185 (274), `NonManifoldResult` 116 (92), Full check
   `LoopSelfIntersection` 44 (20, not investigated); for local edits, shells

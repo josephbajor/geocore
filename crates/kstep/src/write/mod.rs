@@ -58,6 +58,7 @@ mod spline;
 use std::collections::BTreeMap;
 
 use kcore::math;
+use kcore::tolerance::LINEAR_RESOLUTION;
 use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{Brep, BrepCurve, BrepShell, BrepSolid, BrepSurface, EdgeSpan};
@@ -93,7 +94,7 @@ impl LengthUnit {
     /// Kernel linear resolution (1e-8 m) in this unit.
     fn uncertainty(self) -> f64 {
         match self {
-            LengthUnit::Metre => 1e-8,
+            LengthUnit::Metre => LINEAR_RESOLUTION,
             LengthUnit::Millimetre => 1e-5,
         }
     }

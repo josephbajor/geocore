@@ -54,6 +54,21 @@ pub(super) const FILES: [(&str, &str); 4] = [
     ),
 ];
 
+/// The cart with every component placed by a `MAPPED_ITEM`, with and without
+/// the `NEXT_ASSEMBLY_USAGE_OCCURRENCE`s. OpenCascade's plain reader finds
+/// the solids of the cart in both (`step_assembly.py mapped`); its
+/// document reader crashes on them.
+const MAPPED: [(&str, &str); 2] = [
+    (
+        "cart_mapped",
+        include_str!("../../tests/fixtures/assembly/cart_mapped.step"),
+    ),
+    (
+        "cart_mapped_alone",
+        include_str!("../../tests/fixtures/assembly/cart_mapped_alone.step"),
+    ),
+];
+
 /// One occurrence of a solid.
 #[derive(Debug, Clone)]
 pub(super) struct Row {
@@ -259,6 +274,102 @@ fn opencascade_assemblies_read_into_the_tree_it_reads() {
         let again = write_step_document(d, &WriteOptions::default()).expect("write");
         same(name, d, &read(&again).expect("read").document);
     }
+}
+
+#[test]
+fn mapped_items_place_components_like_relationships() {
+    let (_, cart) = reference(MANIFEST, "cart");
+    for (name, text) in MAPPED {
+        let import = read(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        compare(name, &rows(&import.document), &cart);
+        flat_agrees(name, text, &import.document);
+        assert_eq!(import.document.products.len(), 5, "{name}");
+        let ignored = |n: &StepNote| matches!(n, StepNote::IgnoredEntities { entity, .. } if entity.contains("MAP"));
+        assert!(!import.notes.iter().any(ignored), "{name}");
+    }
+}
+
+/// The cart with colours of single occurrences as well (four components,
+/// seven placed solids). OpenCascade reads the parts' own colours back as
+/// those of the cart (rows of the manifest); the occurrences' are noted, not
+/// given to the solids their occurrences share.
+#[test]
+fn a_colour_of_one_occurrence_is_not_the_parts() {
+    let text = include_str!("../../tests/fixtures/assembly/cart_painted.step");
+    let import = read(text).expect("read");
+    let (hash, theirs) = reference(MANIFEST, "cart_painted");
+    assert_eq!(hash, format!("{:016x}", fnv(text)), "stale manifest");
+    compare("cart_painted", &rows(&import.document), &theirs);
+    let by_context = text.matches("PRESENTATION_STYLE_BY_CONTEXT(").count();
+    let ignored = |n: &&StepNote| matches!(n, StepNote::IgnoredColour { .. });
+    assert_eq!(import.notes.iter().filter(ignored).count(), by_context);
+    assert_eq!(by_context, 6);
+
+    // The context may also be the placement itself ("left").
+    let (left, placement) = ("((#652),#575)", "((#652),#550)");
+    assert_eq!(text.matches(left).count(), 1);
+    assert!(text.contains("#550 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION("));
+    let direct = read(&text.replace(left, placement)).expect("read");
+    compare("direct", &rows(&direct.document), &theirs);
+    assert_eq!(direct.notes.iter().filter(ignored).count(), by_context);
+
+    // A predefined colour of a part.
+    let grey = "COLOUR_RGB('',0.199999998682,0.199999998682,0.250000000672)";
+    assert_eq!(text.matches(grey).count(), 1);
+    let named = text.replace(grey, "DRAUGHTING_PRE_DEFINED_COLOUR('cyan')");
+    let document = read(&named).expect("read").document;
+    let wheel = document.products.iter().find(|p| p.name == "wheel");
+    let colour = wheel.expect("wheel").solids[0].colour;
+    assert_eq!(colour, Some(Rgb([0.0, 1.0, 1.0])));
+}
+
+#[test]
+fn mapped_items_are_refused_or_passed_over_by_type() {
+    let edit = |file: usize, from: &str, to: &str| {
+        let text = MAPPED[file].1;
+        assert_eq!(text.matches(from).count(), 1, "{from}");
+        text.replace(from, to)
+    };
+    let (listed, front) = ("(#11,#593,#595,#603)", "MAPPED_ITEM('front',#594,#19)");
+    assert!(MAPPED[0].1.contains(listed) && MAPPED[1].1.contains(front));
+
+    // An operator may scale.
+    let scaled = edit(
+        1,
+        front,
+        "MAPPED_ITEM('front',#594,#9001);\n#9001 = CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',$,$,#12,2.,$)",
+    );
+    let e = read(&scaled).expect_err("scaled");
+    assert!(
+        matches!(&e, StepReadError::Unsupported { entity, .. }
+            if entity == "CARTESIAN_TRANSFORMATION_OPERATOR_3D"),
+        "{e:?}"
+    );
+    // One item fewer than occurrences, and the same without occurrences.
+    let e = read(&edit(0, listed, "(#11,#593,#595)")).expect_err("unplaced");
+    assert!(matches!(e, StepReadError::Placement { .. }), "{e:?}");
+    let fewer = read(&edit(1, listed, "(#11,#593,#595)")).expect("read");
+    assert_eq!(rows(&fewer.document).len(), 4);
+    // The axle holds itself.
+    let e = read(&edit(
+        1,
+        "REPRESENTATION_MAP(#11,#380)",
+        "REPRESENTATION_MAP(#11,#349)",
+    ));
+    let e = e.expect_err("cycle");
+    assert!(matches!(e, StepReadError::CyclicReference { .. }), "{e:?}");
+    // A drawing shows the cart: no further instance.
+    let shown = edit(
+        1,
+        front,
+        "MAPPED_ITEM('front',#594,#19);\n#9001 = REPRESENTATION_MAP(#11,#10);\n#9002 = MAPPED_ITEM('',#9001,#19);\n#9003 = DRAUGHTING_MODEL('',(#9002),#27)",
+    );
+    let shown = read(&shown).expect("read");
+    compare(
+        "shown",
+        &rows(&shown.document),
+        &reference(MANIFEST, "cart").1,
+    );
 }
 
 fn frame(o: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {

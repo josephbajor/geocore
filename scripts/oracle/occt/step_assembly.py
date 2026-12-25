@@ -5,13 +5,17 @@ Dev-time only (not a CI or repository dependency):
 
     occt-python scripts/oracle/occt/step_assembly.py make [OUT_DIR]
     occt-python scripts/oracle/occt/step_assembly.py read DIR OUT.tsv
+    occt-python scripts/oracle/occt/step_assembly.py mapped DIR
 
 `make` writes the fixtures `crates/kstep/tests/fixtures/assembly/*.step` with
 OpenCascade's document writer (`STEPCAFControl_Writer`: names, colours, nested
 and shared components) and its plain writer (a compound of located copies),
 edits some of them by text (`EDITS`), and records in `manifest.tsv` what
 OpenCascade reads back. `read` records the same of every `DIR/*.step`, files
-written by `crates/kstep` (`tests::assembly::write_documents`).
+written by `crates/kstep` (`tests::assembly::write_documents`). `mapped` rewrites only the two files
+derived from `DIR/cart.step` that place components by `MAPPED_ITEM`, and
+compares the solids OpenCascade's plain reader finds in them with the cart's
+(`make` does so as well; it writes the styles in an order that varies).
 
 One row per occurrence of a solid, found by walking the document tree
 (`STEPCAFControl_Reader`): the file and the FNV-1a hash of its bytes, the
@@ -38,7 +42,7 @@ from OCP.IFSelect import IFSelect_RetDone
 from OCP.Interface import Interface_Static
 from OCP.Quantity import Quantity_Color, Quantity_TOC_sRGB
 from OCP.STEPCAFControl import STEPCAFControl_Reader, STEPCAFControl_Writer
-from OCP.STEPControl import STEPControl_AsIs
+from OCP.STEPControl import STEPControl_AsIs, STEPControl_Reader
 from OCP.TCollection import TCollection_AsciiString, TCollection_ExtendedString
 from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label
@@ -235,6 +239,26 @@ def cart():
     return doc
 
 
+PAINT = {"left": (0, 1, 0), "rod": (1, 1, 0), "rear": (1, 0, 1), "deck": (0.5, 0, 0)}
+
+
+def painted():
+    """The cart with colours of single occurrences besides those of its parts."""
+    doc = cart()
+    shapes = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    colours = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+    labels = TDF_LabelSequence()
+    shapes.GetShapes(labels)
+    for i in range(1, labels.Length() + 1):
+        components = TDF_LabelSequence()
+        XCAFDoc_ShapeTool.GetComponents_s(labels.Value(i), components)
+        for k in range(1, components.Length() + 1):
+            colour = PAINT.get(name_of(components.Value(k)))
+            if colour is not None:
+                colours.SetColor(components.Value(k), rgb(*colour), XCAFDoc_ColorSurf)
+    return doc
+
+
 def write_document(path, doc, unit):
     writer = STEPCAFControl_Writer()
     Interface_Static.SetCVal_s("xstep.cascade.unit", "M")
@@ -283,7 +307,82 @@ def swapped_items(text):
     return parts.rewrite(text, lambda _, body: exchanged(body))
 
 
+def mapped(text, occurrences):
+    """Every placement as a `MAPPED_ITEM` of the assembly's representation, with or without its occurrence."""
+    entities = dict((i, parts.flat(b)) for i, b in re.findall(r"(?ms)^(#\d+) = (.*?);$", text))
+    items, gone, new = {}, set(), []
+    fresh = max(int(i[1:]) for i in entities)
+    for i, body in entities.items():
+        if not body.startswith("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"):
+            continue
+        relation, shape = re.findall(r"#\d+", body)
+        child, parent = re.search(r"RELATIONSHIP\('[^']*','[^']*',(#\d+),(#\d+)", entities[relation]).groups()
+        transformation = re.search(r"TRANSFORMATION\((#\d+)", entities[relation]).group(1)
+        target = parts.args(entities[transformation])[3]
+        # The world placement every representation of OpenCascade's lists first.
+        own = re.findall(r"#\d+", entities[child])[0]
+        usage = re.findall(r"#\d+", entities[shape])[-1]
+        name = parts.args(entities[usage])[1]
+        new.append("#%d = REPRESENTATION_MAP(%s,%s);" % (fresh + 1, own, child))
+        new.append("#%d = MAPPED_ITEM(%s,#%d,%s);" % (fresh + 2, name, fresh + 1, target))
+        items.setdefault(parent, []).append("#%d" % (fresh + 2))
+        fresh += 2
+        gone |= {i, relation, transformation} | (set() if occurrences else {shape, usage})
+
+    def edit(i, body):
+        if i in items:
+            # Not the targets: OpenCascade would move everything by the last placement listed.
+            return re.sub(r"\((#\d+)[^()]*\)", lambda m: "(%s,%s)" % (m[1], ",".join(items[i])), parts.flat(body), count=1)
+        return None
+
+    lines = re.sub(r"(?ms)^(#\d+) = (.*?);\n", lambda m: "" if m[1] in gone else "%s = %s;\n" % (m[1], edit(m[1], m[2]) or m[2]), text)
+    end = lines.rindex("ENDSEC;")
+    return lines[:end] + "\n".join(new) + "\n" + lines[end:]
+
+
 EDITS = [("cart_turned_relations", "cart", turned_relations), ("cart_swapped_items", "cart", swapped_items)]
+MAPPED = [("cart_mapped", True), ("cart_mapped_alone", False)]
+
+
+def solids(path):
+    """Volume and centroid of each solid as OpenCascade's plain reader places it."""
+    reader = STEPControl_Reader()
+    Interface_Static.SetCVal_s("xstep.cascade.unit", "M")
+    assert reader.ReadFile(path) == IFSelect_RetDone, path
+    reader.TransferRoots()
+    out = []
+    for i in range(1, reader.NbShapes() + 1):
+        for solid in explore(reader.Shape(i), TopAbs_SOLID):
+            v = GProp_GProps()
+            BRepGProp.VolumeProperties_s(solid, v, 1e-12)
+            c = v.CentreOfMass()
+            out.append((v.Mass(), c.X(), c.Y(), c.Z()))
+    return sorted(out, key=lambda r: [round(x, 9) for x in r])
+
+
+def write_mapped(out):
+    """The mapped forms of the cart, which place its solids where the cart does.
+
+    The document reader (`read`) crashes on them, so they have no rows of
+    their own in the manifest; the plain reader is asked instead.
+    """
+    source = os.path.join(out, "cart.step")
+    with open(source, encoding="latin-1") as f:
+        text = f.read()
+    expected = solids(source)
+    for name, occurrences in MAPPED:
+        path = os.path.join(out, name + ".step")
+        with open(path, "w", encoding="latin-1", newline="\n") as f:
+            f.write(mapped(text, occurrences))
+        found = solids(path)
+        near = lambda a, b: all(abs(x - y) < 1e-12 for x, y in zip(a, b))
+        rest = list(found)
+        for solid in expected:
+            rest.remove(next(f for f in rest if near(f, solid)))
+        # Without occurrences every product is a root as well: the deck, the
+        # axle with its three solids, the rod and the wheel, where they are made.
+        assert len(rest) == (0 if occurrences else 6), (name, len(rest))
+        print(name, "places the solids of the cart;", len(rest), "more from products as roots", flush=True)
 
 
 def record(paths, out):
@@ -299,17 +398,22 @@ def main():
     if sys.argv[1] == "read":
         record(sorted(glob.glob(os.path.join(sys.argv[2], "*.step"))), sys.argv[3])
         return
+    if sys.argv[1] == "mapped":
+        write_mapped(sys.argv[2])
+        return
     out = sys.argv[2] if len(sys.argv) > 2 else "crates/kstep/tests/fixtures/assembly"
     os.makedirs(out, exist_ok=True)
     write_document(os.path.join(out, "cart.step"), cart(), "MM")
+    write_document(os.path.join(out, "cart_painted.step"), painted(), "MM")
     parts.write_fixture(os.path.join(out, "copies.step"), copies(), "AP214IS", "M", False)
-    names = ["cart", "copies"]
+    names = ["cart", "cart_painted", "copies"]
     for name, source, edit in EDITS:
         with open(os.path.join(out, source + ".step"), encoding="latin-1") as f:
             text = edit(f.read())
         with open(os.path.join(out, name + ".step"), "w", encoding="latin-1", newline="\n") as f:
             f.write(text)
         names.append(name)
+    write_mapped(out)
     record([os.path.join(out, n + ".step") for n in names], os.path.join(out, "manifest.tsv"))
 
 

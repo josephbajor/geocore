@@ -10,8 +10,11 @@
 //! `item_1` onto `item_2` (the convention OpenCascade writes). Where a
 //! `NEXT_ASSEMBLY_USAGE_OCCURRENCE` says that `rep_2` is the component, the
 //! relationship is read the other way round; two items listed by each
-//! other's representation are exchanged. A representation reached by several
-//! such relationships is instanced once per path to a root.
+//! other's representation are exchanged. A `MAPPED_ITEM` of a shape
+//! representation places the representation its `REPRESENTATION_MAP` names,
+//! by the rigid map taking the mapping origin onto the mapping target. A
+//! representation reached by several of these is instanced once per path to
+//! a root.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -187,19 +190,40 @@ impl Rigid {
     }
 }
 
+/// The motion taking `from` onto `to`.
+fn between(from: &Frame, to: &Frame) -> Rigid {
+    Rigid::from_frame(to).then_after(&Rigid::inverse_of_frame(from))
+}
+
+/// The two placements a [`Transform`] takes onto each other.
+#[derive(Clone, Copy)]
+enum Motion {
+    /// An `ITEM_DEFINED_TRANSFORMATION`.
+    Items(u64),
+    /// Origin and target of a mapped item.
+    Mapped([u64; 2]),
+}
+
 /// A placement of one representation in another.
 pub(crate) struct Transform {
-    /// The relationship.
+    /// The relationship or mapped item.
     pub rel: u64,
     /// Representation of the component.
     pub child: u64,
     /// Representation of the assembly.
     pub parent: u64,
-    transformation: u64,
+    motion: Motion,
     /// The component is `rep_2`.
     turned: bool,
     /// The occurrence it places.
     pub occurrence: Option<u64>,
+}
+
+impl Transform {
+    /// Placed by a `MAPPED_ITEM`, which names no occurrence.
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.motion, Motion::Mapped(_))
+    }
 }
 
 /// Representations, solid membership, and assembly relationships of a file.
@@ -209,8 +233,6 @@ pub(crate) struct Index {
     /// Each surface model, and each shell that is itself an item, with the
     /// representations listing it.
     pub sheets: BTreeMap<u64, Vec<u64>>,
-    /// Representations inserted through a `MAPPED_ITEM`, with one such item.
-    pub mapped: BTreeMap<u64, u64>,
     /// Representations by the instance a `SHAPE_DEFINITION_REPRESENTATION`
     /// makes them the shape of.
     pub shapes: BTreeMap<u64, Vec<u64>>,
@@ -286,12 +308,31 @@ fn relationship(rec: &Record) -> Option<(u64, u64)> {
     }
 }
 
+/// The placement a `MAPPED_ITEM` of representation `parent` states.
+fn mapping(m: &Model<'_>, item: u64, parent: u64) -> Result<Option<Transform>, StepReadError> {
+    let rec = m.simple(item, m.at(item))?;
+    rec.arity(3)?;
+    let source = m.simple(rec.reference(1)?, rec.at)?;
+    if source.name() != "REPRESENTATION_MAP" {
+        // `CAMERA_USAGE` and the like: views.
+        return Ok(None);
+    }
+    source.arity(2)?;
+    Ok(Some(Transform {
+        rel: item,
+        child: source.reference(1)?,
+        parent,
+        motion: Motion::Mapped([source.reference(0)?, rec.reference(2)?]),
+        turned: false,
+        occurrence: None,
+    }))
+}
+
 impl Index {
     pub fn build(m: &Model<'_>) -> Result<Index, StepReadError> {
         let mut index = Index {
             solids: BTreeMap::new(),
             sheets: BTreeMap::new(),
-            mapped: BTreeMap::new(),
             shapes: BTreeMap::new(),
             occurrences: BTreeMap::new(),
             reps: BTreeMap::new(),
@@ -301,7 +342,8 @@ impl Index {
             by_child: BTreeMap::new(),
         };
         let mut rep_items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-        let mut mapped = Vec::new();
+        let mut mapped = BTreeSet::new();
+        let mut shape_reps = BTreeSet::new();
         let mut structure = Structure::default();
         for (&id, inst) in &m.ex.data {
             if let Body::Simple(r) = &inst.body {
@@ -313,7 +355,7 @@ impl Index {
                 }
                 structure.read(id, r);
                 if r.name == "MAPPED_ITEM" {
-                    mapped.push(id);
+                    mapped.insert(id);
                 }
                 if matches!(
                     r.name.as_str(),
@@ -326,6 +368,9 @@ impl Index {
             for rec in inst.records() {
                 if let Some((items, ctx)) = representation(rec) {
                     index.reps.insert(id, ctx);
+                    if rec.name.ends_with("SHAPE_REPRESENTATION") {
+                        shape_reps.insert(id);
+                    }
                     rep_items.insert(id, items);
                 }
             }
@@ -346,10 +391,16 @@ impl Index {
                     rel: id,
                     child,
                     parent,
-                    transformation,
+                    motion: Motion::Items(transformation),
                     turned: false,
                     occurrence: None,
                 });
+            }
+        }
+        // A presentation may map a shape to show it; that places nothing.
+        for (&rep, items) in rep_items.iter().filter(|(r, _)| shape_reps.contains(r)) {
+            for &item in items.iter().filter(|i| mapped.contains(i)) {
+                index.transforms.extend(mapping(m, item, rep)?);
             }
         }
         index.orient(structure);
@@ -369,28 +420,6 @@ impl Index {
                     index.sheets.entry(*item).or_default().push(rep);
                 }
                 index.items.insert((rep, *item));
-            }
-        }
-        for id in mapped {
-            let rec = m.simple(id, m.at(id))?;
-            let Ok(source) = rec.reference(1) else {
-                continue;
-            };
-            let Some(Body::Simple(map)) = m.ex.data.get(&source).map(|i| &i.body) else {
-                continue;
-            };
-            let Some(Param::Ref(rep)) = map.params.get(1) else {
-                continue;
-            };
-            index.mapped.insert(*rep, id);
-            if rep_items
-                .get(rep)
-                .is_some_and(|items| items.iter().any(|i| index.solids.contains_key(i)))
-            {
-                return Err(StepReadError::Unsupported {
-                    at: rec.at,
-                    entity: "MAPPED_ITEM".into(),
-                });
             }
         }
         Ok(index)
@@ -532,7 +561,25 @@ impl Index {
     pub fn transform(&self, m: &Model<'_>, t: &Transform) -> Result<Rigid, StepReadError> {
         let at = m.at(t.rel);
         m.touch(t.rel);
-        let rec = m.simple(t.transformation, at)?;
+        let transformation = match t.motion {
+            Motion::Items(id) => id,
+            Motion::Mapped([origin, target]) => {
+                let child = self.rep_units(m, t.child)?;
+                let parent = self.rep_units(m, t.parent)?;
+                // A target may also be an operator, which can scale.
+                let target_rec = m.simple(target, at)?;
+                if target_rec.name() != "AXIS2_PLACEMENT_3D" {
+                    return Err(StepReadError::Unsupported {
+                        at: target_rec.at,
+                        entity: target_rec.name().to_owned(),
+                    });
+                }
+                let origin = geom::placement(m, origin, child.length, at)?;
+                let target = geom::placement(m, target, parent.length, at)?;
+                return Ok(between(&origin, &target));
+            }
+        };
+        let rec = m.simple(transformation, at)?;
         if rec.name() != "ITEM_DEFINED_TRANSFORMATION" {
             return Err(StepReadError::Unsupported {
                 at: rec.at,
@@ -554,6 +601,6 @@ impl Index {
         }
         let a1 = geom::placement(m, items[0], child.length, rec.at)?;
         let a2 = geom::placement(m, items[1], parent.length, rec.at)?;
-        Ok(Rigid::from_frame(&a2).then_after(&Rigid::inverse_of_frame(&a1)))
+        Ok(between(&a1, &a2))
     }
 }

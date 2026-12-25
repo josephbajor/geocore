@@ -9,6 +9,7 @@
 
 use std::rc::Rc;
 
+use kcore::tolerance::LINEAR_RESOLUTION;
 use kgeom::curve::Curve;
 use kgeom::vec::Point3;
 use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan, SplineTable};
@@ -17,9 +18,11 @@ use ktopo::entity::Sense;
 
 const TAU: f64 = core::f64::consts::TAU;
 
-/// Distance (metres) within which a seam end is taken to be an existing
-/// vertex rather than a new split point.
-pub(super) const SNAP: f64 = 1e-9;
+/// Distance (metres) within which two points are one: a seam end this near
+/// an existing vertex is that vertex, not a new split point. It is the
+/// uncertainty the file states and the least tolerance a reader applies, so
+/// an edge between two vertices this near would be none to the reader.
+pub(super) const SNAP: f64 = LINEAR_RESOLUTION;
 
 /// Wrap an angle into `[0, 2π)`.
 pub(super) fn wrap(a: f64) -> f64 {

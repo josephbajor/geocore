@@ -49,7 +49,7 @@ pub fn read_step_document(
         read.push(body);
         Ok(())
     })?;
-    let colours = Colours::read(&m, &mut notes)?;
+    let colours = Colours::read(&m, &index, &mut notes)?;
     let mut spaces = spaces(&m, &index, &read)?;
     let mut used = BTreeSet::new();
     for body in read {
@@ -126,12 +126,19 @@ fn spaces(m: &Model<'_>, index: &Index, bodies: &[Body]) -> Result<Spaces, StepR
         })
         .collect();
     let mut placed = BTreeSet::new();
+    // Mapped items by assembly and component: they name no occurrence.
+    let mut mapped: BTreeMap<[u64; 2], usize> = BTreeMap::new();
     for t in &index.transforms {
         let refused = |reason| StepReadError::Placement {
             at: m.at(t.rel),
             reason,
         };
         let name = match t.occurrence {
+            None if t.is_mapped() => {
+                let pair = [t.parent, t.child].map(|r| index.group(r));
+                *mapped.entry(pair).or_default() += 1;
+                m.simple(t.rel, m.at(t.rel))?.string(0)?.to_owned()
+            }
             None => String::new(),
             Some(o) => {
                 placed.insert(o);
@@ -158,11 +165,28 @@ fn spaces(m: &Model<'_>, index: &Index, bodies: &[Body]) -> Result<Spaces, StepR
             placement,
         });
     }
-    if let Some(o) = index.occurrences.keys().find(|o| !placed.contains(o)) {
-        return Err(StepReadError::Placement {
-            at: m.at(*o),
-            reason: "occurrence without a placement",
+    for (o, products) in &index.occurrences {
+        if placed.contains(o) {
+            continue;
+        }
+        // Each mapped item of the component in the assembly stands for one
+        // occurrence; which one makes no difference to the placements.
+        let [assembly, component] = products.map(|p| {
+            let reps = index.shapes.get(&p).map_or(&[][..], Vec::as_slice);
+            reps.iter()
+                .map(|r| index.group(*r))
+                .collect::<BTreeSet<_>>()
         });
+        let left = mapped.iter_mut().find(|([parent, child], left)| {
+            **left > 0 && assembly.contains(parent) && component.contains(child)
+        });
+        let Some((_, left)) = left else {
+            return Err(StepReadError::Placement {
+                at: m.at(*o),
+                reason: "occurrence without a placement",
+            });
+        };
+        *left -= 1;
     }
     let origin = order.iter().map(|s| m.at(s.unwrap_or(0))).collect();
     Ok(Spaces {

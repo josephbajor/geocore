@@ -611,12 +611,6 @@ fn pool<'m, 'a>(
     let mut shells = Vec::new();
     let mut listed = BTreeSet::new();
     for (model, reps) in models {
-        if let Some(item) = reps.iter().find_map(|r| index.mapped.get(r)) {
-            return Err(StepReadError::Unsupported {
-                at: m.at(*item),
-                entity: "MAPPED_ITEM".into(),
-            });
-        }
         for r in reps {
             if Some(index.group(*r)) != space || index.rep_units(m, *r)? != units {
                 return Err(StepReadError::Placement {

@@ -329,7 +329,7 @@ pub(super) fn crossings(
             let point = plan.eval(s0.edge, t);
             if out
                 .iter()
-                .any(|c| c.lp == lp && c.point.dist(point) <= 10.0 * SNAP)
+                .any(|c| c.lp == lp && c.point.dist(point) <= SNAP)
             {
                 continue;
             }
@@ -351,7 +351,7 @@ pub(super) fn next_along(cr: &[Crossing], from: usize, dir: f64, periodic: bool)
     let a = cr[from];
     let mut best: Option<(usize, f64)> = None;
     for (i, c) in cr.iter().enumerate() {
-        if i == from || c.point.dist(a.point) <= 10.0 * SNAP {
+        if i == from || c.point.dist(a.point) <= SNAP {
             continue;
         }
         let d = dir * (c.along - a.along);

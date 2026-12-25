@@ -274,7 +274,7 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-997 agree
+1001 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
 1 chamfer EdgeOutsideDomain:End
 1 chamfer2 Interference
