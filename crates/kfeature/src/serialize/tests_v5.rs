@@ -2,6 +2,7 @@
 //! and configurations; and older texts written back in their own version.
 
 use super::tests::{e, e3, every_kind, every_kind_v3};
+use super::tests_v6::kinds_v6;
 use super::*;
 use crate::document::CombineStrategy;
 use crate::feature::{BodyRef, FaceSurface, FeatureKind, Placement, RigidMotion};
@@ -180,7 +181,12 @@ fn older_texts_keep_their_version() {
     }
     newest.add_configuration("wide").expect("new");
     let v5 = write_document(&newest);
-    for (version, text) in (1..).zip([v1, v2, v3, v4, v5]) {
+    for kind in kinds_v6(&newest) {
+        newest.add_feature("new", kind);
+    }
+    let v6 = write_document(&newest);
+    assert!(v6.starts_with("kfeature-document 6\n"));
+    for (version, text) in (1..).zip([v1, v2, v3, v4, v5, v6]) {
         let mut doc = parse_document(&text).expect("loads");
         assert_eq!(write_document(&doc), text, "version {version}");
         doc.set_parameter("L", "120 mm").expect("set");
@@ -195,6 +201,6 @@ fn older_texts_keep_their_version() {
         };
         assert_eq!(head(&doc), format!("{MAGIC} {}", version.max(2)));
         doc.roll_back(0).expect("in range");
-        assert_eq!(head(&doc), format!("{MAGIC} 5"));
+        assert_eq!(head(&doc), format!("{MAGIC} {}", version.max(5)));
     }
 }

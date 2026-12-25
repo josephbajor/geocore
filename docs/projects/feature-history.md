@@ -4,9 +4,9 @@ Critical-path rungs 3-4, reaching modeling only through the `kernel` facade.
 
 Status: sketch-driven modeler with extrude (two-sided, drafted, offset,
 thin-walled), revolve and path sweep, curved primitives, blends, shell,
-press-pull, draft, moved and replaced faces, mirror, scale and patterns;
-history edits, rollback, configurations, incremental regeneration, inquiry in
-persistent names, and STEP, X_T, STL and OBJ output.
+press-pull, draft, moved and replaced faces, mirror, scale, patterns, shaped
+holes, splits and ribs; history edits, rollback, configurations, incremental
+regeneration, inquiry in persistent names; STEP, X_T, STL and OBJ output.
 
 ## Contract
 
@@ -40,42 +40,47 @@ persistent names, and STEP, X_T, STL and OBJ output.
 - **Configurations** (`configuration`): named sets of parameter overrides;
   `configured(name)` is the document with one applied. Renaming a parameter
   reaches them; one they override cannot be removed.
-- **Feature kinds**: `Block`, `Cylinder`, `Sphere` (radius), `Cone` (frustum:
-  base radius, top radius, height; equal radii are `EqualConeRadii`), `Torus`
-  (major, minor; minor below major else `TorusTubeTooThick`), `Sketch`,
-  `Extrude` (profile, signed distance, `NewBody | Add | Cut | Intersect`,
-  options below),
-  `Revolve` (below), `Hole` (blind or through-all along placement `-z`; the
-  tool starts a quarter diameter above the plane and through-all length comes
-  from a conservative plane/cylinder body extent), `Boolean`, `Pattern`
-  (linear/circular repeats of a hole or combining extrude, revolve or sweep),
+- **Feature kinds**: `Block`, `Cylinder`, `Sphere`, `Cone` (frustum), `Torus`,
+  `Sketch`, `Extrude` (profile, signed distance, `NewBody | Add | Cut |
+  Intersect`, options below), `Revolve`, `Hole` (plain, along placement `-z`;
+  the tool starts a quarter diameter above the plane), `Drill`, `Split`,
+  `Boolean`, `Pattern` (repeats of a hole, drill or combining sweep),
   `Transform` (rigid copy or move), `Chamfer`/`Fillet`, `Shell`, `OffsetFaces`,
-  `Mirror`, `Scale`, `Sweep`, `BodyPattern` (below). Every numeric input is an
-  `Expr`.
-- **Profiles**: `Profile::Polygon` (expression points, polygon holes, swept
-  with `extrude_profile`) or `Profile::Sketch(SketchProfile { sketch, selection
-  })` with `ProfileSelection::{All, Containing(entity)}`, swept with
-  `extrude_region`, one tool per selected profile. A sketch-profile extrude's
-  placement is relative to the sketch frame (`Placement::world()` is the sketch
-  plane); an `OnFace` base there is refused.
+  `Mirror`, `Scale`, `Sweep`, `BodyPattern`. Every numeric input is an `Expr`.
+- **Shaped holes** (`exec::drill`): `Drill(DrillDef { target, placement,
+  positions, diameter, depth, entry, tip })`. `HolePositions::{At,
+  SketchPoints}` (faces carry the index or the raw point id as `instance`),
+  `HoleEntry::{Plain, Counterbore, Countersink}`; roles `EntryWall`,
+  `EntryFloor`, `DrillTip`. A `Pattern` adds `Instance { drill, hole }`.
+- **Split** (`exec::split`): `Split { target, plane, keep: Both | Above | Below
+  }`; bodies below come first; cut faces are `CapEnd` below and `CapStart`
+  above. A plane with nothing on one side is `PlaneMissesBody`.
+- **Pattern layouts** (`exec::layout`): `Linear`, `Circular`, `Grid` (instance
+  `i + 1000 j`), `SketchPoints { sketch, points, count }` (instance: raw point
+  id + 1; `count` uses the first so many, so a parameter drives how many of the
+  points of `space_on_circle` are used), and `Skipping` around any of them.
+- **Profiles**: `Profile::Polygon` (expression points, polygon holes),
+  `Profile::Sketch` with `ProfileSelection::{All, Containing(entity)}`, one tool
+  per profile, or `Profile::Path { sketch, path, thickness }`: a round-ended
+  band along sketch lines and arcs (`exec::path`; roles `PathSide`, `PathEnd`,
+  `PathCorner`). With a sketch the placement is relative to the sketch frame;
+  an `OnFace` base there is refused.
 - **Extrude options** (`ExtrudeOptions`, default none; `exec::region`):
   `extent: OneSided | Symmetric | TwoSided { backward }` (the last two need
-  distances that are not negative), `draft { angle, folded }` (positive narrows
+  distances that are not negative), `ThroughAll { both }` (past the target by
+  the distance), `UpToFace(face)` (planar, also slanted; the distance goes past
+  it; `EndFaceMeetsProfile`, `EndFaceAlongExtrusion`), `draft { angle, folded }` (positive narrows
   away from the plane; `folded` drafts both sides from it), mitred `offset`,
   `wall { outward, inward }` along every outline, where a hole's outward side
   is its material side. Offset comes first, then wall, then draft. Walls that meet are `WallsMeet`; other refusals are `SweepRefused`.
-- **Revolve**: `Revolve { placement, profile, axis, extent, mode }` with
-  placement and profile as for `Extrude`. `RevolveAxis::Points([[Expr; 2]; 2])`
-  (profile-plane coordinates, first to second) or
-  `RevolveAxis::SketchLine(LineId)` (read at the solved sketch; needs a sketch
-  profile). `RevolveExtent::Full | Angle(Expr)`: radians (`deg` converts),
-  right-handed about the axis when positive; `|a|` within
-  `REVOLVE_FULL_TURN_TOLERANCE` (1e-8 rad) of a turn is a whole turn; zero is
-  `ZeroAngle`, beyond a turn `AngleBeyondFullTurn`. Facade refusals are
-  `RevolveRefused { profile, reason: RevolveReason, refusal }`. Revolves seed
-  patterns.
+- **Revolve**: `Revolve { placement, profile, axis, extent, mode }`.
+  `RevolveAxis::Points` (profile-plane coordinates, first to second) or
+  `SketchLine(LineId)`. `RevolveExtent::Full | Angle(Expr)`, right-handed about
+  the axis when positive; within `REVOLVE_FULL_TURN_TOLERANCE` (1e-8 rad) of a
+  turn is a whole turn; zero is `ZeroAngle`, beyond a turn
+  `AngleBeyondFullTurn`. Refusals: `RevolveRefused { profile, reason, refusal }`.
 - **Blends** (`exec::blend`, `naming::blend`): `Chamfer { target, edges:
-  Vec<EdgeRef>, distance, shape }`, `Fillet { target, edges, radius }`.
+  Vec<EdgeRef>, distance, shape }`, `Fillet`.
   `ChamferShape::{Equal, Distances { other, reference }, Angle { angle,
   reference }}`: `distance` is measured on the `reference` face
   (`ReferenceFaceUnresolved`), which every edge must bound. Each `EdgeRef`
@@ -126,22 +131,20 @@ persistent names, and STEP, X_T, STL and OBJ output.
   `edge_ref(body, &EdgeName)` turns a picked edge into a feature's reference.
   `check_embedding(s)` name the entities of a violation. Facade refusals are
   `QueryError::InquiryRefused`.
-- **Sketches** (`sketch`): `SketchDef { placement, sketch, bindings, rule }`
-  stores a `ksketch::Sketch` (starting coordinates in meters), its plane (any
-  placement, `OnFace` included), and `DimensionBinding { constraint, value:
-  Expr }`. Regeneration copies the stored sketch, writes every bound dimension,
+- **Sketches** (`sketch`): `SketchDef { placement, sketch, bindings, rule,
+  measures, purpose }` stores a `ksketch::Sketch` (starting coordinates in
+  meters), its plane, and dimensions bound to expressions; `bind_chain` and
+  `bind_chamfer` bind all dimensions of a derived operation. Regeneration
   solves from the stored coordinates (never from an earlier regeneration),
-  checks the rule, and extracts profiles. Failures are
-  `FeatureFailure::Sketch(SketchFailure)`: `Binding` (sketch refusal),
-  `NotSolved`, `UnderDetermined` (free profile geometry under the default
-  `ConstraintRule::ProfileDetermined`), `Profile` (open chain, branching,
-  crossing, degenerate), `NoProfile`. The first two carry a `SketchDiagnosis`
-  (`SketchFailure::diagnosis`): minimal conflicting sets, redundant sets,
-  unsatisfied constraints, free entities with their dof and directions.
-  `add_constraint`/`add_dimension` take extended constraints. Redundant
-  consistent constraints and free construction geometry are accepted;
-  `AllowUnderConstrained` accepts any solved sketch. Dependents of a failed or
-  suppressed sketch are `Skipped`.
+  checks the rule, and extracts profiles. `SketchFailure`: `Binding`,
+  `NotSolved`, `Measure`, `UnderDetermined` (free profile geometry under
+  `ConstraintRule::ProfileDetermined`), `Profile`, `NoProfile`. The first two
+  carry a `SketchDiagnosis`: conflicting and redundant sets, unsatisfied
+  constraints, free entities, and `flips` (what would change sides).
+  `SketchPurpose::Layout` needs no closed profile: its points and paths serve
+  holes, patterns and ribs (`SketchPointFree` if they can move).
+- **Measures** (`SketchMeasure`): a named driven dimension, read like a
+  parameter by later features, which are rebuilt only when its value changes.
 - **Many tools** (`exec::many`): under `General`, tools proved clear of each
   other go into one `boolean_tools` call (hole and profile patterns, several
   profiles, uniting body patterns). The result is kept only when it shows that
@@ -165,10 +168,8 @@ persistent names, and STEP, X_T, STL and OBJ output.
   may read them). The part then holds exactly `live_bodies()`; queries on
   consumed `BodyRef`s report `QueryError::NotLive`.
 - **Placement**: world XY/YZ/ZX, explicit origin/normal/x, or on a planar face
-  by persistent name (origin = projection of the world origin, x = world X or Y
-  projected), then offset and rotation about local z.
-- **Execution seam** (`exec`): the only module calling modeling operations; one
-  match arm per feature kind plus one per tool kind.
+  by persistent name, then offset (along the base's axes) and rotation about z.
+- **Execution seam** (`exec`): the only module calling modeling operations.
 - **Regeneration** (`regen`): status per feature: `Ok`, `Suppressed` (modifying
   features pass their target through), `RolledBack`, `Failed(FeatureFailure)`,
   or `Skipped { input }` (`blocked_by` finds the cause). Failures do not stop
@@ -186,8 +187,8 @@ persistent names, and STEP, X_T, STL and OBJ output.
   are deleted before it, since facade calls slow down with the part's size.
 - **Naming** (`naming`): `FaceName { feature, instance, role, path }` with
   roles `CapStart CapEnd Side(i) HoleSide{hole,edge} CylinderSide ConeSide
-  SphereFace TorusFace BlockFace(±x/±y/±z) SketchSide(entity) Blend(i)` and
-  steps `Split(k)`, `Copy(f)`, `Mirror(f)`, `Shell(f)`, `Piece(j)`,
+  SphereFace TorusFace BlockFace(±x/±y/±z) SketchSide(entity) Blend(i)`, those
+  of holes and paths above, and steps `Split(k)`, `Copy(f)`, `Mirror(f)`, `Shell(f)`, `Piece(j)`,
   `Instance{f,k}`, `Wall{inner}`, `Corner`. Primitive and plain polygon roles come from construction geometry (normals in
   the build frame, profile-edge endpoints among side-face vertices), fail
   closed on unmatched/duplicate roles. Faces of extruded, revolved and swept
@@ -211,17 +212,15 @@ persistent names, and STEP, X_T, STL and OBJ output.
   (vertex midpoint, else ring-circle center). `RegenResult::{resolve_edge_ref,
   edges_between}` fail with `QueryError::Edge(EdgeRefError::{NoSuchFace,
   NoSuchEdge, Ambiguous, Geometry})`; coincident keys are `Ambiguous`.
-- **Text format** (`serialize`): `kfeature-document 6` header, `(settings
-  (combine-strategy ...) (rollback n))`, `(configurations ...)`, then
-  s-expressions; expressions are verbatim strings, sketch numbers use shortest
-  round-trip formatting, and sketches are rebuilt with `Sketch::from_snapshot`
-  (invalid data is `ParseErrorKind::Sketch`). The grammar per version is in the
-  module docs; version 6 adds extrude options, unequal chamfers, `wall` and
-  `corner`. A text is written back in the version it was read in, or the first
-  that holds its content (4 for new documents). A construct newer than the
-  header is `NewerConstruct { construct, since }`. Older texts load unchanged,
-  version 1 with the `Certified` strategy it was written for. `write` is
-  canonical; `parse(write(d)) == d`; errors carry line and column.
+- **Text format** (`serialize`): `kfeature-document 7`, `(settings ...)`,
+  `(configurations ...)`, then s-expressions; expressions are verbatim strings,
+  sketches are rebuilt with `Sketch::from_snapshot` (invalid data is
+  `ParseErrorKind::Sketch`). The grammar per version is in the module docs;
+  version 7 adds free-form sketch geometry, driven dimensions, measures and
+  everything on holes, splits, layouts, paths and ends above. A text is written
+  back in the version it was read in, or the first that holds its content (4
+  for new documents); a construct newer than the header is `NewerConstruct`.
+  `write` is canonical; `parse(write(d)) == d`; errors carry line and column.
 
 ## Facade lineage observed
 
@@ -243,43 +242,41 @@ persistent names, and STEP, X_T, STL and OBJ output.
 | Hole across a shaft (square, leaning, beside the axis, notching), pipe tee, hole beside the middle of a ball | `General(NonRepresentableIntersection)`; flip: volumes by quadrature | `tests::cross_holes` and `crossing_cylinders_..._regenerate`, `Today::Refused` to `Builds` |
 | Face-to-face union under `Certified` | `BoundaryContact` (built by `General` and `CertifiedThenGeneral`) | `refused_feature_fails_dependents_skip_and_suppression_restores` |
 | Torus bead (spine `Rc + r`) resting on a shaft, united | `General(AmbiguousGeometry { at })` on the touching circle; flip to `pi Rc^2 L + 2 pi^2 (Rc + r) r^2` | `tests::primitives::tangent_junctions_on_a_shaft` |
-| Cap of a bored block moved or replaced: the bore's rims start at different angles, so its face window exceeds a turn | `LocalOpRefused(LoweringRejected)`; flip `(LW - pi r^2) H'` | `tests::local::a_cap_moves_unless_a_bore_ends_in_it` |
+| Drill tip: a cone face cannot reach its apex | `RevolveRefused(ConeApex)`; flip: closed form | `tests::holes::a_drill_tip_waits_for_cones_with_an_apex` |
+| Split beside the axis of a countersink (hyperbola) | `General(NonRepresentableIntersection)`; flip: halves add up | `tests::splits::a_cut_along_a_cone_waits_for_hyperbolas` |
+| Rib whose round end starts within about 2e-5 m of the plane of a far side | `General(AmbiguousGeometry)` | `tests::kernel_gaps` |
+| Ellipse and spline profiles | `SketchFailure::Profile(Unsupported)`; flip: closed forms | `tests::free_form` |
 
 ## Evidence
 
-- `cargo test -p kfeature` (149 lib tests, two doctests). Models are
+- `cargo test -p kfeature` (187 lib tests, two doctests). Models are
   regenerated at several parameter sets, mostly in a world and a tilted
   frame, with names compared across the sets and a text round trip.
+  - `tests::robustness`: random values over grids, splits, slanted ends, bands
+    and rings: sound and as the closed form says, or a typed refusal
+    (`KFEATURE_SWEEP=400` for a long run).
+  - `tests::{holes, splits, layouts, ends, paths, derived_sketch}`: closed forms.
   - `tests::{plate, features, chain, failures}`: holes, patterns, slots,
     isolation of failures, `facade_lineage_facts`.
   - `tests::{sketch, sketch_failures, sketch_diagnosis, extended_sketch}`:
-    sketch profiles, typed failures, hand-derived conflict and freedom sets,
-    all seven extended constraint kinds driving one extrusion.
+    profiles, typed failures, hand-derived conflict and freedom sets.
   - `tests::{revolve, turned, primitives}`: Pappus and sphere-cap forms.
-  - `tests::{edges, blends, blend_failures}`: edge references; section area
-    times length, rims by Pappus, the mitred cube `s^3 - 6sd^2 + 6d^3`.
-  - `tests::{extrude_options, chamfers}`: frusta, walls `P(o+i) + pi o^2`,
-    offsets of outlines drawn either way round, `Lab/2`, rims by Pappus.
+  - `tests::{edges, blends, blend_failures, extrude_options, chamfers}`: section
+    area times length, rims by Pappus, the mitred cube, frusta, walls.
   - `tests::many`: patterns against their sequences, 14 of them random.
   - `tests::{probe, cross_holes}`: a drilled plate asked by name through
     edits; crossings by quadrature.
-  - `tests::shells`: `LWH - (L-2t)(W-2t)(H-t)`, outward and closed shells,
-    offset of a drilled block, `facade_lineage_of_new_operations`.
-  - `tests::mirrors`: `2V` across a face, reflected centroids, `V k^3`, body
-    patterns end to end and as a plus `(4Rw - w^2)T`.
-  - `tests::sweeps`: elbows, channels, U-bends, jogs, rings by Pappus;
-    handles added and patterned, a groove cut.
-  - `tests::local`: drafted walls `abc - (a+b)tc^2 + 4/3 t^2c^3`, conical
-    bores, moved and re-surfaced faces, a dome; closed meshes.
+  - `tests::{shells, mirrors, sweeps, local}`: hollow blocks, reflected
+    centroids, elbows and rings by Pappus, drafted walls, re-surfaced faces.
   - `tests::{history, incremental}`: edits, rollback, configurations; 75
     random edits, each compared with a fresh model bit for bit.
   - `tests::stack_budget`: longest and deepest legal inputs in 224 KiB.
   - `tests::inquiry`: inertia, rotated box extents, sections of a bored block.
   - `serialize`: every construct round trips, older texts are written back
     unchanged; `expr`, `params`, `geom` unit tests.
-- `examples/parametric-part`: six parts with closed-form volumes at three
-  parameter sets each, through text, STEP, a kept model and the sequence of tools; `export` writes
-  STEP, STL and OBJ; `time` compares incremental with full regeneration
+- `examples/parametric-part`: eight parts with closed-form volumes at three
+  parameter sets each, through text, STEP, a kept model and the sequence of
+  tools, and at random values near the defaults; `export` writes STEP, STL and OBJ; `time` compares incremental with full regeneration
   (release, last feature: elbow 25 of 74 ms, mirrored 10 of 38 ms).
 
 ## Open items
@@ -294,7 +291,7 @@ persistent names, and STEP, X_T, STL and OBJ output.
   row of 256 holes, whose Boolean takes 0.1-0.4 s.
 - Tools that split or merge a face, or that are not proved clear (geometry
   other than planes, cylinders, cones, spheres and tori), go one by one.
-- Rounded offsets and strokes (`PlanarRegion::{offset, stroke}`) are not
-  offered: their segments do not say which profile segment they come from.
+- `PlanarRegion::{offset, stroke}` do not say which segment theirs come from:
+  bands are named by geometry, rounded offsets are not offered.
 - Blends inherit the facade's limits (see `local-features.md`): convex rim
   fillets are `ToolRejected` from `r = R/2`.

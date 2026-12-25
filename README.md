@@ -34,7 +34,7 @@ boundary.
 | [`crates/kfeature`](crates/kfeature) | Above the facade | Parameters and expressions, an ordered feature history, persistent naming, deterministic regeneration through the `kernel` facade, and a text document format. |
 | [`crates/kernel`](crates/kernel) | Supported native facade | Session/part lifecycle, opaque IDs/views, block/cylinder/profile-extrusion construction, rigid copy, certified Plane/Cylinder section graphs, mass properties, body-distance bounds and clearance/clash verdicts, failure-atomic block/block and mixed Plane/Cylinder booleans, checking, tessellation, and typed X_T import/export without raw topology leakage. |
 | [`examples/kernel-lifecycle`](examples/kernel-lifecycle) | Facade-only client | Executable application lifecycle with `kernel` as its only direct kernel dependency. |
-| [`examples/parametric-part`](examples/parametric-part) | Parametric parts | Feature histories (flange, bracket, shaft, enclosure, elbow, mirrored bracket) regenerated from parameters, measured against closed forms, and written to STEP. |
+| [`examples/parametric-part`](examples/parametric-part) | Parametric parts | Feature histories (flange, bracket, shaft, enclosure, elbow, mirrored bracket, manifold, cover) regenerated from parameters, measured against closed forms, and written to STEP. |
 
 ### Facade quickstart
 

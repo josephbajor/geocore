@@ -74,6 +74,28 @@
 //!
 //! and the name steps `(wall outer|inner)` and `(corner)`.
 //!
+//! Version 7 adds free-form sketch geometry with its constraints, driven
+//! dimensions, named measures and layout sketches (in [`sketch`](self)), and
+//!
+//! ```text
+//! (drill (body f o) (placement ...)
+//!   (at ("x" "y") ...) | (at-points <sketch> <point id> ...)
+//!   "diameter" (blind "depth") | (through-all)
+//!   (plain) | (counterbore "D" "depth") | (countersink "D" "angle")
+//!   (tip "118 deg"))                     ; the tip only when there is one
+//! (split (body f o) (placement ...) both|above|below)
+//! ```
+//!
+//! the profile `(path-profile <sketch> "thickness" (line i) | (arc i) ...)`,
+//! the extrusion extents `(through-all one-way|both-ways)` and
+//! `(up-to-face (body f o) <face name>)`, the layouts
+//! `(grid <direction> <direction> ("du" "dv") ("nu" "nv"))`,
+//! `(sketch-points <sketch> (<point id> ...) "count")` with an optional
+//! count, and `(skipping <layout> (<instance> ...))`, and the face roles
+//! `(entry-wall)`, `(entry-floor)`, `(drill-tip)`, `(path-left line i)`,
+//! `(path-right line i)`, `(path-start)`, `(path-end)`,
+//! `(path-corner line i)`.
+//!
 //! Each construct is accepted only under a header of the version that
 //! introduced it or later ([`ParseErrorKind::NewerConstruct`]); older
 //! texts parse unchanged. Version 1 texts have no settings and regenerate
@@ -86,15 +108,21 @@
 mod decode;
 mod encode;
 pub mod sexpr;
+mod shapes;
 mod sketch;
+mod sketch_free;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+pub(crate) mod tests_shapes;
 #[cfg(test)]
 mod tests_v4;
 #[cfg(test)]
 pub(crate) mod tests_v5;
 #[cfg(test)]
 pub(crate) mod tests_v6;
+#[cfg(test)]
+pub(crate) mod tests_v7;
 mod version;
 
 use std::fmt;
@@ -108,7 +136,7 @@ use crate::params::ParamError;
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// Version a new document is written in while it uses nothing newer.
 pub const BASE_VERSION: u32 = 4;
 /// Oldest version this reader accepts.

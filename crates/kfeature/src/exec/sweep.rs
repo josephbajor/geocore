@@ -1,57 +1,14 @@
 //! Sweeping a profile along a path of line and arc pieces with
 //! `sweep_region`.
 
-use kernel::{Frame, PlanarRegion, Point2, SweepOutcome, SweepPathSegment, SweepRegionRequest};
+use kernel::{Point2, SweepOutcome, SweepPathSegment, SweepRegionRequest};
 
-use super::region::{region_of, solved_sketch};
-use super::revolve::polygon_region;
-use super::tools::polygon_points;
+use super::region::profiles;
 use super::{BuiltBody, Context};
 use crate::failure::{FeatureFailure, InputError, SweepReason, kernel};
-use crate::feature::{FeatureId, PathSegment, Placement, PlacementBase, Profile};
-use crate::geom::{Rigid, compose_frames};
-use crate::naming::generated::{Motion, SegmentRoles, name_generated, sketch_roles};
-use crate::sketch::{ProfileSelection, SketchFailure, select};
-
-/// Region and segment roles of the profile, with its plane.
-fn profile_region(
-    ctx: &Context<'_>,
-    placement: &Placement,
-    profile: &Profile,
-) -> Result<(Frame, PlanarRegion, SegmentRoles), FeatureFailure> {
-    match profile {
-        Profile::Polygon(polygon) => {
-            let plane = ctx.frame(placement)?;
-            let (outer, holes) = polygon_points(ctx, polygon)?;
-            let (region, roles) = polygon_region(&outer, &holes);
-            Ok((plane, region, roles))
-        }
-        Profile::Sketch(selected) => {
-            if matches!(placement.base, PlacementBase::OnFace(_)) {
-                return Err(InputError::OnFaceRelativeToSketch.into());
-            }
-            let solved = solved_sketch(ctx, selected.sketch)?;
-            let local = ctx.frame(placement)?;
-            let plane = compose_frames(&solved.frame, &local)
-                .ok_or(FeatureFailure::InvalidInput(InputError::DegenerateFrame))?;
-            let profiles = select(&solved.profiles, selected.selection).ok_or_else(|| {
-                match selected.selection {
-                    ProfileSelection::Containing(entity) => {
-                        FeatureFailure::from(InputError::ProfileNotInSketch(entity))
-                    }
-                    ProfileSelection::All => SketchFailure::NoProfile.into(),
-                }
-            })?;
-            let [profile] = profiles.as_slice() else {
-                return Err(InputError::SweepNeedsOneProfile {
-                    count: profiles.len(),
-                }
-                .into());
-            };
-            Ok((plane, region_of(profile), sketch_roles(profile)))
-        }
-    }
-}
+use crate::feature::{FeatureId, PathSegment, Placement, Profile};
+use crate::geom::Rigid;
+use crate::naming::generated::{Motion, name_generated};
 
 /// Sweep the profile along the path: one named body.
 pub(super) fn sweep(
@@ -62,7 +19,12 @@ pub(super) fn sweep(
     motion: Option<Rigid>,
     (feature, instance): (FeatureId, u32),
 ) -> Result<BuiltBody, FeatureFailure> {
-    let (plane, region, roles) = profile_region(ctx, placement, profile)?;
+    let (plane, regions) = profiles(ctx, placement, profile)?;
+    let count = regions.len();
+    let mut regions = regions.into_iter();
+    let (Some((region, roles)), None) = (regions.next(), regions.next()) else {
+        return Err(InputError::SweepNeedsOneProfile { count }.into());
+    };
     let frame = match motion {
         None => plane,
         Some(rigid) => rigid

@@ -14,12 +14,17 @@
 
 mod blend;
 mod clear;
+mod drill;
+mod end;
+mod layout;
 mod local;
 pub(crate) mod many;
+mod path;
 mod placement;
 mod region;
 mod revolve;
 mod shell;
+mod split;
 mod sweep;
 mod tools;
 mod transform;
@@ -38,7 +43,7 @@ use crate::document::{CombineStrategy, Document};
 use crate::expr::Scope;
 use crate::failure::{FeatureFailure, GeneralBooleanReason, InputError, kernel};
 use crate::feature::{BodyRef, BooleanOp, Feature, FeatureId, FeatureKind, PatternLayout};
-use crate::geom::{GeomError, Rigid, lexicographic};
+use crate::geom::{GeomError, lexicographic};
 use crate::naming::propagate::propagate;
 use crate::naming::{FaceNames, NameStep};
 use crate::sketch::{SolveError, SolvedSketch};
@@ -132,6 +137,17 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
                 &[&tool.body],
             )?
         }
+        FeatureKind::Drill(def) => {
+            let target = ctx.input(def.target)?.clone();
+            let tools = tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target))?;
+            let steps = many::steps(0, tools).collect();
+            many::apply(ctx, BooleanOp::Subtract, target, steps, None)?
+        }
+        FeatureKind::Split {
+            target,
+            plane,
+            keep,
+        } => split::split(ctx, id, *target, plane, *keep)?,
         FeatureKind::Boolean { op, target, tool } => {
             let target = ctx.input(*target)?.clone();
             let tool = ctx.input(*tool)?.clone();
@@ -418,7 +434,7 @@ fn pattern(
         ))?
         .kind;
     let op = match seed_kind {
-        FeatureKind::Hole { .. } => BooleanOp::Subtract,
+        FeatureKind::Hole { .. } | FeatureKind::Drill(_) => BooleanOp::Subtract,
         FeatureKind::Extrude { mode, .. }
         | FeatureKind::Revolve { mode, .. }
         | FeatureKind::Sweep { mode, .. } => mode
@@ -426,45 +442,24 @@ fn pattern(
             .ok_or(FeatureFailure::InvalidInput(InputError::NotAToolFeature))?,
         _ => return Err(InputError::NotAToolFeature.into()),
     };
-    let (count, motion_of): (u32, Box<dyn Fn(u32) -> Rigid>) = match layout {
-        PatternLayout::Linear {
-            direction,
-            spacing,
-            count,
-        } => {
-            let direction = ctx.direction(direction, "pattern direction")?;
-            let spacing = ctx.eval(spacing)?;
-            let count = ctx.count(count)?;
-            (
-                count,
-                Box::new(move |i| Rigid::translation(direction * (f64::from(i) * spacing))),
-            )
-        }
-        PatternLayout::Circular {
-            axis_origin,
-            axis_direction,
-            angle_step,
-            count,
-        } => {
-            let origin = ctx.vec3(axis_origin)?;
-            let axis = ctx.direction(axis_direction, "pattern axis")?;
-            let step = ctx.eval(angle_step)?;
-            let count = ctx.count(count)?;
-            (
-                count,
-                Box::new(move |i| Rigid::rotation(origin, axis, f64::from(i) * step)),
-            )
-        }
-    };
+    let instances = layout::instances(ctx, layout)?.all;
     let target = ctx.input(target)?.clone();
     let mut steps = Vec::new();
     // A tool that cannot be built fails the feature only if the instances
     // before it do not.
     let mut unbuilt = None;
-    for instance in 1..count {
-        let motion = motion_of(instance);
-        match tools::build_tools(ctx, seed_kind, id, instance, Some(motion), Some(&target)) {
-            Ok(tools) => steps.extend(many::steps(instance, tools)),
+    for (instance, shift) in instances {
+        let motion = Some(shift.motion());
+        match tools::build_tools(ctx, seed_kind, id, instance, motion, Some(&target)) {
+            Ok(mut tools) => {
+                if matches!(seed_kind, FeatureKind::Drill(_)) {
+                    // Their names number the holes of one instance.
+                    for tool in &mut tools {
+                        tool.names = tool.names.of_instance(seed, instance);
+                    }
+                }
+                steps.extend(many::steps(instance, tools));
+            }
             Err(failure) => {
                 unbuilt = Some(failure);
                 break;

@@ -458,7 +458,7 @@ fn impossible_options_fail_typed() {
     // The wall inward of the outline meets the one around the hole.
     let rectangle = |x0, y0, x1, y1| match rect(x0, y0, x1, y1) {
         Profile::Polygon(polygon) => polygon.outer,
-        Profile::Sketch(_) => Vec::new(),
+        _ => Vec::new(),
     };
     let ring = Profile::Polygon(PolygonProfile {
         outer: rectangle("0", "0", "6", "4"),

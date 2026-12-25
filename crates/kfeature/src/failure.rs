@@ -96,6 +96,58 @@ pub enum InputError {
     },
     /// A face offset, draft or face move lists no face.
     NoFaces,
+    /// A pattern has more than [`crate::MAX_PATTERN_COUNT`] instances.
+    TooManyInstances(u64),
+    /// A pattern leaves out its seed, instance 0.
+    SeedSkipped,
+    /// A layout uses more points than it lists.
+    TooFewPoints {
+        /// Instances asked for.
+        count: u32,
+        /// Points listed.
+        points: usize,
+    },
+    /// The sketch has no point with this id.
+    PointNotInSketch(ksketch::PointId),
+    /// A sketch point that places something can still move, and the sketch
+    /// does not allow that ([`crate::ConstraintRule`]).
+    SketchPointFree(ksketch::PointId),
+    /// A layout or a hole list names a point twice.
+    RepeatedPoint(ksketch::PointId),
+    /// A path lists something other than a line or an arc of its sketch, or
+    /// nothing.
+    NotAPathSegment(Option<ProfileSource>),
+    /// A path segment does not start where the one before it ends.
+    PathNotConnected(ProfileSource),
+    /// A hole lists no position.
+    NoHoles,
+    /// A counterbore or countersink is not wider than the bore.
+    EntryNotWider {
+        /// Diameter of the entry.
+        entry: f64,
+        /// Diameter of the bore.
+        bore: f64,
+    },
+    /// A counterbore or countersink reaches the full depth of the hole.
+    EntryTooDeep {
+        /// Depth of the entry.
+        entry: f64,
+        /// Depth of the full diameter.
+        hole: f64,
+    },
+    /// The included angle of a cone is not between zero and half a turn.
+    InvalidConeAngle(f64),
+    /// An extrusion through all needs a target to go through.
+    ThroughAllNeedsTarget,
+    /// The face an extrusion ends at lies in the profile plane or runs
+    /// through the profile, or the distance takes the end back to it.
+    EndFaceMeetsProfile,
+    /// The face an extrusion ends at is parallel to the extrusion.
+    EndFaceAlongExtrusion,
+    /// A drafted extrusion can end only at a face parallel to its profile.
+    DraftToSlantedFace,
+    /// The plane of a split leaves the whole body on one side.
+    PlaneMissesBody,
 }
 
 /// Rule a `revolve_region` refusal names; one variant per facade

@@ -4,9 +4,10 @@
 
 use kernel::{
     CircularPatternRequest, LinearPatternRequest, MirrorBodyRequest, Point3, ScaleBodyRequest,
-    TransformCreated, TransformOutcome, Vec3,
+    TransformCreated, TransformOutcome,
 };
 
+use super::layout::{Instances, Shift, instances};
 use super::{BuiltBody, Context, combine, many};
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, TransformReason, kernel};
@@ -112,47 +113,6 @@ pub(super) fn scale(
     named(ctx, &created, &source, None)
 }
 
-/// An evaluated pattern layout.
-#[derive(Clone, Copy)]
-enum Layout {
-    Linear {
-        direction: Vec3,
-        spacing: f64,
-    },
-    Circular {
-        origin: Point3,
-        axis: Vec3,
-        step: f64,
-    },
-}
-
-/// Evaluate a layout: its instance count and step.
-fn layout_of(ctx: &Context<'_>, layout: &PatternLayout) -> Result<(u32, Layout), FeatureFailure> {
-    Ok(match layout {
-        PatternLayout::Linear {
-            direction,
-            spacing,
-            count,
-        } => {
-            let direction = ctx.direction(direction, "pattern direction")?;
-            let spacing = ctx.eval(spacing)?;
-            (ctx.count(count)?, Layout::Linear { direction, spacing })
-        }
-        PatternLayout::Circular {
-            axis_origin,
-            axis_direction,
-            angle_step,
-            count,
-        } => {
-            let origin = ctx.vec3(axis_origin)?;
-            let origin = Point3::new(origin.x, origin.y, origin.z);
-            let axis = ctx.direction(axis_direction, "pattern axis")?;
-            let step = ctx.eval(angle_step)?;
-            (ctx.count(count)?, Layout::Circular { origin, axis, step })
-        }
-    })
-}
-
 /// Copies of `target` in `layout`; united into one body with `unite`.
 ///
 /// Every copy is its own two-instance facade pattern at the instance's
@@ -166,25 +126,28 @@ pub(super) fn body_pattern(
     unite: bool,
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     let source = ctx.input(target)?.clone();
-    let (count, layout) = layout_of(ctx, layout)?;
-    if count == 1 {
+    let Instances { all, even } = instances(ctx, layout)?;
+    let Some(&(last, _)) = all.last() else {
         return Ok(if unite { vec![source] } else { Vec::new() });
-    }
-    let mut copies = Vec::with_capacity(count as usize - 1);
-    for instance in 1..count {
-        let times = f64::from(instance);
+    };
+    let mut copies = Vec::with_capacity(all.len());
+    for (instance, shift) in all {
         let body = source.body.clone();
         let mut edit = ctx
             .session
             .edit_part(ctx.part.clone())
             .map_err(kernel("edit_part"))?;
-        let outcome = match layout {
-            Layout::Linear { direction, spacing } => edit.pattern_body_linear(
-                LinearPatternRequest::new(body, direction, times * spacing, 2),
-            ),
-            Layout::Circular { origin, axis, step } => edit.pattern_body_circular(
-                CircularPatternRequest::new(body, origin, axis, times * step, 2),
-            ),
+        let outcome = match shift {
+            Shift::Along {
+                direction,
+                distance,
+            } => edit.pattern_body_linear(LinearPatternRequest::new(body, direction, distance, 2)),
+            Shift::About {
+                origin,
+                axis,
+                angle,
+            } => edit
+                .pattern_body_circular(CircularPatternRequest::new(body, origin, axis, angle, 2)),
         }
         .map_err(kernel("pattern_body"))?
         .into_result()
@@ -194,20 +157,26 @@ pub(super) fn body_pattern(
             feature: id,
             instance,
         };
-        copies.extend(named(ctx, &created, &source, Some(step))?);
+        let copy = named(ctx, &created, &source, Some(step))?;
+        copies.extend(copy.into_iter().map(|copy| (instance, copy)));
     }
     if !unite {
-        return Ok(copies);
+        return Ok(copies.into_iter().map(|(_, copy)| copy).collect());
     }
-    let steps = (1..count)
-        .zip(copies)
+    let steps = (copies.into_iter())
         .flat_map(|(instance, copy)| many::steps(instance, vec![copy]))
         .collect();
-    let result = many::apply(ctx, BooleanOp::Unite, source, steps, Some(many::Chain))?;
+    let result = many::apply(
+        ctx,
+        BooleanOp::Unite,
+        source,
+        steps,
+        even.then_some(many::Chain),
+    )?;
     let bodies = result.len();
     if bodies != 1 {
         return Err(FeatureFailure::PatternBodyCount {
-            instance: count - 1,
+            instance: last,
             count: bodies,
         });
     }

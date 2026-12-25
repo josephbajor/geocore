@@ -7,27 +7,36 @@ mod blends;
 mod chain;
 mod chamfers;
 mod cross_holes;
+mod derived_sketch;
 mod edges;
+mod ends;
 mod extended_sketch;
 mod extrude_options;
 mod failures;
 mod features;
+mod free_form;
 mod history;
+mod holes;
 mod incremental;
 mod inquiry;
+mod kernel_gaps;
+mod layouts;
 mod local;
 mod many;
 mod mirrors;
+mod paths;
 mod plate;
 mod primitives;
 mod probe;
 mod refusals;
 mod revolve;
+mod robustness;
 mod shells;
 mod sketch;
 mod sketch_diagnosis;
 mod sketch_failures;
 mod sketcher;
+mod splits;
 mod stack_budget;
 mod sweeps;
 mod turned;
@@ -198,6 +207,46 @@ pub(super) fn tilted() -> Placement {
         x_dir: e3("2", "-1", "0"),
     })
     .with_rotation(e("25 deg"))
+}
+
+/// Everything regenerated, and every final body has an embedded boundary, a
+/// valid Fast check, and a name of its own for every face.
+pub(super) fn assert_sound(model: &RegenResult) {
+    assert!(model.is_clean(), "{:?}", model.records());
+    let part = model.session().part(model.part_id()).expect("part");
+    for (body, found) in model.check_embeddings().expect("checked") {
+        assert_eq!(found, crate::EmbeddingCheck::Embedded, "{body:?}");
+        let id = model.body(body).expect("live");
+        let request = kernel::CheckBodyRequest::new(id, kernel::CheckLevel::Fast);
+        let report = part.check_body(request).expect("checks").into_result();
+        let outcome = report.expect("checks").outcome();
+        assert_eq!(outcome, kernel::CheckOutcome::Valid, "{body:?}");
+        blends::all_named(model, body);
+    }
+}
+
+/// The input that made a feature fail.
+pub(super) fn input_error(model: &RegenResult, feature: FeatureId) -> crate::InputError {
+    match model.status(feature) {
+        Some(crate::FeatureStatus::Failed(crate::FeatureFailure::InvalidInput(error))) => {
+            error.clone()
+        }
+        other => panic!("expected an input error, got {other:?}"),
+    }
+}
+
+/// The plate `[0, L] x [0, W] x [0, T]` of `placement`.
+pub(super) fn plate_in(doc: &mut Document, placement: &Placement) -> FeatureId {
+    doc.add_feature(
+        "plate",
+        FeatureKind::Extrude {
+            placement: placement.clone(),
+            profile: rect("0", "0", "L", "W"),
+            distance: e("T"),
+            mode: CombineMode::NewBody,
+            options: Box::default(),
+        },
+    )
 }
 
 /// The document survives the text format unchanged and canonically.

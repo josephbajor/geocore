@@ -132,6 +132,27 @@ pub enum FaceRole {
     /// Face of a chamfer or fillet that replaced the feature's edge
     /// reference `i` (index in the feature's edge list).
     Blend(u32),
+    /// Wall of a hole's counterbore, or the cone of its countersink.
+    EntryWall,
+    /// Floor of a hole's counterbore.
+    EntryFloor,
+    /// Cone a drill leaves at the bottom of a hole.
+    DrillTip,
+    /// Side of a band along a path ([`crate::Profile::Path`]), parallel to
+    /// one of its segments.
+    PathSide {
+        /// The path segment.
+        along: ksketch::ProfileSource,
+        /// Whether it is on the right, looking along the path.
+        right: bool,
+    },
+    /// Round end of such a band.
+    PathEnd {
+        /// The end the path runs to, not the one it starts at.
+        last: bool,
+    },
+    /// Round corner of such a band where this segment ends.
+    PathCorner(ksketch::ProfileSource),
 }
 
 /// One provenance step appended to a face name after its creation.
@@ -154,11 +175,13 @@ pub enum NameStep {
     /// pieces whose faces merged) of a sweep feature.
     Piece(u32),
     /// The face belongs to instance `instance` (from 1) of a body pattern
-    /// feature.
+    /// feature, or, in a pattern of a [`crate::FeatureKind::Drill`], to its
+    /// hole of that number.
     Instance {
-        /// Body pattern feature.
+        /// Body pattern or drill feature.
         feature: FeatureId,
-        /// Instance index; instance 0 is the patterned body itself.
+        /// Instance number; instance 0 of a body pattern is the patterned
+        /// body itself.
         instance: u32,
     },
     /// The face is a side of a thin-wall extrusion, parallel to the outline
@@ -217,6 +240,18 @@ impl FaceName {
     }
 }
 
+fn write_source(f: &mut fmt::Formatter<'_>, source: ksketch::ProfileSource) -> fmt::Result {
+    use ksketch::ProfileSource as Source;
+    match source {
+        Source::Line(id) => write!(f, "line{}", id.raw()),
+        Source::Arc(id) => write!(f, "arc{}", id.raw()),
+        Source::Circle(id) => write!(f, "circle{}", id.raw()),
+        Source::Ellipse(id) => write!(f, "ellipse{}", id.raw()),
+        Source::EllipticArc(id) => write!(f, "elliptic-arc{}", id.raw()),
+        Source::Spline(id) => write!(f, "spline{}", id.raw()),
+    }
+}
+
 impl fmt::Display for FaceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "f{}", self.feature.get())?;
@@ -234,16 +269,24 @@ impl fmt::Display for FaceName {
             FaceRole::TorusFace => f.write_str(":torus")?,
             FaceRole::Blend(i) => write!(f, ":blend{i}")?,
             FaceRole::BlockFace(side) => write!(f, ":block{}", side.name())?,
-            FaceRole::SketchSide(source) => match source {
-                ksketch::ProfileSource::Line(id) => write!(f, ":sketch-line{}", id.raw())?,
-                ksketch::ProfileSource::Arc(id) => write!(f, ":sketch-arc{}", id.raw())?,
-                ksketch::ProfileSource::Circle(id) => write!(f, ":sketch-circle{}", id.raw())?,
-                ksketch::ProfileSource::Ellipse(id) => write!(f, ":sketch-ellipse{}", id.raw())?,
-                ksketch::ProfileSource::EllipticArc(id) => {
-                    write!(f, ":sketch-elliptic-arc{}", id.raw())?;
-                }
-                ksketch::ProfileSource::Spline(id) => write!(f, ":sketch-spline{}", id.raw())?,
-            },
+            FaceRole::SketchSide(source) => {
+                f.write_str(":sketch-")?;
+                write_source(f, source)?;
+            }
+            FaceRole::EntryWall => f.write_str(":entry-wall")?,
+            FaceRole::EntryFloor => f.write_str(":entry-floor")?,
+            FaceRole::DrillTip => f.write_str(":drill-tip")?,
+            FaceRole::PathSide { along, right } => {
+                let side = if right { "right" } else { "left" };
+                write!(f, ":path-{side}-")?;
+                write_source(f, along)?;
+            }
+            FaceRole::PathEnd { last: false } => f.write_str(":path-start")?,
+            FaceRole::PathEnd { last: true } => f.write_str(":path-end")?,
+            FaceRole::PathCorner(source) => {
+                f.write_str(":path-corner-")?;
+                write_source(f, source)?;
+            }
         }
         for step in &self.path {
             match step {
@@ -354,6 +397,36 @@ impl FaceNames {
             (face.clone(), name)
         });
         FaceNames::new(exchanged.collect())
+    }
+
+    /// The same names with the role `from` replaced.
+    pub(crate) fn with_role(&self, from: FaceRole, to: FaceRole) -> FaceNames {
+        let replaced = self.entries().iter().map(|(face, name)| {
+            let mut name = name.clone();
+            if let Some(name) = name.as_mut().filter(|name| name.role == from) {
+                name.role = to;
+            }
+            (face.clone(), name)
+        });
+        FaceNames::new(replaced.collect())
+    }
+
+    /// The names of a tool of `seed` as that of a pattern's `instance`: what
+    /// tells the tools of the seed apart becomes a step.
+    pub(crate) fn of_instance(&self, seed: FeatureId, instance: u32) -> FaceNames {
+        let moved = self.entries().iter().map(|(face, name)| {
+            let mut name = name.clone();
+            if let Some(name) = &mut name {
+                let tool = std::mem::replace(&mut name.instance, instance);
+                let step = NameStep::Instance {
+                    feature: seed,
+                    instance: tool,
+                };
+                name.path.insert(0, step);
+            }
+            (face.clone(), name)
+        });
+        FaceNames::new(moved.collect())
     }
 
     /// Number of faces without a name.

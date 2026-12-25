@@ -9,8 +9,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::document::{DocError, Document, IssueKind, ReferenceIssue};
+use crate::document::{DocError, Document, IssueKind, ReferenceIssue, measure_owners};
+use crate::expr::{Expr, is_valid_identifier};
 use crate::feature::{BodyRef, BodyUse, Feature, FeatureId, FeatureKind};
+use crate::params::ParameterTable;
 
 impl Document {
     /// Append a feature and return its new identity. While the history is
@@ -144,25 +146,31 @@ impl Document {
         }
         let active = self.active_len();
         self.commit(candidate, |issue| {
-            matches!(issue.kind,
-                IssueKind::UnknownFeature(gone) | IssueKind::UnknownNameSource(gone) if gone == id)
+            match issue.kind {
+                IssueKind::UnknownFeature(gone) | IssueKind::UnknownNameSource(gone) => gone == id,
+                // A measure of the removed sketch: `commit` lets no other pass.
+                IssueKind::UnknownParameter(_) => true,
+                _ => false,
+            }
         })?;
         self.set_marker(self.rollback.map(|_| active - usize::from(index < active)));
         Ok(removed)
     }
 
     /// Features that depend on `id`, directly or through others, in history
-    /// order: they use one of its bodies, its sketch, its tool, or a face
-    /// it made.
+    /// order: they use one of its bodies, its sketch, its tool, a face it
+    /// made, or a value it measures.
     pub fn dependents(&self, id: FeatureId) -> Vec<FeatureId> {
         let mut affected = BTreeSet::from([id]);
         let mut found = Vec::new();
         for feature in &self.features {
+            let measured = self.measure_refs(feature).into_iter();
             let bodies = feature.kind.body_refs().into_iter().map(|(b, _)| b.feature);
             let names = feature.kind.face_names().into_iter();
             if feature.id != id
                 && (bodies.chain(feature.kind.feature_refs()))
                     .chain(names.flat_map(|name| name.features()))
+                    .chain(measured)
                     .any(|source| affected.contains(&source))
             {
                 affected.insert(feature.id);
@@ -270,10 +278,17 @@ impl Document {
         candidate: Vec<Feature>,
         counts: impl Fn(&ReferenceIssue) -> bool,
     ) -> Result<(), DocError> {
-        let old: BTreeSet<ReferenceIssue> = check_features(&self.features).into_iter().collect();
-        let broken: Vec<ReferenceIssue> = check_features(&candidate)
+        let check = |features: &[Feature]| check_features(features, &self.parameters);
+        let old: BTreeSet<ReferenceIssue> = check(&self.features).into_iter().collect();
+        // Of unknown names only those count that this edit took away.
+        let measured = measure_owners(&self.features);
+        let broken: Vec<ReferenceIssue> = check(&candidate)
             .into_iter()
             .filter(|issue| counts(issue) && !old.contains(issue))
+            .filter(|issue| match &issue.kind {
+                IssueKind::UnknownParameter(name) => measured.contains_key(name.as_str()),
+                _ => true,
+            })
             .collect();
         if !broken.is_empty() {
             return Err(DocError::WouldBreak(broken));
@@ -283,8 +298,12 @@ impl Document {
     }
 }
 
-/// Structural reference checks over a feature list.
-pub(crate) fn check_features(features: &[Feature]) -> Vec<ReferenceIssue> {
+/// The reference problems of a feature list over `parameters`.
+pub(crate) fn check_features(
+    features: &[Feature],
+    parameters: &ParameterTable,
+) -> Vec<ReferenceIssue> {
+    let owners = measure_owners(features);
     let mut issues = Vec::new();
     let mut consumers: BTreeMap<BodyRef, FeatureId> = BTreeMap::new();
     let places: BTreeMap<FeatureId, usize> = features
@@ -317,6 +336,31 @@ pub(crate) fn check_features(features: &[Feature]) -> Vec<ReferenceIssue> {
                 None => push(IssueKind::UnknownFeature(target)),
                 Some(&at) if at >= index => push(IssueKind::ForwardReference(target)),
                 Some(_) => {}
+            }
+        }
+        for name in feature.kind.exprs().into_iter().flat_map(Expr::references) {
+            if parameters.get(&name).is_some() {
+                continue;
+            }
+            match owners.get(name.as_str()) {
+                None => push(IssueKind::UnknownParameter(name)),
+                Some(owner) if places.get(owner).is_none_or(|&at| at >= index) => {
+                    push(IssueKind::ForwardReference(*owner));
+                }
+                Some(_) => {}
+            }
+        }
+        if let FeatureKind::Sketch(def) = &feature.kind {
+            for (at, measure) in def.measures.iter().enumerate() {
+                let name = &measure.name;
+                if !is_valid_identifier(name) {
+                    push(IssueKind::InvalidMeasure(name.clone()));
+                } else if parameters.get(name).is_some()
+                    || owners.get(name.as_str()) != Some(&feature.id)
+                    || def.measures.iter().take(at).any(|m| m.name == *name)
+                {
+                    push(IssueKind::DuplicateMeasure(name.clone()));
+                }
             }
         }
         for name in feature.kind.face_names() {

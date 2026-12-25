@@ -291,31 +291,3 @@ fn a_filleted_sketch_extrudes_and_round_trips() {
         assert_eq!(parse_document(&text).expect("parses"), doc);
     }
 }
-
-#[test]
-fn free_form_sketch_geometry_is_refused_typed_until_features_take_it() {
-    let (mut s, _) = plate();
-    let [center, vertex] = [(0.02, 0.01), (0.03, 0.01)].map(|(x, y)| {
-        let p = s.add_point(x, y).expect("point");
-        s.fix_point(p).expect("fix");
-        p
-    });
-    let ellipse = s
-        .add_ellipse(center, vertex, 0.005, false)
-        .expect("ellipse");
-    let doc = extruded(SketchDef::new(Placement::world(), s));
-    let id = doc.features()[0].id();
-    let model = doc.regenerate();
-    let failure = super::sketch_failures::sketch_failure(model.status(id));
-    let crate::SketchFailure::Profile { error, .. } = failure else {
-        panic!("{failure:?}");
-    };
-    assert_eq!(
-        *error,
-        ksketch::ProfileError::Unsupported {
-            source: ProfileSource::Ellipse(ellipse)
-        }
-    );
-    // Saving does not drop it silently: the text does not load.
-    assert!(parse_document(&write_document(&doc)).is_err());
-}

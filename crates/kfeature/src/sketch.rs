@@ -10,13 +10,16 @@
 //! [`ConstraintRule`], and extracts closed profiles. Nothing here calls the
 //! modeling facade; the solved sketch is swept by `exec`.
 
+use std::collections::BTreeSet;
+
 use ksketch::{
-    AnyConstraint, ConstraintId, Dependency, Diagnostics, EntityFreedom, PointFreedom, PointId,
-    Profile as SketchRegion, ProfileError, ProfileSource, Sketch, SketchEntity, SketchError,
-    SolveOptions, SolveReport, SolveStatus,
+    AnyConstraint, BranchFlip, Chamfer, ConstraintId, Dependency, Diagnostics, DrivenId, EllipseId,
+    EntityFreedom, OffsetChain, PointFreedom, PointId, Profile as SketchRegion, ProfileError,
+    ProfileSource, Sketch, SketchEntity, SketchError, SolveOptions, SolveReport, SolveStatus,
 };
 
-use crate::expr::{Expr, Scope};
+use crate::expr::{Expr, ExprError, Scope};
+use crate::failure::InputError;
 use crate::feature::{FeatureId, Placement};
 
 /// A dimensional constraint whose value is driven by an expression.
@@ -29,6 +32,21 @@ pub struct DimensionBinding {
     pub constraint: ConstraintId,
     /// Value in meters (lengths) or radians (angles).
     pub value: Expr,
+}
+
+/// A driven dimension of a sketch under a name later features can use.
+///
+/// The name stands in expressions like a parameter's. Its value is read off
+/// the solved sketch, so it exists only behind the sketch in history: a
+/// later feature's expression may use it, the sketch's own bindings, earlier
+/// features and parameters may not. A feature is rebuilt when a measured
+/// value it uses changes, and only then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SketchMeasure {
+    /// Identifier, distinct from every parameter and every other measure.
+    pub name: String,
+    /// The driven dimension that is read.
+    pub dimension: DrivenId,
 }
 
 /// Which remaining freedom a sketch may have and still regenerate.
@@ -46,6 +64,18 @@ pub enum ConstraintRule {
     AllowUnderConstrained,
 }
 
+/// What a sketch is drawn for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SketchPurpose {
+    /// Closed profiles; a sketch without one, or with an open or branching
+    /// chain, fails.
+    #[default]
+    Profiles,
+    /// Points and open paths for patterns, holes and ribs. Its geometry need
+    /// not close, and no profile can be taken from it.
+    Layout,
+}
+
 /// Input of a sketch feature.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SketchDef {
@@ -57,6 +87,10 @@ pub struct SketchDef {
     pub bindings: Vec<DimensionBinding>,
     /// Freedom rule checked after solving.
     pub rule: ConstraintRule,
+    /// Driven dimensions that later features can use by name.
+    pub measures: Vec<SketchMeasure>,
+    /// What the sketch is drawn for.
+    pub purpose: SketchPurpose,
 }
 
 // `Sketch` holds only finite values (its editing API and snapshot rebuild
@@ -72,6 +106,8 @@ impl SketchDef {
             sketch,
             bindings: Vec::new(),
             rule: ConstraintRule::default(),
+            measures: Vec::new(),
+            purpose: SketchPurpose::default(),
         }
     }
 
@@ -105,9 +141,54 @@ impl SketchDef {
         Ok(id)
     }
 
+    /// Bind every dimension an offset chain created, each with the sign it
+    /// carries the distance with, so that `distance` drives the whole chain.
+    pub fn bind_chain(&mut self, chain: &OffsetChain, distance: &Expr) -> Result<(), ExprError> {
+        let negated = distance.negated()?;
+        self.bindings
+            .extend(chain.dimensions.iter().map(|(constraint, sign)| {
+                let value = if *sign < 0.0 { &negated } else { distance };
+                DimensionBinding {
+                    constraint: *constraint,
+                    value: value.clone(),
+                }
+            }));
+        Ok(())
+    }
+
+    /// Bind the setbacks of a chamfer, in the order of its segments.
+    pub fn bind_chamfer(&mut self, chamfer: &Chamfer, setbacks: [Expr; 2]) {
+        let pairs = chamfer.setbacks.into_iter().zip(setbacks);
+        self.bindings
+            .extend(pairs.map(|(constraint, value)| DimensionBinding { constraint, value }));
+    }
+
+    /// Measure `dimension` (its stored value is unused) as a driven
+    /// dimension that later features use as `name`. The name is checked by
+    /// [`crate::Document::check`].
+    pub fn add_measure(
+        &mut self,
+        name: &str,
+        dimension: impl Into<AnyConstraint>,
+    ) -> Result<DrivenId, SketchError> {
+        let dimension = self.sketch.add_driven_dimension(dimension)?;
+        self.measures.push(SketchMeasure {
+            name: name.to_owned(),
+            dimension,
+        });
+        Ok(dimension)
+    }
+
     /// Add a dimension binding.
     pub fn bind(mut self, constraint: ConstraintId, value: Expr) -> SketchDef {
         self.bindings.push(DimensionBinding { constraint, value });
+        self
+    }
+
+    /// The sketch as one for points and open paths
+    /// ([`SketchPurpose::Layout`]).
+    pub fn for_layout(mut self) -> SketchDef {
+        self.purpose = SketchPurpose::Layout;
         self
     }
 
@@ -156,6 +237,11 @@ pub struct SketchDiagnosis {
     /// [`SketchFailure::UnderDetermined`] only profile geometry is listed,
     /// since construction geometry may stay free there.
     pub free: Vec<EntityFreedom>,
+    /// What would have changed branch for the constraints to hold: the side
+    /// a tangency lies on, the way an arc runs, a triangle's turn. Not empty
+    /// when an edit was refused because the sketch would have flipped, even
+    /// though a solution exists on the other branch.
+    pub flips: Vec<BranchFlip>,
 }
 
 impl SketchDiagnosis {
@@ -167,6 +253,7 @@ impl SketchDiagnosis {
             redundant: diagnostics.redundancy_sets.clone(),
             unsatisfied: diagnostics.unsatisfied.clone(),
             free: diagnostics.entities.clone(),
+            flips: Vec::new(),
         }
     }
 
@@ -190,8 +277,9 @@ pub enum SketchFailure {
         /// The sketch's refusal.
         error: SketchError,
     },
-    /// The solver did not converge; the report carries the diagnosis
-    /// (conflicting and redundant constraints, freedom).
+    /// The solver did not converge, or stopped where the sketch would have
+    /// flipped ([`SketchDiagnosis::flips`]); the report carries the
+    /// diagnosis (conflicting and redundant constraints, freedom).
     NotSolved {
         /// Solver report with diagnostics.
         report: SolveReport,
@@ -206,11 +294,21 @@ pub enum SketchFailure {
         free_points: Vec<PointId>,
         /// Profile circles whose radius can still change.
         free_radii: Vec<ksketch::CircleId>,
+        /// Ellipses of profile geometry whose second semi-axis can still
+        /// change.
+        free_axes: Vec<EllipseId>,
         /// Diagnosis at the solution.
         diagnostics: Diagnostics,
         /// Free profile entities with their remaining freedom, and
         /// redundant constraints.
         diagnosis: SketchDiagnosis,
+    },
+    /// A named measure could not be read off the solved sketch.
+    Measure {
+        /// Name of the measure.
+        name: String,
+        /// The sketch's refusal.
+        error: SketchError,
     },
     /// Closed profiles could not be extracted (open chain, branching,
     /// crossing, degenerate entity).
@@ -231,6 +329,7 @@ impl SketchFailure {
             SketchFailure::NotSolved { diagnosis, .. }
             | SketchFailure::UnderDetermined { diagnosis, .. } => Some(diagnosis),
             SketchFailure::Binding { .. }
+            | SketchFailure::Measure { .. }
             | SketchFailure::Profile { .. }
             | SketchFailure::NoProfile => None,
         }
@@ -248,6 +347,9 @@ pub struct SolvedSketch {
     pub profiles: Vec<SketchRegion>,
     /// Diagnosis at the solution.
     pub diagnostics: Diagnostics,
+    /// Values of the named measures, in the order of
+    /// [`SketchDef::measures`].
+    pub measures: Vec<(String, f64)>,
 }
 
 /// Why a bound expression could not be evaluated, or the sketch failed.
@@ -289,32 +391,48 @@ pub(crate) fn solve(
     let diagnostics = match (&report.status, &report.diagnostics) {
         (SolveStatus::Solved, Some(diagnostics)) => diagnostics.clone(),
         _ => {
-            let diagnosis = match &report.diagnostics {
+            let mut diagnosis = match &report.diagnostics {
                 Some(diagnostics) => SketchDiagnosis::of(diagnostics),
                 None => sketch
                     .diagnose(&options)
                     .map(|diagnostics| SketchDiagnosis::of(&diagnostics))
                     .unwrap_or_default(),
             };
+            diagnosis.flips.clone_from(&report.flips);
             return Err(failed(SketchFailure::NotSolved { report, diagnosis }));
         }
     };
     if def.rule == ConstraintRule::ProfileDetermined {
-        let (free_points, free_radii) = profile_freedom(&sketch, &diagnostics);
-        if !free_points.is_empty() || !free_radii.is_empty() {
+        let free = profile_freedom(&sketch, &diagnostics);
+        if free != FreeProfile::default() {
             let mut diagnosis = SketchDiagnosis::of(&diagnostics);
             diagnosis
                 .free
-                .retain(|freedom| is_profile_entity(&sketch, freedom.entity, &free_points));
+                .retain(|freedom| is_profile_entity(&sketch, freedom.entity, &free));
             return Err(failed(SketchFailure::UnderDetermined {
-                free_points,
-                free_radii,
+                free_points: free.points,
+                free_radii: free.radii,
+                free_axes: free.axes,
                 diagnostics,
                 diagnosis,
             }));
         }
     }
-    let profiles = match sketch.profiles() {
+    let measures = (def.measures.iter())
+        .map(|measure| match sketch.driven_value(measure.dimension) {
+            Ok(value) => Ok((measure.name.clone(), value)),
+            Err(error) => Err(failed(SketchFailure::Measure {
+                name: measure.name.clone(),
+                error,
+            })),
+        })
+        .collect::<Result<_, _>>()?;
+    let extracted = match def.purpose {
+        SketchPurpose::Layout => None,
+        SketchPurpose::Profiles => Some(sketch.profiles()),
+    };
+    let profiles = match extracted.unwrap_or(Ok(Vec::new())) {
+        Ok(profiles) if def.purpose == SketchPurpose::Layout => profiles,
         Ok(profiles) if profiles.is_empty() => {
             return Err(failed(SketchFailure::NoProfile));
         }
@@ -323,16 +441,12 @@ pub(crate) fn solve(
             return Err(failed(SketchFailure::Profile { error, diagnostics }));
         }
     };
-    // Features sweep lines, arcs, and circles.
     let segments = profiles
         .iter()
         .flat_map(|p| std::iter::once(&p.outer).chain(&p.holes))
         .flat_map(|l| &l.segments);
     for source in segments.map(segment_source) {
-        if !matches!(
-            source,
-            ProfileSource::Line(_) | ProfileSource::Arc(_) | ProfileSource::Circle(_)
-        ) {
+        if !sweepable(source) {
             let error = ProfileError::Unsupported { source };
             return Err(failed(SketchFailure::Profile { error, diagnostics }));
         }
@@ -342,56 +456,107 @@ pub(crate) fn solve(
         sketch,
         profiles,
         diagnostics,
+        measures,
     })
 }
 
-/// Whether a free `entity` is profile geometry (for a point: one of the
-/// profile's `free_points`).
-fn is_profile_entity(sketch: &Sketch, entity: SketchEntity, free_points: &[PointId]) -> bool {
+/// Whether features build walls on this kind of entity: the one place that
+/// refuses free-form profiles. When it accepts one, `exec::region` has to
+/// lower it.
+const fn sweepable(source: ProfileSource) -> bool {
+    matches!(
+        source,
+        ProfileSource::Line(_) | ProfileSource::Arc(_) | ProfileSource::Circle(_)
+    )
+}
+
+/// What of the profile geometry can still move, in id order.
+#[derive(Debug, Default, PartialEq)]
+struct FreeProfile {
+    points: Vec<PointId>,
+    radii: Vec<ksketch::CircleId>,
+    axes: Vec<EllipseId>,
+}
+
+/// Whether a free `entity` is profile geometry: for a point or an ellipse,
+/// one that profile geometry stands on and that is `free`.
+fn is_profile_entity(sketch: &Sketch, entity: SketchEntity, free: &FreeProfile) -> bool {
     match entity {
-        SketchEntity::Point(point) => free_points.contains(&point),
+        SketchEntity::Point(point) => free.points.contains(&point),
         SketchEntity::Line(id) => sketch.line(id).is_ok_and(|line| !line.construction),
         SketchEntity::Circle(id) => sketch.circle(id).is_ok_and(|circle| !circle.construction),
         SketchEntity::Arc(id) => sketch.arc(id).is_ok_and(|arc| !arc.construction),
-        SketchEntity::Ellipse(id) => sketch.ellipse(id).is_ok_and(|e| !e.construction),
+        SketchEntity::Ellipse(id) => {
+            free.axes.contains(&id) || sketch.ellipse(id).is_ok_and(|e| !e.construction)
+        }
         SketchEntity::EllipticArc(id) => sketch.elliptic_arc(id).is_ok_and(|a| !a.construction),
         SketchEntity::Spline(id) => sketch.spline(id).is_ok_and(|s| !s.construction),
     }
 }
 
-/// Free points and radii of non-construction geometry, in id order.
-fn profile_freedom(
-    sketch: &Sketch,
-    diagnostics: &Diagnostics,
-) -> (Vec<PointId>, Vec<ksketch::CircleId>) {
-    let mut used: Vec<PointId> = Vec::new();
+/// Free points, radii and semi-axes that non-construction geometry stands
+/// on. The ellipse carrying a profile arc counts even when it is
+/// construction geometry itself.
+fn profile_freedom(sketch: &Sketch, diagnostics: &Diagnostics) -> FreeProfile {
+    let mut used: BTreeSet<PointId> = BTreeSet::new();
+    let mut circles = BTreeSet::new();
+    let mut ellipses = BTreeSet::new();
     for (_, line) in sketch.lines().filter(|(_, l)| !l.construction) {
         used.extend([line.start, line.end]);
     }
     for (_, arc) in sketch.arcs().filter(|(_, a)| !a.construction) {
         used.extend([arc.center, arc.start, arc.end]);
     }
-    let circles: Vec<ksketch::CircleId> = sketch
-        .circles()
-        .filter(|(_, c)| !c.construction)
-        .map(|(id, circle)| {
-            used.push(circle.center);
-            id
-        })
-        .collect();
-    let free_points = diagnostics
-        .points
-        .iter()
-        .filter(|(id, freedom)| *freedom == PointFreedom::Free && used.contains(id))
-        .map(|(id, _)| *id)
-        .collect();
-    let free_radii = diagnostics
-        .circles
-        .iter()
-        .filter(|(id, freedom)| *freedom == PointFreedom::Free && circles.contains(id))
-        .map(|(id, _)| *id)
-        .collect();
-    (free_points, free_radii)
+    for (id, circle) in sketch.circles().filter(|(_, c)| !c.construction) {
+        used.insert(circle.center);
+        circles.insert(id);
+    }
+    for (_, arc) in sketch.elliptic_arcs().filter(|(_, a)| !a.construction) {
+        used.extend([arc.start, arc.end]);
+        ellipses.insert(arc.ellipse);
+    }
+    for (id, ellipse) in sketch.ellipses() {
+        if !ellipse.construction {
+            ellipses.insert(id);
+        }
+        if ellipses.contains(&id) {
+            used.extend([ellipse.center, ellipse.vertex]);
+        }
+    }
+    for (_, spline) in sketch.splines().filter(|(_, s)| !s.construction) {
+        used.extend(spline.points.iter().chain(&spline.start_handle));
+        used.extend(&spline.end_handle);
+    }
+    fn free<T: Ord + Copy>(all: &[(T, PointFreedom)], used: &BTreeSet<T>) -> Vec<T> {
+        all.iter()
+            .filter(|(id, freedom)| *freedom == PointFreedom::Free && used.contains(id))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+    FreeProfile {
+        points: free(&diagnostics.points, &used),
+        radii: free(&diagnostics.circles, &circles),
+        axes: free(&diagnostics.ellipses, &ellipses),
+    }
+}
+
+/// Where `point` is in a solved sketch. Unless the sketch may be
+/// under-constrained it has to be determined: a point that no profile
+/// stands on is not checked when the sketch is solved.
+pub(crate) fn position(
+    solved: &SolvedSketch,
+    rule: ConstraintRule,
+    point: PointId,
+) -> Result<[f64; 2], InputError> {
+    let at = (solved.sketch.point(point)).map_err(|_| InputError::PointNotInSketch(point))?;
+    let freedom = solved.diagnostics.points.iter();
+    let free = freedom
+        .filter(|(id, _)| *id == point)
+        .any(|(_, freedom)| *freedom == PointFreedom::Free);
+    if free && rule == ConstraintRule::ProfileDetermined {
+        return Err(InputError::SketchPointFree(point));
+    }
+    Ok([at.x, at.y])
 }
 
 /// The profiles `selection` picks, in sketch order; `None` when a

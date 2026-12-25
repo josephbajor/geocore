@@ -93,10 +93,11 @@ pub use failure::{
     ShellReason, SweepReason, TransformReason,
 };
 pub use feature::{
-    BodyRef, BodyUse, BooleanOp, ChamferShape, CombineMode, ExtrudeDraft, ExtrudeExtent,
+    BodyRef, BodyUse, BooleanOp, ChamferShape, CombineMode, DrillDef, ExtrudeDraft, ExtrudeExtent,
     ExtrudeOptions, ExtrudeWall, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind, HoleDepth,
-    MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile,
-    REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
+    HoleEntry, HolePositions, MirrorMode, PathProfile, PathSegment, PatternLayout, Placement,
+    PlacementBase, PolygonProfile, Profile, REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis,
+    RevolveExtent, RigidMotion, ShellSide, SplitKeep,
 };
 pub use incremental::{RegenReport, Regenerator};
 pub use naming::edges::{EdgeRef, EdgeRefError};
@@ -109,7 +110,7 @@ pub use regen::{FeatureRecord, FeatureStatus, Measurement, QueryError, RegenResu
 pub use serialize::{ParseError, ParseErrorKind, parse_document, write_document};
 pub use sketch::{
     ConstraintRule, DimensionBinding, ProfileSelection, SketchDef, SketchDiagnosis, SketchFailure,
-    SketchProfile, SolvedSketch,
+    SketchMeasure, SketchProfile, SketchPurpose, SolvedSketch,
 };
 
 /// The sketch crate, re-exported so documents can be built without a

@@ -344,6 +344,11 @@ impl Expr {
         }
     }
 
+    /// The expression with the opposite value.
+    pub fn negated(&self) -> Result<Expr, ExprError> {
+        Expr::parse(&format!("-({})", self.source))
+    }
+
     /// Reference to one parameter by name.
     ///
     /// Returns a syntax error when `name` is not a valid identifier.

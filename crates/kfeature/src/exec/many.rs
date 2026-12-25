@@ -89,6 +89,7 @@ pub(super) fn apply(
     let mut state = Progress {
         original: target.body.clone(),
         current: vec![target],
+        last: 0,
     };
     let mut settled = true;
     let mut rest = steps.as_slice();
@@ -111,6 +112,8 @@ pub(super) fn apply(
 struct Progress {
     original: BodyId,
     current: Vec<BuiltBody>,
+    /// Instance of the last tool applied.
+    last: u32,
 }
 
 impl Progress {
@@ -124,7 +127,7 @@ impl Progress {
                 count,
             }),
             _ => Err(FeatureFailure::PatternBodyCount {
-                instance: step.instance.saturating_sub(1),
+                instance: self.last,
                 count,
             }),
         }
@@ -153,6 +156,7 @@ impl Progress {
         let known = known_names([body, &step.tool]);
         let splits = next.iter().any(|built| !all_known(built, &known));
         self.current = next;
+        self.last = step.instance;
         Ok(splits)
     }
 
@@ -213,6 +217,7 @@ impl Progress {
         let consumed = self.consumed(body, run);
         delete_bodies(ctx.session, &ctx.part, &consumed)?;
         self.current = vec![built];
+        self.last = run.last().map_or(self.last, |step| step.instance);
         #[cfg(test)]
         TOGETHER.with(|count| count.set(count.get() + run.len()));
         Ok(true)

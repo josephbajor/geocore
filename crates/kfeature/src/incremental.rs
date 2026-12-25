@@ -9,6 +9,10 @@
 //! its content: when a feature is rebuilt its output bodies are new, and
 //! whatever used the old ones no longer matches.
 //!
+//! A value measured on a solved sketch ([`crate::SketchMeasure`]) enters the
+//! scope when the sketch is built or kept. The features that use it depend on
+//! the value, not on the sketch: they run again when it differs.
+//!
 //! This is finer than replaying from the first changed feature: independent
 //! branches behind it are kept as well, and a feature that is suppressed or
 //! rolled back keeps its result for when it returns.
@@ -29,7 +33,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use kernel::{BodyId, Kernel};
 
-use crate::document::{CombineStrategy, Document, IssueKind};
+use crate::document::{CombineStrategy, Document, IssueKind, measure_owners};
 use crate::exec::{Built, BuiltBody, Context, execute, sweep_part};
 use crate::expr::{EvalError, Scope};
 use crate::failure::FeatureFailure;
@@ -229,6 +233,11 @@ impl Regenerator {
         self.model.sketches.clear();
         self.model.deleted = 0;
         self.report = RegenReport::default();
+        for name in measure_owners(document.features()).keys() {
+            if document.parameters().get(name).is_none() {
+                self.model.scope.mark_broken(name);
+            }
+        }
         let structural = structural_issues(document);
         let mut consumed: HashSet<BodyRef> = HashSet::new();
         for (index, feature) in document.features().iter().enumerate() {
@@ -313,7 +322,8 @@ impl Regenerator {
                 },
             });
         }
-        let missing = (document.sketch_refs(feature).into_iter())
+        let measured = document.measure_refs(feature);
+        let missing = (document.sketch_refs(feature).into_iter().chain(measured))
             .find(|id| !self.model.sketches.contains_key(id))?;
         Some(match self.model.status(missing) {
             Some(_) => FeatureStatus::Skipped { input: missing },
@@ -363,6 +373,9 @@ impl Regenerator {
         }
         Some(match self.cache.get(&id).map(|entry| &entry.outcome) {
             Some(Ok(Built::Sketch(solved))) => {
+                for (name, value) in &solved.measures {
+                    self.model.scope.set(name, *value);
+                }
                 self.model.sketches.insert(id, SolvedSketch::clone(solved));
                 FeatureStatus::Ok
             }

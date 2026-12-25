@@ -1,5 +1,6 @@
 //! What an extrusion or a chamfer can be besides the plain one.
 
+use super::FaceRef;
 use crate::expr::Expr;
 use crate::naming::FaceName;
 
@@ -17,6 +18,18 @@ pub enum ExtrudeExtent {
         /// Distance against local `z`.
         backward: Expr,
     },
+    /// Through the whole target, and past it by the distance, whose sign
+    /// says to which side of the profile plane; it may not be zero.
+    ThroughAll {
+        /// Past the target by as much on the other side too.
+        both: bool,
+    },
+    /// From the profile plane to the plane of a planar face, and past it by
+    /// the distance (measured square to the face; short of it when
+    /// negative). The side is the one the face is on. A face at an angle to
+    /// the profile plane cuts the end off at that angle; it may not run
+    /// through the profile, nor along the extrusion.
+    UpToFace(FaceRef),
 }
 
 /// Lean of the sides of an extrusion.

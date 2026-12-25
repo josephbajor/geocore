@@ -1,15 +1,42 @@
 //! The format version each construct was introduced in.
 
+use super::sketch_free::{is_free_form, sketch_since};
 use crate::document::{CombineStrategy, Document};
-use crate::feature::{ChamferShape, ExtrudeOptions, FeatureKind, Profile};
+use crate::feature::{
+    ChamferShape, ExtrudeExtent, ExtrudeOptions, FeatureKind, PatternLayout, Profile,
+};
 use crate::naming::{FaceName, FaceRole, NameStep};
+use crate::sketch::{ProfileSelection, SketchProfile};
 
 fn kind_since(kind: &FeatureKind) -> u32 {
     match kind {
+        FeatureKind::Extrude { profile, .. }
+        | FeatureKind::Revolve { profile, .. }
+        | FeatureKind::Sweep { profile, .. }
+            if needs_7(profile) =>
+        {
+            7
+        }
+        FeatureKind::Drill(_) | FeatureKind::Split { .. } => 7,
+        FeatureKind::Pattern { layout, .. } | FeatureKind::BodyPattern { layout, .. }
+            if !matches!(
+                layout,
+                PatternLayout::Linear { .. } | PatternLayout::Circular { .. }
+            ) =>
+        {
+            7
+        }
+        FeatureKind::Extrude { options, .. }
+            if matches!(
+                options.extent,
+                ExtrudeExtent::ThroughAll { .. } | ExtrudeExtent::UpToFace(_)
+            ) =>
+        {
+            7
+        }
         FeatureKind::Extrude { options, .. } if **options != ExtrudeOptions::default() => 6,
         FeatureKind::Chamfer { shape, .. } if *shape != ChamferShape::Equal => 6,
-        FeatureKind::Sketch(def) if !def.sketch.snapshot().extended_constraints.is_empty() => 4,
-        FeatureKind::Sketch(_) => 2,
+        FeatureKind::Sketch(def) => sketch_since(def),
         FeatureKind::Sphere { .. }
         | FeatureKind::Cone { .. }
         | FeatureKind::Torus { .. }
@@ -33,8 +60,27 @@ fn kind_since(kind: &FeatureKind) -> u32 {
     }
 }
 
+/// Whether a profile runs along a path or is chosen by a free-form entity.
+fn needs_7(profile: &Profile) -> bool {
+    match profile {
+        Profile::Path(_) => true,
+        Profile::Sketch(SketchProfile {
+            selection: ProfileSelection::Containing(entity),
+            ..
+        }) => is_free_form(*entity),
+        _ => false,
+    }
+}
+
 fn name_since(name: &FaceName) -> u32 {
     let role = match name.role {
+        FaceRole::SketchSide(entity) if is_free_form(entity) => 7,
+        FaceRole::EntryWall
+        | FaceRole::EntryFloor
+        | FaceRole::DrillTip
+        | FaceRole::PathSide { .. }
+        | FaceRole::PathEnd { .. }
+        | FaceRole::PathCorner(_) => 7,
         FaceRole::SketchSide(_) => 2,
         FaceRole::ConeSide | FaceRole::SphereFace | FaceRole::TorusFace | FaceRole::Blend(_) => 3,
         _ => 1,

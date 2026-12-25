@@ -1,11 +1,11 @@
 //! The parametric document: parameters plus ordered feature history.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::configuration::Configuration;
-use crate::expr::{Expr, ExprError};
-use crate::feature::{BodyRef, BodyUse, Feature, FeatureId};
+use crate::expr::{Expr, ExprError, is_valid_identifier};
+use crate::feature::{BodyRef, BodyUse, Feature, FeatureId, FeatureKind};
 use crate::params::{ParamError, ParameterTable};
 
 /// What is wrong with one reference in the history.
@@ -30,8 +30,13 @@ pub enum IssueKind {
     /// A persistent face name mentions a feature that is not in the
     /// document (the feature that made or copied the face).
     UnknownNameSource(FeatureId),
-    /// An expression references a name that is not a parameter.
+    /// An expression references a name that is neither a parameter nor a
+    /// sketch's measure.
     UnknownParameter(String),
+    /// A sketch names a measure like a parameter or an earlier measure.
+    DuplicateMeasure(String),
+    /// A sketch's measure has a name expressions cannot use.
+    InvalidMeasure(String),
 }
 
 /// One broken reference, attributed to the feature holding it.
@@ -237,6 +242,9 @@ impl Document {
 
     /// Add a parameter.
     pub fn add_parameter(&mut self, name: &str, source: &str) -> Result<(), DocError> {
+        if self.measure_owner(name).is_some() {
+            return Err(ParamError::Duplicate(name.to_owned()).into());
+        }
         Ok(self.parameters.insert(name, source)?)
     }
 
@@ -247,6 +255,22 @@ impl Document {
 
     /// Rename a parameter, rewriting references in parameters and features.
     pub fn rename_parameter(&mut self, old: &str, new: &str) -> Result<(), DocError> {
+        if self.measure_owner(new).is_some() {
+            return Err(ParamError::Duplicate(new.to_owned()).into());
+        }
+        let features = self.renamed_in_features(old, new)?;
+        let mut configurations = self.configurations.clone();
+        for configuration in &mut configurations {
+            configuration.rename(old, new).map_err(DocError::Expr)?;
+        }
+        self.parameters.rename(old, new)?;
+        self.features = features;
+        self.configurations = configurations;
+        Ok(())
+    }
+
+    /// The features with every expression following a renaming.
+    fn renamed_in_features(&self, old: &str, new: &str) -> Result<Vec<Feature>, DocError> {
         let mut features = self.features.clone();
         let mut failure = None;
         for feature in &mut features {
@@ -259,17 +283,41 @@ impl Document {
                 }
             });
         }
-        if let Some(error) = failure {
-            return Err(DocError::Expr(error));
+        match failure {
+            Some(error) => Err(DocError::Expr(error)),
+            None => Ok(features),
         }
-        let mut configurations = self.configurations.clone();
-        for configuration in &mut configurations {
-            configuration.rename(old, new).map_err(DocError::Expr)?;
+    }
+
+    /// Rename a sketch's measure, rewriting the expressions that use it.
+    pub fn rename_measure(&mut self, old: &str, new: &str) -> Result<(), DocError> {
+        let owner =
+            (self.measure_owner(old)).ok_or_else(|| ParamError::NotFound(old.to_owned()))?;
+        if !is_valid_identifier(new) {
+            return Err(ParamError::InvalidName(new.to_owned()).into());
         }
-        self.parameters.rename(old, new)?;
+        if old != new && (self.parameters.get(new).is_some() || self.measure_owner(new).is_some()) {
+            return Err(ParamError::Duplicate(new.to_owned()).into());
+        }
+        let mut features = self.renamed_in_features(old, new)?;
+        for feature in features.iter_mut().filter(|f| f.id == owner) {
+            if let FeatureKind::Sketch(def) = &mut feature.kind {
+                for measure in def.measures.iter_mut().filter(|m| m.name == old) {
+                    new.clone_into(&mut measure.name);
+                }
+            }
+        }
         self.features = features;
-        self.configurations = configurations;
         Ok(())
+    }
+
+    /// The sketch whose measure `name` is, `None` for a parameter or an
+    /// unknown name.
+    pub fn measure_owner(&self, name: &str) -> Option<FeatureId> {
+        if self.parameters.get(name).is_some() {
+            return None;
+        }
+        measure_owners(&self.features).get(name).copied()
     }
 
     /// Remove a parameter; refused while parameters, features or
@@ -317,19 +365,7 @@ impl Document {
 
     /// Every reference problem in history order.
     pub fn check(&self) -> Vec<ReferenceIssue> {
-        let mut issues = crate::history::check_features(&self.features);
-        for feature in &self.features {
-            for expr in feature.kind.exprs() {
-                for name in expr.references() {
-                    if self.parameters.get(&name).is_none() {
-                        issues.push(ReferenceIssue {
-                            feature: feature.id,
-                            kind: IssueKind::UnknownParameter(name),
-                        });
-                    }
-                }
-            }
-        }
+        let mut issues = crate::history::check_features(&self.features, &self.parameters);
         issues.sort();
         issues.dedup();
         issues
@@ -359,4 +395,34 @@ impl Document {
             .and_then(|seed| seed.kind.sketch_ref());
         feature.kind.sketch_ref().into_iter().chain(seed).collect()
     }
+
+    /// Sketch features whose measures the expressions of a feature use, a
+    /// pattern seed's expressions included.
+    pub fn measure_refs(&self, feature: &Feature) -> BTreeSet<FeatureId> {
+        let owners = measure_owners(&self.features);
+        if owners.is_empty() {
+            return BTreeSet::new();
+        }
+        let seed = feature.kind.seed().and_then(|id| self.feature(id));
+        std::iter::once(feature)
+            .chain(seed)
+            .flat_map(|f| f.kind.exprs())
+            .flat_map(Expr::references)
+            .filter(|name| self.parameters.get(name).is_none())
+            .filter_map(|name| owners.get(name.as_str()).copied())
+            .collect()
+    }
+}
+
+/// The first sketch that measures under each name.
+pub(crate) fn measure_owners(features: &[Feature]) -> BTreeMap<&str, FeatureId> {
+    let mut owners = BTreeMap::new();
+    for feature in features {
+        if let FeatureKind::Sketch(def) = &feature.kind {
+            for measure in &def.measures {
+                owners.entry(measure.name.as_str()).or_insert(feature.id);
+            }
+        }
+    }
+    owners
 }

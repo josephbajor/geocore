@@ -6,16 +6,17 @@ use kernel::{
 };
 use ksketch::{ProfileLoop, ProfileSegment};
 
+use super::end::{End, Slant, cut_off, up_to_face};
+use super::layout::on_sketch;
+use super::revolve::polygon_region;
+use super::tools::{polygon_points, through_depth};
 use super::{BuiltBody, Context};
 use crate::document::IssueKind;
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, kernel};
-use crate::feature::{
-    ExtrudeExtent as Extent, ExtrudeOptions, FeatureId, Placement, PlacementBase,
-};
-use crate::geom::{Rigid, compose_frames};
+use crate::feature::{ExtrudeExtent as Extent, ExtrudeOptions, FeatureId, Placement, Profile};
 use crate::naming::generated::{Motion, SegmentRoles, name_generated, sketch_roles};
-use crate::sketch::{ProfileSelection, SketchFailure, SketchProfile, select};
+use crate::sketch::{ProfileSelection, SketchFailure, select};
 
 const TURN: f64 = 2.0 * core::f64::consts::PI;
 
@@ -60,42 +61,44 @@ pub(super) fn solved_sketch<'a>(
         .ok_or(FeatureFailure::Reference(IssueKind::NotASketch(sketch)))
 }
 
-/// Extrude the selected profiles of a solved sketch off the sketch-relative
-/// `placement`, in selection order.
-pub(super) fn sweep(
-    ctx: &mut Context<'_>,
+/// The plane of a profile, and its regions with the roles of their
+/// segments, in selection order.
+pub(super) fn profiles(
+    ctx: &Context<'_>,
     placement: &Placement,
-    selected: &SketchProfile,
-    (distance, options): (&Expr, &ExtrudeOptions),
-    motion: Option<Rigid>,
-    (feature, instance): (FeatureId, u32),
-) -> Result<Vec<BuiltBody>, FeatureFailure> {
-    if matches!(placement.base, PlacementBase::OnFace(_)) {
-        return Err(InputError::OnFaceRelativeToSketch.into());
-    }
-    let solved = solved_sketch(ctx, selected.sketch)?;
-    let degenerate = || FeatureFailure::InvalidInput(InputError::DegenerateFrame);
-    let local = ctx.frame(placement)?;
-    let mut plane = compose_frames(&solved.frame, &local).ok_or_else(degenerate)?;
-    if let Some(rigid) = motion {
-        plane = rigid.apply_frame(&plane).ok_or_else(degenerate)?;
-    }
-    let profiles: Vec<ksketch::Profile> = match select(&solved.profiles, selected.selection) {
-        Some(profiles) => profiles.into_iter().cloned().collect(),
-        None => {
-            let entity = match selected.selection {
-                ProfileSelection::Containing(entity) => entity,
-                ProfileSelection::All => return Err(SketchFailure::NoProfile.into()),
-            };
-            return Err(InputError::ProfileNotInSketch(entity).into());
+    profile: &Profile,
+) -> Result<(Frame, Vec<(PlanarRegion, SegmentRoles)>), FeatureFailure> {
+    match profile {
+        Profile::Polygon(polygon) => {
+            let plane = ctx.frame(placement)?;
+            let (outer, holes) = polygon_points(ctx, polygon)?;
+            Ok((plane, vec![polygon_region(&outer, &holes)]))
         }
-    };
-    let regions = profiles
-        .iter()
-        .map(|profile| (region_of(profile), sketch_roles(profile)))
-        .collect();
-    let motion = Extrusion::evaluate(ctx, distance, options)?;
-    extrude(ctx, plane, regions, &motion, (feature, instance))
+        Profile::Sketch(selected) => {
+            let plane = on_sketch(ctx, selected.sketch, placement)?;
+            let solved = solved_sketch(ctx, selected.sketch)?;
+            let Some(profiles) = select(&solved.profiles, selected.selection) else {
+                return Err(match selected.selection {
+                    ProfileSelection::Containing(entity) => {
+                        InputError::ProfileNotInSketch(entity).into()
+                    }
+                    ProfileSelection::All => SketchFailure::NoProfile.into(),
+                });
+            };
+            if profiles.is_empty() {
+                // A sketch for a layout.
+                return Err(SketchFailure::NoProfile.into());
+            }
+            let regions = (profiles.into_iter())
+                .map(|profile| (region_of(profile), sketch_roles(profile)))
+                .collect();
+            Ok((plane, regions))
+        }
+        Profile::Path(path) => {
+            let plane = on_sketch(ctx, path.sketch, placement)?;
+            Ok((plane, super::path::band(ctx, path)?))
+        }
+    }
 }
 
 /// Facade region of a sketch profile.
@@ -106,6 +109,7 @@ pub(super) fn region_of(profile: &ksketch::Profile) -> PlanarRegion {
 }
 
 /// An evaluated extrusion.
+#[derive(Clone, Copy)]
 pub(super) struct Extrusion {
     extent: ExtrudeExtent,
     draft: Option<ExtrudeDraft>,
@@ -113,19 +117,23 @@ pub(super) struct Extrusion {
     motion: Motion,
     /// Height of the frame over the profile plane.
     base: f64,
+    /// The plane that cuts it off, in place of the height.
+    slant: Option<Slant>,
     offset: f64,
     /// Outward and inward thickness.
     wall: Option<[f64; 2]>,
 }
 
 impl Extrusion {
-    /// Evaluate the distance and the options of an extrude feature.
+    /// Evaluate the distance and the options of an extrude feature off
+    /// `plane`; `target` is what an extrusion through all goes through.
     pub(super) fn evaluate(
         ctx: &Context<'_>,
         distance: &Expr,
         options: &ExtrudeOptions,
+        (plane, target): (Frame, Option<&BuiltBody>),
     ) -> Result<Extrusion, FeatureFailure> {
-        let distance = ctx.eval(distance)?;
+        let mut distance = ctx.eval(distance)?;
         let draft = match &options.draft {
             Some(draft) => Some((ctx.eval(&draft.angle)?, draft.folded)),
             None => None,
@@ -139,34 +147,64 @@ impl Extrusion {
         };
         let mut folded = draft.is_some_and(|(_, folded)| folded);
         let (mut motion, mut base) = (Motion::Forward, 0.0);
-        let extent = match &options.extent {
-            Extent::OneSided if distance == 0.0 => return Err(InputError::ZeroDistance.into()),
-            // A straight extrusion downward is built up from its far cap.
-            Extent::OneSided if distance < 0.0 && draft.is_none() => {
-                (motion, base) = (Motion::Backward, distance);
-                ExtrudeExtent::Forward(-distance)
-            }
-            Extent::OneSided if distance < 0.0 => {
-                (motion, folded) = (Motion::Backward, true);
-                ExtrudeExtent::TwoSided {
-                    forward: 0.0,
-                    backward: -distance,
+        let mut slant = None;
+        let mut backward = None;
+        match &options.extent {
+            Extent::UpToFace(face) => match up_to_face(ctx, plane, face, distance)? {
+                End::Height(height) => distance = height,
+                End::Slanted(_) if draft.is_some() => {
+                    return Err(InputError::DraftToSlantedFace.into());
+                }
+                // Its height depends on the profile.
+                End::Slanted(end) => (slant, distance) = (Some(end), 1.0),
+            },
+            Extent::ThroughAll { both } => {
+                let target = target.ok_or(InputError::ThroughAllNeedsTarget)?;
+                let through = |way| through_depth(ctx, target, plane.origin(), way);
+                let (way, past) = (plane.z(), distance.abs());
+                if past == 0.0 {
+                    return Err(InputError::ZeroDistance.into());
+                }
+                if *both {
+                    distance = through(way)? + past;
+                    backward = Some(through(-way)? + past);
+                } else {
+                    let depth = through(way * distance.signum())? + past;
+                    distance = depth * distance.signum();
                 }
             }
-            Extent::OneSided => ExtrudeExtent::Forward(distance),
-            Extent::Symmetric if distance > 0.0 => ExtrudeExtent::Symmetric(distance),
-            Extent::Symmetric => {
-                let (input, value) = ("symmetric extrusion distance", distance);
-                return Err(InputError::NonPositive { input, value }.into());
+            Extent::TwoSided { backward: back } => {
+                backward = Some(not_negative("backward distance", ctx.eval(back)?)?);
             }
-            Extent::TwoSided { backward } => {
-                let backward = not_negative("backward distance", ctx.eval(backward)?)?;
+            Extent::OneSided | Extent::Symmetric => {}
+        }
+        let extent = match (&options.extent, backward) {
+            (_, Some(backward)) => {
                 let forward = not_negative("forward distance", distance)?;
                 if forward + backward == 0.0 {
                     return Err(InputError::ZeroDistance.into());
                 }
                 ExtrudeExtent::TwoSided { forward, backward }
             }
+            (Extent::Symmetric, _) if distance > 0.0 => ExtrudeExtent::Symmetric(distance),
+            (Extent::Symmetric, _) => {
+                let (input, value) = ("symmetric extrusion distance", distance);
+                return Err(InputError::NonPositive { input, value }.into());
+            }
+            _ if distance == 0.0 => return Err(InputError::ZeroDistance.into()),
+            // A straight extrusion downward is built up from its far cap.
+            _ if distance < 0.0 && draft.is_none() => {
+                (motion, base) = (Motion::Backward, distance);
+                ExtrudeExtent::Forward(-distance)
+            }
+            _ if distance < 0.0 => {
+                (motion, folded) = (Motion::Backward, true);
+                ExtrudeExtent::TwoSided {
+                    forward: 0.0,
+                    backward: -distance,
+                }
+            }
+            _ => ExtrudeExtent::Forward(distance),
         };
         let plane = if folded {
             DraftPlane::Split
@@ -178,6 +216,7 @@ impl Extrusion {
             draft: draft.map(|(angle, _)| ExtrudeDraft { angle, plane }),
             motion,
             base,
+            slant,
             offset: match &options.offset {
                 Some(offset) => ctx.eval(offset)?,
                 None => 0.0,
@@ -202,11 +241,6 @@ pub(super) fn extrude(
     extrusion: &Extrusion,
     source: (FeatureId, u32),
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
-    let frame = if extrusion.base == 0.0 {
-        plane
-    } else {
-        plane.with_origin(plane.origin() + plane.z() * extrusion.base)
-    };
     let mut out = Vec::with_capacity(profiles.len());
     for (index, (mut region, mut roles)) in profiles.into_iter().enumerate() {
         let refused = |fault| FeatureFailure::SweepRefused {
@@ -219,18 +253,18 @@ pub(super) fn extrude(
             region = moved;
         }
         let Some([outward, inward]) = extrusion.wall else {
-            let request = extrusion.request(frame, region);
-            out.push(extrude_one(
-                ctx,
-                request,
-                &roles,
-                extrusion.motion,
-                index,
-                source,
-            )?);
+            let (extrusion, end) = extrusion.over(plane, std::slice::from_ref(&region))?;
+            let request = extrusion.request(plane, region);
+            let prism = extrude_one(ctx, request, &roles, extrusion.motion, index, source)?;
+            out.push(match end {
+                Some(end) => cut_off(ctx, &prism, end, source)?,
+                None => prism,
+            });
             continue;
         };
-        let walls = region.walls(outward, inward).map_err(refused)?.len();
+        let walls = region.walls(outward, inward).map_err(refused)?;
+        let (extrusion, end) = extrusion.over(plane, &walls)?;
+        let walls = walls.len();
         let outlines = 1 + region.holes().len();
         if walls != outlines {
             return Err(InputError::WallsMeet { outlines, walls }.into());
@@ -248,11 +282,14 @@ pub(super) fn extrude(
             };
             let roles = vec![roles.get(at).cloned().unwrap_or_default()];
             let request = extrusion
-                .request(frame, PlanarRegion::new(outline.to_vec()))
+                .request(plane, PlanarRegion::new(outline.to_vec()))
                 .with_wall(widths[0], widths[1]);
             let mut wall = extrude_one(ctx, request, &roles, extrusion.motion, index, source)?;
             if at > 0 {
                 wall.names = wall.names.with_wall_sides_exchanged();
+            }
+            if let Some(end) = end {
+                wall = cut_off(ctx, &wall, end, source)?;
             }
             out.push(wall);
         }
@@ -261,7 +298,37 @@ pub(super) fn extrude(
 }
 
 impl Extrusion {
-    fn request(&self, frame: Frame, region: PlanarRegion) -> ExtrudeRegionRequest {
+    /// The extrusion of `regions` off `plane`, and the plane that then cuts
+    /// it off, if one does.
+    fn over(
+        &self,
+        plane: Frame,
+        regions: &[PlanarRegion],
+    ) -> Result<(Extrusion, Option<Frame>), FeatureFailure> {
+        let Some(slant) = self.slant else {
+            return Ok((*self, None));
+        };
+        let (height, end) = slant.over(plane, regions)?;
+        let (motion, base) = if height > 0.0 {
+            (Motion::Forward, 0.0)
+        } else {
+            (Motion::Backward, height)
+        };
+        let extrusion = Extrusion {
+            extent: ExtrudeExtent::Forward(height.abs()),
+            motion,
+            base,
+            ..*self
+        };
+        Ok((extrusion, Some(end)))
+    }
+
+    fn request(&self, plane: Frame, region: PlanarRegion) -> ExtrudeRegionRequest {
+        let frame = if self.base == 0.0 {
+            plane
+        } else {
+            plane.with_origin(plane.origin() + plane.z() * self.base)
+        };
         // The extent below replaces the height.
         let request = ExtrudeRegionRequest::new(frame, region, 0.0).with_extent(self.extent);
         match self.draft {

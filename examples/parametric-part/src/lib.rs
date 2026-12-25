@@ -11,6 +11,7 @@
 
 mod bodies;
 mod export;
+mod plates;
 
 pub use export::{Format, export_files};
 
@@ -51,7 +52,8 @@ pub struct Part {
     pub summary: &'static str,
     /// The document with its default parameters.
     pub document: fn() -> Document,
-    /// Closed-form volume in cubic metres from the parameter values.
+    /// Closed-form volume of all its bodies in cubic metres from the
+    /// parameter values.
     pub volume: fn(Lookup<'_>) -> f64,
 }
 
@@ -342,6 +344,18 @@ pub fn catalogue() -> Vec<Part> {
             document: bodies::mirrored,
             volume: bodies::mirrored_volume,
         },
+        Part {
+            name: "manifold",
+            summary: "manifold block: countersunk gallery, rows of counterbored holes, two halves",
+            document: plates::manifold,
+            volume: plates::manifold_volume,
+        },
+        Part {
+            name: "cover",
+            summary: "rimmed cover: filleted and offset outline, rib, screws over its straight side",
+            document: plates::cover,
+            volume: plates::cover_volume,
+        },
     ]
 }
 
@@ -461,7 +475,7 @@ pub fn nudged(source: &str) -> String {
 mod tests {
     use super::*;
     use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
-    use kfeature::Regenerator;
+    use kfeature::{EmbeddingCheck, Regenerator};
 
     /// Parameter changes per part: the defaults, then two edits each.
     fn edits(name: &str) -> Vec<Vec<(&'static str, &'static str)>> {
@@ -535,6 +549,39 @@ mod tests {
                     ("edge", "3 mm"),
                 ],
             ],
+            "manifold" => vec![
+                vec![],
+                vec![
+                    ("bolts", "6"),
+                    ("length", "180 mm"),
+                    ("gallery_d", "20 mm"),
+                    ("mouth_d", "24 mm"),
+                ],
+                vec![
+                    ("bolts", "2"),
+                    ("height", "50 mm"),
+                    ("mouth_angle", "60 deg"),
+                    ("head_h", "9 mm"),
+                    ("parting", "38 mm"),
+                ],
+            ],
+            "cover" => vec![
+                vec![],
+                vec![
+                    ("width", "130 mm"),
+                    ("corner_r", "15 mm"),
+                    ("rim_w", "4 mm"),
+                    ("screws", "5"),
+                ],
+                vec![
+                    ("depth", "45 mm"),
+                    ("plate_t", "6 mm"),
+                    ("rim_h", "9 mm"),
+                    ("rib_t", "3 mm"),
+                    ("screw_head_d", "9 mm"),
+                    ("screws", "2"),
+                ],
+            ],
             _ => vec![vec![]],
         }
     }
@@ -554,9 +601,9 @@ mod tests {
                 let fresh = document.regenerate();
                 let report = describe(&document, &fresh, true);
                 assert!(report.clean, "{} {edit:?}:\n{}", part.name, report.text);
-                let [(volume, area, _)] = report.bodies[..] else {
-                    panic!("{}: one body expected:\n{}", part.name, report.text);
-                };
+                let count = if part.name == "manifold" { 2 } else { 1 };
+                assert_eq!(report.bodies.len(), count, "{}", report.text);
+                let volume: f64 = report.bodies.iter().map(|body| body.0).sum();
                 let expected = (part.volume)(&parameter_values(&document));
                 assert!(
                     (volume - expected).abs() <= 1e-9 * expected,
@@ -574,7 +621,7 @@ mod tests {
                     part.name
                 );
 
-                // The STEP file reads back as one solid with the same
+                // The STEP file reads back as as many solids with the same
                 // measures.
                 let step = report.step.expect("exported");
                 let mut session = Kernel::new().create_session();
@@ -591,17 +638,19 @@ mod tests {
                     .unwrap_or_else(|| panic!("{}: {:?}", part.name, imported.refusal()))
                     .bodies()
                     .to_vec();
-                assert_eq!(bodies.len(), 1, "{}", part.name);
-                let outcome = session
-                    .part(copy)
-                    .unwrap()
-                    .measure_body(MeasureBodyRequest::new(bodies[0].clone()))
-                    .unwrap()
-                    .into_result()
-                    .unwrap();
-                let measure = outcome.measure().expect("measured");
-                assert!((measure.volume() - volume).abs() <= 1e-10 * volume);
-                assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
+                assert_eq!(bodies.len(), count, "{}", part.name);
+                for (body, (volume, area, _)) in bodies.into_iter().zip(&report.bodies) {
+                    let outcome = session
+                        .part(copy.clone())
+                        .unwrap()
+                        .measure_body(MeasureBodyRequest::new(body))
+                        .unwrap()
+                        .into_result()
+                        .unwrap();
+                    let measure = outcome.measure().expect("measured");
+                    assert!((measure.volume() - volume).abs() <= 1e-10 * volume);
+                    assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
+                }
                 last_document = document;
             }
 
@@ -613,6 +662,95 @@ mod tests {
             assert_eq!(fingerprint(kept.regenerate(&last_document)), fresh);
             assert!(kept.report().built.len() < last_document.features().len());
         }
+    }
+
+    /// Every length and angle of every part up to a twentieth off its default,
+    /// all at once, and what is derived from them with them (so the manifold
+    /// stays parted through the axis of its conical mouth; beside it the
+    /// kernel refuses the cut, `tests/splits.rs` of `kfeature`): the part builds, sound and as its closed form says, with
+    /// the names it has at the defaults, on top of the model before.
+    /// `PART_SWEEP=200` draws more values than the test suite does.
+    fn random_values_near_the_defaults(names: &[&str]) {
+        let draws = std::env::var("PART_SWEEP").ok();
+        let draws: u32 = draws.and_then(|n| n.parse().ok()).unwrap_or(2);
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut wrong = Vec::new();
+        for part in catalogue().into_iter().filter(|p| names.contains(&p.name)) {
+            let names = |model: &RegenResult| -> Vec<Vec<String>> {
+                let of = |body: &BodyRef| {
+                    let names = model.face_names(*body).expect("live").entries();
+                    let mut names: Vec<_> = names.iter().map(|(_, n)| format!("{n:?}")).collect();
+                    names.sort();
+                    names
+                };
+                model.final_bodies().iter().map(of).collect()
+            };
+            let default = (part.document)();
+            let expected_names = names(&default.regenerate());
+            let mut kept = Regenerator::new();
+            for _ in 0..draws {
+                let mut document = default.clone();
+                let mut values = Vec::new();
+                for parameter in default.parameters().iter() {
+                    let source = parameter.expr().source();
+                    let derived = !source.starts_with(|c: char| c.is_ascii_digit());
+                    if derived || source.parse::<u32>().is_ok() {
+                        continue;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let factor = 0.95 + 0.0005 * f64::from(u8::try_from(state % 201).unwrap());
+                    let source = format!("({source}) * {factor}");
+                    document.set_parameter(parameter.name(), &source).unwrap();
+                    values.push((parameter.name().to_owned(), source));
+                }
+                let model = kept.regenerate(&document);
+                let expected = (part.volume)(&parameter_values(&document));
+                let sound = |(_, found): &(_, EmbeddingCheck)| *found == EmbeddingCheck::Embedded;
+                let what = if !model.is_clean() {
+                    format!("fails: {:?}", model.records())
+                } else if !model.check_embeddings().unwrap().iter().all(sound) {
+                    "not embedded".to_owned()
+                } else if (model.total_volume().unwrap() - expected).abs() > 1e-9 * expected {
+                    format!("{:?} is not {expected}", model.total_volume())
+                } else if names(model) != expected_names {
+                    let (a, b) = (names(model).concat(), expected_names.concat());
+                    let lost: Vec<_> = b.iter().filter(|n| !a.contains(n)).collect();
+                    let new: Vec<_> = a.iter().filter(|n| !b.contains(n)).collect();
+                    format!("names changed: lost {lost:?}, new {new:?}")
+                } else {
+                    continue;
+                };
+                wrong.push(format!("{}: {what}\n  at {values:?}", part.name));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn random_values_keep_the_turned_parts_and_the_bracket() {
+        random_values_near_the_defaults(&["flange", "shaft", "bracket"]);
+    }
+
+    #[test]
+    fn random_values_keep_the_enclosure() {
+        random_values_near_the_defaults(&["enclosure"]);
+    }
+
+    #[test]
+    fn random_values_keep_the_elbow_and_the_mirrored_bracket() {
+        random_values_near_the_defaults(&["elbow", "mirrored"]);
+    }
+
+    #[test]
+    fn random_values_keep_the_manifold() {
+        random_values_near_the_defaults(&["manifold"]);
+    }
+
+    #[test]
+    fn random_values_keep_the_cover() {
+        random_values_near_the_defaults(&["cover"]);
     }
 
     /// Applying the tools of a feature together gives the model that applying
@@ -674,6 +812,21 @@ mod tests {
     }
 
     #[test]
+    fn manifold_follows_its_closed_form() {
+        check("manifold");
+    }
+
+    #[test]
+    fn cover_follows_its_closed_form() {
+        check("cover");
+    }
+
+    #[test]
+    fn the_plates_equal_their_sequences() {
+        check_sequence(&["manifold", "cover"]);
+    }
+
+    #[test]
     fn every_catalogue_part_has_edits() {
         let names: Vec<&str> = catalogue().iter().map(|part| part.name).collect();
         assert_eq!(
@@ -684,7 +837,9 @@ mod tests {
                 "shaft",
                 "enclosure",
                 "elbow",
-                "mirrored"
+                "mirrored",
+                "manifold",
+                "cover"
             ]
         );
         assert!(names.iter().all(|name| edits(name).len() == 3));
@@ -700,10 +855,11 @@ mod tests {
             let document = (part.document)();
             let stl = export_files(&document, Format::Stl, 1e-4).unwrap();
             let obj = export_files(&document, Format::Obj, 1e-4).unwrap();
-            assert_eq!([stl.len(), obj.len()], [1, 1]);
+            let bodies = if part.name == "manifold" { 2 } else { 1 };
+            assert_eq!([stl.len(), obj.len()], [bodies, bodies]);
             let real = |bytes: &[u8]| f64::from(f32::from_le_bytes(bytes.try_into().unwrap()));
             let mut six_volumes = 0.0;
-            for facet in stl[0][84..].chunks_exact(50) {
+            for facet in stl.iter().flat_map(|file| file[84..].chunks_exact(50)) {
                 let [a, b, c] =
                     [12, 24, 36].map(|at| [0, 4, 8].map(|k| real(&facet[at + k..at + k + 4])));
                 six_volumes += a[0] * (b[1] * c[2] - b[2] * c[1])
@@ -714,9 +870,11 @@ mod tests {
             // Chords of 0.1 mm on radii of millimetres.
             let error = (six_volumes / 6.0 - expected).abs();
             assert!(error <= 0.01 * expected, "{}: {error}", part.name);
-            let text = String::from_utf8(obj[0].clone()).unwrap();
-            let faces = text.lines().filter(|line| line.starts_with("f ")).count();
-            assert_eq!(faces, (stl[0].len() - 84) / 50);
+            for (stl, obj) in stl.iter().zip(&obj) {
+                let text = String::from_utf8(obj.clone()).unwrap();
+                let faces = text.lines().filter(|line| line.starts_with("f ")).count();
+                assert_eq!(faces, (stl.len() - 84) / 50);
+            }
         }
         let mut broken = flange();
         broken.set_parameter("bore_d", "80 mm").unwrap();

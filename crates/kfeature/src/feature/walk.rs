@@ -1,8 +1,8 @@
 //! Walks over the expression inputs of a feature.
 
 use super::{
-    ChamferShape, FaceSurface, FeatureKind, HoleDepth, PathSegment, PatternLayout, Placement,
-    PlacementBase, Profile, RevolveAxis, RevolveExtent,
+    ChamferShape, FaceSurface, FeatureKind, HoleDepth, PathSegment, Placement, PlacementBase,
+    Profile, RevolveAxis, RevolveExtent,
 };
 use crate::expr::Expr;
 
@@ -65,8 +65,9 @@ impl FeatureKind {
                     out.push(depth);
                 }
             }
-            FeatureKind::Boolean { .. } => {}
-            FeatureKind::Pattern { layout, .. } => layout_exprs(layout, &mut out),
+            FeatureKind::Drill(def) => def.exprs(&mut out),
+            FeatureKind::Boolean { .. } | FeatureKind::Split { .. } => {}
+            FeatureKind::Pattern { layout, .. } => layout.exprs(&mut out),
             FeatureKind::Transform { motion, .. } | FeatureKind::MoveFaces { motion, .. } => {
                 out.extend(motion.translation.iter().chain(motion.axis.iter()));
                 out.push(&motion.angle);
@@ -105,7 +106,7 @@ impl FeatureKind {
                     }
                 }
             }
-            FeatureKind::BodyPattern { layout, .. } => layout_exprs(layout, &mut out),
+            FeatureKind::BodyPattern { layout, .. } => layout.exprs(&mut out),
             FeatureKind::Draft { angle, .. } => out.push(angle),
             FeatureKind::ReplaceFace { surface, .. } => match surface {
                 FaceSurface::Plane => {}
@@ -184,8 +185,9 @@ impl FeatureKind {
                     f(depth);
                 }
             }
-            FeatureKind::Boolean { .. } => {}
-            FeatureKind::Pattern { layout, .. } => layout_exprs_mut(layout, f),
+            FeatureKind::Drill(def) => def.exprs_mut(f),
+            FeatureKind::Boolean { .. } | FeatureKind::Split { .. } => {}
+            FeatureKind::Pattern { layout, .. } => layout.exprs_mut(f),
             FeatureKind::Transform { motion, .. } | FeatureKind::MoveFaces { motion, .. } => {
                 motion
                     .translation
@@ -229,7 +231,7 @@ impl FeatureKind {
                     }
                 }
             }
-            FeatureKind::BodyPattern { layout, .. } => layout_exprs_mut(layout, f),
+            FeatureKind::BodyPattern { layout, .. } => layout.exprs_mut(f),
             FeatureKind::Draft { angle, .. } => f(angle),
             FeatureKind::ReplaceFace { surface, .. } => match surface {
                 FaceSurface::Plane => {}
@@ -239,72 +241,31 @@ impl FeatureKind {
     }
 }
 
-fn layout_exprs<'a>(layout: &'a PatternLayout, out: &mut Vec<&'a Expr>) {
-    match layout {
-        PatternLayout::Linear {
-            direction,
-            spacing,
-            count,
-        } => {
-            out.extend(direction.iter());
-            out.extend([spacing, count]);
-        }
-        PatternLayout::Circular {
-            axis_origin,
-            axis_direction,
-            angle_step,
-            count,
-        } => {
-            out.extend(axis_origin.iter().chain(axis_direction.iter()));
-            out.extend([angle_step, count]);
-        }
-    }
-}
-
-fn layout_exprs_mut(layout: &mut PatternLayout, f: &mut dyn FnMut(&mut Expr)) {
-    match layout {
-        PatternLayout::Linear {
-            direction,
-            spacing,
-            count,
-        } => {
-            direction.iter_mut().for_each(&mut *f);
-            f(spacing);
-            f(count);
-        }
-        PatternLayout::Circular {
-            axis_origin,
-            axis_direction,
-            angle_step,
-            count,
-        } => {
-            axis_origin
-                .iter_mut()
-                .chain(axis_direction.iter_mut())
-                .for_each(&mut *f);
-            f(angle_step);
-            f(count);
-        }
-    }
-}
-
 fn profile_exprs<'a>(profile: &'a Profile, out: &mut Vec<&'a Expr>) {
-    if let Profile::Polygon(polygon) = profile {
-        for point in polygon.outer.iter().chain(polygon.holes.iter().flatten()) {
-            out.extend(point.iter());
+    match profile {
+        Profile::Polygon(polygon) => {
+            for point in polygon.outer.iter().chain(polygon.holes.iter().flatten()) {
+                out.extend(point.iter());
+            }
         }
+        Profile::Sketch(_) => {}
+        Profile::Path(path) => out.push(&path.thickness),
     }
 }
 
 fn profile_exprs_mut(profile: &mut Profile, f: &mut dyn FnMut(&mut Expr)) {
-    if let Profile::Polygon(polygon) = profile {
-        for point in polygon
-            .outer
-            .iter_mut()
-            .chain(polygon.holes.iter_mut().flatten())
-        {
-            point.iter_mut().for_each(&mut *f);
+    match profile {
+        Profile::Polygon(polygon) => {
+            for point in polygon
+                .outer
+                .iter_mut()
+                .chain(polygon.holes.iter_mut().flatten())
+            {
+                point.iter_mut().for_each(&mut *f);
+            }
         }
+        Profile::Sketch(_) => {}
+        Profile::Path(path) => f(&mut path.thickness),
     }
 }
 

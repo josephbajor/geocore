@@ -1,8 +1,12 @@
 //! Feature definitions: every numeric input is an [`Expr`].
 
+mod drill;
+mod layout;
 mod options;
 mod walk;
 
+pub use drill::{DrillDef, HoleEntry, HolePositions};
+pub use layout::PatternLayout;
 pub use options::{ChamferShape, ExtrudeDraft, ExtrudeExtent, ExtrudeOptions, ExtrudeWall};
 
 use crate::expr::Expr;
@@ -153,6 +157,24 @@ pub enum Profile {
     /// expressed in sketch coordinates. An `OnFace` base is refused
     /// ([`crate::InputError::OnFaceRelativeToSketch`]).
     Sketch(SketchProfile),
+    /// A band along an open path of an earlier sketch feature: a rib, a web
+    /// or a slot. Its placement is relative to the sketch frame, as for
+    /// [`Profile::Sketch`].
+    Path(PathProfile),
+}
+
+/// Everything within half a thickness of an open path of sketch lines and
+/// arcs, so with round ends and round outer corners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathProfile {
+    /// Sketch feature (earlier in history); it needs no closed profile
+    /// ([`crate::SketchPurpose::Layout`]).
+    pub sketch: FeatureId,
+    /// Lines and arcs in the order the path runs through them, each meeting
+    /// the next.
+    pub path: Vec<ksketch::ProfileSource>,
+    /// Thickness of the band.
+    pub thickness: Expr,
 }
 
 impl Profile {
@@ -161,6 +183,7 @@ impl Profile {
         match self {
             Profile::Polygon(_) => None,
             Profile::Sketch(profile) => Some(profile.sketch),
+            Profile::Path(profile) => Some(profile.sketch),
         }
     }
 }
@@ -219,32 +242,6 @@ pub enum HoleDepth {
     /// Through the whole target along the drilling direction; the tool
     /// length is computed from the target's extent with a margin.
     ThroughAll,
-}
-
-/// Instance layout of a [`FeatureKind::Pattern`]. `count` includes the
-/// seed instance, so `count - 1` additional instances are created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PatternLayout {
-    /// Instance `i` is translated by `i * spacing` along `direction`.
-    Linear {
-        /// Translation direction (normalized during regeneration).
-        direction: [Expr; 3],
-        /// Distance between neighboring instances.
-        spacing: Expr,
-        /// Total instance count including the seed.
-        count: Expr,
-    },
-    /// Instance `i` is rotated by `i * angle_step` about an axis.
-    Circular {
-        /// Point on the rotation axis.
-        axis_origin: [Expr; 3],
-        /// Axis direction (normalized during regeneration).
-        axis_direction: [Expr; 3],
-        /// Rotation between neighboring instances, radians.
-        angle_step: Expr,
-        /// Total instance count including the seed.
-        count: Expr,
-    },
 }
 
 /// Rigid motion: rotation by `angle` about `axis` through the world origin,
@@ -370,6 +367,18 @@ pub enum FaceSurface {
     },
 }
 
+/// What a [`FeatureKind::Split`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SplitKeep {
+    /// Both sides: first the bodies below the plane, then those above it,
+    /// by centroid on each side.
+    Both,
+    /// The side local `z` points to.
+    Above,
+    /// The side local `z` points away from.
+    Below,
+}
+
 /// One feature kind and its inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -462,6 +471,22 @@ pub enum FeatureKind {
         diameter: Expr,
         /// Depth.
         depth: HoleDepth,
+    },
+    /// Equal holes with a counterbore, a countersink, or a drill tip, at
+    /// one or many positions. [`FeatureKind::Hole`] is the single plain one.
+    Drill(Box<DrillDef>),
+    /// Cut a body in two along a plane and keep one side or both. The cut
+    /// face is [`crate::FaceRole::CapEnd`] below the plane and
+    /// [`crate::FaceRole::CapStart`] above it; every other face keeps its
+    /// name on the side it is on, and on both if the plane goes through it.
+    Split {
+        /// Body to cut (consumed).
+        target: BodyRef,
+        /// The plane: the placement's local `x, y`; an `OnFace` base cuts in
+        /// the plane of a planar face.
+        plane: Placement,
+        /// What is kept.
+        keep: SplitKeep,
     },
     /// Boolean between two earlier bodies (both consumed).
     Boolean {
@@ -650,6 +675,8 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } => "extrude",
             FeatureKind::Revolve { .. } => "revolve",
             FeatureKind::Hole { .. } => "hole",
+            FeatureKind::Drill(_) => "drill",
+            FeatureKind::Split { .. } => "split",
             FeatureKind::Boolean { .. } => "boolean",
             FeatureKind::Pattern { .. } => "pattern",
             FeatureKind::Transform { .. } => "transform",
@@ -682,12 +709,16 @@ impl FeatureKind {
             | FeatureKind::Mirror {
                 plane: placement, ..
             }
+            | FeatureKind::Split {
+                plane: placement, ..
+            }
             | FeatureKind::Draft {
                 neutral: placement, ..
             }
             | FeatureKind::ReplaceFace { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&def.placement),
+            FeatureKind::Drill(def) => Some(&def.placement),
             _ => None,
         }
     }
@@ -699,7 +730,9 @@ impl FeatureKind {
             FeatureKind::Extrude { mode, .. }
             | FeatureKind::Revolve { mode, .. }
             | FeatureKind::Sweep { mode, .. } => mode.target(),
+            FeatureKind::Drill(def) => Some(def.target),
             FeatureKind::Hole { target, .. }
+            | FeatureKind::Split { target, .. }
             | FeatureKind::Boolean { target, .. }
             | FeatureKind::Pattern { target, .. }
             | FeatureKind::Chamfer { target, .. }
@@ -733,7 +766,7 @@ impl FeatureKind {
     /// is combined into a target).
     pub const fn is_tool_feature(&self) -> bool {
         match self {
-            FeatureKind::Hole { .. } => true,
+            FeatureKind::Hole { .. } | FeatureKind::Drill(_) => true,
             FeatureKind::Extrude { mode, .. }
             | FeatureKind::Revolve { mode, .. }
             | FeatureKind::Sweep { mode, .. } => mode.target().is_some(),
@@ -749,18 +782,23 @@ impl FeatureKind {
         }
     }
 
-    /// Sketch feature whose profiles this feature sweeps, if any.
-    pub const fn sketch_ref(&self) -> Option<FeatureId> {
+    /// Sketch feature whose profiles, path or points this feature uses, if
+    /// any (a pattern's own layout, not its seed's sketch).
+    pub fn sketch_ref(&self) -> Option<FeatureId> {
         match self {
             FeatureKind::Extrude { profile, .. }
             | FeatureKind::Revolve { profile, .. }
             | FeatureKind::Sweep { profile, .. } => profile.sketch(),
+            FeatureKind::Drill(def) => def.sketch(),
+            FeatureKind::Pattern { layout, .. } | FeatureKind::BodyPattern { layout, .. } => {
+                layout.sketch()
+            }
             _ => None,
         }
     }
 
     /// Feature references other than body references (pattern seed and
-    /// profile sketch), in that order.
+    /// sketch), in that order.
     pub fn feature_refs(&self) -> Vec<FeatureId> {
         self.seed().into_iter().chain(self.sketch_ref()).collect()
     }
@@ -776,7 +814,13 @@ impl FeatureKind {
         {
             refs.push((face.body, BodyUse::Read));
         }
+        if let FeatureKind::Extrude { options, .. } = self
+            && let ExtrudeExtent::UpToFace(face) = &options.extent
+        {
+            refs.push((face.body, BodyUse::Read));
+        }
         match self {
+            FeatureKind::Drill(def) => refs.push((def.target, BodyUse::Consume)),
             FeatureKind::Extrude { mode, .. }
             | FeatureKind::Revolve { mode, .. }
             | FeatureKind::Sweep { mode, .. } => {
@@ -785,6 +829,7 @@ impl FeatureKind {
                 }
             }
             FeatureKind::Hole { target, .. }
+            | FeatureKind::Split { target, .. }
             | FeatureKind::Pattern { target, .. }
             | FeatureKind::Chamfer { target, .. }
             | FeatureKind::Fillet { target, .. }
@@ -849,7 +894,13 @@ impl FeatureKind {
         {
             f(&mut face.body, Read);
         }
+        if let FeatureKind::Extrude { options, .. } = self
+            && let ExtrudeExtent::UpToFace(face) = &mut options.extent
+        {
+            f(&mut face.body, Read);
+        }
         match self {
+            FeatureKind::Drill(def) => f(&mut def.target, Consume),
             FeatureKind::Extrude { mode, .. }
             | FeatureKind::Revolve { mode, .. }
             | FeatureKind::Sweep { mode, .. } => {
@@ -861,6 +912,7 @@ impl FeatureKind {
                 }
             }
             FeatureKind::Hole { target, .. }
+            | FeatureKind::Split { target, .. }
             | FeatureKind::Pattern { target, .. }
             | FeatureKind::Chamfer { target, .. }
             | FeatureKind::Fillet { target, .. }
@@ -907,6 +959,11 @@ impl FeatureKind {
             out.push(&face.face);
         }
         match self {
+            FeatureKind::Extrude { options, .. } => {
+                if let ExtrudeExtent::UpToFace(face) = &options.extent {
+                    out.push(&face.face);
+                }
+            }
             FeatureKind::Chamfer { edges, shape, .. } => {
                 out.extend(edges.iter().flat_map(|edge| edge.faces.iter()));
                 out.extend(shape.reference());
@@ -937,12 +994,16 @@ impl FeatureKind {
             | FeatureKind::Mirror {
                 plane: placement, ..
             }
+            | FeatureKind::Split {
+                plane: placement, ..
+            }
             | FeatureKind::Draft {
                 neutral: placement, ..
             }
             | FeatureKind::ReplaceFace { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&mut def.placement),
+            FeatureKind::Drill(def) => Some(&mut def.placement),
             _ => None,
         }
     }

@@ -6,9 +6,9 @@ use crate::document::{CombineStrategy, Document};
 use crate::expr::Expr;
 use crate::feature::{
     BodyRef, BooleanOp, ChamferShape, CombineMode, ExtrudeDraft, ExtrudeExtent, ExtrudeOptions,
-    ExtrudeWall, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind, HoleDepth, MirrorMode,
-    PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RevolveAxis,
-    RevolveExtent, RigidMotion, ShellSide,
+    ExtrudeWall, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind, MirrorMode, PathSegment,
+    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RevolveAxis, RevolveExtent,
+    RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
@@ -60,6 +60,36 @@ impl<'a> Items<'a> {
         let rest = self.remaining();
         self.index = self.items.len();
         rest
+    }
+
+    /// The one item left, if any.
+    pub(super) fn rest_one(&mut self, what: &'static str) -> R<Option<&'a SExpr>> {
+        match self.remaining() {
+            [] => Ok(None),
+            _ => self.next(what).map(Some),
+        }
+    }
+
+    /// Cursor over a whole list, its head included.
+    pub(super) fn whole(node: &'a SExpr, what: &'static str) -> R<Items<'a>> {
+        match node {
+            SExpr::List(items, pos) => Ok(Items {
+                items,
+                index: 0,
+                end: *pos,
+            }),
+            _ => Err(expected(what, node)),
+        }
+    }
+
+    /// The next item if it is a list tagged `head`.
+    pub(super) fn next_if(&mut self, head: &str) -> Option<&'a SExpr> {
+        let item = self.items.get(self.index)?;
+        let (found, _) = tagged(item, "list").ok()?;
+        (found == head).then(|| {
+            self.index += 1;
+            item
+        })
     }
 
     /// The remaining items, not consumed.
@@ -148,7 +178,7 @@ pub(super) fn exprs<const N: usize>(node: &SExpr) -> R<[Expr; N]> {
         .map_err(|_| expected("expression list of the right length", node))
 }
 
-fn body(node: &SExpr) -> R<BodyRef> {
+pub(super) fn body(node: &SExpr) -> R<BodyRef> {
     let mut items = tagged_as(node, "body")?;
     let feature = FeatureId::new(integer(items.next("feature id")?, "feature id")?);
     let output = small(items.next("output index")?, "output index")?;
@@ -156,14 +186,14 @@ fn body(node: &SExpr) -> R<BodyRef> {
     Ok(BodyRef { feature, output })
 }
 
-fn feature_id(items: &mut Items<'_>) -> R<FeatureId> {
+pub(super) fn feature_id(items: &mut Items<'_>) -> R<FeatureId> {
     Ok(FeatureId::new(integer(
         items.next("feature id")?,
         "feature id",
     )?))
 }
 
-fn face_name(node: &SExpr) -> R<FaceName> {
+pub(super) fn face_name(node: &SExpr) -> R<FaceName> {
     let mut items = tagged_as(node, "face")?;
     let feature = FeatureId::new(integer(items.next("feature id")?, "feature id")?);
     let instance = small(items.next("instance")?, "instance")?;
@@ -192,7 +222,8 @@ fn face_name(node: &SExpr) -> R<FaceName> {
                 _ => return Err(expected("block side", side)),
             }
         }
-        _ => return Err(expected("face role", role_node)),
+        _ => super::shapes::read_role(head, &mut role_items)?
+            .ok_or_else(|| expected("face role", role_node))?,
     };
     role_items.finish()?;
     let mut path = Vec::new();
@@ -276,6 +307,7 @@ fn profile(node: &SExpr) -> R<Profile> {
             items.finish()?;
             return Ok(Profile::Sketch(selected));
         }
+        "path-profile" => return super::shapes::read_path_profile(&mut items).map(Profile::Path),
         _ => return Err(expected("profile", node)),
     }
     let outer = ring(tagged_as(items.next("outer")?, "outer")?.rest())?;
@@ -339,7 +371,7 @@ fn op(node: &SExpr) -> R<BooleanOp> {
 
 fn layout(node: &SExpr) -> R<PatternLayout> {
     let (head, mut items) = tagged(node, "pattern layout")?;
-    let layout = match head {
+    let read = match head {
         "linear" => PatternLayout::Linear {
             direction: exprs(items.next("direction")?)?,
             spacing: expr(items.next("spacing")?)?,
@@ -351,10 +383,11 @@ fn layout(node: &SExpr) -> R<PatternLayout> {
             angle_step: expr(items.next("angle step")?)?,
             count: expr(items.next("count")?)?,
         },
-        _ => return Err(expected("pattern layout", node)),
+        _ => super::shapes::read_layout(head, &mut items, layout)?
+            .ok_or_else(|| expected("pattern layout", node))?,
     };
     items.finish()?;
-    Ok(layout)
+    Ok(read)
 }
 
 fn kind(node: &SExpr) -> R<FeatureKind> {
@@ -428,14 +461,7 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
             let placement = placement(items.next("placement")?)?;
             let position = exprs(items.next("position")?)?;
             let diameter = expr(items.next("diameter")?)?;
-            let depth_node = items.next("depth")?;
-            let (depth_head, mut depth_items) = tagged(depth_node, "hole depth")?;
-            let depth = match depth_head {
-                "blind" => HoleDepth::Blind(expr(depth_items.next("depth")?)?),
-                "through-all" => HoleDepth::ThroughAll,
-                _ => return Err(expected("hole depth", depth_node)),
-            };
-            depth_items.finish()?;
+            let depth = super::shapes::read_depth(items.next("depth")?)?;
             Ok(FeatureKind::Hole {
                 target,
                 placement,
@@ -574,6 +600,8 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 surface: face_surface(items.next("face surface")?)?,
             })
         }),
+        "drill" => apart(|| super::shapes::read_drill(&mut items)),
+        "split" => apart(|| super::shapes::read_split(&mut items)),
         _ => return Err(expected("feature kind", node)),
     }?;
     items.finish()?;
@@ -655,7 +683,11 @@ fn extrude_options(nodes: &[SExpr]) -> R<ExtrudeOptions> {
                 });
                 4
             }
-            _ => return Err(expected("extrude option", node)),
+            _ => {
+                let extent = super::shapes::read_extent(head, &mut items)?;
+                options.extent = extent.ok_or_else(|| expected("extrude option", node))?;
+                1
+            }
         };
         items.finish()?;
         if place <= last {

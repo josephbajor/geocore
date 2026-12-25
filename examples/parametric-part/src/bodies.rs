@@ -10,7 +10,7 @@ use kfeature::{
 
 use crate::{Lookup, PI, e, e3, polygon};
 
-fn with_parameters(parameters: &[(&str, &str)]) -> Document {
+pub(crate) fn with_parameters(parameters: &[(&str, &str)]) -> Document {
     let mut doc = Document::new();
     for (name, value) in parameters {
         doc.add_parameter(name, value).expect("catalogue parameter");

@@ -6,9 +6,8 @@ use crate::document::Document;
 use crate::expr::Expr;
 use crate::feature::{
     BodyRef, BooleanOp, ChamferShape, CombineMode, ExtrudeDraft, ExtrudeExtent, ExtrudeOptions,
-    ExtrudeWall, FaceSurface, Feature, FeatureKind, HoleDepth, MirrorMode, PathSegment,
-    PatternLayout, Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
-    ShellSide,
+    ExtrudeWall, FaceSurface, Feature, FeatureKind, MirrorMode, PathSegment, PatternLayout,
+    Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{FaceName, FaceRole, NameStep};
@@ -108,6 +107,12 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
                 .chain(super::sketch::source(source))
                 .collect(),
         ),
+        FaceRole::EntryWall
+        | FaceRole::EntryFloor
+        | FaceRole::DrillTip
+        | FaceRole::PathSide { .. }
+        | FaceRole::PathEnd { .. }
+        | FaceRole::PathCorner(_) => super::shapes::role(name.role),
     };
     let mut items = vec![
         sym("face"),
@@ -168,6 +173,7 @@ fn profile(p: &Profile) -> SExpr {
     let polygon = match p {
         Profile::Polygon(polygon) => polygon,
         Profile::Sketch(selected) => return super::sketch::write_profile(selected),
+        Profile::Path(path) => return super::shapes::path_profile(path),
     };
     let outer = std::iter::once(sym("outer"))
         .chain(polygon.outer.iter().map(|point| exprs(point)))
@@ -211,7 +217,7 @@ fn motion(m: &RigidMotion) -> SExpr {
 }
 
 fn kind(k: &FeatureKind) -> SExpr {
-    if let Some(node) = kind_v4(k).or_else(|| kind_v5(k)) {
+    if let Some(node) = (kind_v4(k).or_else(|| kind_v5(k))).or_else(|| super::shapes::kind(k)) {
         return node;
     }
     match k {
@@ -304,10 +310,7 @@ fn kind(k: &FeatureKind) -> SExpr {
             placement(p),
             exprs(position),
             expr(diameter),
-            match depth {
-                HoleDepth::Blind(d) => list(vec![sym("blind"), expr(d)]),
-                HoleDepth::ThroughAll => list(vec![sym("through-all")]),
-            },
+            super::shapes::depth(depth),
         ]),
         FeatureKind::Boolean { op, target, tool } => list(vec![
             sym("boolean"),
@@ -377,7 +380,9 @@ fn kind(k: &FeatureKind) -> SExpr {
         | FeatureKind::BodyPattern { .. }
         | FeatureKind::Draft { .. }
         | FeatureKind::MoveFaces { .. }
-        | FeatureKind::ReplaceFace { .. } => list(vec![sym(k.label())]),
+        | FeatureKind::ReplaceFace { .. }
+        | FeatureKind::Drill(_)
+        | FeatureKind::Split { .. } => list(vec![sym(k.label())]),
     }
 }
 
@@ -405,6 +410,9 @@ fn pattern_layout(layout: &PatternLayout) -> SExpr {
             expr(angle_step),
             expr(count),
         ]),
+        PatternLayout::Grid { .. }
+        | PatternLayout::SketchPoints { .. }
+        | PatternLayout::Skipping { .. } => super::shapes::layout(layout, pattern_layout),
     }
 }
 
@@ -563,6 +571,9 @@ fn extrude_options(options: &ExtrudeOptions) -> Vec<SExpr> {
         ExtrudeExtent::Symmetric => out.push(list(vec![sym("symmetric")])),
         ExtrudeExtent::TwoSided { backward } => {
             out.push(list(vec![sym("backward"), expr(backward)]));
+        }
+        ExtrudeExtent::ThroughAll { .. } | ExtrudeExtent::UpToFace(_) => {
+            out.extend(super::shapes::extent(&options.extent));
         }
     }
     if let Some(ExtrudeDraft { angle, folded }) = &options.draft {

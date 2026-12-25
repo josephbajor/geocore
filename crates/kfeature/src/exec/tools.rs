@@ -1,12 +1,11 @@
 //! Construction of primitive and tool bodies through the facade.
 
 use kernel::{
-    BlockRequest, ConeRequest, CylinderRequest, ExtrudeProfileRequest, Frame, Point2,
-    SphereRequest, TorusRequest,
+    BlockRequest, ConeRequest, CylinderRequest, ExtrudeProfileRequest, Frame, Point2, Point3,
+    SphereRequest, TorusRequest, Vec3,
 };
 
-use super::region::Extrusion;
-use super::revolve::polygon_region;
+use super::region::{Extrusion, profiles};
 use super::{BuiltBody, Context};
 use crate::expr::Expr;
 use crate::failure::{FeatureFailure, InputError, kernel};
@@ -16,7 +15,7 @@ use crate::naming::classify::{Construction, classify};
 
 /// Fraction of the diameter by which a hole tool starts above its plane, so
 /// the tool never meets the drilled face flush.
-const HOLE_TOP_MARGIN: f64 = 0.25;
+pub(super) const HOLE_TOP_MARGIN: f64 = 0.25;
 /// Through-all tools extend past the target by this fraction of the
 /// target's extent along the drilling axis, plus `HOLE_TOP_MARGIN` diameters.
 const THROUGH_MARGIN: f64 = 0.1;
@@ -35,20 +34,22 @@ pub(super) fn build_tools(
 ) -> Result<Vec<BuiltBody>, FeatureFailure> {
     if let FeatureKind::Extrude {
         placement,
-        profile: Profile::Sketch(selected),
+        profile,
         distance,
         options,
         ..
     } = kind
+        && !(matches!(profile, Profile::Polygon(_)) && **options == ExtrudeOptions::default())
     {
-        return super::region::sweep(
-            ctx,
-            placement,
-            selected,
-            (distance, options),
-            motion,
-            (feature, instance),
-        );
+        let (plane, regions) = profiles(ctx, placement, profile)?;
+        let plane = moved(plane, motion)?;
+        let extrusion = Extrusion::evaluate(ctx, distance, options, (plane, target))?;
+        return super::region::extrude(ctx, plane, regions, &extrusion, (feature, instance));
+    }
+    if let FeatureKind::Drill(def) = kind {
+        // Named by hole; `super::pattern` adds the instance.
+        let target = target.ok_or(FeatureFailure::InvalidInput(InputError::NotAToolFeature))?;
+        return super::drill::tools(ctx, def, feature, motion, target);
     }
     if let FeatureKind::Revolve {
         placement,
@@ -76,26 +77,11 @@ pub(super) fn build_tools(
         return super::sweep::sweep(ctx, placement, profile, path, motion, (feature, instance))
             .map(|tool| vec![tool]);
     }
-    if let FeatureKind::Extrude {
-        placement,
-        profile: Profile::Polygon(polygon),
-        distance,
-        options,
-        ..
-    } = kind
-        && **options != ExtrudeOptions::default()
-    {
-        let plane = moved(ctx.frame(placement)?, motion)?;
-        let (outer, holes) = polygon_points(ctx, polygon)?;
-        let extrusion = Extrusion::evaluate(ctx, distance, options)?;
-        let regions = vec![polygon_region(&outer, &holes)];
-        return super::region::extrude(ctx, plane, regions, &extrusion, (feature, instance));
-    }
     build_tool(ctx, kind, feature, instance, motion, target).map(|tool| vec![tool])
 }
 
 /// `frame` moved by a pattern instance's motion.
-fn moved(frame: Frame, motion: Option<Rigid>) -> Result<Frame, FeatureFailure> {
+pub(super) fn moved(frame: Frame, motion: Option<Rigid>) -> Result<Frame, FeatureFailure> {
     match motion {
         None => Ok(frame),
         Some(rigid) => rigid
@@ -244,9 +230,7 @@ pub(super) fn build_tool(
                 HoleDepth::ThroughAll => {
                     let body =
                         target.ok_or(FeatureFailure::InvalidInput(InputError::NotAToolFeature))?;
-                    let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
-                    let (lo, hi) = body_extent(&part, &body.body, center, drill)?;
-                    hi.max(0.0) + THROUGH_MARGIN * (hi - lo) + above
+                    through_depth(ctx, body, center, drill)? + above
                 }
             };
             let frame = Frame::new(center - drill * above, drill, plane.x())
@@ -255,6 +239,19 @@ pub(super) fn build_tool(
         }
         _ => Err(InputError::NotAToolFeature.into()),
     }
+}
+
+/// How far along `direction` a tool from `start` has to reach to be through
+/// `target`, with something to spare.
+pub(super) fn through_depth(
+    ctx: &Context<'_>,
+    target: &BuiltBody,
+    start: Point3,
+    direction: Vec3,
+) -> Result<f64, FeatureFailure> {
+    let part = ctx.session.part(ctx.part.clone()).map_err(kernel("part"))?;
+    let (lo, hi) = body_extent(&part, &target.body, start, direction)?;
+    Ok(hi.max(0.0) + THROUGH_MARGIN * (hi - lo))
 }
 
 /// Create one sphere, cone, or torus with `create` and name its faces.

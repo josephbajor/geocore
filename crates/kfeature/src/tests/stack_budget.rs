@@ -34,7 +34,7 @@ const STACK: usize = if cfg!(debug_assertions) { 224 } else { 96 } * 1024;
 
 #[test]
 fn feature_regeneration_fits_a_small_stack() {
-    let cases: [(&str, fn()); 12] = [
+    let cases: [(&str, fn()); 13] = [
         ("drilled_plate", holes_and_a_row),
         ("turned_flange", revolve_and_circular_pattern),
         ("blended_plate", chamfer_and_fillet),
@@ -47,6 +47,7 @@ fn feature_regeneration_fits_a_small_stack() {
         ("shaped_row", shaped_row),
         ("drafted_block", drafted_block),
         ("feature_chains", feature_chains),
+        ("shaped_holes", shaped_holes),
     ];
     for (name, case) in cases {
         std::thread::Builder::new()
@@ -291,6 +292,9 @@ fn every_construct() {
     for kind in crate::serialize::tests_v6::kinds_v6(&doc) {
         doc.add_feature("version 6", kind);
     }
+    for (kind, _) in crate::serialize::tests_shapes::kinds(&doc) {
+        doc.add_feature("version 7", kind);
+    }
     doc.roll_back(3).expect("in range");
     doc.add_configuration("named").expect("new");
     let first = doc.features()[0].id();
@@ -310,6 +314,12 @@ fn every_construct() {
     );
     let text = write_document(&doc);
     assert_eq!(parse_document(&text).expect("parses"), doc);
+}
+
+/// Holes with every entry at sketch points, a rib, a split, and an
+/// extrusion that a slanted plane cuts off.
+fn shaped_holes() {
+    super::robustness::every_shape_regenerates();
 }
 
 /// Lists nested to the reader's limit in place of a feature, and beyond.
