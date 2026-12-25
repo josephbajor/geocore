@@ -8,15 +8,19 @@
 //! chord's linear interpolation differs from the curve point of the same
 //! parameter by at most `w^2/8 max|C''| <= a w^2/8`. Where a segment ends at
 //! a vertex, the distance of the stored vertex from the curve is added.
-//! General intersection curves have their own division and bounds; see
-//! [`super::section`].
+//! General intersection curves and splines, and every edge of a face on a
+//! spline, are divided by certified size; see [`super::course`].
 
 use kcore::math::sincos;
 use kgeom::vec::Vec3;
 
+use super::course::{self, Course};
 use super::section::Section;
-use super::surface::{Chart, Corner, Limits, TAU, arc_limit};
-use crate::brep::{BrepCurve, BrepEdge, BrepSurface, EdgeSpan};
+use super::smooth::Smooth;
+use super::spline::Lane;
+use super::surface::{Chart, Corner, Limits, TAU, angles_of, arc_limit};
+use crate::brep::{BrepCurve, BrepEdge, BrepSurface, EdgeSpan, SplineTable};
+use crate::freeform::arc::Arc;
 use crate::geom::Fr;
 
 /// Samples per turn of a conic when choosing charts and counts.
@@ -33,6 +37,8 @@ pub(super) enum Path {
     Plain(Plain),
     /// A general intersection curve.
     Section(Box<Section>),
+    /// A spline.
+    Smooth(Box<Smooth>),
 }
 
 /// A line, circle or ellipse.
@@ -51,9 +57,14 @@ pub(super) enum Plain {
 }
 
 impl Path {
-    /// The carrier of `edge` between faces on `surfaces`; `None` for an
-    /// intersection curve whose course cannot be certified.
-    pub fn of(curve: &BrepCurve, edge: &BrepEdge, surfaces: &[&BrepSurface]) -> Option<Path> {
+    /// The carrier of `edge` between faces on `surfaces`; `None` for a
+    /// general curve whose course cannot be certified.
+    pub fn of(
+        curve: &BrepCurve,
+        splines: &SplineTable,
+        edge: &BrepEdge,
+        surfaces: &[&BrepSurface],
+    ) -> Option<Path> {
         Some(Path::Plain(match curve {
             BrepCurve::Line(line) => Plain::Line {
                 o: line.origin(),
@@ -74,7 +85,19 @@ impl Path {
                 };
                 return Section::of(curve, range, surfaces).map(|s| Path::Section(Box::new(s)));
             }
-            BrepCurve::Spline(_) => return None,
+            BrepCurve::Spline(_) => {
+                let range = match edge.span {
+                    EdgeSpan::Bounded { range, .. } => range,
+                    EdgeSpan::Ring => (0.0, curve.period()?),
+                };
+                let angles: Vec<_> = surfaces
+                    .iter()
+                    .flat_map(|s| angles_of(s))
+                    .flatten()
+                    .collect();
+                let smooth = Smooth::of(Arc::of(curve, splines)?, range, &angles)?;
+                return Some(Path::Smooth(Box::new(smooth)));
+            }
         }))
     }
 
@@ -82,6 +105,7 @@ impl Path {
         match self {
             Path::Plain(plain) => plain.eval(t),
             Path::Section(section) => section.eval(t),
+            Path::Smooth(smooth) => smooth.eval(t),
         }
     }
 
@@ -90,11 +114,28 @@ impl Path {
         !matches!(self, Path::Plain(Plain::Line { .. }))
     }
 
+    /// The curve of a line, conic or spline prepared for certified division
+    /// over `range`.
+    fn smooth(&self, range: (f64, f64), charts: &[Chart]) -> Option<Smooth> {
+        let arc = match self {
+            Path::Plain(Plain::Line { o, d }) => Arc::Line { o: *o, d: *d },
+            Path::Plain(Plain::Conic { o, x, y, .. }) => Arc::Conic {
+                o: *o,
+                x: *x,
+                y: *y,
+            },
+            Path::Section(_) | Path::Smooth(_) => return None,
+        };
+        let angles: Vec<_> = charts.iter().flat_map(Chart::angles).flatten().collect();
+        Smooth::of(arc, range, &angles)
+    }
+
     /// Parameter length of a ring.
     fn period(&self) -> f64 {
         match self {
             Path::Plain(_) => TAU,
             Path::Section(section) => section.period(),
+            Path::Smooth(smooth) => smooth.period(),
         }
     }
 }
@@ -173,6 +214,7 @@ pub(super) fn samples(path: &Path, s: f64, t: f64) -> Vec<(f64, Vec3)> {
     match path {
         Path::Plain(plain) => even_samples(plain, s, t),
         Path::Section(section) => section.samples(s, t),
+        Path::Smooth(smooth) => smooth.samples(s, t),
     }
 }
 
@@ -204,7 +246,10 @@ pub(super) enum EdgeError {
 
 /// What an edge is divided for.
 pub(super) struct Demand<'a> {
+    /// Charts of the faces on analytic surfaces.
     pub charts: &'a [Chart],
+    /// The edge on each of its faces on a spline.
+    pub lanes: &'a [Lane<'a>],
     pub limits: &'a Limits,
     /// Fewest segments of a bounded edge.
     pub least: usize,
@@ -212,6 +257,15 @@ pub(super) struct Demand<'a> {
     pub boost: f64,
     /// Most points allowed.
     pub budget: usize,
+}
+
+impl Demand<'_> {
+    /// Size of the segment over `s..t` as the faces on splines see it.
+    pub fn follow_size(&self, s: f64, t: f64) -> f64 {
+        self.lanes
+            .iter()
+            .fold(0.0, |size, lane| lane.size(s, t).max(size))
+    }
 }
 
 /// Parameters where the curve crosses a seam of `chart`.
@@ -260,12 +314,15 @@ pub(super) fn divide(
     path: &Path,
     ends: Option<[Vec3; 2]>,
     demand: &Demand<'_>,
-) -> Result<Vec<Vec3>, EdgeError> {
+) -> Result<Vec<(f64, Vec3)>, EdgeError> {
     let (t0, t1) = span(edge, path);
     let dense = samples(path, t0, t1);
     let mut cuts = Vec::new();
     for chart in demand.charts {
         crossings(path, &dense, chart, &mut cuts);
+    }
+    for lane in demand.lanes {
+        lane.crossings(&mut cuts);
     }
     cuts.sort_by(f64::total_cmp);
     let ring = ends.is_none();
@@ -290,15 +347,22 @@ pub(super) fn divide(
     }
 
     let parameters = match path {
-        Path::Plain(plain) => divide_plain(plain, &nodes, ends, demand)?,
-        Path::Section(section) => section.divide(&nodes, ends, demand)?,
+        Path::Plain(plain) if demand.lanes.is_empty() => divide_plain(plain, &nodes, ends, demand)?,
+        Path::Plain(_) => {
+            let smooth = path
+                .smooth((t0, t1), demand.charts)
+                .ok_or(EdgeError::Unresolved)?;
+            course::divide(&smooth, &nodes, ends, demand)?
+        }
+        Path::Section(section) => course::divide(&**section, &nodes, ends, demand)?,
+        Path::Smooth(smooth) => course::divide(&**smooth, &nodes, ends, demand)?,
     };
     let inner = if ring {
         &parameters[..parameters.len() - 1]
     } else {
         &parameters[1..parameters.len() - 1]
     };
-    Ok(inner.iter().map(|t| path.eval(*t)).collect())
+    Ok(inner.iter().map(|t| (*t, path.eval(*t))).collect())
 }
 
 /// Division points of a plain curve between consecutive `nodes`, which are

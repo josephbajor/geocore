@@ -5,11 +5,11 @@
 //!
 //! * [`bounds`] / [`bounds_in`] — the tight axis-aligned box of the solid in
 //!   the world frame or in a caller's frame, from the exact extents of every
-//!   face on its analytic carrier (see [`bounds`](mod@bounds)).
+//!   face on its carrier (see [`bounds`](mod@bounds)).
 //! * [`section`] — the cross-section of the solid by a plane as closed
-//!   outlines of line, circle-arc, ellipse-arc and intersection-curve
-//!   pieces in the plane's coordinates, with exact area, perimeter and centroid (see
-//!   [`section`](mod@section)).
+//!   outlines of line, circle-arc, ellipse-arc, intersection-curve and
+//!   spline pieces in the plane's coordinates, with area, perimeter and
+//!   centroid (see [`section`](mod@section)).
 //! * [`ray_cast`] — every contact of a ray with the boundary: entity, point,
 //!   normal, entering, leaving or grazing (see [`ray`]); [`pick`] — the
 //!   vertex, edge or face a selection ray means (see [`mod@pick`]).
@@ -21,9 +21,12 @@
 //! * [`Inquiry`] — a solid prepared once for many of these, and the values
 //!   of its edges, faces and vertices (see [`entity`]).
 //!
-//! Edges may lie on lines, circles, ellipses and general intersection
-//! curves; the last are worked on through a certified polynomial model of
-//! the arc (`ssi::model`), never through sample points.
+//! Edges may lie on lines, circles, ellipses, splines and general
+//! intersection curves; the last are worked on through a certified
+//! polynomial model of the arc (`ssi::model`), never through sample points.
+//! Faces may lie on splines: questions about them are settled by dividing
+//! the parameter domain under interval enclosures until every cell is ruled
+//! out or holds exactly one root or minimum.
 //!
 //! Every decision is either certified with an explicit margin or refused
 //! with a typed [`QueryError`]; nothing is guessed.
@@ -36,6 +39,7 @@ mod contact;
 mod cover;
 mod critical;
 mod cut;
+mod descent;
 pub mod entity;
 mod expansion;
 mod index;
@@ -43,8 +47,12 @@ pub mod nearest;
 mod onface;
 pub mod pick;
 mod pieces;
+mod pierce;
 pub mod ray;
 pub mod section;
+mod skin;
+mod slice;
+mod thread;
 mod track;
 mod tree;
 
@@ -63,7 +71,11 @@ mod tests_occt;
 #[cfg(test)]
 mod tests_ray;
 #[cfg(test)]
+pub(crate) mod tests_region;
+#[cfg(test)]
 mod tests_section;
+#[cfg(test)]
+pub(crate) mod tests_spline;
 #[cfg(test)]
 mod tests_zoo;
 
@@ -111,8 +123,8 @@ pub enum QueryError {
         /// Index of the offending face.
         face: usize,
     },
-    /// A face lies on a spline surface or is bounded by a spline edge;
-    /// inquiries do not cover those yet.
+    /// An edge of a face on a spline surface could not be followed on the
+    /// surface within the guard length.
     SplineCarrier {
         /// Index of the face.
         face: usize,

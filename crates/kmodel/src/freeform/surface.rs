@@ -169,6 +169,13 @@ pub struct Ders<T> {
     pub dd: [[T; 3]; 3],
 }
 
+impl Ders<Iv> {
+    /// Smallest enclosures holding both.
+    pub fn hull(&self, other: &Ders<Iv>) -> Ders<Iv> {
+        join(self, other)
+    }
+}
+
 /// Position and normal with the pole factor split off: `S_u × S_v = λ m`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Local<T> {
@@ -215,6 +222,9 @@ fn derivatives<T: Field>(p: [T; 3], h: &Six<[T; 4]>, second: bool) -> Ders<T> {
     };
     Ders { p, d, dd }
 }
+
+/// Share of a patch below which derivatives are taken over a wider part.
+pub(super) const SLIVER: f64 = 1e-5;
 
 impl Patch {
     fn rate(&self) -> [Iv; 2] {
@@ -293,6 +303,39 @@ impl Patch {
         let near = core::array::from_fn(|k| place[k] - c[k]);
         let ders = derivatives(near, &net.about(c).hulls(widths(uv), count), second);
         Ders { p: place, ..ders }
+    }
+
+    /// The net over a box in the coordinates along three axes.
+    fn turned(&self, uv: [Iv; 2], axes: &[[Iv; 3]; 3]) -> Net {
+        let mut net = self.net.restrict(self.window(uv));
+        for h in &mut net.c {
+            let x = *h;
+            for (k, a) in axes.iter().enumerate() {
+                h[k] = x[0] * a[0] + x[1] * a[1] + x[2] * a[2];
+            }
+        }
+        net
+    }
+
+    /// [`Patch::over`] in the coordinates along three axes: components along
+    /// an axis nearly normal to the surface stay as small as they are.
+    fn over_along(&self, uv: [Iv; 2], axes: &[[Iv; 3]; 3]) -> Ders<Iv> {
+        let net = self.turned(uv, axes);
+        let place = net.box_of();
+        let c = place.map(|x| Iv::pt(x.mid()));
+        let near = core::array::from_fn(|k| place[k] - c[k]);
+        let ders = derivatives(near, &net.about(c).hulls(widths(uv), 6), true);
+        Ders { p: place, ..ders }
+    }
+
+    /// Bernstein coefficients, the second parameter fastest, of
+    /// `(n · S − level) w`, whose zeros are the patch's points on a plane;
+    /// with the degrees.
+    pub fn heights(&self, n: Vec3, level: f64) -> ([usize; 2], Vec<Iv>) {
+        let n = point(n);
+        let level = Iv::pt(level);
+        let height = |h: &H| h[0] * n[0] + h[1] * n[1] + h[2] * n[2] - level * h[3];
+        (self.net.n, self.net.c.iter().map(height).collect())
     }
 
     /// Position and reduced normal over a parameter box inside the patch.
@@ -788,6 +831,66 @@ impl SplineSurface {
             d: [[Iv::WHOLE; 3]; 2],
             dd: [[Iv::WHOLE; 3]; 3],
         })
+    }
+
+    /// [`SplineSurface::over`] for boxes of any size: the derivatives over a
+    /// sliver of a patch, whose differences would drown in rounding, are
+    /// taken over a wider part of the patch.
+    pub fn enclose(&self, uv: [Iv; 2], second: bool) -> Ders<Iv> {
+        let cells = [0, 1].map(|k| (self.cell_at(k, uv[k].lo()), self.cell_at(k, uv[k].hi())));
+        let mut out: Option<Ders<Iv>> = None;
+        for i in cells[0].0..=cells[0].1 {
+            for j in cells[1].0..=cells[1].1 {
+                let patch = &self.patches[self.patch_index([i, j])];
+                let within = |x: f64, k: usize| x.max(patch.a[k]).min(patch.b[k]);
+                let part = [0, 1].map(|k| Iv::new(within(uv[k].lo(), k), within(uv[k].hi(), k)));
+                let next = if part.iter().all(|x| x.width() == 0.0) {
+                    patch.ders(part, second)
+                } else {
+                    let wide = [0, 1].map(|k| {
+                        let least = SLIVER * (patch.b[k] - patch.a[k]);
+                        if part[k].width() >= least {
+                            return part[k];
+                        }
+                        let x = part[k].inflate(0.5 * least);
+                        Iv::new(within(x.lo(), k), within(x.hi(), k))
+                    });
+                    let ders = patch.over(wide, second);
+                    if wide == part {
+                        ders
+                    } else {
+                        Ders {
+                            p: patch.net.restrict(patch.window(part)).box_of(),
+                            ..ders
+                        }
+                    }
+                };
+                out = Some(out.map_or(next, |old| join(&old, &next)));
+            }
+        }
+        out.unwrap_or(Ders {
+            p: [Iv::WHOLE; 3],
+            d: [[Iv::WHOLE; 3]; 2],
+            dd: [[Iv::WHOLE; 3]; 3],
+        })
+    }
+
+    /// [`SplineSurface::enclose`] with second derivatives in the coordinates
+    /// along three axes, for a box inside one patch.
+    pub fn enclose_along(&self, uv: [Iv; 2], axes: &[Vec3; 3]) -> Ders<Iv> {
+        let axes = axes.map(point);
+        let at = [0, 1].map(|k| self.cell_at(k, uv[k].mid()));
+        let patch = &self.patches[self.patch_index(at)];
+        let within = |x: f64, k: usize| x.max(patch.a[k]).min(patch.b[k]);
+        let part = [0, 1].map(|k| Iv::new(within(uv[k].lo(), k), within(uv[k].hi(), k)));
+        let wide = [0, 1].map(|k| {
+            let x = part[k].inflate(0.5 * SLIVER * (patch.b[k] - patch.a[k]));
+            Iv::new(within(x.lo(), k), within(x.hi(), k))
+        });
+        Ders {
+            p: patch.turned(part, &axes).box_of(),
+            ..patch.over_along(wide, &axes)
+        }
     }
 
     /// The image under a point map. When the map reverses orientation the

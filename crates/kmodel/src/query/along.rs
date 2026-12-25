@@ -11,7 +11,7 @@
 
 use super::cover::{Cover, cover_cells};
 use super::critical::{Conic, FLOOR, Nappe, Out, Skeleton, circle_feet, cone_feet, each_cell};
-use crate::ssi::model::Model;
+use super::track::Strand;
 use crate::ssi::num::{Iv, JV, Jet, Num, jcross, jdot, jvec};
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -80,7 +80,7 @@ impl Measure<'_> {
 
 /// Critical pairs of the curve (first in `out`) with another skeleton;
 /// pairs farther apart than `within` may be left out.
-pub(super) fn section_pairs(out: &mut Out<'_>, m: &Model, other: &Skeleton, within: f64) {
+pub(super) fn section_pairs(out: &mut Out<'_>, m: &Strand, other: &Skeleton, within: f64) {
     match other {
         Skeleton::Point(p) => {
             let zero = Vec3::new(0.0, 0.0, 0.0);
@@ -128,7 +128,7 @@ pub(super) fn section_pairs(out: &mut Out<'_>, m: &Model, other: &Skeleton, with
 
 fn search(
     out: &mut Out<'_>,
-    m: &Model,
+    m: &Strand,
     measure: &Measure<'_>,
     within: f64,
     visit: impl FnMut(&mut Out<'_>, f64, f64) -> Option<f64>,

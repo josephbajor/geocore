@@ -70,6 +70,38 @@ impl Form {
         })
     }
 
+    /// The form of an analytic surface in the kernel's internal class; for a
+    /// cone the nappe on which the signed radius has the sign `nappe`.
+    pub fn of_class(surface: &crate::geom::Surface, nappe: f64) -> Form {
+        use crate::geom::Surface;
+        let v = |p: Point3| p.to_array().map(Iv::pt);
+        let frame = surface.frame();
+        let mut axes = [v(frame.x), v(frame.y), v(frame.z)];
+        let kind = match *surface {
+            Surface::Plane(_) => Kind::Plane,
+            Surface::Cyl(_, r) => Kind::Cylinder { r: Iv::pt(r) },
+            Surface::Cone(k) => {
+                // Seen from below the other nappe is the modelled one.
+                axes[2] = v(frame.z * nappe);
+                Kind::Cone {
+                    r: Iv::pt(nappe * k.r),
+                    sin: Iv::pt(k.sa),
+                    cos: Iv::pt(k.ca),
+                }
+            }
+            Surface::Sphere(_, r) => Kind::Sphere { r: Iv::pt(r) },
+            Surface::Torus(_, major, minor) => Kind::Torus {
+                major: Iv::pt(major),
+                minor: Iv::pt(minor),
+            },
+        };
+        Form {
+            o: v(frame.o),
+            axes,
+            kind,
+        }
+    }
+
     fn local<T: Ring>(&self, p: [T; 3]) -> [T; 3] {
         let d: [T; 3] = core::array::from_fn(|k| p[k] - T::of(self.o[k]));
         self.axes

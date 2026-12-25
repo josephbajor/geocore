@@ -381,7 +381,7 @@ pub use properties::{
 pub use query::{
     BodyBounds, BodyBoundsOutcome, BodyBoundsRefusal, BodyBoundsRequest, PlaneSection,
     PlaneSectionCurve, PlaneSectionOutcome, PlaneSectionPiece, PlaneSectionRefusal,
-    PlaneSectionRegion, PlaneSectionRequest,
+    PlaneSectionRegion, PlaneSectionRequest, PlaneSectionSpline,
 };
 pub use section::{
     BodySectionBudgetProfile, BodySectionGraph, CertifiedSectionPeriodicFaceEmbedding,

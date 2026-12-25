@@ -28,14 +28,12 @@
 use super::along::section_pairs;
 use super::cover::{Angles, Cover, Trig, along, cover};
 use super::index::{EdgeData, FaceData};
-use super::track::Track;
+use super::track::{Strand, Track};
 use crate::geom::{ConeG, Curve, Fr, Surface, TAU};
 use crate::numeric::{ipt, ispan, isqrt};
-use crate::ssi::model::Model;
 use kcore::interval::Interval;
 use kcore::math::{atan2, sincos};
 use kgeom::vec::Vec3;
-use std::sync::Arc;
 
 /// Half-width, in length along the curve, at which critical parameters are
 /// taken as located.
@@ -144,8 +142,8 @@ pub(super) enum Skeleton {
         n: Vec3,
     },
     Cone(Nappe),
-    /// An arc of an intersection curve.
-    Section(Arc<Model>),
+    /// An arc of an intersection curve or a spline.
+    Section(Strand),
 }
 
 /// A carrier as the points at distance `r` from its skeleton.
@@ -184,8 +182,9 @@ impl Carrier {
         }
     }
 
-    pub(super) fn face(f: &FaceData) -> Carrier {
-        let (skeleton, r) = match f.surf {
+    /// `None` for a spline, which has no skeleton.
+    pub(super) fn face(f: &FaceData) -> Option<Carrier> {
+        let (skeleton, r) = match *f.surf.plain()? {
             Surface::Plane(fr) => (Skeleton::Plane { o: fr.o, n: fr.z }, 0.0),
             Surface::Cyl(fr, r) => (Skeleton::Line { o: fr.o, d: fr.z }, r),
             Surface::Sphere(fr, r) => (Skeleton::Point(fr.o), r),
@@ -201,7 +200,7 @@ impl Carrier {
                 small,
             ),
         };
-        Carrier { skeleton, r }
+        Some(Carrier { skeleton, r })
     }
 }
 

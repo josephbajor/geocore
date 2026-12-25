@@ -613,7 +613,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 }
 
 /// Level of index `k` in a binary hierarchy; zero is on top.
-fn level(k: usize) -> u32 {
+pub(super) fn level(k: usize) -> u32 {
     if k == 0 {
         usize::BITS
     } else {

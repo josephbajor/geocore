@@ -2,14 +2,26 @@
 //! directed uses.
 
 use super::QueryError;
+use super::skin::Skin;
+use super::thread::Thread;
+use super::track::Strand;
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
+use crate::freeform::arc;
+use crate::freeform::trace::trace;
 use crate::geom::finite3;
+use crate::numeric::EPS_OFF;
 use crate::ssi::model::Model;
 use kcore::math::sincos;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 use std::cell::RefCell;
 use std::sync::Arc;
+
+/// Farthest an edge may run from a spline surface it lies on: a point off
+/// the edge by the guard length is then on the same side of its path there.
+const BESIDE: f64 = 0.5 * EPS_OFF;
+/// Distance from the edge the paths are brought to where they can.
+const AIM: f64 = 1e-9;
 
 /// One edge carrier as an explicit parametric curve.
 #[derive(Debug, Clone)]
@@ -30,8 +42,8 @@ pub(crate) enum Piece3 {
         /// Vector at `t = π/2`.
         b: Vec3,
     },
-    /// An arc of a general intersection curve.
-    Section(Arc<Model>),
+    /// An arc of a general intersection curve or of a spline.
+    Section(Strand),
 }
 
 impl Piece3 {
@@ -114,11 +126,12 @@ impl Use {
     }
 }
 
-/// The edges of a form as pieces. The model of an intersection curve is
-/// built once however many faces use it.
+/// The edges of a form as pieces. The polynomials of an intersection
+/// curve or a spline are prepared once however many faces use it.
 pub(crate) struct Pieces<'a> {
     brep: &'a Brep,
-    models: RefCell<Vec<Option<Arc<Model>>>>,
+    models: RefCell<Vec<Option<Strand>>>,
+    skins: RefCell<Vec<Option<Arc<Skin>>>>,
 }
 
 impl<'a> Pieces<'a> {
@@ -126,19 +139,24 @@ impl<'a> Pieces<'a> {
         Pieces {
             brep,
             models: RefCell::new(vec![None; brep.edges.len()]),
+            skins: RefCell::new(vec![None; brep.faces.len()]),
         }
     }
 
-    /// With the models some of the edges already have.
+    /// With what some of the edges and faces were prepared to already.
     pub(crate) fn with(
         brep: &'a Brep,
-        models: impl IntoIterator<Item = Option<Arc<Model>>>,
+        models: impl IntoIterator<Item = Option<Strand>>,
+        skins: impl IntoIterator<Item = Option<Arc<Skin>>>,
     ) -> Pieces<'a> {
-        let mut models: Vec<Option<Arc<Model>>> = models.into_iter().collect();
+        let mut skins: Vec<Option<Arc<Skin>>> = skins.into_iter().collect();
+        skins.resize(brep.faces.len(), None);
+        let mut models: Vec<Option<Strand>> = models.into_iter().collect();
         models.resize(brep.edges.len(), None);
         Pieces {
             brep,
             models: RefCell::new(models),
+            skins: RefCell::new(skins),
         }
     }
 
@@ -152,9 +170,6 @@ impl<'a> Pieces<'a> {
         let invalid = QueryError::InvalidForm { face };
         let edge = self.brep.edges.get(index).ok_or(invalid.clone())?;
         let curve = self.brep.curves.get(edge.curve.0).ok_or(invalid.clone())?;
-        if matches!(curve, BrepCurve::Spline(_)) {
-            return Err(QueryError::SplineCarrier { face });
-        }
         let (range, ring) = match edge.span {
             EdgeSpan::Ring => ((0.0, curve.period().ok_or(invalid.clone())?), true),
             EdgeSpan::Bounded { range, .. } => (range, false),
@@ -162,12 +177,23 @@ impl<'a> Pieces<'a> {
         if !(range.0.is_finite() && range.1.is_finite() && range.0 < range.1) {
             return Err(invalid);
         }
-        let piece = if let BrepCurve::Intersection(c) = curve {
-            let model = &mut self.models.borrow_mut()[index];
-            if model.is_none() {
-                *model = Model::new(c, range, ring).map(Arc::new);
+        let piece = if let BrepCurve::Intersection(_) | BrepCurve::Spline(_) = curve {
+            let strand = &mut self.models.borrow_mut()[index];
+            if strand.is_none() {
+                *strand = match curve {
+                    BrepCurve::Spline(handle) => self
+                        .brep
+                        .splines
+                        .curve(*handle)
+                        .and_then(|c| Thread::new(c, range, ring))
+                        .map(|t| Strand::Thread(Arc::new(t))),
+                    BrepCurve::Intersection(c) => {
+                        Model::new(c, range, ring).map(|m| Strand::Model(Arc::new(m)))
+                    }
+                    _ => None,
+                };
             }
-            model.clone().map(Piece3::Section)
+            strand.clone().map(Piece3::Section)
         } else {
             Piece3::of(curve)
         };
@@ -179,6 +205,40 @@ impl<'a> Pieces<'a> {
         })
     }
 
+    /// Face `face`, which lies on a spline surface, prepared; its edges are
+    /// followed on the surface.
+    pub(crate) fn skin(&self, face: usize) -> Result<Arc<Skin>, QueryError> {
+        let invalid = QueryError::InvalidForm { face };
+        if let Some(Some(skin)) = self.skins.borrow().get(face) {
+            return Ok(skin.clone());
+        }
+        let f = self.brep.faces.get(face).ok_or(invalid.clone())?;
+        let Some(BrepSurface::Spline(handle)) = self.brep.surfaces.get(f.surface.0) else {
+            return Err(invalid);
+        };
+        let splines = &self.brep.splines;
+        let surface = splines.surface(*handle).ok_or(invalid.clone())?;
+        let mut loops = Vec::with_capacity(f.loops.len());
+        for lp in &f.loops {
+            let mut chain = Vec::with_capacity(lp.uses.len());
+            for u in &lp.uses {
+                let piece = self.edge(u.edge.0, face)?;
+                let carrier = &self.brep.curves[self.brep.edges[u.edge.0].curve.0];
+                let arc = arc::Arc::of(carrier, splines).ok_or(invalid.clone())?;
+                let traced = trace(surface, &arc, piece.range, BESIDE, AIM)
+                    .map_err(|_| QueryError::SplineCarrier { face })?;
+                chain.push((traced, u.sense == Sense::Forward));
+            }
+            loops.push(chain);
+        }
+        let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
+        let skin = Skin::new(surface.clone(), sign, &loops)
+            .map(Arc::new)
+            .ok_or(invalid)?;
+        self.skins.borrow_mut()[face] = Some(skin.clone());
+        Ok(skin)
+    }
+
     /// The loops of face `face` as directed uses.
     pub(crate) fn loops(&self, face: usize) -> Result<Vec<Vec<Use>>, QueryError> {
         let f = self
@@ -186,9 +246,6 @@ impl<'a> Pieces<'a> {
             .faces
             .get(face)
             .ok_or(QueryError::InvalidForm { face })?;
-        if let Some(BrepSurface::Spline(_)) = self.brep.surfaces.get(f.surface.0) {
-            return Err(QueryError::SplineCarrier { face });
-        }
         f.loops
             .iter()
             .map(|lp| {
@@ -213,9 +270,8 @@ pub(crate) fn face_surface(b: &Brep, face: usize) -> Result<(BrepSurface, f64), 
         .surfaces
         .get(f.surface.0)
         .ok_or(QueryError::InvalidForm { face })?;
-    if matches!(s, BrepSurface::Spline(_)) {
-        return Err(QueryError::SplineCarrier { face });
+    if !matches!(s, BrepSurface::Spline(_)) {
+        crate::geom::Surface::of(s).ok_or(QueryError::InvalidForm { face })?;
     }
-    crate::geom::Surface::of(s).ok_or(QueryError::InvalidForm { face })?;
     Ok((*s, if f.sense == Sense::Forward { 1.0 } else { -1.0 }))
 }

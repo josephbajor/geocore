@@ -11,8 +11,9 @@
 //! gap between two contacts is classified.
 
 use super::contact::{Contact, Kind, contacts};
-use super::index::{Inquiry, Item, Place};
+use super::index::{Inquiry, Item, Place, Sheet};
 use super::nearest::admit;
+use super::pierce;
 use super::track::Track;
 use super::tree::margin;
 use super::{Entity, QueryError};
@@ -135,7 +136,11 @@ impl Inquiry {
 
     fn face_contacts(&self, face: usize, o: Vec3, d: Vec3, range: (f64, f64)) -> Vec<Contact> {
         let f = &self.faces[face];
-        contacts(&f.surf, f.nappe, &Track::Plain(Curve::Line { o, d }), range)
+        let ray = Track::Plain(Curve::Line { o, d });
+        match &f.surf {
+            Sheet::Plain(surf) => contacts(surf, f.nappe, &ray, range),
+            Sheet::Spline(skin) => pierce::contacts(skin, &ray, range),
+        }
     }
 
     /// Whether the stretch `span` of the line stays off the edges of a

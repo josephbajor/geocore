@@ -232,7 +232,7 @@ fn carrier(surface: &BrepSurface) -> (Kind, Fr) {
             },
             Fr::of(torus.frame()),
         ),
-        // Refused by `tessellate` before any chart is made.
+        // Such faces have a chart of their own, see `super::spline`.
         BrepSurface::Spline(_) => (Kind::Plane, Fr::of(&kgeom::frame::Frame::world())),
     }
 }
@@ -854,7 +854,7 @@ fn sphere_step(radius: f64, limits: &Limits) -> f64 {
 /// triangle, from enclosures of its squared sides and of four times its
 /// squared area: the lesser of the circumradius and the longest side over
 /// `sqrt 3`.
-fn disc_radius_sq(a: Interval, b: Interval, c: Interval, area: Interval) -> f64 {
+pub(super) fn disc_radius_sq(a: Interval, b: Interval, c: Interval, area: Interval) -> f64 {
     let quick = a.hi().max(b.hi()).max(c.hi()) / 3.0 * GUARD;
     let product = a * b * c;
     product
@@ -866,16 +866,21 @@ fn disc_radius_sq(a: Interval, b: Interval, c: Interval, area: Interval) -> f64 
 /// Whether the facet normal of `t` has a certified positive component along
 /// each of the corner normals.
 pub(super) fn facing(t: &[Corner; 3], normals: &[Vec3; 3]) -> bool {
-    let (a, b) = (t[1].p - t[0].p, t[2].p - t[0].p);
+    facing_points(&t.map(|c| c.p), normals)
+}
+
+/// [`facing`] for the triangle's points.
+pub(super) fn facing_points(t: &[Vec3; 3], normals: &[Vec3; 3]) -> bool {
+    let (a, b) = (t[1] - t[0], t[2] - t[0]);
     let cross = a.cross(b);
     // Rounding of the differences and of the determinant.
-    let size = t.iter().map(|c| c.p.norm()).fold(0.0, f64::max);
+    let size = t.iter().map(|p| p.norm()).fold(0.0, f64::max);
     let (la, lb) = (a.norm(), b.norm());
     let error = 1e-15 * (la * lb + size * (la + lb));
     if normals.iter().all(|n| cross.dot(*n) > 2.0 * error) {
         return true;
     }
-    let exact = IVec3::diff(t[1].p, t[0].p).cross(IVec3::diff(t[2].p, t[0].p));
+    let exact = IVec3::diff(t[1], t[0]).cross(IVec3::diff(t[2], t[0]));
     // The normals themselves are rounded: ask for a margin above that.
     let margin = 1e-14 * isqrt(exact.norm2()).hi();
     normals

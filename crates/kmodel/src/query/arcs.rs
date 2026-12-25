@@ -11,8 +11,8 @@
 use super::cover::{Angles, Trig, along};
 use super::critical::{Conic, Pair, Skeleton};
 use super::nearest::{Search, Side};
+use super::track::Strand;
 use crate::numeric::{EPS_ON, IVec3, ipt, ispan};
-use crate::ssi::model::Model;
 use crate::ssi::num::Iv;
 use kcore::interval::Interval;
 use kgeom::vec::Vec3;
@@ -32,7 +32,7 @@ enum Arc<'a> {
         parts: Box<[[Trig; 3]; 2]>,
     },
     Section {
-        model: &'a Model,
+        model: &'a Strand,
         origin: Vec3,
         axes: [Vec3; 3],
     },

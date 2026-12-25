@@ -7,21 +7,24 @@
 //! coincidence threshold the point *is* that vertex or edge, inside the
 //! guard band it is [`Place::Unsure`]. A point certified away from the whole
 //! boundary is then located by a path along the carrier
-//! ([`super::onface`]).
+//! ([`super::onface`]), on a spline in its parameter plane
+//! ([`super::skin`]).
 
 use super::bounds::{Bounds, critical_points, edge_extremes, tight};
 use super::onface::{Membership, locate};
 use super::pieces::{Piece3, Pieces, Use, face_surface};
+use super::skin::Skin;
 use super::track::Track;
 use super::tree::FaceTree;
 use super::{Entity, QueryError, finite_frame};
-use crate::brep::{Brep, EdgeIx, EdgeSpan, FaceIx, VertexIx};
+use crate::brep::{Brep, BrepSurface, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::geom::{Curve, Surface, finite3};
 use crate::numeric::{EPS_OFF, EPS_ON, Mag, mag, point_distance};
 use kgeom::aabb::Aabb3;
 use kgeom::bvh::AabbBvh;
 use kgeom::frame::Frame;
 use kgeom::vec::Vec3;
+use std::sync::Arc;
 
 /// Largest coordinate magnitude admitted: beyond it one unit in the last
 /// place is no longer far below the coincidence threshold.
@@ -44,11 +47,54 @@ pub(super) struct EdgeData {
     pub bbox: Aabb3,
 }
 
+/// A face's carrier.
+#[derive(Debug, Clone)]
+pub(super) enum Sheet {
+    /// Analytic.
+    Plain(Surface),
+    /// A spline, with the face's edges followed on it.
+    Spline(Arc<Skin>),
+}
+
+impl Sheet {
+    /// The analytic carrier.
+    pub(super) fn plain(&self) -> Option<&Surface> {
+        match self {
+            Sheet::Plain(s) => Some(s),
+            Sheet::Spline(_) => None,
+        }
+    }
+
+    /// The point of the carrier nearest to `p`, a point close to it.
+    pub(super) fn project(&self, p: Vec3) -> Vec3 {
+        match self {
+            Sheet::Plain(s) => s.project(p),
+            Sheet::Spline(s) => s.surface().eval(s.foot(p).0),
+        }
+    }
+
+    /// Unit natural normal at a point of the carrier.
+    pub(super) fn normal_at(&self, p: Vec3) -> Vec3 {
+        match self {
+            Sheet::Plain(s) => s.normal_at(p),
+            Sheet::Spline(s) => s.normal(s.foot(p).0),
+        }
+    }
+
+    /// Some point of the carrier: the origin of an analytic one's frame.
+    pub(super) fn anchor(&self) -> Vec3 {
+        match self {
+            Sheet::Plain(s) => s.frame().o,
+            Sheet::Spline(s) => s.surface().eval(s.root().middle()),
+        }
+    }
+}
+
 /// One face.
 #[derive(Debug, Clone)]
 pub(super) struct FaceData {
     /// Carrier.
-    pub surf: Surface,
+    pub surf: Sheet,
     /// Outward normal relative to the natural normal.
     pub sign: f64,
     /// For a cone, the sign of the signed radius on the face's nappe.
@@ -115,6 +161,10 @@ impl Inquiry {
             self.edges.iter().map(|e| match &e.curve {
                 Track::Section(model) => Some(model.clone()),
                 Track::Plain(_) => None,
+            }),
+            self.faces.iter().map(|f| match &f.surf {
+                Sheet::Spline(skin) => Some(skin.clone()),
+                Sheet::Plain(_) => None,
             }),
         )
     }
@@ -232,7 +282,7 @@ impl Inquiry {
         if !f.bbox.inflated(EPS_OFF).contains(p) {
             return Place::Outside;
         }
-        if let Surface::Cone(c) = f.surf
+        if let Sheet::Plain(Surface::Cone(c)) = &f.surf
             && c.srad(c.f.local(p).z) * f.nappe <= 0.0
         {
             return Place::Outside;
@@ -253,7 +303,11 @@ impl Inquiry {
         if let Some(e) = found {
             return Place::Edge(e);
         }
-        match locate(&f.surf, f.sign, &f.loops, p, EPS_ON) {
+        let found = match &f.surf {
+            Sheet::Plain(surf) => locate(surf, f.sign, &f.loops, p, EPS_ON),
+            Sheet::Spline(skin) => skin.member(skin.foot(p).0),
+        };
+        match found {
             Membership::In => Place::Interior,
             Membership::Out => Place::Outside,
             Membership::Unknown => Place::Unsure,
@@ -261,7 +315,8 @@ impl Inquiry {
     }
 
     /// Bounds of `d·x` over a face; tight unless the face's carrier is a
-    /// sphere or torus, whose own extremes count wherever they lie.
+    /// sphere or torus, whose own extremes count wherever they lie, or a
+    /// spline, of which boxes around its parts count.
     pub(super) fn span_along(&self, face: usize, d: Vec3) -> (f64, f64) {
         let f = &self.faces[face];
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -270,10 +325,19 @@ impl Inquiry {
             low = low.min(s.0);
             high = high.max(s.1);
         }
-        for p in critical_points(&f.surf, d) {
-            let s = d.dot(p);
-            low = low.min(s);
-            high = high.max(s);
+        match &f.surf {
+            Sheet::Plain(surf) => {
+                for p in critical_points(surf, d) {
+                    let s = d.dot(p);
+                    low = low.min(s);
+                    high = high.max(s);
+                }
+            }
+            Sheet::Spline(skin) => {
+                let s = skin.span_along(d);
+                low = low.min(s.0);
+                high = high.max(s.1);
+            }
         }
         (low, high)
     }
@@ -361,8 +425,20 @@ fn prepare_face(
 ) -> Result<FaceData, QueryError> {
     let invalid = QueryError::InvalidForm { face };
     let (surface, sign) = face_surface(b, face)?;
-    let surf = Surface::of(&surface).ok_or(invalid.clone())?;
     let loops = pieces.loops(face)?;
+    if let BrepSurface::Spline(_) = surface {
+        let skin = pieces.skin(face)?;
+        let uses = b.faces[face].loops.iter().flat_map(|lp| &lp.uses);
+        return Ok(FaceData {
+            bbox: skin.bbox(),
+            surf: Sheet::Spline(skin),
+            sign,
+            nappe: 1.0,
+            loops,
+            edges: uses.map(|u| u.edge.0).collect(),
+        });
+    }
+    let surf = Surface::of(&surface).ok_or(invalid.clone())?;
     if loops.is_empty() && !surf.is_closed() || loops.iter().any(Vec::is_empty) {
         return Err(invalid);
     }
@@ -399,7 +475,7 @@ fn prepare_face(
         }
     }
     Ok(FaceData {
-        surf,
+        surf: Sheet::Plain(surf),
         sign,
         nappe,
         loops,

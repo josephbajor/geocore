@@ -471,31 +471,10 @@ fn consumers_without_spline_support_refuse() {
             Err(BooleanError::InvalidOperand { .. })
         ));
     }
-    let options = crate::tess::TessOptions {
-        chord_tol: 0.1,
-        angle_tol: None,
-        max_edge_len: None,
-        max_triangles: 1000,
-    };
-    assert!(crate::tess::tessellate(&brep, &options).is_err());
     assert!(crate::offset::offset_faces(&brep, &[(FaceIx(0), 0.1)]).is_err());
     assert!(crate::resurface::resurface(&brep, &[]).is_err());
     let chamfer = crate::blend::EdgeBlend::Chamfer { distance: 0.1 };
     assert!(crate::blend::blend_edges(&brep, &[EdgeIx(0)], chamfer).is_err());
-    for index in 0..COUNT {
-        use crate::query::{Inquiry, QueryError, bounds, section};
-        let Solid { name, brep, .. } = fixture(index, &Frame::world());
-        for refused in [
-            bounds(&brep).map(|_| ()),
-            section(&brep, &frames()[1]).map(|_| ()),
-            Inquiry::new(&brep).map(|_| ()),
-        ] {
-            assert!(
-                matches!(refused, Err(QueryError::SplineCarrier { .. })),
-                "{name}: {refused:?}"
-            );
-        }
-    }
     assert!(matches!(
         crate::embed::check_embedding(&brep, Tolerances::default()),
         Err(crate::embed::EmbedError::Indeterminate(i))

@@ -193,7 +193,7 @@ impl PlaneSectionRequest {
 /// An arc of a section outline that is no line, circle or ellipse: the
 /// plane's intersection with a cone, a torus or, along an edge, with any
 /// surface. It is evaluated exactly, not approximated.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaneSectionCurve {
     piece: OutlinePiece,
     surfaces: [Option<SurfaceKind>; 2],
@@ -217,10 +217,30 @@ impl PlaneSectionCurve {
     }
 }
 
+/// An arc of a section outline on a spline: where the plane cuts a spline
+/// face, a curve within the kernel's coincidence threshold of the section,
+/// or an edge on a spline in the plane.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaneSectionSpline {
+    piece: OutlinePiece,
+}
+
+impl PlaneSectionSpline {
+    /// Point at fraction `s ∈ [0, 1]` of the arc's parameter range.
+    pub fn point_at(&self, s: f64) -> Point2 {
+        self.piece.point_at(s)
+    }
+
+    /// Arc length.
+    pub fn length(&self) -> f64 {
+        self.piece.length()
+    }
+}
+
 /// One piece of a section outline in the plane's `(x, y)` coordinates.
-// Plain `Copy` values, like the neutral form's curves.
+// Plain values, like the neutral form's curves.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum PlaneSectionPiece {
     /// Straight piece.
@@ -260,6 +280,8 @@ pub enum PlaneSectionPiece {
     },
     /// Arc of a general intersection curve.
     Intersection(PlaneSectionCurve),
+    /// Arc of a spline.
+    Spline(PlaneSectionSpline),
 }
 
 impl PlaneSectionPiece {
@@ -269,10 +291,13 @@ impl PlaneSectionPiece {
             OutlinePiece::Intersection { ref curve, .. } => {
                 let (a, b) = curve.surfaces();
                 Self::Intersection(PlaneSectionCurve {
-                    piece: *piece,
+                    piece: piece.clone(),
                     surfaces: [SurfaceKind::of(&a), SurfaceKind::of(&b)],
                 })
             }
+            OutlinePiece::Spline { .. } => Self::Spline(PlaneSectionSpline {
+                piece: piece.clone(),
+            }),
             OutlinePiece::Line { start, end } => Self::Line { start, end },
             OutlinePiece::Arc {
                 center,
@@ -502,8 +527,8 @@ impl Part<'_> {
     }
 
     /// The section of one solid by a plane: closed outlines of line,
-    /// circle-arc, ellipse-arc and intersection-curve pieces in the plane's
-    /// coordinates, with area, perimeter and centroid.
+    /// circle-arc, ellipse-arc, intersection-curve and spline pieces in the
+    /// plane's coordinates, with area, perimeter and centroid.
     ///
     /// The outline is traced on the solid: where the plane cuts each face's
     /// surface, between the points where it passes the face's edges. The

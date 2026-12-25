@@ -32,6 +32,17 @@ pub struct Piece {
 }
 
 impl Piece {
+    /// The piece with the component along `d` as each of its coordinates.
+    fn turned(&self, d: Vec3) -> Piece {
+        let d = d.to_array().map(Iv::pt);
+        let mut out = self.clone();
+        for h in &mut out.c {
+            let x = h[0] * d[0] + h[1] * d[1] + h[2] * d[2];
+            *h = [x, x, x, h[3]];
+        }
+        out
+    }
+
     /// The local parameter in `[0, 1]` of a curve parameter.
     pub fn local<T: Ring>(&self, t: T) -> T {
         local(t, self.a, self.b)
@@ -344,6 +355,91 @@ impl SplineCurve {
             last.1 = hi;
         }
         out
+    }
+
+    /// [`SplineCurve::spans`] found from the piece holding `lo` on, at a cost
+    /// that depends only on the number of spans returned. A range beyond the
+    /// domain of an open curve belongs to its end pieces.
+    pub fn spans_from(&self, (lo, hi): (f64, f64)) -> Vec<(f64, f64, usize, f64)> {
+        let width = self.domain().1 - self.domain().0;
+        let mut index = self.piece_at(lo);
+        let mut turn = self.turns(lo);
+        let mut out = Vec::new();
+        let mut at = lo;
+        loop {
+            let last = !self.closed && index + 1 == self.pieces.len();
+            let end = self.pieces[index].b + turn * width;
+            if last || end >= hi || at >= hi || out.len() > 3 * self.pieces.len() {
+                out.push((at, hi, index, turn));
+                return out;
+            }
+            if end > at {
+                out.push((at, end, index, turn));
+                at = end;
+            }
+            index += 1;
+            if index == self.pieces.len() {
+                index = 0;
+                turn += 1.0;
+            }
+        }
+    }
+
+    /// [`SplineCurve::over`] at a cost that depends only on the number of
+    /// pieces the interval meets.
+    pub fn enclose(&self, t: Iv) -> [[Iv; 3]; 3] {
+        self.enclose_in(t, None)
+    }
+
+    /// Value and two derivatives of `d · P` over a parameter interval, with
+    /// the cancellation between the coordinates carried out first.
+    pub fn enclose_along(&self, t: Iv, d: Vec3) -> [Iv; 3] {
+        self.enclose_in(t, Some(d)).map(|x| x[0])
+    }
+
+    /// [`SplineCurve::enclose`], or in place of the coordinates the
+    /// component along `d`, three times.
+    fn enclose_in(&self, t: Iv, d: Option<Vec3>) -> [[Iv; 3]; 3] {
+        let width = Iv::pt(self.domain().1) - Iv::pt(self.domain().0);
+        let mut out: Option<[[Iv; 3]; 3]> = None;
+        for (a, b, index, turn) in self.spans_from((t.lo(), t.hi())) {
+            let turned = d.map(|d| self.pieces[index].turned(d));
+            let piece = turned.as_ref().unwrap_or(&self.pieces[index]);
+            let on = |t: f64| {
+                if turn == 0.0 {
+                    Iv::pt(t)
+                } else {
+                    Iv::pt(t) - Iv::pt(turn) * width
+                }
+            };
+            let lo = on(a).lo().clamp(piece.a, piece.b);
+            let hi = on(b).hi().clamp(piece.a, piece.b);
+            let least = super::surface::SLIVER * (piece.b - piece.a);
+            let part = if hi - lo >= least {
+                piece.over(Iv::new(lo, hi))
+            } else if lo < hi {
+                // Differences over a sliver would drown in rounding.
+                let wide = Iv::new(
+                    (lo - 0.5 * least).max(piece.a),
+                    (hi + 0.5 * least).min(piece.b),
+                );
+                let second = piece.over(wide)[2];
+                let m = 0.5 * (lo + hi);
+                let away = Iv::new(lo, hi) - Iv::pt(m);
+                let slope = project(&piece.homogeneous(Iv::pt(m)))[1];
+                let first = core::array::from_fn(|k| slope[k] + second[k] * away);
+                [piece.over(Iv::new(lo, hi))[0], first, second]
+            } else {
+                project(&piece.homogeneous(Iv::pt(lo)))
+            };
+            out = Some(match out {
+                None => part,
+                Some(old) => {
+                    core::array::from_fn(|d| core::array::from_fn(|k| old[d][k].hull(part[d][k])))
+                }
+            });
+        }
+        out.unwrap_or([[Iv::WHOLE; 3]; 3])
     }
 
     /// Enclosure of position and two derivatives over a parameter interval.

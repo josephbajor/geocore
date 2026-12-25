@@ -307,7 +307,7 @@ pub(super) fn shapes() -> Vec<Shape> {
 }
 
 /// Distance of a point from a carrier.
-fn distance(surface: &BrepSurface, p: Vec3) -> f64 {
+pub(super) fn distance(surface: &BrepSurface, p: Vec3) -> f64 {
     signed_distance(surface, p).abs()
 }
 
@@ -338,6 +338,38 @@ fn signed_distance(surface: &BrepSurface, p: Vec3) -> f64 {
 
 /// Everything a mesh of `brep` promises, at the given options.
 pub(super) fn assert_mesh(name: &str, brep: &Brep, options: &TessOptions, euler: i64) -> Mesh {
+    let faces = |face: usize, p| distance(&brep.surfaces[brep.faces[face].surface.0], p);
+    let edges = |edge: usize, p| curve_distance(&brep.curves[brep.edges[edge].curve.0], p);
+    let carriers = Carriers {
+        face: &faces,
+        edge: &edges,
+        exact: 1e-12,
+        grid: 6,
+    };
+    assert_mesh_on(name, brep, options, euler, &carriers)
+}
+
+/// Distances from the carriers of a form, by code apart from the mesher.
+pub(super) struct Carriers<'a> {
+    /// From the carrier of a face.
+    pub face: &'a dyn Fn(usize, Vec3) -> f64,
+    /// From the carrier of an edge.
+    pub edge: &'a dyn Fn(usize, Vec3) -> f64,
+    /// Distance that counts as none.
+    pub exact: f64,
+    /// Divisions of a triangle's sides for the points tried.
+    pub grid: u32,
+}
+
+/// [`assert_mesh`] with given carriers.
+pub(super) fn assert_mesh_on(
+    name: &str,
+    brep: &Brep,
+    options: &TessOptions,
+    euler: i64,
+    carriers: &Carriers<'_>,
+) -> Mesh {
+    let (exact, grid) = (carriers.exact, carriers.grid);
     let mesh = tessellate(brep, options).unwrap_or_else(|e| panic!("{name}: {e}"));
     let position = |v: u32| mesh.positions[v as usize];
 
@@ -363,21 +395,21 @@ pub(super) fn assert_mesh(name: &str, brep: &Brep, options: &TessOptions, euler:
     // Faces: contiguous ranges, corners on the carrier, facets near it.
     assert_eq!(mesh.face_triangles.len(), brep.faces.len());
     let mut end = 0;
-    for (face, range) in brep.faces.iter().zip(&mesh.face_triangles) {
+    for (face, range) in mesh.face_triangles.iter().enumerate() {
         assert_eq!(range.start, end);
         assert!(!range.is_empty());
         end = range.end;
-        let surface = &brep.surfaces[face.surface.0];
         for t in &mesh.triangles[range.clone()] {
             let [a, b, c] = t.map(position);
             for corner in [a, b, c] {
-                assert!(distance(surface, corner) <= 1e-12, "{name}: corner off");
+                assert!((carriers.face)(face, corner) <= exact, "{name}: corner off");
             }
-            for i in 0..=6 {
-                for j in 0..=(6 - i) {
-                    let (s, t) = (f64::from(i) / 6.0, f64::from(j) / 6.0);
+            for i in 0..=grid {
+                for j in 0..=(grid - i) {
+                    let share = |k: u32| f64::from(k) / f64::from(grid);
+                    let (s, t) = (share(i), share(j));
                     let p = a + (b - a) * s + (c - a) * t;
-                    let d = distance(surface, p);
+                    let d = (carriers.face)(face, p);
                     assert!(d <= options.chord_tol, "{name}: facet {d} away");
                 }
             }
@@ -392,7 +424,8 @@ pub(super) fn assert_mesh(name: &str, brep: &Brep, options: &TessOptions, euler:
 
     // Edges: points on the curve, chords near it, every segment a mesh edge.
     assert_eq!(mesh.edge_polylines.len(), brep.edges.len());
-    for (edge, polyline) in brep.edges.iter().zip(&mesh.edge_polylines) {
+    for (index, polyline) in mesh.edge_polylines.iter().enumerate() {
+        let edge = &brep.edges[index];
         let ends = [polyline[0], polyline[polyline.len() - 1]];
         match edge.span {
             EdgeSpan::Bounded { vertices, .. } => {
@@ -404,12 +437,9 @@ pub(super) fn assert_mesh(name: &str, brep: &Brep, options: &TessOptions, euler:
             assert!(uses.contains_key(&(pair[0], pair[1])));
             let (a, b) = (position(pair[0]), position(pair[1]));
             for k in 0..=8 {
-                let d = curve_distance(
-                    &brep.curves[edge.curve.0],
-                    a + (b - a) * (f64::from(k) / 8.0),
-                );
-                assert!(d <= options.chord_tol + 1e-12, "{name}: chord {d} away");
-                assert!(k % 8 != 0 || d <= 1e-12, "{name}: point off its curve");
+                let d = (carriers.edge)(index, a + (b - a) * (f64::from(k) / 8.0));
+                assert!(d <= options.chord_tol + exact, "{name}: chord {d} away");
+                assert!(k % 8 != 0 || d <= exact, "{name}: point off its curve");
             }
         }
     }
@@ -421,7 +451,7 @@ pub(super) fn assert_mesh(name: &str, brep: &Brep, options: &TessOptions, euler:
 
 /// Distance from a curve; for an ellipse, by Newton steps on the parameter
 /// of the nearest point.
-fn curve_distance(curve: &BrepCurve, p: Vec3) -> f64 {
+pub(super) fn curve_distance(curve: &BrepCurve, p: Vec3) -> f64 {
     match curve {
         BrepCurve::Line(l) => (p - l.origin()).cross(l.dir()).norm(),
         BrepCurve::Circle(c) => {

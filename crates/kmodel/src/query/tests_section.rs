@@ -173,7 +173,7 @@ fn cylinder_cone_and_sphere_sections_match_conic_closed_forms() {
                 ellipse_perimeter(r / cs, r),
                 chart(&cut, base.point_at(0.0, 0.0, 2.0)),
             );
-            let piece = found.regions[0].outer.pieces[0];
+            let piece = found.regions[0].outer.pieces[0].clone();
             match piece {
                 OutlinePiece::Arc { radius, sweep, .. } if degrees == 0.0 => {
                     assert!((radius - r).abs() < 1e-14 && (sweep - 2.0 * PI).abs() < 1e-14);

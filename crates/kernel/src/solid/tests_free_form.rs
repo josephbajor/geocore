@@ -452,17 +452,6 @@ macro_rules! refuses {
         }
     };
 }
-macro_rules! declines {
-    ($name:ident, $view:ident, $o:ident, $call:expr, $refusal:pat) => {
-        #[test]
-        fn $name() {
-            let $o = oval();
-            let $view = $o.session.part($o.part.clone()).unwrap();
-            let outcome = $call.unwrap().into_result().unwrap();
-            assert!(matches!(outcome.refusal(), Some($refusal)), "{outcome:?}");
-        }
-    };
-}
 
 // Today's refusals, one operation each: they flip when the operation takes
 // spline carriers.
@@ -522,41 +511,55 @@ refuses!(
     )),
     crate::LocalOpRefusal::NonRepresentableMeeting { .. }
 );
-declines!(
-    meshing_is_refused,
-    view,
-    o,
-    view.mesh_body(MeshBodyRequest::new(o.body.clone(), MeshOptions::new(0.01))),
-    crate::MeshRefusal::FaceUnresolved { .. }
-);
-
-declines!(
-    bounds_are_refused,
-    view,
-    o,
-    view.body_bounds(BodyBoundsRequest::new(o.body.clone())),
-    crate::BodyBoundsRefusal::OutsideDomain
-);
-declines!(
-    a_plane_section_is_refused,
-    view,
-    o,
-    view.section_body(PlaneSectionRequest::new(o.body.clone(), Frame::world())),
-    crate::PlaneSectionRefusal::OutsideDomain
-);
+/// The oval's box, section, distance and mesh by the formulas of the
+/// elliptic cylinder with semi-axes 1.5 and 0.8 about (1, 0.5).
 #[test]
-fn inquiries_are_refused() {
+fn an_oval_is_meshed_and_answers_queries() {
     let o = oval();
     let view = o.session.part(o.part.clone()).unwrap();
-    let outcome = view
-        .inquire_body(BodyInquiryRequest::new(o.body.clone()))
-        .unwrap()
-        .into_result()
-        .unwrap();
-    assert_eq!(
-        outcome.refusal(),
-        Some(&crate::InquiryRefusal::OutsideDomain)
-    );
+    let area = PI * 1.5 * 0.8;
+    // Extents along the sketch axes, the major axis at (0.6, 0.8).
+    let half = [(0.6, 0.8), (0.8, 0.6)]
+        .map(|(c, s): (f64, f64)| ((1.5 * c).powi(2) + (0.8 * s).powi(2)).sqrt());
+    let request = BodyBoundsRequest::new(o.body.clone()).in_frame(tilted());
+    let found = view.body_bounds(request).unwrap().into_result().unwrap();
+    let bounds = found.bounds().unwrap();
+    let low = [1.0 - half[0], 0.5 - half[1], 0.0];
+    let high = [1.0 + half[0], 0.5 + half[1], 2.0];
+    for k in 0..3 {
+        assert!((bounds.min().to_array()[k] - low[k]).abs() < 1e-9);
+        assert!((bounds.max().to_array()[k] - high[k]).abs() < 1e-9);
+    }
+
+    let across = tilted().with_origin(tilted().point_at(0.0, 0.0, 1.0));
+    let request = PlaneSectionRequest::new(o.body.clone(), across);
+    let found = view.section_body(request).unwrap().into_result().unwrap();
+    let section = found.section().unwrap();
+    assert!((section.area() - area).abs() < 1e-8);
+    let outer = section.regions()[0].outer();
+    let spline = |p: &crate::PlaneSectionPiece| matches!(p, crate::PlaneSectionPiece::Spline(_));
+    assert!(outer.iter().all(spline), "{outer:?}");
+
+    let request = BodyInquiryRequest::new(o.body.clone());
+    let found = view.inquire_body(request).unwrap().into_result().unwrap();
+    // Beyond the end of the major axis.
+    let beyond = tilted().point_at(1.0 + 0.6 * 1.9, 0.5 + 0.8 * 1.9, 1.0);
+    let near = found.inquiry().unwrap().closest_point(beyond).unwrap();
+    assert!((near.distance - 0.4).abs() < 1e-9);
+    assert_eq!(near.entity, crate::BoundaryEntity::Face(o.side.clone()));
+
+    let request = MeshBodyRequest::new(o.body.clone(), MeshOptions::new(0.001));
+    let found = view.mesh_body(request).unwrap().into_result().unwrap();
+    let mesh = found.meshed().unwrap().mesh();
+    let volume: f64 = mesh
+        .triangles()
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|i| mesh.positions()[i as usize]);
+            a.dot(b.cross(c)) / 6.0
+        })
+        .sum();
+    assert!(volume < 2.0 * area && volume > 1.99 * area, "{volume}");
 }
 
 #[test]

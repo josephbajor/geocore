@@ -1,16 +1,17 @@
 //! Local inquiry by entity: what a dimensioning or mating tool reads off
 //! one edge, face or vertex.
 
+use super::contact::offset;
 use super::cover::{Cover, cover_cells};
-use super::index::{EdgeData, Inquiry, Place};
+use super::index::{EdgeData, Inquiry, Place, Sheet};
 use super::nearest::admit;
-use super::track::Track;
+use super::skin::Skin;
+use super::track::{Strand, Track};
 use super::{QueryError, onface};
 use crate::brep::{BrepSurface, EdgeIx, FaceIx, VertexIx};
 use crate::geom::{Curve, Surface, TAU, norm_angle, torus_eval, torus_uv};
 use crate::measure::{MeasureError, face_terms, quad};
-use crate::numeric::{EPS_ON, Mag, iabs, mag};
-use crate::ssi::model::Model;
+use crate::numeric::{EPS_ON, IVec3, Mag, iabs, mag};
 use crate::ssi::num::{Iv, JV, Jet, jdot, jvec};
 use kcore::math::{atan2, sincos};
 use kgeom::vec::{Point3, Vec3};
@@ -62,6 +63,13 @@ pub enum CurveKind {
         /// natural one and says nothing about a solid.
         surfaces: [SurfaceKind; 2],
     },
+    /// Spline, parameter that of its knots.
+    Spline {
+        /// Polynomial degree.
+        degree: usize,
+        /// The whole spline is a closed curve.
+        closed: bool,
+    },
 }
 
 /// Values of one edge.
@@ -77,7 +85,7 @@ pub struct EdgeInfo {
     /// Points at the ends of the range (equal on a closed edge).
     pub ends: [Point3; 2],
     /// Arc length: exact on lines and circles, by quadrature to rounding on
-    /// ellipses and intersection curves.
+    /// ellipses, intersection curves and splines.
     pub length: f64,
 }
 
@@ -141,12 +149,20 @@ pub enum SurfaceKind {
         /// Radius of the tube.
         minor_radius: f64,
     },
+    /// Spline, whose chart is its parameter domain.
+    Spline {
+        /// Polynomial degrees in the two parameters.
+        degree: [usize; 2],
+        /// The parameters that run around the surface.
+        closed: [bool; 2],
+    },
 }
 
 impl SurfaceKind {
     /// Class and values of a carrier on its own: a plane with its natural
     /// normal, a cone with its axis towards the nappe of positive radii.
-    /// `None` when they are not finite.
+    /// `None` when they are not finite, and for a spline, which the form's
+    /// table holds.
     pub fn of(surface: &BrepSurface) -> Option<SurfaceKind> {
         Surface::of(surface).map(|s| surface_kind(&s, 1.0, 1.0))
     }
@@ -170,7 +186,8 @@ pub struct FaceInfo {
     pub u: (f64, f64),
     /// Extent in the second parameter: `y` on a plane, height on a
     /// cylinder, signed distance along the ruling on a cone, latitude on a
-    /// sphere, tube angle on a torus.
+    /// sphere, tube angle on a torus. On a spline `u` and `v` are the
+    /// extents in its two parameters.
     pub v: (f64, f64),
 }
 
@@ -222,6 +239,39 @@ fn length(c: &Track, a: f64, b: f64) -> Result<f64, QueryError> {
     }
 }
 
+fn skin_kind(skin: &Skin) -> SurfaceKind {
+    let s = skin.surface();
+    SurfaceKind::Spline {
+        degree: [s.nurbs().degree_u(), s.nurbs().degree_v()],
+        closed: [0, 1].map(|k| s.period(k).is_some()),
+    }
+}
+
+/// Principal curvatures towards the natural normal's back (positive where
+/// the surface bulges along it) and their directions, from the fundamental
+/// forms. `None` at a pole, where the parameters give no tangents.
+fn principal(skin: &Skin, uv: [f64; 2]) -> Option<([f64; 2], [Vec3; 2])> {
+    let d = skin.surface().eval_derivs(uv, 2);
+    let n = skin.normal(uv);
+    let x = d.du.normalized()?;
+    let y = n.cross(x);
+    // Shape operator in the orthonormal tangent basis `x, y`.
+    let (a, b, c) = (d.du.dot(x), d.dv.dot(x), d.dv.dot(y));
+    let level = c.is_nan() || c.abs() <= 1e-9 * d.dv.norm();
+    if level || a <= 1e-9 * skin.surface().reach() {
+        return None;
+    }
+    let (l, m, k) = (-d.duu.dot(n), -d.duv.dot(n), -d.dvv.dot(n));
+    let xx = l / (a * a);
+    let xy = (m / a - xx * b) / c;
+    let yy = (k - 2.0 * b * c * xy - b * b * xx) / (c * c);
+    let (mean, half) = (0.5 * (xx + yy), 0.5 * (xx - yy));
+    let r = (half * half + xy * xy).sqrt();
+    let (s, cos) = sincos(0.5 * atan2(xy, half));
+    let first = x * cos + y * s;
+    Some(([mean + r, mean - r], [first, n.cross(first)]))
+}
+
 /// Class and values of a carrier; a plane with this normal.
 fn surface_kind(s: &Surface, sign: f64, nappe: f64) -> SurfaceKind {
     match *s {
@@ -252,6 +302,27 @@ fn surface_kind(s: &Surface, sign: f64, nappe: f64) -> SurfaceKind {
     }
 }
 
+/// A face point with the larger curvature first.
+fn ordered(
+    point: Point3,
+    uv: [f64; 2],
+    normal: Vec3,
+    mut curvatures: [f64; 2],
+    mut directions: [Vec3; 2],
+) -> FacePoint {
+    if curvatures[1].abs() > curvatures[0].abs() {
+        curvatures.swap(0, 1);
+        directions.swap(0, 1);
+    }
+    FacePoint {
+        point,
+        uv,
+        normal,
+        curvatures,
+        directions,
+    }
+}
+
 impl Inquiry {
     fn edge_data(&self, edge: EdgeIx) -> Result<&EdgeData, QueryError> {
         self.edges
@@ -273,7 +344,11 @@ impl Inquiry {
         let (t0, t1) = e.range;
         Ok(EdgeInfo {
             curve: match e.curve {
-                Track::Section(ref m) => {
+                Track::Section(Strand::Thread(ref t)) => CurveKind::Spline {
+                    degree: t.curve().nurbs().degree(),
+                    closed: t.period().is_some(),
+                },
+                Track::Section(Strand::Model(ref m)) => {
                     let (a, b) = m.curve().surfaces();
                     let kind = |s: &BrepSurface| {
                         SurfaceKind::of(s).ok_or(invalid("edge on a surface that is not finite"))
@@ -380,7 +455,10 @@ impl Inquiry {
             .faces
             .get(face.0)
             .ok_or(invalid("face index out of range"))?;
-        let surface = surface_kind(&f.surf, f.sign, f.nappe);
+        let surface = match &f.surf {
+            Sheet::Plain(surf) => surface_kind(surf, f.sign, f.nappe),
+            Sheet::Spline(skin) => skin_kind(skin),
+        };
         let mut perimeter = 0.0;
         for &e in &f.edges {
             let e = &self.edges[e];
@@ -409,11 +487,11 @@ impl Inquiry {
             .get(face.0)
             .ok_or(invalid("face index out of range"))?;
         let point = f.surf.project(p);
-        let place = match mag(iabs(super::contact::offset(
-            &f.surf,
-            f.nappe,
-            crate::numeric::IVec3::of(p),
-        ))) {
+        let gap = match &f.surf {
+            Sheet::Plain(surf) => iabs(offset(surf, f.nappe, IVec3::of(p))),
+            Sheet::Spline(skin) => skin.gap(p),
+        };
+        let place = match mag(gap) {
             Mag::On => self.place(face.0, point),
             Mag::Off => Place::Outside,
             Mag::Ambiguous => Place::Unsure,
@@ -434,7 +512,18 @@ impl Inquiry {
             let m = (fr.x * l.x + fr.y * l.y).normalized().unwrap_or(fr.x);
             (l, m, (l.x * l.x + l.y * l.y).sqrt())
         };
-        let (uv, curvatures, directions) = match f.surf {
+        let surf = match &f.surf {
+            Sheet::Plain(surf) => *surf,
+            Sheet::Spline(skin) => {
+                let uv = skin.foot(point).0;
+                let (k, d) = principal(skin, uv).ok_or(QueryError::Ambiguous {
+                    what: "principal directions at a pole of a spline surface",
+                    at: p.to_array(),
+                })?;
+                return Ok(ordered(point, uv, normal, k.map(|k| k * f.sign), d));
+            }
+        };
+        let (uv, curvatures, directions) = match surf {
             Surface::Plane(fr) => {
                 let l = fr.local(point);
                 ([l.x, l.y], [0.0, 0.0], [fr.x, fr.y])
@@ -478,25 +567,26 @@ impl Inquiry {
                 )
             }
         };
-        let mut out = FacePoint {
-            point,
-            uv,
-            normal,
-            curvatures: curvatures.map(|k| if k == 0.0 { 0.0 } else { k * f.sign }),
-            directions,
-        };
-        if out.curvatures[1].abs() > out.curvatures[0].abs() {
-            out.curvatures.swap(0, 1);
-            out.directions.swap(0, 1);
-        }
-        Ok(out)
+        let curvatures = curvatures.map(|k| if k == 0.0 { 0.0 } else { k * f.sign });
+        Ok(ordered(point, uv, normal, curvatures, directions))
     }
 
     /// Extent of a face in the chart of its carrier.
     #[allow(clippy::type_complexity)]
     fn chart_extent(&self, face: usize) -> Result<((f64, f64), (f64, f64)), QueryError> {
         let f = &self.faces[face];
-        let fr = *f.surf.frame();
+        let surf = match &f.surf {
+            Sheet::Plain(surf) => surf,
+            Sheet::Spline(skin) => {
+                let undecided = QueryError::Ambiguous {
+                    what: "parameter extent of a face on a spline",
+                    at: self.boundary_point(face).to_array(),
+                };
+                let [u, v] = [0, 1].map(|axis| skin.extent(axis).ok_or(undecided.clone()));
+                return Ok((u?, v?));
+            }
+        };
+        let fr = *surf.frame();
         // Exact extent of the edges along an axis of the frame.
         let along = |d: Vec3| {
             f.edges
@@ -506,18 +596,17 @@ impl Inquiry {
                     (x.0.min(lo - fr.o.dot(d)), x.1.max(hi - fr.o.dot(d)))
                 })
         };
-        let on_face = |p: Vec3| {
-            onface::locate(&f.surf, f.sign, &f.loops, p, EPS_ON) == onface::Membership::In
-        };
+        let on_face =
+            |p: Vec3| onface::locate(surf, f.sign, &f.loops, p, EPS_ON) == onface::Membership::In;
         let longitude = |p: Vec3| {
             let l = fr.local(p);
-            let flip = matches!(f.surf, Surface::Cone(_)) && f.nappe < 0.0;
+            let flip = matches!(surf, Surface::Cone(_)) && f.nappe < 0.0;
             (
                 atan2(l.y, l.x) + if flip { PI } else { 0.0 },
                 (l.x * l.x + l.y * l.y).sqrt(),
             )
         };
-        Ok(match f.surf {
+        Ok(match *surf {
             Surface::Plane(_) => (along(fr.x), along(fr.y)),
             // A ruling that no edge touches lies outside a bounded face.
             Surface::Cyl(..) => (self.turn(face, None, &longitude, &|_| false)?, along(fr.z)),
@@ -642,7 +731,10 @@ impl Inquiry {
         spine: Option<f64>,
         e: usize,
     ) -> Result<Vec<f64>, QueryError> {
-        let fr = self.faces[face].surf.frame();
+        let Some(surf) = self.faces[face].surf.plain() else {
+            return Ok(Vec::new());
+        };
+        let fr = surf.frame();
         let edge = &self.edges[e];
         if let Track::Section(m) = &edge.curve {
             return section_turns(m, fr, spine).ok_or(QueryError::Ambiguous {
@@ -677,7 +769,7 @@ impl Inquiry {
 /// Parameters covering every place where an angle turns back along an
 /// intersection curve: the longitude about the frame's axis, or the tube
 /// angle about a spine of radius `spine`. Empty when the angle is constant.
-fn section_turns(m: &Model, fr: &crate::geom::Fr, spine: Option<f64>) -> Option<Vec<f64>> {
+fn section_turns(m: &Strand, fr: &crate::geom::Fr, spine: Option<f64>) -> Option<Vec<f64>> {
     let rate = |t: Iv| -> Jet<Iv, 2> {
         let p: JV<Iv, 3> = m.jets(t);
         let o = fr.o.to_array();

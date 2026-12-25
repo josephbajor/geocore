@@ -3,13 +3,15 @@
 //!
 //! The nearest boundary point is a vertex, a critical point of an edge
 //! inside its range, or a critical point of a face's carrier inside the
-//! face. Every candidate of [`super::critical`] whose distance could beat
+//! face. Every candidate of [`super::critical`], or on a spline face of
+//! [`super::descent`], whose distance could beat
 //! the best one so far is located on its entity; the answer is refused when
 //! a nearer candidate cannot be located outside the guard band of a
 //! boundary that does not already come within the tolerance of it.
 
 use super::critical::{Carrier, Pair, critical_pairs};
-use super::index::{Inquiry, Item, Place, REACH};
+use super::descent::{self, Target};
+use super::index::{Inquiry, Item, Place, REACH, Sheet};
 use super::{Entity, QueryError};
 use crate::brep::Brep;
 use crate::geom::finite3;
@@ -267,16 +269,22 @@ impl Inquiry {
             if search.beyond(bound) {
                 break;
             }
+            let on = Side::On(self, item);
             let target = match item {
                 Item::Edge(e) => Carrier::edge(&self.edges[e]),
-                Item::Face(f) => Carrier::face(&self.faces[f]),
+                Item::Face(f) => match (&self.faces[f].surf, Carrier::face(&self.faces[f])) {
+                    (_, Some(carrier)) => carrier,
+                    (Sheet::Spline(skin), None) => {
+                        let sides = (Side::Point, on);
+                        let target = Target::Point(p);
+                        descent::nearest(skin, &target, &|_| p, sides, true, &mut search);
+                        continue;
+                    }
+                    (Sheet::Plain(_), None) => continue,
+                },
                 Item::Vertex(_) => continue,
             };
-            search.carriers(
-                (Side::Point, &source),
-                (Side::On(self, item), &target),
-                bound,
-            );
+            search.carriers((Side::Point, &source), (on, &target), bound);
         }
         let tolerance = search.tolerance(round)?;
         Ok(search.best.map(|(_, _, point, item)| Nearest {

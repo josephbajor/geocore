@@ -80,3 +80,27 @@ Split from `local-features.md`.
 - Open: facets of different faces are not proved disjoint (a wall thinner
   than the chord tolerance); orientation is certified at facet corners
   only; curves through a cone's apex are untested; coarse torus counts.
+
+## Spline carriers
+
+- Contract: `tess` meshes spline faces in their parameter domain, with
+  chord bounds from interval enclosures of second derivatives; cuts and
+  poles are handled and edges are shared. `query` answers boxes, rays,
+  picking, nearest points, membership, plane sections, distances and entity
+  values on solids with spline faces and edges by certified subdivision
+  (`query/{skin,descent,pierce,slice}.rs`), each with a certified result
+  or a typed refusal. Facade: `PlaneSectionPiece::Spline`; meshes, bounds
+  and inquiries need no other entry point.
+- Evidence: `tess::tests_spline` (nine solids, world and tilted, closed and
+  oriented, chord bound, second-order convergence), `query::tests_spline`
+  (profile formulas to 1e-8..1e-10; guard band on, on, refused, off at 0,
+  5e-9, 5e-8 and 2e-7 from a wall). OpenCascade, 1,600 questions in the
+  world placement: none refused, none wrong; worst 4.7e-12 (boxes), 2.1e-14
+  (rays), 3.4e-6 on a section area of 52 (side not established).
+- Times (release, loaded machine): meshes 0.2-3 s at chord 0.1 and up to
+  21 s for 102,382 triangles; points and rays 0.1-20 ms; sections 10 ms to
+  3 s; one pair distance took 15.9 s (cause not found).
+- Open: rays tangent to a spline face or along a ruling; continua of
+  equally near points; two spline faces touching without crossing; contact
+  that needs a Boolean; section planes tangent to the carrier anywhere,
+  also outside the face; curvature directions at a pole.

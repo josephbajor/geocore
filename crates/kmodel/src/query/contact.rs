@@ -22,8 +22,9 @@
 //! and for lines, circles, ellipses and intersection curves.
 
 use super::expansion::offset_range;
-use super::index::Inquiry;
-use super::track::{Track, quad};
+use super::index::{FaceData, Inquiry, Sheet};
+use super::pierce;
+use super::track::Track;
 use crate::geom::{Fr, Surface};
 use crate::numeric::{EPS_OFF, EPS_ON, GRAZE_COSINE, IVec3, ipt, ispan, isqrt};
 use kcore::interval::Interval;
@@ -142,6 +143,16 @@ pub(super) fn signed(surf: &Surface, nappe: f64, c: &Track, t: Interval) -> (Int
 }
 
 impl Inquiry {
+    /// The contacts of an edge with a face's carrier.
+    pub(super) fn face_meets(&self, face: &FaceData, e: usize) -> Vec<Contact> {
+        match &face.surf {
+            Sheet::Plain(surf) => self.edge_contacts(surf, face.nappe, e),
+            Sheet::Spline(skin) => {
+                pierce::contacts(skin, &self.edges[e].curve, self.edges[e].range)
+            }
+        }
+    }
+
     /// The contacts of an edge with a carrier. A closed edge has no ends: its
     /// range starts where the edge is farthest from the carrier, so that no
     /// contact is cut in two.
@@ -207,7 +218,7 @@ pub(super) fn contacts(surf: &Surface, nappe: f64, c: &Track, range: (f64, f64))
         cut_off: false,
     };
     if let Track::Section(m) = c
-        && m.follows(&quad(surf))
+        && m.follows(surf, nappe)
     {
         return vec![along];
     }

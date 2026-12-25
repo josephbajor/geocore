@@ -15,7 +15,9 @@
 //!    component ([`crate::ssi`]) decides. A torus against a cylinder, cone
 //!    or torus has no such section; there the torus is covered by cells,
 //!    each certified to miss the other face, until none is left or a
-//!    common point inside both faces turns up.
+//!    common point inside both faces turns up; so is a face on a spline
+//!    against an analytic one. Two faces on splines that cross have
+//!    distance zero, which step 3 finds.
 //! 5. *Nesting.* Disjoint boundaries: one solid lies inside the other
 //!    exactly when some shell of it does, decided by one point per shell.
 //!
@@ -29,11 +31,14 @@
 use super::arcs::{least, two_parameter};
 use super::contact::{Kind, offset};
 use super::critical::{Carrier, Pair};
-use super::index::{Inquiry, Item, Place};
+use super::descent::{self, Target};
+use super::index::{Inquiry, Item, Place, Sheet};
 use super::nearest::{PointClass, Search, Side, box_distance, rounding};
+use super::skin::{Fence, Skin};
 use super::{Entity, QueryError};
 use crate::boolean::{BoolOp, boolean};
 use crate::brep::{Brep, BrepShell};
+use crate::freeform::form::Form;
 use crate::geom::{Surface, TAU, finite3, torus_eval};
 use crate::numeric::{EPS_OFF, EPS_ON, IVec3, Mag, iabs, ipt, isincos, ispan, mag};
 use crate::ssi::{Component, Domain, Singular, SsiError, components};
@@ -208,10 +213,11 @@ impl Inquiry {
         Ok(search)
     }
 
-    fn carrier(&self, item: Item) -> Carrier {
+    /// The carrier of an entity by its skeleton; `None` for a spline face.
+    fn carrier(&self, item: Item) -> Option<Carrier> {
         match item {
-            Item::Vertex(v) => Carrier::point(self.vertices[v]),
-            Item::Edge(e) => Carrier::edge(&self.edges[e]),
+            Item::Vertex(v) => Some(Carrier::point(self.vertices[v])),
+            Item::Edge(e) => Some(Carrier::edge(&self.edges[e])),
             Item::Face(f) => Carrier::face(&self.faces[f]),
         }
     }
@@ -227,13 +233,60 @@ impl Inquiry {
     }
 
     fn pair(&self, other: &Inquiry, a: Item, b: Item, bound: f64, search: &mut Search) {
-        let (ca, cb) = (self.carrier(a), other.carrier(b));
         let (sa, sb) = (Side::On(self, a), Side::On(other, b));
+        let (Some(ca), Some(cb)) = (self.carrier(a), other.carrier(b)) else {
+            return self.spline_pair(other, a, b, search);
+        };
         if two_parameter(&ca.skeleton, &cb.skeleton) {
             least((sa, &ca.skeleton), (sb, &cb.skeleton), bound, search);
             return;
         }
         search.carriers((sa, &ca), (sb, &cb), bound);
+    }
+
+    /// The nearest pair of two entities of which one at least is a face on
+    /// a spline.
+    fn spline_pair(&self, other: &Inquiry, a: Item, b: Item, search: &mut Search) {
+        let sides = (Side::On(self, a), Side::On(other, b));
+        let skin = |solid: &Inquiry, item: Item| match item {
+            Item::Face(f) => match &solid.faces[f].surf {
+                Sheet::Spline(skin) => Some(skin.clone()),
+                Sheet::Plain(_) => None,
+            },
+            _ => None,
+        };
+        let (skin, partner, item, swapped) = match (skin(self, a), skin(other, b)) {
+            (Some(skin), _) => (skin, other, b, false),
+            (None, Some(skin)) => (skin, self, a, true),
+            (None, None) => return,
+        };
+        let here = |p: Vec3| p;
+        match item {
+            Item::Vertex(v) => {
+                let target = Target::Point(partner.vertices[v]);
+                descent::nearest(&skin, &target, &here, sides, swapped, search);
+            }
+            Item::Edge(e) => {
+                let edge = &partner.edges[e];
+                let target = Target::Edge(&edge.curve, edge.range);
+                descent::nearest(&skin, &target, &here, sides, swapped, search);
+            }
+            Item::Face(f) => {
+                let face = &partner.faces[f];
+                match &face.surf {
+                    Sheet::Plain(surf) => {
+                        let form = Form::of_class(surf, face.nappe);
+                        let target = Target::Form(&form);
+                        let foot = |p: Vec3| surf.project(p);
+                        descent::nearest(&skin, &target, &foot, sides, swapped, search);
+                    }
+                    Sheet::Spline(other) => {
+                        let target = Target::Skin(other);
+                        descent::nearest(&skin, &target, &here, sides, swapped, search);
+                    }
+                }
+            }
+        }
     }
 
     /// Alternate nearest points between the solids from the nearest boxes.
@@ -288,8 +341,14 @@ impl Inquiry {
         // An end on the face cuts a contact short: decide it by itself.
         for v in edge.ends.into_iter().flatten() {
             let p = self.vertices[v];
-            let gap = offset(&face.surf, face.nappe, IVec3::of(p));
-            match (mag(iabs(gap)), other.place(f, face.surf.project(p))) {
+            let foot = face.surf.project(p);
+            let gap = match &face.surf {
+                Sheet::Plain(surf) => iabs(offset(surf, face.nappe, IVec3::of(p))),
+                // Another part of the surface may be as near: a point off
+                // its foot counts as on the face only where it is found.
+                Sheet::Spline(skin) => skin.gap(p),
+            };
+            match (mag(gap), other.place(f, foot)) {
                 (Mag::Off, _) | (_, Place::Outside) => {}
                 (Mag::Ambiguous, _) | (_, Place::Unsure) => {
                     return Err(undecided("vertex in the guard band of a face", p));
@@ -297,7 +356,7 @@ impl Inquiry {
                 _ => touch = Touch::Point(p),
             }
         }
-        for c in self.edge_contacts(&face.surf, face.nappe, e) {
+        for c in self.face_meets(face, e) {
             let p = edge.curve.eval(c.t);
             match (c.kind, other.place(f, face.surf.project(p))) {
                 (Kind::Cross { flat: false }, Place::Interior)
@@ -334,6 +393,16 @@ impl Inquiry {
 
     /// Decide overlap for solids whose boundaries meet.
     fn overlap(&self, other: &Inquiry, witness: [Witness; 2]) -> Result<Clearance, QueryError> {
+        // Two faces that meet at an angle inside both cross.
+        if let [Entity::Face(f), Entity::Face(g)] = witness.map(|w| w.entity)
+            && let (f, g) = (f.0, g.0)
+            && let Some(at) =
+                common_point(&self.faces[f].surf, &other.faces[g].surf, witness[0].point)
+            && self.place(f, at) == Place::Interior
+            && other.place(g, at) == Place::Interior
+        {
+            return Ok(Clearance::Interfering { at });
+        }
         for (a, b) in [(self, other), (other, self)] {
             for e in 0..a.edges.len() {
                 for f in 0..b.faces.len() {
@@ -382,7 +451,7 @@ impl Inquiry {
                         continue;
                     }
                     let along = || {
-                        let found = a.edge_contacts(&face.surf, face.nappe, e);
+                        let found = a.face_meets(face, e);
                         found.iter().any(|c| c.kind == Kind::Along)
                     };
                     if !matches!(a.edge_meets(e, b, f)?, Touch::None) || along() {
@@ -430,10 +499,22 @@ impl Inquiry {
         let first = self.boundary_point(face.0);
         let mut out = vec![first];
         if f.edges.is_empty() {
-            let fr = f.surf.frame();
-            let r = first.dist(fr.o);
-            // On a sphere and on a torus alike, about its axis.
-            out.extend([fr.x * -r, fr.y * r, fr.y * -r].map(|d| fr.o + d));
+            match &f.surf {
+                Sheet::Plain(surf) => {
+                    let fr = surf.frame();
+                    let r = first.dist(fr.o);
+                    // On a sphere and on a torus alike, about its axis.
+                    out.extend([fr.x * -r, fr.y * r, fr.y * -r].map(|d| fr.o + d));
+                }
+                Sheet::Spline(skin) => {
+                    let at = |s: f64, t: f64| {
+                        let [u, v] = skin.surface().domain();
+                        let uv = [u.0 + s * (u.1 - u.0), v.0 + t * (v.1 - v.0)];
+                        skin.surface().eval(uv)
+                    };
+                    out.extend([at(0.1, 0.3), at(0.4, 0.8), at(0.8, 0.4)]);
+                }
+            }
         }
         Ok(out)
     }
@@ -447,8 +528,11 @@ impl Inquiry {
                 self.edges[e].curve.eval(0.5 * (t0 + t1))
             }
             None => {
-                let fr = f.surf.frame();
-                let out = match f.surf {
+                let Sheet::Plain(surf) = &f.surf else {
+                    return f.surf.anchor();
+                };
+                let fr = surf.frame();
+                let out = match *surf {
                     Surface::Torus(_, big, small) => big + small,
                     Surface::Sphere(_, r) | Surface::Cyl(_, r) => r,
                     _ => 0.0,
@@ -479,15 +563,19 @@ impl Inquiry {
     }
 
     /// A common point of two faces whose carriers have no section in closed
-    /// form (one is a torus), or `None` when they certainly miss each other.
-    fn torus_crosses(
+    /// form (one is a torus or a spline), or `None` when they certainly miss each other.
+    fn cover_crosses(
         &self,
         i: usize,
         other: &Inquiry,
         j: usize,
     ) -> Result<Option<Vec3>, QueryError> {
-        let found = match self.faces[i].surf {
-            Surface::Torus(..) => self.cover_torus(i, other, j),
+        let found = match (&self.faces[i].surf, &other.faces[j].surf) {
+            (Sheet::Spline(skin), Sheet::Plain(surf)) => self.cover_skin(i, skin, other, j, surf),
+            (Sheet::Plain(surf), Sheet::Spline(skin)) => other.cover_skin(j, skin, self, i, surf),
+            // Decided with the distance of the two.
+            (Sheet::Spline(_), Sheet::Spline(_)) => Some(None),
+            (Sheet::Plain(Surface::Torus(..)), _) => self.cover_torus(i, other, j),
             _ => other.cover_torus(j, self, i),
         };
         let (f, g) = (&self.faces[i].bbox, &other.faces[j].bbox);
@@ -504,9 +592,10 @@ impl Inquiry {
     /// are searched from the cells' middles. `None` when undecided.
     fn cover_torus(&self, k: usize, other: &Inquiry, l: usize) -> Option<Option<Vec3>> {
         let (f, g) = (&self.faces[k], &other.faces[l]);
-        let Surface::Torus(fr, big, small) = f.surf else {
+        let Some(&Surface::Torus(fr, big, small)) = f.surf.plain() else {
             return None;
         };
+        let surf = g.surf.plain()?;
         let misses = |p: &IVec3, b: &Aabb3| {
             let (lo, hi) = (b.min, b.max);
             p.x.hi() < lo.x
@@ -531,7 +620,7 @@ impl Inquiry {
                 .add(IVec3::of(fr.x).scale(cu * rho))
                 .add(IVec3::of(fr.y).scale(su * rho))
                 .add(IVec3::of(fr.z).scale(sv * ipt(small)));
-            if misses(&p, &fb) || misses(&p, &gb) || !offset(&g.surf, g.nappe, p).contains_zero() {
+            if misses(&p, &fb) || misses(&p, &gb) || !offset(surf, g.nappe, p).contains_zero() {
                 continue;
             }
             let (mu, mv) = (0.5 * (u.0 + u.1), 0.5 * (v.0 + v.1));
@@ -565,6 +654,55 @@ impl Inquiry {
                 queue.push_back((u, (v.0, mv)));
                 queue.push_back((u, (mv, v.1)));
             }
+        }
+        Some(None)
+    }
+
+    /// The same for the face `k` on a spline and the analytic face `l`,
+    /// over the cells of the spline.
+    fn cover_skin(
+        &self,
+        k: usize,
+        skin: &Skin,
+        other: &Inquiry,
+        l: usize,
+        surf: &Surface,
+    ) -> Option<Option<Vec3>> {
+        let g = &other.faces[l];
+        let (lo, hi) = (g.bbox.min.to_array(), g.bbox.max.to_array());
+        let form = Form::of_class(surf, g.nappe);
+        let mut queue = VecDeque::from([skin.root()]);
+        let mut work = 0;
+        while let Some(cell) = queue.pop_front() {
+            work += 1;
+            if work > CELLS {
+                return None;
+            }
+            let p = cell.place;
+            let misses = (0..3).any(|i| p[i].hi() < lo[i] - EPS_OFF || p[i].lo() > hi[i] + EPS_OFF);
+            if misses || matches!(cell.fence, Fence::Out) || !form.distance(p).has_zero() {
+                continue;
+            }
+            if skin.is_fine(&cell) {
+                let middle = skin.surface().eval(cell.middle());
+                if let Some(q) = common_point(&self.faces[k].surf, &g.surf, middle)
+                    && self.place(k, q) == Place::Interior
+                    && other.place(l, q) == Place::Interior
+                {
+                    return Some(Some(q));
+                }
+                // Every point of the cell is this near its middle.
+                let reach = cell.size() + EPS_OFF;
+                let foot = surf.project(middle);
+                let apart = middle.dist(foot);
+                if apart > reach
+                    || (reach + apart < 0.5 * bend(&g.surf, foot)
+                        && other.outside_by(l, foot, reach + apart))
+                {
+                    continue;
+                }
+            }
+            queue.extend(skin.split(&cell)?);
         }
         Some(None)
     }
@@ -610,6 +748,18 @@ impl Inquiry {
                     &self.brep.surfaces[self.brep.faces[i].surface.0],
                     &other.brep.surfaces[other.brep.faces[j].surface.0],
                 );
+                let splines = [&f.surf, &g.surf].map(|s| s.plain().is_none());
+                if splines == [true; 2] && touching {
+                    // Two faces may cross and touch; the pair found tells
+                    // of one place only.
+                    return Err(undecided("whether two faces cross", self.boundary_point(i)));
+                }
+                if splines.contains(&true) {
+                    if let Some(at) = self.cover_crosses(i, other, j)? {
+                        return Ok(Some(at));
+                    }
+                    continue;
+                }
                 let section = match components(sa, sb) {
                     Ok(section) => section,
                     // One carrier: the faces are apart or share an edge
@@ -630,7 +780,7 @@ impl Inquiry {
                         return Err(undecided("whether two faces cross", self.boundary_point(i)));
                     }
                     Err(_) => {
-                        if let Some(at) = self.torus_crosses(i, other, j)? {
+                        if let Some(at) = self.cover_crosses(i, other, j)? {
                             return Ok(Some(at));
                         }
                         continue;
@@ -698,7 +848,7 @@ fn item_of(e: Entity) -> Item {
 /// of its plane.
 fn separated(a: &Inquiry, i: usize, b: &Inquiry, j: usize) -> bool {
     let side = |x: &Inquiry, i: usize, y: &Inquiry, j: usize| {
-        let Surface::Plane(fr) = x.faces[i].surf else {
+        let Some(Surface::Plane(fr)) = x.faces[i].surf.plain() else {
             return false;
         };
         let (low, high) = y.span_along(j, fr.z);
@@ -710,7 +860,7 @@ fn separated(a: &Inquiry, i: usize, b: &Inquiry, j: usize) -> bool {
 
 /// A point on both carriers, to rounding, where they meet at a clear angle:
 /// Newton steps on the two distances from `p`.
-fn common_point(a: &Surface, b: &Surface, mut p: Vec3) -> Option<Vec3> {
+fn common_point(a: &Sheet, b: &Sheet, mut p: Vec3) -> Option<Vec3> {
     for _ in 0..12 {
         let (x, y) = (a.project(p), b.project(p));
         let (m, n) = (a.normal_at(x), b.normal_at(y));
@@ -722,7 +872,10 @@ fn common_point(a: &Surface, b: &Surface, mut p: Vec3) -> Option<Vec3> {
             return None;
         }
         if d.abs().max(e.abs()) <= CONVERGED {
-            return Some(p);
+            // Beyond the border of a spline the foot is off to the side,
+            // and the normals tell nothing of the distance.
+            let on = p.dist(x).max(p.dist(y)) <= EPS_ON;
+            return on.then_some(p);
         }
         p = p - m * ((d - c * e) / s2) - n * ((e - c * d) / s2);
         if !finite3(p) {
@@ -734,7 +887,11 @@ fn common_point(a: &Surface, b: &Surface, mut p: Vec3) -> Option<Vec3> {
 
 /// A radius below which the part of a carrier in a ball about its point `p`
 /// is in one piece.
-fn bend(surf: &Surface, p: Vec3) -> f64 {
+fn bend(surf: &Sheet, p: Vec3) -> f64 {
+    let Sheet::Plain(surf) = surf else {
+        // Not known for a spline.
+        return 0.0;
+    };
     match surf {
         Surface::Plane(_) => f64::INFINITY,
         Surface::Cyl(_, r) | Surface::Sphere(_, r) => *r,

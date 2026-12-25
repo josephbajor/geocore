@@ -484,7 +484,7 @@ mod tests {
     use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
     use kfeature::{EmbeddingCheck, Regenerator};
 
-    /// Parts on spline surfaces: the mesher refuses them.
+    /// Parts on spline surfaces: their STEP export is checked here too.
     const FREE_FORM: [&str; 1] = ["cam"];
 
     /// Parameter changes per part: the defaults, then two edits each.
@@ -888,11 +888,6 @@ mod tests {
             if FREE_FORM.contains(&part.name) {
                 let step = export_files(&document, Format::Step, 1e-4).unwrap();
                 assert!(step.len() == 1 && step[0].starts_with(b"ISO-10303-21;"));
-                for format in [Format::Stl, Format::Obj] {
-                    let refusal = export_files(&document, format, 1e-4).unwrap_err();
-                    assert!(refusal.contains("export was refused"), "{refusal}");
-                }
-                continue;
             }
             let stl = export_files(&document, Format::Stl, 1e-4).unwrap();
             let obj = export_files(&document, Format::Obj, 1e-4).unwrap();

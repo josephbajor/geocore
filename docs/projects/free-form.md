@@ -5,11 +5,13 @@ Spline curves and surfaces as carriers of the neutral form
 Serves critical-path rung 8 in `ORCHESTRATION.md`.
 
 Status: stages 1 (neutral form, primitives, generators, check, measure,
-normalize, transform), 2 (facade and features), 4 (STEP, with sewing of
-spline faces; `docs/projects/step-interchange.md`) and 6 (store) landed: a
-sketch with an ellipse or a spline becomes a committed solid that can be
-measured, moved, mirrored and exchanged as X_T and STEP. Every other
-consumer refuses spline carriers by type. The open stages are listed below.
+normalize, transform), 2 (facade and features), 3 (meshes), 4 (STEP, with
+sewing of spline faces; `docs/projects/step-interchange.md`), the query
+half of 5 (`docs/projects/inquiry.md`) and 6 (store) landed: a sketch with
+an ellipse or a spline becomes a committed solid that can be measured,
+meshed, queried, moved, mirrored and exchanged as X_T, STEP, STL and OBJ.
+The embedding check, Booleans, offsets and blends refuse spline carriers
+by type. The open stages are listed below.
 
 ## Contract
 
@@ -89,14 +91,13 @@ consumer refuses spline carriers by type. The open stages are listed below.
 - `kernel` `solid::tests_free_form`: closed-form volumes, lineage, X_T, and
   today's refusal of every other operation. `kfeature` `tests::free_form`:
   closed forms over parameter edits with stable names. Catalogue part `cam`.
-- `consumers_without_spline_support_refuse`: tessellation, Booleans, offsets, blends, queries and embedding each refuse by type.
+- `consumers_without_spline_support_refuse`: Booleans, offsets, blends and embedding each refuse by type.
 
 ## Stages still to land
 
 | Stage | Work | Files |
 |---|---|---|
-| 3 | Meshes on traced parameter loops | `crates/kmodel/src/tess/**` |
-| 5 | Queries and embedding through `invert` and `roots` | `crates/kmodel/src/{query,embed}/**` |
+| 5 | Embedding through `invert` and `roots` | `crates/kmodel/src/embed/**` |
 | 7 | Booleans: spline × analytic from `section`, then spline × spline (four unknowns, certified continuation tubes, complete seeding) | `crates/kmodel/src/boolean/**`, new files in `freeform/` |
 | 8 | Offset, carrier substitution and blends on spline carriers | `crates/kmodel/src/{offset,resurface,blend}/**` |
 
@@ -111,6 +112,12 @@ consumer refuses spline carriers by type. The open stages are listed below.
 - A fitted section curve is certified close to both surfaces but not
   proven to stay within its own component's tube.
 - Spline × spline surface intersection is not implemented.
+- `section` refuses a curve that reaches the open rim of a surface with a
+  pole on the other side of that direction (a dome cut through its base
+  circle), and `section::fit` is slow (an oblique plane through a vase did
+  not finish in 60 s); queries trace sections with `query/slice.rs`.
+- `check_brep` grows faster than linearly with spline pieces (146, 400,
+  1,320 and 3,538 ms for 64, 128, 256 and 512 pieces of an extruded cubic).
 - `kgeom::nurbs` has no closed interpolation, degree elevation or knot
   removal; OpenCascade's adaptive `BRepGProp` is off by up to 1% on
   extruded B-spline faces (the oracle script measures profiles instead).

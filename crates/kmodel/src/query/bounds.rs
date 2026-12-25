@@ -18,6 +18,10 @@
 //!   when `d` is along the axis: the critical set is then the top and bottom
 //!   circles, which either cross the boundary or lie wholly on one side).
 //!
+//! * a spline surface has isolated ones, found by branch and bound
+//!   ([`super::descent`]) and located in its parameter plane, their values to
+//!   `1e-10`.
+//!
 //! A critical point extends the box only when it lies on its face, decided
 //! by the certified location of [`super::onface`]. A point whose location
 //! cannot be certified lies within the guard band of the face boundary;
@@ -25,10 +29,12 @@
 //! it is dropped (the boundary point next to it attains that value up to
 //! the guard), otherwise the query is refused.
 
+use super::descent::{Judge, Target, descend};
 use super::onface::{Membership, locate};
 use super::pieces::{Piece3, Pieces, Use, face_surface};
+use super::skin::Skin;
 use super::{QueryError, finite_frame};
-use crate::brep::Brep;
+use crate::brep::{Brep, BrepSurface};
 use crate::geom::{Fr, Surface, norm_angle};
 use kcore::math::atan2;
 use kgeom::frame::Frame;
@@ -106,6 +112,19 @@ pub(super) fn loose(pieces: &Pieces<'_>, fr: &Fr) -> Result<Bounds, QueryError> 
     let axes = [fr.x, fr.y, fr.z];
     for face in 0..b.faces.len() {
         let (surface, _) = face_surface(b, face)?;
+        if let BrepSurface::Spline(handle) = surface {
+            // Control points enclose the surface.
+            let s = b.splines.surface(handle);
+            let s = s.ok_or(QueryError::InvalidForm { face })?;
+            for p in s.nurbs().points() {
+                let p = fr.local(*p).to_array();
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            continue;
+        }
         let s = Surface::of(&surface).ok_or(QueryError::InvalidForm { face })?;
         let (f, reach) = match s {
             Surface::Sphere(f, r) => (f, [r; 3]),
@@ -150,8 +169,15 @@ fn edge_bounds(b: &Brep, pieces: &Pieces<'_>, fr: &Fr) -> Result<([f64; 3], [f64
     for (face, f) in b.faces.iter().enumerate() {
         let (surface, _) = face_surface(b, face)?;
         if f.loops.is_empty() {
-            let s = Surface::of(&surface).ok_or(QueryError::InvalidForm { face })?;
-            add(s.frame().o, &mut lo, &mut hi);
+            let inner = match surface {
+                BrepSurface::Spline(handle) => b.splines.surface(handle).map(|s| {
+                    let [u, v] = s.domain();
+                    s.eval([u.0.midpoint(u.1), v.0.midpoint(v.1)])
+                }),
+                _ => Surface::of(&surface).map(|s| s.frame().o),
+            };
+            let inner = inner.ok_or(QueryError::InvalidForm { face })?;
+            add(inner, &mut lo, &mut hi);
         }
         for u in f.loops.iter().flat_map(|lp| &lp.uses) {
             let index = u.edge.0;
@@ -213,11 +239,17 @@ pub(crate) fn edge_extremes(edge: &Use, d: Vec3) -> (f64, f64) {
     (min, max)
 }
 
-/// Largest distance from the frame origin of a sphere or torus carrier.
+/// Largest distance from the frame origin of a sphere, torus or spline
+/// carrier.
 fn closed_reach(b: &Brep, fr: &Fr) -> Result<f64, QueryError> {
     let mut reach = 0.0_f64;
     for face in 0..b.faces.len() {
         let (surface, _) = face_surface(b, face)?;
+        if let BrepSurface::Spline(handle) = surface {
+            let s = b.splines.surface(handle);
+            reach = reach.max(s.map_or(0.0, |s| s.reach()) + fr.o.norm());
+            continue;
+        }
         let s = Surface::of(&surface).ok_or(QueryError::InvalidForm { face })?;
         reach = reach.max(match s {
             Surface::Sphere(f, r) => f.o.dist(fr.o) + r,
@@ -248,6 +280,44 @@ pub(crate) fn critical_points(s: &Surface, d: Vec3) -> Vec<Vec3> {
     }
 }
 
+/// The search for a point of a spline face farther out than known.
+struct Farther<'a> {
+    skin: &'a Skin,
+    /// Largest value certified.
+    best: f64,
+    guard: f64,
+    /// A point near which there may be a larger one.
+    unsure: Option<(f64, Vec3)>,
+}
+
+impl Judge for Farther<'_> {
+    fn limit(&self) -> f64 {
+        -self.best
+    }
+
+    fn offer(&mut self, x: [f64; 4], value: f64, _: f64) {
+        if -value <= self.best {
+            return;
+        }
+        let uv = [x[0], x[1]];
+        match self.skin.member(uv) {
+            Membership::In => self.best = -value,
+            Membership::Out => {}
+            Membership::Unknown if -value <= self.best + self.guard => {}
+            Membership::Unknown => {
+                let known = self.unsure.map_or(f64::NEG_INFINITY, |u| u.0);
+                self.unsure = Some((known.max(-value), self.skin.surface().eval(uv)));
+            }
+        }
+    }
+
+    fn stuck(&mut self, low: f64, x: [f64; 4]) {
+        let known = self.unsure.map_or(f64::NEG_INFINITY, |u| u.0);
+        let at = self.skin.surface().eval([x[0], x[1]]);
+        self.unsure = Some((known.max(-low), at));
+    }
+}
+
 /// The largest `d·(x − o)` over the solid, given the value `current`
 /// certified on the boundary edges.
 fn extend(
@@ -255,14 +325,39 @@ fn extend(
     pieces: &Pieces<'_>,
     d: Vec3,
     o: Vec3,
-    current: f64,
+    mut current: f64,
     guard: f64,
 ) -> Result<f64, QueryError> {
+    for face in 0..b.faces.len() {
+        if !matches!(face_surface(b, face)?.0, BrepSurface::Spline(_)) {
+            continue;
+        }
+        let skin = pieces.skin(face)?;
+        let level = d.dot(o);
+        let mut farther = Farther {
+            skin: &skin,
+            best: current + level,
+            guard,
+            unsure: None,
+        };
+        descend(&skin, &Target::Height(d), &mut farther);
+        if let Some((value, at)) = farther.unsure
+            && value > farther.best + guard
+        {
+            return Err(QueryError::Ambiguous {
+                what: "critical point near a face boundary",
+                at: at.to_array(),
+            });
+        }
+        current = current.max(farther.best - level);
+    }
     // Candidates beyond the edges, largest first.
     let mut candidates: Vec<(f64, usize, Vec3)> = Vec::new();
     for face in 0..b.faces.len() {
         let (surface, _) = face_surface(b, face)?;
-        let s = Surface::of(&surface).ok_or(QueryError::InvalidForm { face })?;
+        let Some(s) = Surface::of(&surface) else {
+            continue;
+        };
         for p in critical_points(&s, d) {
             let value = d.dot(p - o);
             if value > current {

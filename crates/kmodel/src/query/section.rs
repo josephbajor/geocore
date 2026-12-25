@@ -5,7 +5,7 @@
 //! plane passes the face's edges. The outlines make up the section's
 //! regions, each one outer outline (counter-clockwise in the plane's
 //! `(x, y)` coordinates) and its holes (clockwise), made of line,
-//! circle-arc, ellipse-arc and intersection-curve pieces.
+//! circle-arc, ellipse-arc, intersection-curve and spline pieces.
 //!
 //! Area and centroid are exact up to rounding (the planar moments of
 //! [`crate::measure`]); the perimeter is exact for lines and circular arcs
@@ -22,8 +22,11 @@ use super::bounds::{GUARD, loose, tight};
 use super::cut::{chains, encloses};
 use super::index::Inquiry;
 use super::pieces::{Piece3, Use, face_surface};
+use super::thread::Thread;
+use super::track::Strand;
 use super::{QueryError, finite_frame};
 use crate::brep::{Brep, BrepSurface};
+use crate::freeform::SplineCurve;
 use crate::geom::Fr;
 use crate::measure::planar::{Moments, Piece2, moments};
 use crate::measure::quad::adaptive;
@@ -33,11 +36,12 @@ use kcore::math::{atan2, sincos};
 use kgeom::frame::Frame;
 use kgeom::surface::Plane;
 use kgeom::vec::{Point2, Vec2, Vec3};
+use std::sync::Arc;
 
 /// One piece of a section outline, in the plane's `(x, y)` coordinates.
-// Plain `Copy` values by design, like the carriers of the neutral form.
+// Plain values by design, like the carriers of the neutral form.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum OutlinePiece {
     /// Straight piece.
@@ -88,18 +92,37 @@ pub enum OutlinePiece {
         /// Signed swept parameter, at most one period in magnitude.
         sweep: f64,
     },
+    /// Arc of a spline lying in the plane, for the spline's parameter from
+    /// `start` to `start + sweep`: an edge in the plane, or the plane's
+    /// section of a face on a spline surface.
+    Spline {
+        /// The curve, in space.
+        curve: Arc<SplineCurve>,
+        /// The section plane's frame, whose `(x, y)` are the coordinates.
+        plane: Frame,
+        /// Parameter of the start point.
+        start: f64,
+        /// Signed swept parameter, at most one period in magnitude.
+        sweep: f64,
+    },
 }
 
-/// The model of a piece on an intersection curve.
-fn piece_model(curve: &SsiCurve, start: f64, sweep: f64) -> Option<Model> {
-    Model::new(
-        curve,
-        (start.min(start + sweep), start.max(start + sweep)),
-        false,
-    )
+/// Increasing parameter range of a piece.
+fn increasing(start: f64, sweep: f64) -> (f64, f64) {
+    (start.min(start + sweep), start.max(start + sweep))
 }
 
-fn section_length(m: &Model) -> Option<f64> {
+/// The strand of a piece on an intersection curve.
+fn piece_model(curve: &SsiCurve, start: f64, sweep: f64) -> Option<Strand> {
+    Model::new(curve, increasing(start, sweep), false).map(|m| Strand::Model(Arc::new(m)))
+}
+
+/// The strand of a piece on a spline.
+fn piece_thread(curve: &Arc<SplineCurve>, start: f64, sweep: f64) -> Option<Strand> {
+    Thread::new(curve, increasing(start, sweep), false).map(|t| Strand::Thread(Arc::new(t)))
+}
+
+fn section_length(m: &Strand) -> Option<f64> {
     let mut total = 0.0;
     for (a, b) in m.pieces(m.range()) {
         let tolerance = [1e-13 * m.speed() * (b - a)];
@@ -109,7 +132,7 @@ fn section_length(m: &Model) -> Option<f64> {
 }
 
 /// Area and first moments left of an arc in the plane's chart.
-fn section_moments(m: &Model, fr: &Fr, forward: bool) -> Option<Moments> {
+fn section_moments(m: &Strand, fr: &Fr, forward: bool) -> Option<Moments> {
     let mut sum = [0.0; 3];
     for (a, b) in m.pieces(m.range()) {
         let reach = fr.local(m.eval(a)).norm() + m.speed() * (b - a);
@@ -169,6 +192,15 @@ impl OutlinePiece {
                 let l = plane.to_local(curve.eval(start + sweep * s));
                 Point2::new(l.x, l.y)
             }
+            OutlinePiece::Spline {
+                ref curve,
+                ref plane,
+                start,
+                sweep,
+            } => {
+                let l = plane.to_local(curve.eval(start + sweep * s));
+                Point2::new(l.x, l.y)
+            }
         }
     }
 
@@ -199,6 +231,14 @@ impl OutlinePiece {
                 sweep,
                 ..
             } => piece_model(curve, start, sweep)
+                .and_then(|m| section_length(&m))
+                .unwrap_or(f64::NAN),
+            OutlinePiece::Spline {
+                ref curve,
+                start,
+                sweep,
+                ..
+            } => piece_thread(curve, start, sweep)
                 .and_then(|m| section_length(&m))
                 .unwrap_or(f64::NAN),
         }
@@ -246,6 +286,16 @@ impl OutlinePiece {
                 sweep,
             } => Piece2::Integrated(
                 piece_model(curve, start, sweep)
+                    .and_then(|m| section_moments(&m, &Fr::of(plane), sweep > 0.0))
+                    .unwrap_or([[f64::NAN; 4]; 4]),
+            ),
+            OutlinePiece::Spline {
+                ref curve,
+                ref plane,
+                start,
+                sweep,
+            } => Piece2::Integrated(
+                piece_thread(curve, start, sweep)
                     .and_then(|m| section_moments(&m, &Fr::of(plane), sweep > 0.0))
                     .unwrap_or([[f64::NAN; 4]; 4]),
             ),
@@ -480,8 +530,14 @@ fn outline_piece(u: &Use, plane: &Frame, fr: &Fr) -> Option<OutlinePiece> {
         Point2::new(l.x, l.y)
     };
     match u.piece {
-        Piece3::Section(ref m) => Some(OutlinePiece::Intersection {
+        Piece3::Section(Strand::Model(ref m)) => Some(OutlinePiece::Intersection {
             curve: *m.curve(),
+            plane: *plane,
+            start: ts,
+            sweep: te - ts,
+        }),
+        Piece3::Section(Strand::Thread(ref t)) => Some(OutlinePiece::Spline {
+            curve: t.curve().clone(),
             plane: *plane,
             start: ts,
             sweep: te - ts,

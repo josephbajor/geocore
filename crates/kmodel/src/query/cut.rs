@@ -3,7 +3,8 @@
 //! 1. *Nodes.* The plane passes an edge at the certified contacts of
 //!    [`super::contact`] and a vertex that lies on it.
 //! 2. *Arcs.* On a face the plane cuts the face's carrier in the components
-//!    of [`crate::ssi`]. Nodes on the face's boundary split them; between
+//!    of [`crate::ssi`], or on a spline of [`super::slice`], carried by
+//!    splines within [`FIT`] of the surface. Nodes on the face's boundary split them; between
 //!    two consecutive nodes an arc meets no edge, so one point of it tells
 //!    whether it lies in the face. An arc runs along `z × n` (`n` the
 //!    outward normal), with the material on its left.
@@ -19,9 +20,12 @@
 //! there under any small motion of the plane.
 
 use super::contact::Kind;
-use super::index::{Inquiry, Place};
+use super::index::{Inquiry, Place, Sheet};
 use super::pieces::{Piece3, Use};
-use super::{QueryError, onface};
+use super::skin::Skin;
+use super::slice::slice;
+use super::thread::Thread;
+use super::{QueryError, onface, track};
 use crate::brep::{BrepCurve, BrepSurface};
 use crate::geom::{Curve, Fr, Surface, TAU, norm_angle};
 use crate::numeric::{EPS_OFF, EPS_ON, IVec3, Mag, iabs, mag};
@@ -38,6 +42,9 @@ const SAME: f64 = 1e-6;
 /// Length over which an edge ending in the plane may stay in the guard band:
 /// it then leaves at an angle of 1e-3 or more.
 const SHALLOW: f64 = 1e-4;
+/// Distance of the carrier of a spline face's section from the surface and
+/// the plane, as a share of the surface's reach.
+const FIT: f64 = 1e-9;
 /// Sines below this count as tangent.
 const FLAT: f64 = 1e-7;
 
@@ -77,6 +84,7 @@ fn unsure(what: &'static str, at: Vec3) -> QueryError {
 enum Strand {
     Plain(Curve),
     General(Box<Prepared>),
+    Spline(Arc<Thread>),
 }
 
 impl Strand {
@@ -98,6 +106,7 @@ impl Strand {
                 (t, c.eval(t).dist(p))
             }
             Strand::General(c) => nearest(c, p).unwrap_or((0.0, f64::INFINITY)),
+            Strand::Spline(c) => c.nearest(p),
         }
     }
 
@@ -109,6 +118,7 @@ impl Strand {
                 Domain::Periodic { period } => Some(period),
                 Domain::Open { .. } => None,
             },
+            Strand::Spline(c) => c.period(),
         }
     }
 
@@ -116,6 +126,7 @@ impl Strand {
         match self {
             Strand::Plain(c) => c.eval(t),
             Strand::General(c) => c.eval(t),
+            Strand::Spline(c) => c.eval(t),
         }
     }
 
@@ -132,7 +143,14 @@ impl Strand {
                 a: f.x * *a,
                 b: f.y * *b,
             },
-            Strand::General(c) => Piece3::Section(Arc::new(Model::new(c.curve(), range, ring)?)),
+            Strand::General(c) => {
+                let model = Model::new(c.curve(), range, ring)?;
+                Piece3::Section(track::Strand::Model(Arc::new(model)))
+            }
+            Strand::Spline(c) => {
+                let thread = Thread::new(c.curve(), range, ring)?;
+                Piece3::Section(track::Strand::Thread(Arc::new(thread)))
+            }
         };
         Some(Use {
             piece,
@@ -308,6 +326,13 @@ impl Tracer<'_> {
             return Ok(());
         }
         let f = &self.solid.faces[face];
+        let surf = match &f.surf {
+            Sheet::Plain(surf) => surf,
+            Sheet::Spline(skin) => {
+                let strands = self.cut_skin(face, skin)?;
+                return self.keep(face, &strands, &|_| false);
+            }
+        };
         let carrier = &self.solid.brep.surfaces[self.solid.brep.faces[face].surface.0];
         let found = components(carrier, &self.plane).map_err(|error| match error {
             SsiError::Coincident => QueryError::Coincident { face },
@@ -317,13 +342,13 @@ impl Tracer<'_> {
             SsiError::NotSupported { reason, .. }
             | SsiError::InvalidInput(reason)
             | SsiError::Limit(reason) => unsure(reason, self.solid.boundary_point(face)),
-            SsiError::OutOfDomain => unsure("face near the section plane", f.surf.frame().o),
+            SsiError::OutOfDomain => unsure("face near the section plane", surf.frame().o),
         })?;
         for s in &found.singular {
             if let Singular::Node { point, .. } | Singular::Isolated { point } = s {
                 // A cone's apex is not part of any face.
-                let apex = matches!(&f.surf, Surface::Cone(c) if c.apex().dist(*point) <= SAME);
-                if !apex && self.solid.place(face, f.surf.project(*point)) != Place::Outside {
+                let apex = matches!(surf, Surface::Cone(c) if c.apex().dist(*point) <= SAME);
+                if !apex && self.solid.place(face, surf.project(*point)) != Place::Outside {
                     return Err(tangent(*point));
                 }
             }
@@ -338,7 +363,32 @@ impl Tracer<'_> {
                 .iter()
                 .any(|s| matches!(s, Singular::Touch { component } if *component == k))
         };
-        let stops = self.stops(face, &strands)?;
+        self.keep(face, &strands, &touch)
+    }
+
+    /// The components of a face's spline carrier in the plane.
+    fn cut_skin(&self, face: usize, skin: &Skin) -> Result<Vec<Strand>, QueryError> {
+        let surface = skin.surface();
+        let tolerance = FIT * surface.reach().max(1.0);
+        let mut out = Vec::new();
+        for curve in slice(surface, self.fr.o, self.fr.z, tolerance)? {
+            let (range, ring) = (curve.domain(), curve.period().is_some());
+            let thread = Thread::new(&Arc::new(curve), range, ring)
+                .ok_or(QueryError::InvalidForm { face })?;
+            out.push(Strand::Spline(Arc::new(thread)));
+        }
+        Ok(out)
+    }
+
+    /// Keep what lies in the face of the strands on its carrier; `touch`
+    /// tells those along which the plane is tangent.
+    fn keep(
+        &mut self,
+        face: usize,
+        strands: &[Strand],
+        touch: &dyn Fn(usize) -> bool,
+    ) -> Result<(), QueryError> {
+        let stops = self.stops(face, strands)?;
         for (k, (strand, mut stops)) in strands.iter().zip(stops).enumerate() {
             stops.sort_by(|a, b| a.0.total_cmp(&b.0));
             let before = self.arcs.len();

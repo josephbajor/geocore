@@ -13,13 +13,16 @@
 //!   bound of its distance to the face's surface, every polyline segment one
 //!   of its distance to the edge's curve, both including the distance of the
 //!   mesh points themselves; the bounds are derived in [`surface`],
-//!   [`edges`] and, for intersection curves, [`section`]. The angle and length limits hold for every triangle too.
+//!   [`edges`], for intersection curves in [`section`], and for splines in
+//!   [`spline`]. The angle and length limits hold for every triangle too.
 //! * **No more points than curvature asks for.** Planes get no interior
-//!   points, cylinders and cones are divided only around their axis, and
-//!   spheres and tori receive a lattice matched to their radii.
-//! * **Any edge curve.** Lines, circles, ellipses and general intersection
-//!   curves; the latter are divided evenly by what each part of the curve
-//!   needs, not by their parameter.
+//!   points, cylinders and cones are divided only around their axis,
+//!   spheres and tori receive a lattice matched to their radii, and splines
+//!   one that follows the enclosures of their second derivatives cell by
+//!   cell.
+//! * **Any edge curve.** Lines, circles, ellipses, splines and general
+//!   intersection curves; the latter are divided evenly by what each part of
+//!   the curve needs, not by their parameter.
 //! * **Any admissible face.** Loops are handled in the surface's chart by an
 //!   exact constrained triangulation whatever their number, nesting, or
 //!   winding; see [`face`].
@@ -29,10 +32,14 @@
 //! crossed by its neighbour's facets, although the mesh stays closed.
 
 mod cdt;
+mod course;
 mod edges;
 mod export;
 mod face;
 mod section;
+mod sheet;
+mod smooth;
+mod spline;
 mod surface;
 
 #[cfg(test)]
@@ -41,19 +48,25 @@ mod tests;
 mod tests_rate;
 #[cfg(test)]
 mod tests_section;
+#[cfg(test)]
+mod tests_spline;
 
 use core::fmt;
 use core::ops::Range;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use kcore::tolerance::Tolerances;
 use kgeom::vec::{Point3, Vec3};
 use ktopo::entity::Sense;
 
-use crate::brep::{Brep, EdgeIx, EdgeSpan, FaceIx};
+use crate::brep::{Brep, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
 use crate::check::{BrepCheckError, check_brep, edge_uses};
+use crate::freeform::{SplineSurface, arc, trace};
 use edges::{Demand, EdgeError, Path};
 use face::{FaceError, FaceMesh, Job, LOCAL};
+use sheet::Stop;
+use spline::{Lane, SplineChart, Track};
 use surface::{Chart, Kind, Limits};
 
 /// Default of [`TessOptions::max_triangles`].
@@ -214,33 +227,115 @@ fn validate(options: &TessOptions) -> Result<(), TessError> {
 pub fn tessellate(brep: &Brep, options: &TessOptions) -> Result<Mesh, TessError> {
     validate(options)?;
     check_brep(brep, Tolerances::default()).map_err(TessError::InvalidForm)?;
-    refuse_splines(brep)?;
     let mut work = Work::new(brep, options)?;
     work.mesh_faces()?;
     work.part_chords()?;
     Ok(work.assemble())
 }
 
-/// Spline carriers have no mesh yet.
-fn refuse_splines(brep: &Brep) -> Result<(), TessError> {
-    use crate::brep::{BrepCurve, BrepSurface};
-    let face = |f: &crate::brep::BrepFace| {
-        matches!(brep.surfaces.get(f.surface.0), Some(BrepSurface::Spline(_)))
-    };
-    let edge = |e: &crate::brep::BrepEdge| {
-        matches!(brep.curves.get(e.curve.0), Some(BrepCurve::Spline(_)))
-    };
-    if let Some(index) = brep.faces.iter().position(face) {
-        return Err(TessError::FaceUnresolved {
+/// The chart of a face.
+enum FaceChart {
+    /// On an analytic surface.
+    Plain(Box<Chart>),
+    /// On a spline.
+    Spline(Box<SplineChart>),
+}
+
+/// Distance an edge may keep from its face, as [`check_brep`] allows it.
+const APART: f64 = 1e-7;
+/// Distance the paths of edges on splines are refined to.
+const AIM: f64 = 1e-9;
+
+/// The chart of a face on an analytic surface.
+fn plain_chart(
+    brep: &Brep,
+    index: usize,
+    paths: &[Path],
+    limits: Limits,
+) -> Result<FaceChart, TessError> {
+    let face = &brep.faces[index];
+    let mut corners = Vec::new();
+    let mut loops = Vec::with_capacity(face.loops.len());
+    for uses in face.loops.iter().map(|l| &l.uses) {
+        let mut samples = Vec::new();
+        for use_ in uses {
+            let edge = &brep.edges[use_.edge.0];
+            let path = &paths[use_.edge.0];
+            let (s, t) = edges::span(edge, path);
+            let mut piece: Vec<Vec3> = edges::samples(path, s, t)
+                .into_iter()
+                .map(|(_, p)| p)
+                .collect();
+            if use_.sense == Sense::Reversed {
+                piece.reverse();
+            }
+            piece.pop();
+            samples.append(&mut piece);
+            if let EdgeSpan::Bounded { vertices, .. } = edge.span {
+                corners.extend(vertices.map(|v| brep.vertices[v.0].point));
+            }
+        }
+        loops.push(samples);
+    }
+    let surface = &brep.surfaces[face.surface.0];
+    Chart::new(surface, face.sense, &loops, &corners, limits)
+        .map(|chart| FaceChart::Plain(Box::new(chart)))
+        .ok_or(TessError::NoProjection {
             face: FaceIx(index),
-        });
+        })
+}
+
+/// The chart of a face on a spline; its edges' paths join `tracks`.
+fn spline_chart(
+    brep: &Brep,
+    index: usize,
+    surface: &Arc<SplineSurface>,
+    paths: &[Path],
+    tracks: &mut [Vec<(usize, Track)>],
+    options: &TessOptions,
+) -> Result<FaceChart, TessError> {
+    let face = &brep.faces[index];
+    let refused = TessError::FaceUnresolved {
+        face: FaceIx(index),
+    };
+    let mut corners = Vec::new();
+    let mut loops = Vec::with_capacity(face.loops.len());
+    for uses in face.loops.iter().map(|l| &l.uses) {
+        let mut samples: Vec<[f64; 2]> = Vec::new();
+        for use_ in uses {
+            let edge = &brep.edges[use_.edge.0];
+            let range = edges::span(edge, &paths[use_.edge.0]);
+            let carrier = &brep.curves[edge.curve.0];
+            let arc = arc::Arc::of(carrier, &brep.splines).ok_or(refused.clone())?;
+            let trace =
+                trace::trace(surface, &arc, range, APART, AIM).map_err(|_| refused.clone())?;
+            let track = Track::new(trace, range);
+            let mut piece: Vec<[f64; 2]> =
+                track.samples().into_iter().map(|t| track.at(t)).collect();
+            if let EdgeSpan::Bounded { .. } = edge.span {
+                corners.extend([piece[0], piece[piece.len() - 1]]);
+            }
+            if use_.sense == Sense::Reversed {
+                piece.reverse();
+            }
+            piece.pop();
+            samples.append(&mut piece);
+            tracks[use_.edge.0].push((index, track));
+        }
+        loops.push(samples);
     }
-    match brep.edges.iter().position(edge) {
-        Some(index) => Err(TessError::EdgeUnresolved {
-            edge: EdgeIx(index),
-        }),
-        None => Ok(()),
-    }
+    SplineChart::new(
+        surface,
+        face.sense,
+        &loops,
+        &corners,
+        Limits::of(options),
+        options.max_triangles,
+    )
+    .map(|chart| FaceChart::Spline(Box::new(chart)))
+    .ok_or(TessError::TriangleBudget {
+        limit: options.max_triangles,
+    })
 }
 
 /// Everything known while meshing.
@@ -251,7 +346,9 @@ struct Work<'a> {
     paths: Vec<Path>,
     /// Faces on the two sides of each edge.
     sides: Vec<Vec<usize>>,
-    charts: Vec<Chart>,
+    charts: Vec<FaceChart>,
+    /// Each edge's path on its faces on splines, by face.
+    tracks: Vec<Vec<(usize, Track)>>,
     /// Fewest segments of each edge.
     least: Vec<usize>,
     boost: Vec<f64>,
@@ -260,6 +357,8 @@ struct Work<'a> {
     shared: Vec<Vec3>,
     /// Shared points along each edge, ends included.
     lines: Vec<Option<Vec<u32>>>,
+    /// Edge parameters of those points.
+    stations: Vec<Vec<f64>>,
     retries: Vec<usize>,
     meshes: Vec<Option<FaceMesh>>,
     /// Per face, pairs of boundary points not to be joined across it.
@@ -284,46 +383,26 @@ impl<'a> Work<'a> {
                     .iter()
                     .map(|&f| &brep.surfaces[brep.faces[f].surface.0])
                     .collect();
-                Path::of(&brep.curves[edge.curve.0], edge, &surfaces).ok_or(
+                Path::of(&brep.curves[edge.curve.0], &brep.splines, edge, &surfaces).ok_or(
                     TessError::EdgeUnresolved {
                         edge: EdgeIx(index),
                     },
                 )
             })
             .collect::<Result<_, _>>()?;
+        let mut tracks: Vec<Vec<(usize, Track)>> = vec![Vec::new(); brep.edges.len()];
         let mut charts = Vec::with_capacity(brep.faces.len());
         for (index, face) in brep.faces.iter().enumerate() {
-            let mut corners = Vec::new();
-            let mut loops = Vec::with_capacity(face.loops.len());
-            for uses in face.loops.iter().map(|l| &l.uses) {
-                let mut samples = Vec::new();
-                for use_ in uses {
-                    let edge = &brep.edges[use_.edge.0];
-                    let path = &paths[use_.edge.0];
-                    let (s, t) = edges::span(edge, path);
-                    let mut piece: Vec<Vec3> = edges::samples(path, s, t)
-                        .into_iter()
-                        .map(|(_, p)| p)
-                        .collect();
-                    if use_.sense == Sense::Reversed {
-                        piece.reverse();
-                    }
-                    piece.pop();
-                    samples.append(&mut piece);
-                    if let EdgeSpan::Bounded { vertices, .. } = edge.span {
-                        corners.extend(vertices.map(|v| brep.vertices[v.0].point));
-                    }
-                }
-                loops.push(samples);
-            }
-            let surface = &brep.surfaces[face.surface.0];
-            charts.push(
-                Chart::new(surface, face.sense, &loops, &corners, limits).ok_or(
-                    TessError::NoProjection {
+            charts.push(match brep.surfaces[face.surface.0] {
+                BrepSurface::Spline(handle) => {
+                    let surface = brep.splines.surface(handle);
+                    let surface = surface.ok_or(TessError::FaceUnresolved {
                         face: FaceIx(index),
-                    },
-                )?,
-            );
+                    })?;
+                    spline_chart(brep, index, surface, &paths, &mut tracks, options)?
+                }
+                _ => plain_chart(brep, index, &paths, limits)?,
+            });
         }
         // Two edges between the same vertices must not both become the
         // segment that joins them.
@@ -355,10 +434,12 @@ impl<'a> Work<'a> {
             paths,
             sides,
             charts,
+            tracks,
             least,
             boost: vec![1.0; brep.edges.len()],
             shared: brep.vertices.iter().map(|v| v.point).collect(),
             lines: vec![None; brep.edges.len()],
+            stations: vec![Vec::new(); brep.edges.len()],
             retries: vec![0; brep.faces.len()],
             meshes: brep.faces.iter().map(|_| None).collect(),
             apart: vec![BTreeSet::new(); brep.faces.len()],
@@ -378,13 +459,27 @@ impl<'a> Work<'a> {
             return Ok(());
         }
         let edge = &self.brep.edges[index];
-        let charts: Vec<Chart> = self.sides[index].iter().map(|f| self.charts[*f]).collect();
+        let charts: Vec<Chart> = self.sides[index]
+            .iter()
+            .filter_map(|f| match &self.charts[*f] {
+                FaceChart::Plain(chart) => Some(**chart),
+                FaceChart::Spline(_) => None,
+            })
+            .collect();
+        let lanes: Vec<Lane<'_>> = self.tracks[index]
+            .iter()
+            .filter_map(|(f, track)| match &self.charts[*f] {
+                FaceChart::Spline(chart) => Some(Lane { chart, track }),
+                FaceChart::Plain(_) => None,
+            })
+            .collect();
         let ends = match edge.span {
             EdgeSpan::Bounded { vertices, .. } => Some(vertices.map(|v| v.0)),
             EdgeSpan::Ring => None,
         };
         let demand = Demand {
             charts: &charts,
+            lanes: &lanes,
             limits: &self.limits,
             least: self.least[index],
             boost: self.boost[index],
@@ -407,13 +502,22 @@ impl<'a> Work<'a> {
         }
         let first = self.shared.len() as u32;
         let inner = first..first + points.len() as u32;
-        self.shared.extend(points);
+        self.shared.extend(points.iter().map(|(_, p)| *p));
+        let inside = points.iter().map(|(t, _)| *t);
+        let (t0, t1) = edges::span(edge, &self.paths[index]);
         let line = match ends {
             Some([start, end]) => std::iter::once(start as u32)
                 .chain(inner)
                 .chain([end as u32])
                 .collect(),
             None => inner.chain([first]).collect(),
+        };
+        self.stations[index] = match ends {
+            Some(_) => std::iter::once(t0).chain(inside).chain([t1]).collect(),
+            None => {
+                let first = points.first().map_or(t0, |(t, _)| *t);
+                inside.chain([first + (t1 - t0)]).collect()
+            }
         };
         self.lines[index] = Some(line);
         Ok(())
@@ -440,7 +544,9 @@ impl<'a> Work<'a> {
                 Err(error) => error,
             };
             self.retries[face] += 1;
-            if edges.is_empty() || self.retries[face] > RETRIES {
+            // Without edges only the division of a cut can be changed.
+            let cut = matches!(&self.charts[face], FaceChart::Spline(c) if c.cut.is_some());
+            if edges.is_empty() && !cut || self.retries[face] > RETRIES {
                 let face = FaceIx(face);
                 return Err(match error {
                     FaceError::Boundary => TessError::FaceBoundary { face },
@@ -468,6 +574,10 @@ impl<'a> Work<'a> {
     }
 
     fn mesh_face(&self, index: usize) -> Result<FaceMesh, FaceError> {
+        let chart = match &self.charts[index] {
+            FaceChart::Plain(chart) => chart,
+            FaceChart::Spline(chart) => return self.mesh_spline(index, chart),
+        };
         let mut loops = Vec::with_capacity(self.brep.faces[index].loops.len());
         for uses in self.brep.faces[index].loops.iter().map(|l| &l.uses) {
             let mut points = Vec::new();
@@ -488,10 +598,49 @@ impl<'a> Work<'a> {
             loops.push(points);
         }
         face::mesh(&Job {
-            chart: &self.charts[index],
+            chart,
             loops: &loops,
             budget: self.options.max_triangles.saturating_sub(self.triangles),
             apart: &self.apart[index],
+        })
+    }
+
+    fn mesh_spline(&self, index: usize, chart: &SplineChart) -> Result<FaceMesh, FaceError> {
+        let mut loops = Vec::with_capacity(self.brep.faces[index].loops.len());
+        for uses in self.brep.faces[index].loops.iter().map(|l| &l.uses) {
+            let mut stops: Vec<Stop> = Vec::new();
+            for use_ in uses {
+                let edge = use_.edge.0;
+                let (Some(line), Some((_, track))) = (
+                    &self.lines[edge],
+                    self.tracks[edge].iter().find(|(face, _)| *face == index),
+                ) else {
+                    return Err(FaceError::Boundary);
+                };
+                let stations = &self.stations[edge];
+                let count = line.len() - 1;
+                stops.extend((0..count).map(|k| {
+                    let (from, to) = match use_.sense {
+                        Sense::Forward => (k, k + 1),
+                        Sense::Reversed => (count - k, count - k - 1),
+                    };
+                    Stop {
+                        id: line[from],
+                        p: self.shared[line[from] as usize],
+                        uv: track.at(stations[from]),
+                        middle: track.at(0.5 * (stations[from] + stations[to])),
+                    }
+                }));
+            }
+            loops.push(stops);
+        }
+        let fine = (0..self.retries[index]).fold(1.0, |x, _| 2.0 * x);
+        sheet::mesh(&sheet::Job {
+            chart,
+            loops: &loops,
+            budget: self.options.max_triangles.saturating_sub(self.triangles),
+            apart: &self.apart[index],
+            fine,
         })
     }
 
@@ -523,7 +672,11 @@ impl<'a> Work<'a> {
                     .windows(2)
                     .filter(|w| w[0].1 == w[1].1)
                     .map(|w| w[0].1)
-                    .max_by_key(|&f| (self.charts[f].kind != Kind::Plane, f));
+                    .max_by_key(|&f| {
+                        let flat =
+                            matches!(&self.charts[f], FaceChart::Plain(c) if c.kind == Kind::Plane);
+                        (!flat, f)
+                    });
                 if let Some(face) = across {
                     self.apart[face].insert(group[0].0);
                     again.insert(face);
