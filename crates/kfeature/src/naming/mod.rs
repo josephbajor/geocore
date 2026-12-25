@@ -197,6 +197,17 @@ impl FaceName {
         name.path.push(step);
         name
     }
+
+    /// Features the name mentions: the one that made the face and those
+    /// whose copies of it the path goes through.
+    pub fn features(&self) -> impl Iterator<Item = FeatureId> {
+        let steps = self.path.iter().filter_map(|step| match step {
+            NameStep::Split(_) | NameStep::Piece(_) => None,
+            NameStep::Copy(id) | NameStep::Mirror(id) | NameStep::Shell(id) => Some(*id),
+            NameStep::Instance { feature, .. } => Some(*feature),
+        });
+        std::iter::once(self.feature).chain(steps)
+    }
 }
 
 impl fmt::Display for FaceName {

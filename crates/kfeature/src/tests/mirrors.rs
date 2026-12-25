@@ -273,7 +273,7 @@ fn linear_body_pattern_united_and_separate() {
     let instance = |feature, name: &FaceName, instance| {
         name.with_step(NameStep::Instance { feature, instance })
     };
-    for (set, n) in PLATES.into_iter().zip([3_u32, 2, 4]) {
+    for (set, n) in PLATES.into_iter().zip([3_u32, 2, 9]) {
         let v = plate_params(&mut doc, set);
         params(&mut doc, &[("n", f64::from(n))]);
         let model = clean(&doc);

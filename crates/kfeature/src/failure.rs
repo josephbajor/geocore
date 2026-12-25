@@ -1,13 +1,17 @@
 //! Typed per-feature regeneration failures.
 
+mod local;
+
 use std::fmt;
 
 use kernel::{
     BlendEdgeFault, BlendRefusal, BooleanOperand, BooleanRefusal, EdgeId, FaceId,
-    GeneralBooleanRefusal, PatternFault, Point3, RegionFaultKind, ShellRefusal, SolidRefusal,
-    SweepPathFaultKind, SweepRefusal, TransformError, TransformRefusal,
+    GeneralBooleanRefusal, LocalOpRefusal, PatternFault, Point3, RegionFaultKind, ShellRefusal,
+    SolidRefusal, SweepPathFaultKind, SweepRefusal, TransformError, TransformRefusal,
 };
 use ksketch::ProfileSource;
+
+pub use local::LocalOpReason;
 
 use crate::document::IssueKind;
 use crate::expr::EvalError;
@@ -75,7 +79,7 @@ pub enum InputError {
         /// Number of selected profiles.
         count: usize,
     },
-    /// A face offset lists no face.
+    /// A face offset, draft or face move lists no face.
     NoFaces,
 }
 
@@ -590,6 +594,19 @@ pub enum FeatureFailure {
         at: Option<Point3>,
         /// Facade refusal.
         refusal: ShellRefusal,
+    },
+    /// The facade refused a draft, face move or face replacement: the
+    /// reason, the face and the model-space point it names (when it names
+    /// them), and the facade refusal.
+    LocalOpRefused {
+        /// Refusal kind.
+        reason: LocalOpReason,
+        /// Name of the face the facade names.
+        face: Option<Box<FaceName>>,
+        /// Model-space point near the problem.
+        at: Option<Point3>,
+        /// Facade refusal.
+        refusal: LocalOpRefusal,
     },
     /// The facade refused a mirror, scale, or body pattern.
     TransformRefused {

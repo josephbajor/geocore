@@ -5,9 +5,9 @@ use super::{MAGIC, OLDEST_VERSION, ParseError, ParseErrorKind, VERSION};
 use crate::document::{CombineStrategy, Document};
 use crate::expr::Expr;
 use crate::feature::{
-    BodyRef, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
-    MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile,
-    RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
+    BodyRef, BooleanOp, CombineMode, FaceRef, FaceSurface, Feature, FeatureId, FeatureKind,
+    HoleDepth, MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile,
+    Profile, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
@@ -56,9 +56,14 @@ impl<'a> Items<'a> {
     }
 
     pub(super) fn rest(&mut self) -> &'a [SExpr] {
-        let rest = self.items.get(self.index..).unwrap_or_default();
+        let rest = self.remaining();
         self.index = self.items.len();
         rest
+    }
+
+    /// The remaining items, not consumed.
+    fn remaining(&self) -> &'a [SExpr] {
+        self.items.get(self.index..).unwrap_or_default()
     }
 
     pub(super) fn finish(self) -> R<()> {
@@ -439,18 +444,9 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
             })
         }),
         "transform" => apart(|| {
-            let source = body(items.next("source")?)?;
-            let motion_node = items.next("motion")?;
-            let mut motion_items = tagged_as(motion_node, "motion")?;
-            let motion = RigidMotion {
-                translation: exprs(motion_items.next("translation")?)?,
-                axis: exprs(motion_items.next("axis")?)?,
-                angle: expr(motion_items.next("angle")?)?,
-            };
-            motion_items.finish()?;
             Ok(FeatureKind::Transform {
-                source,
-                motion,
+                source: body(items.next("source")?)?,
+                motion: motion(items.next("motion")?)?,
                 keep_original: boolean(items.next("keep-original flag")?)?,
             })
         }),
@@ -471,11 +467,7 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
         "shell" => apart(|| {
             Ok(FeatureKind::Shell {
                 target: body(items.next("target")?)?,
-                open: tagged_as(items.next("open faces")?, "open")?
-                    .rest()
-                    .iter()
-                    .map(face_name)
-                    .collect::<R<Vec<_>>>()?,
+                open: face_names(items.next("open faces")?, "open")?,
                 thickness: expr(items.next("shell thickness")?)?,
                 side: {
                     let side = items.next("shell side")?;
@@ -540,10 +532,69 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 unite: boolean(items.next("unite flag")?)?,
             })
         }),
+        "draft" => apart(|| {
+            Ok(FeatureKind::Draft {
+                target: body(items.next("target")?)?,
+                faces: face_names(items.next("drafted faces")?, "faces")?,
+                neutral: placement(items.next("neutral plane")?)?,
+                angle: expr(items.next("draft angle")?)?,
+            })
+        }),
+        "move-faces" => apart(|| {
+            Ok(FeatureKind::MoveFaces {
+                target: body(items.next("target")?)?,
+                faces: face_names(items.next("moved faces")?, "faces")?,
+                motion: motion(items.next("motion")?)?,
+            })
+        }),
+        "replace-face" => apart(|| {
+            Ok(FeatureKind::ReplaceFace {
+                target: body(items.next("target")?)?,
+                face: face_name(items.next("face name")?)?,
+                placement: placement(items.next("placement")?)?,
+                surface: face_surface(items.next("face surface")?)?,
+            })
+        }),
         _ => return Err(expected("feature kind", node)),
     }?;
     items.finish()?;
     Ok(kind)
+}
+
+fn motion(node: &SExpr) -> R<RigidMotion> {
+    let mut items = tagged_as(node, "motion")?;
+    let motion = RigidMotion {
+        translation: exprs(items.next("translation")?)?,
+        axis: exprs(items.next("axis")?)?,
+        angle: expr(items.next("angle")?)?,
+    };
+    items.finish()?;
+    Ok(motion)
+}
+
+/// `(head <face name> ...)`.
+fn face_names(node: &SExpr, head: &'static str) -> R<Vec<FaceName>> {
+    tagged_as(node, head)?
+        .rest()
+        .iter()
+        .map(face_name)
+        .collect()
+}
+
+fn face_surface(node: &SExpr) -> R<FaceSurface> {
+    let (head, mut items) = tagged(node, "face surface")?;
+    let surface = match head {
+        "plane" => FaceSurface::Plane,
+        "cylinder" => FaceSurface::Cylinder {
+            radius: expr(items.next("radius")?)?,
+        },
+        "sphere" => FaceSurface::Sphere {
+            radius: expr(items.next("radius")?)?,
+        },
+        _ => return Err(expected("face surface", node)),
+    };
+    items.finish()?;
+    Ok(surface)
 }
 
 fn path_piece(node: &SExpr) -> R<PathSegment> {
@@ -604,6 +655,81 @@ fn feature(node: &SExpr, version: u32) -> R<Feature> {
     })
 }
 
+/// Refuse a document-level list under a header without it.
+fn check_list(construct: &'static str, version: u32, node: &SExpr) -> R<()> {
+    let since = super::version::DOCUMENT_LISTS;
+    if version < since {
+        return Err(error(
+            ParseErrorKind::NewerConstruct { construct, since },
+            node.pos(),
+        ));
+    }
+    Ok(())
+}
+
+/// Combine strategy and rollback marker (with its position).
+fn settings(node: &SExpr, version: u32) -> R<(CombineStrategy, Option<(usize, Pos)>)> {
+    let mut settings = tagged_as(node, "settings")?;
+    let mut strategy_items = tagged_as(settings.next("combine strategy")?, "combine-strategy")?;
+    let name_node = strategy_items.next("strategy name")?;
+    let strategy = match name_node {
+        SExpr::Symbol(name, _) => CombineStrategy::from_name(name),
+        _ => None,
+    }
+    .ok_or_else(|| expected("combine strategy", name_node))?;
+    strategy_items.finish()?;
+    let mut rollback = None;
+    if let [marker, ..] = settings.remaining() {
+        let mut items = tagged_as(marker, "rollback")?;
+        check_list("rollback", version, marker)?;
+        let count = small(items.next("number of active features")?, "feature count")?;
+        items.finish()?;
+        settings.next("rollback")?;
+        rollback = usize::try_from(count).ok().map(|n| (n, marker.pos()));
+    }
+    settings.finish()?;
+    Ok((strategy, rollback))
+}
+
+fn parameters(node: &SExpr) -> R<ParameterTable> {
+    let mut parameters = ParameterTable::new();
+    for param in tagged_as(node, "parameters")?.rest() {
+        let mut items = tagged_as(param, "param")?;
+        let name = string(items.next("parameter name")?, "parameter name")?;
+        let source_node = items.next("parameter expression")?;
+        let source = string(source_node, "parameter expression")?;
+        items.finish()?;
+        parameters
+            .insert(name, source)
+            .map_err(|e| error(ParseErrorKind::Param(e), param.pos()))?;
+    }
+    Ok(parameters)
+}
+
+fn configurations(node: &SExpr, document: &mut Document) -> R<()> {
+    let fault = |node: &SExpr| {
+        let pos = node.pos();
+        move |e| error(ParseErrorKind::Document(e), pos)
+    };
+    for configuration in tagged_as(node, "configurations")?.rest() {
+        let mut items = tagged_as(configuration, "configuration")?;
+        let name = string(items.next("configuration name")?, "configuration name")?;
+        document
+            .add_configuration(name)
+            .map_err(fault(configuration))?;
+        for change in items.rest() {
+            let mut parts = tagged_as(change, "set")?;
+            let parameter = string(parts.next("parameter name")?, "parameter name")?;
+            let source = string(parts.next("expression")?, "parameter expression")?;
+            parts.finish()?;
+            document
+                .set_override(name, parameter, source)
+                .map_err(fault(change))?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn parse(text: &str) -> R<Document> {
     let nodes = read_all(text)?;
     let start = Pos { line: 1, column: 1 };
@@ -634,35 +760,19 @@ pub(super) fn parse(text: &str) -> R<Document> {
             end,
         )
     };
-    let strategy = if version >= 2 {
-        let settings_node = nodes.next().ok_or_else(|| missing("settings"))?;
-        let mut settings = tagged_as(settings_node, "settings")?;
-        let mut strategy_items = tagged_as(settings.next("combine strategy")?, "combine-strategy")?;
-        let name_node = strategy_items.next("strategy name")?;
-        let strategy = match name_node {
-            SExpr::Symbol(name, _) => CombineStrategy::from_name(name),
-            _ => None,
-        }
-        .ok_or_else(|| expected("combine strategy", name_node))?;
-        strategy_items.finish()?;
-        settings.finish()?;
-        strategy
+    let (strategy, rollback) = if version >= 2 {
+        settings(nodes.next().ok_or_else(|| missing("settings"))?, version)?
     } else {
-        CombineStrategy::Certified
+        (CombineStrategy::Certified, None)
     };
-    let mut parameters = ParameterTable::new();
-    let params_node = nodes.next().ok_or_else(|| missing("parameters"))?;
-    for param in tagged_as(params_node, "parameters")?.rest() {
-        let mut items = tagged_as(param, "param")?;
-        let name = string(items.next("parameter name")?, "parameter name")?;
-        let source_node = items.next("parameter expression")?;
-        let source = string(source_node, "parameter expression")?;
-        items.finish()?;
-        parameters
-            .insert(name, source)
-            .map_err(|e| error(ParseErrorKind::Param(e), param.pos()))?;
+    let parameters = parameters(nodes.next().ok_or_else(|| missing("parameters"))?)?;
+    let mut features_node = nodes.next().ok_or_else(|| missing("features"))?;
+    let mut configurations_node = None;
+    if matches!(tagged(features_node, "features"), Ok(("configurations", _))) {
+        check_list("configurations", version, features_node)?;
+        configurations_node = Some(features_node);
+        features_node = nodes.next().ok_or_else(|| missing("features"))?;
     }
-    let features_node = nodes.next().ok_or_else(|| missing("features"))?;
     let features = tagged_as(features_node, "features")?
         .rest()
         .iter()
@@ -678,5 +788,14 @@ pub(super) fn parse(text: &str) -> R<Document> {
     let mut document = Document::from_parts(parameters, features, next_id)
         .map_err(|e| error(ParseErrorKind::Document(e), next_node.pos()))?;
     document.set_combine_strategy(strategy);
+    document.format = version;
+    if let Some(node) = configurations_node {
+        configurations(node, &mut document)?;
+    }
+    if let Some((count, pos)) = rollback {
+        document
+            .roll_back(count)
+            .map_err(|e| error(ParseErrorKind::Document(e), pos))?;
+    }
     Ok(document)
 }

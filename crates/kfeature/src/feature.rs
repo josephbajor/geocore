@@ -347,6 +347,24 @@ pub enum PathSegment {
     },
 }
 
+/// New carrier of a [`FeatureKind::ReplaceFace`], positioned by the
+/// feature's placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaceSurface {
+    /// The placement's `x, y` plane, whichever way its `z` points.
+    Plane,
+    /// The cylinder about the placement's `z`.
+    Cylinder {
+        /// Radius.
+        radius: Expr,
+    },
+    /// The sphere about the placement's origin.
+    Sphere {
+        /// Radius.
+        radius: Expr,
+    },
+}
+
 /// One feature kind and its inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -560,6 +578,43 @@ pub enum FeatureKind {
         /// outputs `0..count-1` in instance order.
         unite: bool,
     },
+    /// Tilt walls of a body about their lines on a neutral plane through
+    /// `draft_faces`; the pull direction is the plane's local `z`.
+    Draft {
+        /// Body whose faces are drafted (consumed).
+        target: BodyRef,
+        /// Planar or cylindrical faces parallel to the pull, by persistent
+        /// name (each covers its split pieces).
+        faces: Vec<FaceName>,
+        /// Neutral plane (its local `x, y` plane; an `OnFace` base pulls out
+        /// of a planar face).
+        neutral: Placement,
+        /// Draft angle in radians (write `deg` for degrees). A positive
+        /// angle removes material above the neutral plane: a boss narrows
+        /// and a hole widens along the pull.
+        angle: Expr,
+    },
+    /// Move faces of a body by one rigid motion through `move_faces`; the
+    /// neighbouring faces extend or shrink to meet them.
+    MoveFaces {
+        /// Body whose faces move (consumed).
+        target: BodyRef,
+        /// Faces by persistent name (each covers its split pieces).
+        faces: Vec<FaceName>,
+        /// The motion.
+        motion: RigidMotion,
+    },
+    /// Put one face of a body on another surface through `replace_face`.
+    ReplaceFace {
+        /// Body whose face is replaced (consumed).
+        target: BodyRef,
+        /// The face; it must be a single face, not split pieces.
+        face: FaceName,
+        /// Frame of the new surface.
+        placement: Placement,
+        /// The new surface.
+        surface: FaceSurface,
+    },
 }
 
 /// How a feature uses a referenced body.
@@ -595,6 +650,9 @@ impl FeatureKind {
             FeatureKind::Scale { .. } => "scale",
             FeatureKind::Sweep { .. } => "sweep",
             FeatureKind::BodyPattern { .. } => "body-pattern",
+            FeatureKind::Draft { .. } => "draft",
+            FeatureKind::MoveFaces { .. } => "move-faces",
+            FeatureKind::ReplaceFace { .. } => "replace-face",
         }
     }
 
@@ -612,6 +670,10 @@ impl FeatureKind {
             | FeatureKind::Mirror {
                 plane: placement, ..
             }
+            | FeatureKind::Draft {
+                neutral: placement, ..
+            }
+            | FeatureKind::ReplaceFace { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&def.placement),
             _ => None,
@@ -633,6 +695,9 @@ impl FeatureKind {
             | FeatureKind::Shell { target, .. }
             | FeatureKind::OffsetFaces { target, .. }
             | FeatureKind::Scale { target, .. }
+            | FeatureKind::Draft { target, .. }
+            | FeatureKind::MoveFaces { target, .. }
+            | FeatureKind::ReplaceFace { target, .. }
             | FeatureKind::Mirror {
                 target,
                 mode: MirrorMode::Image | MirrorMode::Unite,
@@ -713,7 +778,10 @@ impl FeatureKind {
             | FeatureKind::Fillet { target, .. }
             | FeatureKind::Shell { target, .. }
             | FeatureKind::OffsetFaces { target, .. }
-            | FeatureKind::Scale { target, .. } => {
+            | FeatureKind::Scale { target, .. }
+            | FeatureKind::Draft { target, .. }
+            | FeatureKind::MoveFaces { target, .. }
+            | FeatureKind::ReplaceFace { target, .. } => {
                 refs.push((*target, BodyUse::Consume));
             }
             FeatureKind::Mirror { target, mode, .. } => refs.push((
@@ -758,6 +826,63 @@ impl FeatureKind {
         refs
     }
 
+    /// Apply `f` to every body reference of [`Self::body_refs`], in the same
+    /// order.
+    pub(crate) fn body_refs_mut(&mut self, f: &mut dyn FnMut(&mut BodyRef, BodyUse)) {
+        use BodyUse::{Consume, Read};
+        if let Some(Placement {
+            base: PlacementBase::OnFace(face),
+            ..
+        }) = self.placement_mut()
+        {
+            f(&mut face.body, Read);
+        }
+        match self {
+            FeatureKind::Extrude { mode, .. }
+            | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Sweep { mode, .. } => {
+                if let CombineMode::Add(target)
+                | CombineMode::Cut(target)
+                | CombineMode::Intersect(target) = mode
+                {
+                    f(target, Consume);
+                }
+            }
+            FeatureKind::Hole { target, .. }
+            | FeatureKind::Pattern { target, .. }
+            | FeatureKind::Chamfer { target, .. }
+            | FeatureKind::Fillet { target, .. }
+            | FeatureKind::Shell { target, .. }
+            | FeatureKind::OffsetFaces { target, .. }
+            | FeatureKind::Scale { target, .. }
+            | FeatureKind::Draft { target, .. }
+            | FeatureKind::MoveFaces { target, .. }
+            | FeatureKind::ReplaceFace { target, .. } => f(target, Consume),
+            FeatureKind::Mirror { target, mode, .. } => {
+                let read = *mode == MirrorMode::Copy;
+                f(target, if read { Read } else { Consume });
+            }
+            FeatureKind::BodyPattern { target, unite, .. } => {
+                f(target, if *unite { Consume } else { Read });
+            }
+            FeatureKind::Boolean { target, tool, .. } => {
+                f(target, Consume);
+                f(tool, Consume);
+            }
+            FeatureKind::Transform {
+                source,
+                keep_original,
+                ..
+            } => f(source, if *keep_original { Read } else { Consume }),
+            FeatureKind::Block { .. }
+            | FeatureKind::Cylinder { .. }
+            | FeatureKind::Sphere { .. }
+            | FeatureKind::Cone { .. }
+            | FeatureKind::Torus { .. }
+            | FeatureKind::Sketch(_) => {}
+        }
+    }
+
     /// Persistent face names this feature's inputs mention (placement
     /// faces, edge references, shell and offset faces), in input order.
     pub fn face_names(&self) -> Vec<&FaceName> {
@@ -773,7 +898,10 @@ impl FeatureKind {
             FeatureKind::Chamfer { edges, .. } | FeatureKind::Fillet { edges, .. } => {
                 out.extend(edges.iter().flat_map(|edge| edge.faces.iter()));
             }
-            FeatureKind::Shell { open, .. } => out.extend(open.iter()),
+            FeatureKind::Shell { open: faces, .. }
+            | FeatureKind::Draft { faces, .. }
+            | FeatureKind::MoveFaces { faces, .. } => out.extend(faces.iter()),
+            FeatureKind::ReplaceFace { face, .. } => out.push(face),
             FeatureKind::OffsetFaces { faces, .. } => out.extend(faces.iter().map(|(f, _)| f)),
             _ => {}
         }
@@ -836,7 +964,7 @@ impl FeatureKind {
             }
             FeatureKind::Boolean { .. } => {}
             FeatureKind::Pattern { layout, .. } => layout_exprs(layout, &mut out),
-            FeatureKind::Transform { motion, .. } => {
+            FeatureKind::Transform { motion, .. } | FeatureKind::MoveFaces { motion, .. } => {
                 out.extend(motion.translation.iter().chain(motion.axis.iter()));
                 out.push(&motion.angle);
             }
@@ -866,6 +994,13 @@ impl FeatureKind {
                 }
             }
             FeatureKind::BodyPattern { layout, .. } => layout_exprs(layout, &mut out),
+            FeatureKind::Draft { angle, .. } => out.push(angle),
+            FeatureKind::ReplaceFace { surface, .. } => match surface {
+                FaceSurface::Plane => {}
+                FaceSurface::Cylinder { radius } | FaceSurface::Sphere { radius } => {
+                    out.push(radius);
+                }
+            },
         }
         out
     }
@@ -935,7 +1070,7 @@ impl FeatureKind {
             }
             FeatureKind::Boolean { .. } => {}
             FeatureKind::Pattern { layout, .. } => layout_exprs_mut(layout, f),
-            FeatureKind::Transform { motion, .. } => {
+            FeatureKind::Transform { motion, .. } | FeatureKind::MoveFaces { motion, .. } => {
                 motion
                     .translation
                     .iter_mut()
@@ -970,6 +1105,11 @@ impl FeatureKind {
                 }
             }
             FeatureKind::BodyPattern { layout, .. } => layout_exprs_mut(layout, f),
+            FeatureKind::Draft { angle, .. } => f(angle),
+            FeatureKind::ReplaceFace { surface, .. } => match surface {
+                FaceSurface::Plane => {}
+                FaceSurface::Cylinder { radius } | FaceSurface::Sphere { radius } => f(radius),
+            },
         }
     }
 
@@ -986,6 +1126,10 @@ impl FeatureKind {
             | FeatureKind::Mirror {
                 plane: placement, ..
             }
+            | FeatureKind::Draft {
+                neutral: placement, ..
+            }
+            | FeatureKind::ReplaceFace { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&mut def.placement),
             _ => None,

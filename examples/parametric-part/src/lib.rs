@@ -3,16 +3,20 @@
 //! Each part here is a `kfeature` document: named parameters with units and
 //! an ordered list of features (revolves, extrusions, sweeps, holes,
 //! patterns, blends, shells, mirrors).
-//! Changing a parameter and regenerating rebuilds the solid from scratch.
+//! Changing a parameter and regenerating rebuilds the solid; a kept
+//! `Regenerator` rebuilds only the features the change reaches.
 //! The catalogue doubles as an end-to-end check of the kernel: every part
 //! has a closed-form volume as a function of its parameters, survives a
 //! round trip through the document text format, and exports to STEP.
 
 mod bodies;
+mod export;
+
+pub use export::{Format, export_files};
 
 use std::fmt::Write as _;
 
-use kernel::{ExportStepRequest, Point3};
+use kernel::Point3;
 use kfeature::serialize::{parse_document, write_document};
 use kfeature::{
     BodyRef, CombineMode, Document, Expr, FeatureKind, FeatureStatus, HoleDepth, PatternLayout,
@@ -354,7 +358,10 @@ pub struct Report {
 /// Regenerate `document` and describe the result; with `export`, also
 /// write the final bodies as STEP.
 pub fn regenerate(document: &Document, export: bool) -> Report {
-    let model: RegenResult = document.regenerate();
+    describe(document, &document.regenerate(), export)
+}
+
+fn describe(document: &Document, model: &RegenResult, export: bool) -> Report {
     let mut text = String::new();
     for record in model.records() {
         let name = document
@@ -363,6 +370,7 @@ pub fn regenerate(document: &Document, export: bool) -> Report {
         let status = match &record.status {
             FeatureStatus::Ok => "ok".to_owned(),
             FeatureStatus::Suppressed => "suppressed".to_owned(),
+            FeatureStatus::RolledBack => "rolled back".to_owned(),
             FeatureStatus::Failed(failure) => format!("FAILED: {failure}"),
             FeatureStatus::Skipped { .. } => "skipped (an input failed)".to_owned(),
         };
@@ -387,17 +395,10 @@ pub fn regenerate(document: &Document, export: bool) -> Report {
     let clean = model.is_clean();
     let mut step = None;
     if export && clean {
-        let live = model.live_bodies().to_vec();
-        let (session, part) = model.into_session();
-        let written = session
-            .part(part)
-            .ok()
-            .and_then(|part| part.export_step(ExportStepRequest::new(live)).ok())
-            .and_then(|outcome| outcome.into_result().ok());
-        match written.as_ref().and_then(|outcome| outcome.written()) {
-            Some(file) => step = Some(file.text().to_owned()),
-            None => {
-                let _ = writeln!(text, "  STEP export was refused");
+        match model.export_final_step() {
+            Ok(file) => step = Some(file),
+            Err(error) => {
+                let _ = writeln!(text, "  STEP export was refused: {error}");
             }
         }
     }
@@ -407,6 +408,31 @@ pub fn regenerate(document: &Document, export: bool) -> Report {
         bodies,
         step,
     }
+}
+
+/// Everything a model shows, floating-point values and STEP text bit for
+/// bit: two regenerations agree when their fingerprints do.
+pub fn fingerprint(model: &RegenResult) -> String {
+    let mut out = String::new();
+    for record in model.records() {
+        // A refusal's text names entities by handles of its session.
+        let status = match &record.status {
+            FeatureStatus::Failed(_) => "failed".to_owned(),
+            other => format!("{other:?}"),
+        };
+        let _ = writeln!(out, "{:?} {status} {:?}", record.id, record.outputs);
+    }
+    for &body in model.final_bodies() {
+        for (_, name) in model
+            .face_names(body)
+            .map_or(&[][..], |names| names.entries())
+        {
+            let _ = writeln!(out, "{name:?}");
+        }
+        let _ = writeln!(out, "{:?}", model.measure(body));
+    }
+    let _ = writeln!(out, "{:?}", model.export_final_step().ok());
+    out
 }
 
 /// Parameter values of `document` in SI units, by name.
@@ -420,10 +446,20 @@ pub fn round_trip(document: &Document) -> Option<Document> {
     parse_document(&write_document(document)).ok()
 }
 
+/// An expression near `source` that keeps a whole number whole: the next
+/// one, or a value one percent larger.
+pub fn nudged(source: &str) -> String {
+    match source.parse::<u32>() {
+        Ok(count) => format!("{count} + 1"),
+        Err(_) => format!("({source}) * 1.01"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
+    use kfeature::Regenerator;
 
     /// Parameter changes per part: the defaults, then two edits each.
     fn edits(name: &str) -> Vec<Vec<(&'static str, &'static str)>> {
@@ -501,16 +537,20 @@ mod tests {
         }
     }
 
-    /// Every edit of the named part regenerates to its closed form and
-    /// survives the text format and STEP.
+    /// Every edit of the named part regenerates to its closed form, survives
+    /// the text format and STEP, and is what a model kept across the edits
+    /// becomes.
     fn check(name: &str) {
         for part in catalogue().into_iter().filter(|part| part.name == name) {
+            let mut kept = Regenerator::new();
+            let mut last_document = (part.document)();
             for edit in edits(part.name) {
                 let mut document = (part.document)();
                 for (name, value) in &edit {
                     document.set_parameter(name, value).unwrap();
                 }
-                let report = regenerate(&document, true);
+                let fresh = document.regenerate();
+                let report = describe(&document, &fresh, true);
                 assert!(report.clean, "{} {edit:?}:\n{}", part.name, report.text);
                 let [(volume, area, _)] = report.bodies[..] else {
                     panic!("{}: one body expected:\n{}", part.name, report.text);
@@ -522,10 +562,15 @@ mod tests {
                     part.name
                 );
 
-                // The text form regenerates to the same solid, bit for bit.
+                // The text form regenerates to the same model, bit for bit,
+                // on top of the one kept from the last edit.
                 let reread = round_trip(&document).expect("document text parses");
-                let again = regenerate(&reread, false);
-                assert_eq!(again.bodies, report.bodies, "{}", part.name);
+                assert_eq!(
+                    fingerprint(kept.regenerate(&reread)),
+                    fingerprint(&fresh),
+                    "{} {edit:?}",
+                    part.name
+                );
 
                 // The STEP file reads back as one solid with the same
                 // measures.
@@ -555,7 +600,16 @@ mod tests {
                 let measure = outcome.measure().expect("measured");
                 assert!((measure.volume() - volume).abs() <= 1e-10 * volume);
                 assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
+                last_document = document;
             }
+
+            // The last parameter drives late features only.
+            let last = last_document.parameters().iter().last().unwrap();
+            let (name, source) = (last.name().to_owned(), nudged(last.expr().source()));
+            last_document.set_parameter(&name, &source).unwrap();
+            let fresh = fingerprint(&last_document.regenerate());
+            assert_eq!(fingerprint(kept.regenerate(&last_document)), fresh);
+            assert!(kept.report().built.len() < last_document.features().len());
         }
     }
 
@@ -604,6 +658,40 @@ mod tests {
             ]
         );
         assert!(names.iter().all(|name| edits(name).len() == 3));
+    }
+
+    /// STL and OBJ of every part, enclosing its volume to about the chord
+    /// tolerance. The STEP files are checked with the closed forms.
+    #[test]
+    fn every_part_exports_as_meshes() {
+        let step = export_files(&flange(), Format::Step, 1e-4).unwrap();
+        assert!(step.len() == 1 && step[0].starts_with(b"ISO-10303-21;"));
+        for part in catalogue() {
+            let document = (part.document)();
+            let stl = export_files(&document, Format::Stl, 1e-4).unwrap();
+            let obj = export_files(&document, Format::Obj, 1e-4).unwrap();
+            assert_eq!([stl.len(), obj.len()], [1, 1]);
+            let real = |bytes: &[u8]| f64::from(f32::from_le_bytes(bytes.try_into().unwrap()));
+            let mut six_volumes = 0.0;
+            for facet in stl[0][84..].chunks_exact(50) {
+                let [a, b, c] =
+                    [12, 24, 36].map(|at| [0, 4, 8].map(|k| real(&facet[at + k..at + k + 4])));
+                six_volumes += a[0] * (b[1] * c[2] - b[2] * c[1])
+                    + a[1] * (b[2] * c[0] - b[0] * c[2])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            }
+            let expected = (part.volume)(&parameter_values(&document));
+            // Chords of 0.1 mm on radii of millimetres.
+            let error = (six_volumes / 6.0 - expected).abs();
+            assert!(error <= 0.01 * expected, "{}: {error}", part.name);
+            let text = String::from_utf8(obj[0].clone()).unwrap();
+            let faces = text.lines().filter(|line| line.starts_with("f ")).count();
+            assert_eq!(faces, (stl[0].len() - 84) / 50);
+        }
+        let mut broken = flange();
+        broken.set_parameter("bore_d", "80 mm").unwrap();
+        assert!(export_files(&broken, Format::Stl, 1e-4).is_err());
+        assert!(export_files(&flange(), Format::Stl, -1.0).is_err());
     }
 
     #[test]

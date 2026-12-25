@@ -7,30 +7,45 @@
 //! call chain and what usually causes one. If the kernel guard passes at the
 //! same time, the chain runs through this crate or `ksketch`.
 //!
+//! The input cases feed each grammar its longest and deepest legal text:
+//! nothing a document contains may set the depth of a recursion.
+//!
 //! Wall-time budget: 5 s in debug.
 
 use super::blends::{block_face, chamfer, fillet, fillet_area};
 use super::sketcher::Sketcher;
 use super::{assert_volume, drilled_plate, e, e3, poly, xz};
+use crate::expr::{ExprErrorKind, MAX_SOURCE_LEN, Scope};
+use crate::params::{MAX_PARAMETERS, ParamError, ParameterTable};
+use crate::serialize::sexpr::MAX_NESTING;
 use crate::{
     BlockSide, BodyRef, CombineMode, Document, EdgeRef, FeatureId, FeatureKind, PatternLayout,
     Placement, Profile, ProfileSelection, RevolveAxis, RevolveExtent, SketchProfile,
     parse_document, write_document,
 };
+use crate::{Expr, FaceName, FaceRef, FaceRole, NameStep, ParseErrorKind, PlacementBase};
 
 const PI: f64 = core::f64::consts::PI;
 
-/// The largest measured need on x86-64 Linux is 152 KiB in debug and 48 KiB
-/// in release, so the margin is 47 % and 100 %.
+/// The largest measured need on x86-64 Linux is 163 KiB in debug and 49 KiB
+/// in release (regenerations; no input case needs more than 106 KiB and
+/// 27 KiB), so the margin is 37 % and 95 %.
 const STACK: usize = if cfg!(debug_assertions) { 224 } else { 96 } * 1024;
 
 #[test]
 fn feature_regeneration_fits_a_small_stack() {
-    let cases: [(&str, fn()); 4] = [
+    let cases: [(&str, fn()); 11] = [
         ("drilled_plate", holes_and_a_row),
         ("turned_flange", revolve_and_circular_pattern),
         ("blended_plate", chamfer_and_fillet),
         ("sketched_plate", solved_sketch),
+        ("long_expressions", long_expressions),
+        ("nested_expressions", nested_expressions),
+        ("parameter_chains", parameter_chains),
+        ("every_construct", every_construct),
+        ("nested_lists", nested_lists),
+        ("drafted_block", drafted_block),
+        ("feature_chains", feature_chains),
     ];
     for (name, case) in cases {
         std::thread::Builder::new()
@@ -172,4 +187,206 @@ fn solved_sketch() {
     let slot = 0.03 * 0.012 + PI * 0.006 * 0.006;
     let area = 0.1 * 0.05 - slot - PI * 0.004 * 0.004;
     assert_part(&doc, plate, area * 0.008);
+}
+
+/// Every use of one expression: evaluation, copy, comparison, references,
+/// rename, and the text of a document that holds it.
+fn assert_expression(source: &str, value: f64) {
+    let expr = Expr::parse(source).expect("legal expression");
+    let mut scope = Scope::new();
+    scope.set("x", 1.0);
+    assert_eq!(expr.eval(&scope), Ok(value), "{source}");
+    let copy = expr.clone();
+    drop(expr);
+    let renamed = copy.rename("x", "y").expect("same length");
+    assert_eq!(renamed.references_name("y"), copy.references_name("x"));
+    let doc = document(&[("x", "1"), ("p", source)]);
+    let parsed = parse_document(&write_document(&doc)).expect("parses");
+    assert_eq!(parsed, doc);
+    let model = parsed.regenerate();
+    assert_eq!(model.scope().get("p"), Some(value));
+}
+
+/// As many terms as the length limit admits, for operators of every
+/// associativity a chain can have.
+fn long_expressions() {
+    let terms = MAX_SOURCE_LEN / 2;
+    let chain = |op: &str| format!("x{}", format!("{op}x").repeat(terms - 1));
+    assert_expression(&chain("+"), terms as f64);
+    assert_expression(&chain("-"), 2.0 - terms as f64);
+    assert_expression(&chain("*"), 1.0);
+    let list = format!("max(x{})", ",x".repeat(terms - 4));
+    assert_expression(&list, 1.0);
+}
+
+/// The deepest nesting each bracketing construct admits, and one level more.
+fn nested_expressions() {
+    for (open, close) in [
+        ("(", ")"),
+        ("-", ""),
+        ("+", ""),
+        ("x^", ""),
+        ("abs(", ")"),
+        ("max(x,", ")"),
+        ("x*(x+", "-x)"),
+        ("-(", ")"),
+    ] {
+        let nested = |n: usize| format!("{}x{}", open.repeat(n), close.repeat(n));
+        let deepest = (1..)
+            .take_while(|&n| Expr::parse(&nested(n)).is_ok())
+            .last()
+            .expect("some nesting is legal");
+        assert!(deepest >= 25, "{open}: {deepest}");
+        let error = Expr::parse(&nested(deepest + 1)).expect_err("too deep");
+        assert_eq!(error.kind, ExprErrorKind::TooDeep, "{open}");
+        let sign = open.matches('-').count() * deepest;
+        assert_expression(&nested(deepest), if sign % 2 == 0 { 1.0 } else { -1.0 });
+    }
+}
+
+/// The longest dependency chain, declared against its order; the longest
+/// cycle; and a table in which every parameter names many others.
+fn parameter_chains() {
+    let table = |source: &dyn Fn(usize) -> String| {
+        let mut table = ParameterTable::new();
+        for i in 0..MAX_PARAMETERS {
+            table.insert(&format!("p{i}"), &source(i)).expect("legal");
+        }
+        table
+    };
+    let last = MAX_PARAMETERS - 1;
+    let chain = table(&|i| match i {
+        _ if i == last => "1".to_owned(),
+        _ => format!("p{} + 1", i + 1),
+    });
+    let scope = chain.evaluate_strict().expect("a chain evaluates");
+    assert_eq!(scope.get("p0"), Some(MAX_PARAMETERS as f64));
+
+    let cycle = table(&|i| format!("p{}", (i + 1) % MAX_PARAMETERS)).evaluate();
+    assert_eq!(cycle.errors.len(), MAX_PARAMETERS);
+    let Some(ParamError::Cycle(names)) = cycle.errors.get("p7") else {
+        panic!("a cycle");
+    };
+    assert_eq!(names.len(), MAX_PARAMETERS + 1);
+
+    let dense = table(&|i| {
+        let names: Vec<String> = (1..=100)
+            .map(|k| format!("p{}", (i + k * k) % MAX_PARAMETERS))
+            .collect();
+        names.join("+")
+    });
+    let errors = dense.evaluate().errors;
+    assert_eq!(errors.len(), MAX_PARAMETERS);
+}
+
+/// Every construct of the text format, and a face name with a long path
+/// under a placement.
+fn every_construct() {
+    let mut doc = crate::serialize::tests::every_kind();
+    for kind in crate::serialize::tests_v5::kinds_v5(&doc) {
+        doc.add_feature("version 5", kind);
+    }
+    doc.roll_back(3).expect("in range");
+    doc.add_configuration("named").expect("new");
+    let first = doc.features()[0].id();
+    let mut face = FaceName::new(first, FaceRole::CapEnd);
+    for _ in 0..2000 {
+        face = face.with_step(NameStep::Mirror(first));
+    }
+    doc.add_feature(
+        "long name",
+        FeatureKind::Block {
+            placement: Placement::on(PlacementBase::OnFace(FaceRef {
+                body: BodyRef::first(first),
+                face,
+            })),
+            size: e3("1", "1", "1"),
+        },
+    );
+    let text = write_document(&doc);
+    assert_eq!(parse_document(&text).expect("parses"), doc);
+}
+
+/// Lists nested to the reader's limit in place of a feature, and beyond.
+fn nested_lists() {
+    let nested = |n: usize| {
+        let text = write_document(&Document::new());
+        let lists = format!("{}{}", "(".repeat(n), ")".repeat(n));
+        text.replacen("(features)", &format!("(features {lists})"), 1)
+    };
+    let kind = |n: usize| parse_document(&nested(n)).expect_err("not a feature").kind;
+    // One level is the feature table itself.
+    assert!(matches!(
+        kind(MAX_NESTING - 1),
+        ParseErrorKind::Expected { .. }
+    ));
+    for n in [MAX_NESTING, 100_000] {
+        assert_eq!(kind(n), ParseErrorKind::TooDeep);
+    }
+}
+
+/// A block with one drafted wall and a raised top, under a tilted plane.
+fn drafted_block() {
+    let mut doc = document(&[("a", "40 mm")]);
+    let block = doc.add_feature(
+        "block",
+        FeatureKind::Extrude {
+            placement: super::tilted(),
+            profile: super::rect("0", "0", "a", "a"),
+            distance: e("a"),
+            mode: CombineMode::NewBody,
+        },
+    );
+    let drafted = doc.add_feature(
+        "draft",
+        FeatureKind::Draft {
+            target: BodyRef::first(block),
+            faces: vec![FaceName::new(block, FaceRole::Side(0))],
+            neutral: super::tilted(),
+            angle: e("atan(1 / 8)"),
+        },
+    );
+    // The tilted plane's normal is (1, 2, 2) / 3.
+    let raised = doc.add_feature(
+        "raise",
+        FeatureKind::MoveFaces {
+            target: BodyRef::first(drafted),
+            faces: vec![FaceName::new(block, FaceRole::CapEnd)],
+            motion: crate::RigidMotion::translation(e3("a / 3", "2 * a / 3", "2 * a / 3")),
+        },
+    );
+    // Depth a - z / 8 over heights up to 2 a.
+    let a = 0.04;
+    assert_part(&doc, raised, a * a * a * (2.0 - 0.25));
+}
+
+/// Thousands of features, each on the last one's body, none of which can
+/// build: edits and regeneration walk the chain without recursion.
+fn feature_chains() {
+    let mut doc = Document::new();
+    let size = e3("1", "1", "1");
+    let block = FeatureKind::Block {
+        placement: Placement::world(),
+        size,
+    };
+    let first = doc.add_feature("block", block);
+    let mut last = first;
+    for _ in 0..3000 {
+        let motion = crate::RigidMotion::translation(e3("1", "0", "0"));
+        last = doc.add_feature(
+            "move",
+            FeatureKind::Transform {
+                source: BodyRef::first(last),
+                motion,
+                keep_original: false,
+            },
+        );
+    }
+    doc.set_suppressed(first, true).expect("there");
+    let mut doc = parse_document(&write_document(&doc)).expect("parses");
+    let model = doc.regenerate();
+    assert_eq!(model.blocked_by(last), Some(first));
+    assert_eq!(doc.dependents(first).len(), 3000);
+    let gone = doc.remove_with_dependents(first).expect("there");
+    assert_eq!(gone.len(), 3001);
 }

@@ -16,7 +16,7 @@ use crate::naming::shell::name_shell;
 use crate::naming::{FaceName, FaceNames};
 
 /// Every face (split pieces included) carrying each listed name.
-fn resolve_all(
+pub(super) fn resolve_all(
     names: &FaceNames,
     listed: &[&FaceName],
 ) -> Result<Vec<Vec<FaceId>>, FeatureFailure> {

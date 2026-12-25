@@ -1,13 +1,13 @@
 //! Document to canonical s-expression text.
 
+use super::MAGIC;
 use super::sexpr::{SExpr, list, print, string, sym};
-use super::{MAGIC, VERSION};
 use crate::document::Document;
 use crate::expr::Expr;
 use crate::feature::{
-    BodyRef, BooleanOp, CombineMode, Feature, FeatureKind, HoleDepth, MirrorMode, PathSegment,
-    PatternLayout, Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
-    ShellSide,
+    BodyRef, BooleanOp, CombineMode, FaceSurface, Feature, FeatureKind, HoleDepth, MirrorMode,
+    PathSegment, PatternLayout, Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent,
+    RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{FaceName, FaceRole, NameStep};
@@ -24,24 +24,50 @@ pub(super) fn write(document: &Document) -> String {
     let features = std::iter::once(sym("features"))
         .chain(document.features().iter().map(feature))
         .collect();
-    let settings = list(vec![
+    let version = super::version::of(document);
+    let mut settings = vec![
         sym("settings"),
         list(vec![
             sym("combine-strategy"),
             sym(document.combine_strategy().name()),
         ]),
-    ]);
-    let mut out = format!("{MAGIC} {VERSION}\n");
-    for node in [
-        settings,
-        list(parameters),
-        list(features),
-        list(vec![sym("next-id"), number(document.next_id())]),
-    ] {
+    ];
+    if let Some(active) = document.rollback() {
+        settings.push(list(vec![sym("rollback"), sym(&active.to_string())]));
+    }
+    let mut nodes = Vec::new();
+    if version >= 2 {
+        nodes.push(list(settings));
+    }
+    nodes.push(list(parameters));
+    if !document.configurations().is_empty() {
+        nodes.push(tagged("configurations", document.configurations(), |c| {
+            let mut items = vec![sym("configuration"), string(c.name())];
+            items.extend(
+                c.overrides()
+                    .iter()
+                    .map(|(name, e)| list(vec![sym("set"), string(name), expr(e)])),
+            );
+            list(items)
+        }));
+    }
+    nodes.push(list(features));
+    nodes.push(list(vec![sym("next-id"), number(document.next_id())]));
+    let mut out = format!("{MAGIC} {version}\n");
+    for node in nodes {
         print(&node, 0, &mut out);
         out.push('\n');
     }
     out
+}
+
+/// `(head item ...)`.
+fn tagged<T>(head: &str, items: &[T], item: impl Fn(&T) -> SExpr) -> SExpr {
+    list(
+        std::iter::once(sym(head))
+            .chain(items.iter().map(item))
+            .collect(),
+    )
 }
 
 pub(super) fn number(value: u64) -> SExpr {
@@ -179,7 +205,7 @@ fn motion(m: &RigidMotion) -> SExpr {
 }
 
 fn kind(k: &FeatureKind) -> SExpr {
-    if let Some(node) = kind_v4(k) {
+    if let Some(node) = kind_v4(k).or_else(|| kind_v5(k)) {
         return node;
     }
     match k {
@@ -322,7 +348,10 @@ fn kind(k: &FeatureKind) -> SExpr {
         | FeatureKind::Mirror { .. }
         | FeatureKind::Scale { .. }
         | FeatureKind::Sweep { .. }
-        | FeatureKind::BodyPattern { .. } => list(vec![sym(k.label())]),
+        | FeatureKind::BodyPattern { .. }
+        | FeatureKind::Draft { .. }
+        | FeatureKind::MoveFaces { .. }
+        | FeatureKind::ReplaceFace { .. } => list(vec![sym(k.label())]),
     }
 }
 
@@ -453,6 +482,46 @@ fn kind_v4(k: &FeatureKind) -> Option<SExpr> {
         ]),
         _ => return None,
     })
+}
+
+/// Feature kinds of format version 5.
+fn kind_v5(k: &FeatureKind) -> Option<SExpr> {
+    let mut items = vec![sym(k.label())];
+    match k {
+        FeatureKind::Draft {
+            target,
+            faces,
+            neutral,
+            angle,
+        } => items.extend([
+            body(*target),
+            tagged("faces", faces, face_name),
+            placement(neutral),
+            expr(angle),
+        ]),
+        FeatureKind::MoveFaces {
+            target,
+            faces,
+            motion: m,
+        } => items.extend([body(*target), tagged("faces", faces, face_name), motion(m)]),
+        FeatureKind::ReplaceFace {
+            target,
+            face,
+            placement: p,
+            surface,
+        } => items.extend([
+            body(*target),
+            face_name(face),
+            placement(p),
+            match surface {
+                FaceSurface::Plane => list(vec![sym("plane")]),
+                FaceSurface::Cylinder { radius } => list(vec![sym("cylinder"), expr(radius)]),
+                FaceSurface::Sphere { radius } => list(vec![sym("sphere"), expr(radius)]),
+            },
+        ]),
+        _ => return None,
+    }
+    Some(list(items))
 }
 
 fn edge_ref(edge: &EdgeRef) -> SExpr {

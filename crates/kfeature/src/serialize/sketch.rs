@@ -491,101 +491,111 @@ fn read_extended(node: &SExpr) -> R<ExtendedConstraint> {
     Ok(c)
 }
 
-fn rows<'a>(node: &'a SExpr, head: &'static str, row: &'static str) -> R<Vec<Items<'a>>> {
+/// The rows `(row ...)` of the table `(head ...)`, each read by `read`.
+fn read_table<T>(
+    node: &SExpr,
+    head: &'static str,
+    row: &'static str,
+    read: impl Fn(&mut Items<'_>) -> R<T>,
+) -> R<Vec<T>> {
     tagged_as(node, head)?
         .rest()
         .iter()
-        .map(|item| tagged_as(item, row))
+        .map(|item| {
+            let mut it = tagged_as(item, row)?;
+            let value = read(&mut it)?;
+            it.finish()?;
+            Ok(value)
+        })
         .collect()
 }
 
-/// Arguments of a `(sketch ...)` feature kind.
-pub(super) fn read_sketch(items: &mut Items<'_>) -> R<SketchDef> {
-    let placement = placement(items.next("placement")?)?;
-    let rule_node = items.next("rule")?;
-    let mut rule_items = tagged_as(rule_node, "rule")?;
-    let rule_value = rule_items.next("constraint rule")?;
-    let rule = match rule_value {
+fn point_id(it: &mut Items<'_>) -> R<PointId> {
+    Ok(PointId::from_raw(small(it.next("point id")?, "point id")?))
+}
+
+fn constraint_id(it: &mut Items<'_>) -> R<ConstraintId> {
+    let raw = small(it.next("constraint id")?, "constraint id")?;
+    Ok(ConstraintId::from_raw(raw))
+}
+
+fn construction(it: &mut Items<'_>) -> R<bool> {
+    boolean(it.next("construction flag")?)
+}
+
+fn read_point(it: &mut Items<'_>) -> R<(PointId, Point)> {
+    let i = point_id(it)?;
+    let x = read_real(it.next("x")?, "finite number")?;
+    let y = read_real(it.next("y")?, "finite number")?;
+    Ok((i, Point { x, y }))
+}
+
+fn read_line(it: &mut Items<'_>) -> R<(LineId, Line)> {
+    let i = LineId::from_raw(small(it.next("line id")?, "line id")?);
+    let line = Line {
+        start: point_id(it)?,
+        end: point_id(it)?,
+        construction: construction(it)?,
+    };
+    Ok((i, line))
+}
+
+fn read_circle(it: &mut Items<'_>) -> R<(CircleId, Circle)> {
+    let i = CircleId::from_raw(small(it.next("circle id")?, "circle id")?);
+    let circle = Circle {
+        center: point_id(it)?,
+        radius: read_real(it.next("radius")?, "finite number")?,
+        construction: construction(it)?,
+    };
+    Ok((i, circle))
+}
+
+fn read_arc(it: &mut Items<'_>) -> R<(ArcId, Arc)> {
+    let i = ArcId::from_raw(small(it.next("arc id")?, "arc id")?);
+    let arc = Arc {
+        center: point_id(it)?,
+        start: point_id(it)?,
+        end: point_id(it)?,
+        construction: construction(it)?,
+    };
+    Ok((i, arc))
+}
+
+fn read_rule(node: &SExpr) -> R<ConstraintRule> {
+    let mut items = tagged_as(node, "rule")?;
+    let value = items.next("constraint rule")?;
+    let rule = match value {
         SExpr::Symbol(text, _) if text == "profile-determined" => ConstraintRule::ProfileDetermined,
         SExpr::Symbol(text, _) if text == "allow-under-constrained" => {
             ConstraintRule::AllowUnderConstrained
         }
-        _ => return Err(expected("constraint rule", rule_value)),
+        _ => return Err(expected("constraint rule", value)),
     };
-    rule_items.finish()?;
-    let mut snapshot = SketchSnapshot::default();
-    let pid = |it: &mut Items<'_>| -> R<PointId> {
-        Ok(PointId::from_raw(small(it.next("point id")?, "point id")?))
+    items.finish()?;
+    Ok(rule)
+}
+
+/// The geometry and constraint tables, rebuilt into a sketch.
+fn read_geometry(items: &mut Items<'_>) -> R<Sketch> {
+    let mut snapshot = SketchSnapshot {
+        points: read_table(items.next("points")?, "points", "p", read_point)?,
+        lines: read_table(items.next("lines")?, "lines", "l", read_line)?,
+        circles: read_table(items.next("circles")?, "circles", "c", read_circle)?,
+        arcs: read_table(items.next("arcs")?, "arcs", "a", read_arc)?,
+        constraints: read_table(items.next("constraints")?, "constraints", "k", |it| {
+            Ok((constraint_id(it)?, read_constraint(it.next("constraint")?)?))
+        })?,
+        ..SketchSnapshot::default()
     };
-    let construction = |it: &mut Items<'_>| boolean(it.next("construction flag")?);
-    for mut it in rows(items.next("points")?, "points", "p")? {
-        let i = PointId::from_raw(small(it.next("point id")?, "point id")?);
-        let x = read_real(it.next("x")?, "finite number")?;
-        let y = read_real(it.next("y")?, "finite number")?;
-        it.finish()?;
-        snapshot.points.push((i, Point { x, y }));
-    }
-    for mut it in rows(items.next("lines")?, "lines", "l")? {
-        let i = LineId::from_raw(small(it.next("line id")?, "line id")?);
-        let (start, end) = (pid(&mut it)?, pid(&mut it)?);
-        let construction = construction(&mut it)?;
-        it.finish()?;
-        snapshot.lines.push((
-            i,
-            Line {
-                start,
-                end,
-                construction,
-            },
-        ));
-    }
-    for mut it in rows(items.next("circles")?, "circles", "c")? {
-        let i = CircleId::from_raw(small(it.next("circle id")?, "circle id")?);
-        let center = pid(&mut it)?;
-        let radius = read_real(it.next("radius")?, "finite number")?;
-        let construction = construction(&mut it)?;
-        it.finish()?;
-        snapshot.circles.push((
-            i,
-            Circle {
-                center,
-                radius,
-                construction,
-            },
-        ));
-    }
-    for mut it in rows(items.next("arcs")?, "arcs", "a")? {
-        let i = ArcId::from_raw(small(it.next("arc id")?, "arc id")?);
-        let (center, start, end) = (pid(&mut it)?, pid(&mut it)?, pid(&mut it)?);
-        let construction = construction(&mut it)?;
-        it.finish()?;
-        snapshot.arcs.push((
-            i,
-            Arc {
-                center,
-                start,
-                end,
-                construction,
-            },
-        ));
-    }
-    for mut it in rows(items.next("constraints")?, "constraints", "k")? {
-        let i = ConstraintId::from_raw(small(it.next("constraint id")?, "constraint id")?);
-        let c = read_constraint(it.next("constraint")?)?;
-        it.finish()?;
-        snapshot.constraints.push((i, c));
-    }
     let mut next_node = items.next("next ids")?;
     if matches!(
         tagged(next_node, "next ids"),
         Ok(("extended-constraints", _))
     ) {
-        for mut it in rows(next_node, "extended-constraints", "k")? {
-            let i = ConstraintId::from_raw(small(it.next("constraint id")?, "constraint id")?);
-            let c = read_extended(it.next("extended constraint")?)?;
-            it.finish()?;
-            snapshot.extended_constraints.push((i, c));
-        }
+        snapshot.extended_constraints = read_table(next_node, "extended-constraints", "k", |it| {
+            let i = constraint_id(it)?;
+            Ok((i, read_extended(it.next("extended constraint")?)?))
+        })?;
         next_node = items.next("next ids")?;
     }
     let mut next = tagged_as(next_node, "next")?;
@@ -595,15 +605,21 @@ pub(super) fn read_sketch(items: &mut Items<'_>) -> R<SketchDef> {
     snapshot.next_arc = small(next.next("next arc id")?, "next arc id")?;
     snapshot.next_constraint = small(next.next("next constraint id")?, "next constraint id")?;
     next.finish()?;
-    let sketch = Sketch::from_snapshot(&snapshot)
-        .map_err(|e| error(ParseErrorKind::Sketch(e), next_node.pos()))?;
-    let mut bindings = Vec::new();
-    for mut it in rows(items.next("bindings")?, "bindings", "bind")? {
-        let constraint = ConstraintId::from_raw(small(it.next("constraint id")?, "constraint id")?);
-        let value = expr(it.next("binding expression")?)?;
-        it.finish()?;
-        bindings.push(DimensionBinding { constraint, value });
-    }
+    Sketch::from_snapshot(&snapshot).map_err(|e| error(ParseErrorKind::Sketch(e), next_node.pos()))
+}
+
+/// Arguments of a `(sketch ...)` feature kind. Each table is read in its
+/// own frame; one function for all of them took 33 KiB of stack in debug.
+pub(super) fn read_sketch(items: &mut Items<'_>) -> R<SketchDef> {
+    let placement = placement(items.next("placement")?)?;
+    let rule = read_rule(items.next("rule")?)?;
+    let sketch = read_geometry(items)?;
+    let bindings = read_table(items.next("bindings")?, "bindings", "bind", |it| {
+        Ok(DimensionBinding {
+            constraint: constraint_id(it)?,
+            value: expr(it.next("binding expression")?)?,
+        })
+    })?;
     Ok(SketchDef {
         placement,
         sketch,

@@ -1,5 +1,6 @@
 //! The format version each construct was introduced in.
 
+use crate::document::{CombineStrategy, Document};
 use crate::feature::{FeatureKind, Profile};
 use crate::naming::{FaceName, FaceRole, NameStep};
 
@@ -19,6 +20,9 @@ fn kind_since(kind: &FeatureKind) -> u32 {
         | FeatureKind::Scale { .. }
         | FeatureKind::Sweep { .. }
         | FeatureKind::BodyPattern { .. } => 4,
+        FeatureKind::Draft { .. }
+        | FeatureKind::MoveFaces { .. }
+        | FeatureKind::ReplaceFace { .. } => 5,
         FeatureKind::Extrude {
             profile: Profile::Sketch(_),
             ..
@@ -60,4 +64,26 @@ pub(super) fn newer_construct(kind: &FeatureKind, version: u32) -> Option<(&'sta
         .map(name_since)
         .find(|since| *since > version)
         .map(|since| ("face name", since))
+}
+
+/// First version with the rollback marker and configurations.
+pub(super) const DOCUMENT_LISTS: u32 = 5;
+
+/// The version `document` is written in: the one it was read from, or the
+/// first that has everything it uses.
+pub(super) fn of(document: &Document) -> u32 {
+    let kinds = document.features().iter().map(|feature| {
+        let names = feature.kind.face_names().into_iter().map(name_since);
+        names.fold(kind_since(&feature.kind), u32::max)
+    });
+    let settings = match document.combine_strategy() {
+        CombineStrategy::Certified => 1,
+        _ => 2,
+    };
+    let lists = if document.rollback().is_some() || !document.configurations().is_empty() {
+        DOCUMENT_LISTS
+    } else {
+        1
+    };
+    kinds.fold(document.format.max(settings).max(lists), u32::max)
 }

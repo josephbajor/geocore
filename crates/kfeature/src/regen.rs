@@ -1,29 +1,25 @@
-//! Deterministic from-scratch regeneration.
+//! The regenerated model: feature statuses, live bodies, name resolution,
+//! measurement and export. [`crate::incremental`] builds it.
 //!
-//! [`Document::regenerate`] evaluates parameters, then builds every feature
-//! in history order into a fresh facade session and part. Each feature's
-//! inputs are the evaluated parameter scope plus the bodies produced
-//! earlier; a per-feature cache keyed by those inputs could later skip
-//! rebuilding unchanged prefixes without changing this structure.
-//!
-//! After the last feature, every body of the part that is not a final body
-//! is deleted through the facade, so the part holds exactly the document's
-//! result; queries on consumed bodies report [`QueryError::NotLive`].
+//! After regeneration every body of the part that is not a final body is
+//! deleted through the facade, so the part holds exactly the document's
+//! result (a [`crate::Regenerator`] defers that while it keeps results);
+//! queries on consumed bodies report [`QueryError::NotLive`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use kernel::{
-    BodyBoundsRefusal, BodyId, BodyMeasureRefusal, BodyMesh, BodyPropertiesOutcome,
-    BodyPropertiesRefusal, BodyPropertiesRequest, EdgeId, ExportXtRequest, FaceId, Kernel,
-    MeasureBodyRequest, PartId, PlaneSectionRefusal, Point3, ScalarEnclosure, Session, TessOptions,
-    TessellateBodyRequest, VertexId,
+    BodyBoundsRefusal, BodyId, BodyMeasureRefusal, BodyMesh, BodyMeshOutcome,
+    BodyPropertiesOutcome, BodyPropertiesRefusal, BodyPropertiesRequest, EdgeId, ExportStepRequest,
+    ExportXtRequest, FaceId, Kernel, MeasureBodyRequest, MeshBodyRequest, MeshOptions, MeshRefusal,
+    PartId, PlaneSectionRefusal, Point3, ScalarEnclosure, Session, StepExportOutcome,
+    StepExportRefusal, TessOptions, TessellateBodyRequest, VertexId,
 };
 
-use crate::document::{Document, IssueKind};
-use crate::exec::{Built, BuiltBody, Context, View, execute, sweep_part};
+use crate::exec::{BuiltBody, View};
 use crate::expr::Scope;
 use crate::failure::FeatureFailure;
-use crate::feature::{BodyRef, BodyUse, Feature, FeatureId};
+use crate::feature::{BodyRef, FeatureId};
 use crate::geom::GeomError;
 use crate::naming::edges::{EdgeRef, EdgeRefError, edges_between, resolve_edge_ref};
 use crate::naming::topology::{edge_names, resolve_unique, vertex_names};
@@ -38,6 +34,9 @@ pub enum FeatureStatus {
     Ok,
     /// Suppressed; a feature that modifies a target passes it through.
     Suppressed,
+    /// Behind the document's rollback marker; it consumes and produces
+    /// nothing.
+    RolledBack,
     /// Could not be built.
     Failed(FeatureFailure),
     /// Not attempted because input `input` failed, was skipped, or was
@@ -85,6 +84,10 @@ pub enum QueryError {
     BoundsRefused(BodyBoundsRefusal),
     /// The plane section was refused.
     SectionRefused(PlaneSectionRefusal),
+    /// The mesh was refused.
+    MeshRefused(MeshRefusal),
+    /// The STEP export was refused.
+    StepRefused(StepExportRefusal),
     /// The placement of a query did not evaluate to a frame.
     Placement(Box<FeatureFailure>),
 }
@@ -122,195 +125,62 @@ impl std::error::Error for QueryError {}
 
 /// Regenerated model: the live facade session plus history evidence.
 pub struct RegenResult {
-    session: Session,
-    part: PartId,
-    scope: Scope,
-    parameter_errors: BTreeMap<String, ParamError>,
-    records: Vec<FeatureRecord>,
-    bodies: BTreeMap<BodyRef, BuiltBody>,
-    sketches: BTreeMap<FeatureId, SolvedSketch>,
-    final_bodies: Vec<BodyRef>,
-    live: Vec<BodyId>,
-    deleted: usize,
-    lifecycle_error: Option<kernel::Error>,
-}
-
-impl Document {
-    /// Regenerate from scratch in a fresh session of a default kernel.
-    pub fn regenerate(&self) -> RegenResult {
-        self.regenerate_with(&Kernel::new())
-    }
-
-    /// Regenerate from scratch in a fresh session of `kernel`.
-    pub fn regenerate_with(&self, kernel: &Kernel) -> RegenResult {
-        let mut session = kernel.create_session();
-        let part = session.create_part();
-        let evaluation = self.parameters().evaluate();
-        let issues = self.check();
-        let mut bodies: BTreeMap<BodyRef, BuiltBody> = BTreeMap::new();
-        let mut sketches: BTreeMap<FeatureId, SolvedSketch> = BTreeMap::new();
-        let mut records: Vec<FeatureRecord> = Vec::with_capacity(self.features().len());
-        let mut consumed: Vec<BodyRef> = Vec::new();
-        for (index, feature) in self.features().iter().enumerate() {
-            let structural = issues
-                .iter()
-                .find(|issue| {
-                    issue.feature == feature.id()
-                        && !matches!(issue.kind, IssueKind::UnknownParameter(_))
-                })
-                .map(|issue| issue.kind.clone());
-            let refs = self.body_refs(feature);
-            let status = if feature.suppressed {
-                pass_through(feature, &mut bodies)
-            } else if let Some(kind) = structural {
-                FeatureStatus::Failed(FeatureFailure::Reference(kind))
-            } else if let Some(status) = unavailable_input(self, index, &refs, &records, &bodies)
-                .or_else(|| unavailable_sketch(self, feature, &records, &sketches))
-            {
-                status
-            } else {
-                let mut ctx = Context {
-                    session: &mut session,
-                    part: part.clone(),
-                    scope: &evaluation.scope,
-                    document: self,
-                    bodies: &bodies,
-                    sketches: &sketches,
-                    strategy: self.combine_strategy(),
-                };
-                match execute(&mut ctx, feature) {
-                    Ok(Built::Sketch(solved)) => {
-                        sketches.insert(feature.id(), *solved);
-                        FeatureStatus::Ok
-                    }
-                    Ok(Built::Bodies(outputs)) => {
-                        for (output, built) in outputs.into_iter().enumerate() {
-                            let output = u32::try_from(output).unwrap_or(u32::MAX);
-                            bodies.insert(
-                                BodyRef {
-                                    feature: feature.id(),
-                                    output,
-                                },
-                                built,
-                            );
-                        }
-                        FeatureStatus::Ok
-                    }
-                    Err(failure) => FeatureStatus::Failed(failure),
-                }
-            };
-            let produced = matches!(status, FeatureStatus::Ok)
-                || (feature.suppressed && bodies.contains_key(&BodyRef::first(feature.id())));
-            if produced {
-                let used = refs.iter().filter(|(_, usage)| *usage == BodyUse::Consume);
-                if feature.suppressed {
-                    consumed.extend(feature.kind.primary_target());
-                } else {
-                    consumed.extend(used.map(|(body, _)| *body));
-                }
-            }
-            let outputs = bodies
-                .keys()
-                .filter(|body| body.feature == feature.id())
-                .copied()
-                .collect();
-            records.push(FeatureRecord {
-                id: feature.id(),
-                status,
-                outputs,
-            });
-        }
-        let final_bodies: Vec<BodyRef> = records
-            .iter()
-            .flat_map(|record| record.outputs.iter().copied())
-            .filter(|body| !consumed.contains(body))
-            .collect();
-        let mut live: Vec<BodyId> = Vec::with_capacity(final_bodies.len());
-        for body in final_bodies.iter().filter_map(|r| bodies.get(r)) {
-            if !live.contains(&body.body) {
-                live.push(body.body.clone());
-            }
-        }
-        let (deleted, lifecycle_error) = sweep_part(&mut session, &part, &live);
-        RegenResult {
-            session,
-            part,
-            scope: evaluation.scope,
-            parameter_errors: evaluation.errors,
-            records,
-            bodies,
-            sketches,
-            final_bodies,
-            live,
-            deleted,
-            lifecycle_error,
-        }
-    }
-}
-
-fn pass_through(feature: &Feature, bodies: &mut BTreeMap<BodyRef, BuiltBody>) -> FeatureStatus {
-    if let Some(target) = feature.kind.primary_target()
-        && let Some(built) = bodies.get(&target).cloned()
-    {
-        bodies.insert(BodyRef::first(feature.id()), built);
-    }
-    FeatureStatus::Suppressed
-}
-
-/// The status of a feature whose inputs are not all available, if any.
-fn unavailable_input(
-    document: &Document,
-    index: usize,
-    refs: &[(BodyRef, BodyUse)],
-    records: &[FeatureRecord],
-    bodies: &BTreeMap<BodyRef, BuiltBody>,
-) -> Option<FeatureStatus> {
-    for (body, _) in refs {
-        let Some(position) = document.position(body.feature) else {
-            return Some(FeatureStatus::Failed(FeatureFailure::Reference(
-                IssueKind::UnknownFeature(body.feature),
-            )));
-        };
-        if position >= index {
-            return Some(FeatureStatus::Failed(FeatureFailure::Reference(
-                IssueKind::ForwardReference(body.feature),
-            )));
-        }
-        if bodies.contains_key(body) {
-            continue;
-        }
-        let record = records.iter().find(|record| record.id == body.feature)?;
-        return Some(match record.status {
-            FeatureStatus::Ok => FeatureStatus::Failed(FeatureFailure::DanglingBody(*body)),
-            _ => FeatureStatus::Skipped {
-                input: body.feature,
-            },
-        });
-    }
-    None
-}
-
-/// The status of a feature whose profile sketch (own or pattern seed's) did
-/// not regenerate, if any.
-fn unavailable_sketch(
-    document: &Document,
-    feature: &Feature,
-    records: &[FeatureRecord],
-    sketches: &BTreeMap<FeatureId, SolvedSketch>,
-) -> Option<FeatureStatus> {
-    document
-        .sketch_refs(feature)
-        .into_iter()
-        .find(|id| !sketches.contains_key(id))
-        .map(|input| match records.iter().find(|r| r.id == input) {
-            Some(_) => FeatureStatus::Skipped { input },
-            None => {
-                FeatureStatus::Failed(FeatureFailure::Reference(IssueKind::UnknownFeature(input)))
-            }
-        })
+    pub(crate) session: Session,
+    pub(crate) part: PartId,
+    pub(crate) scope: Scope,
+    pub(crate) parameter_errors: BTreeMap<String, ParamError>,
+    pub(crate) records: Vec<FeatureRecord>,
+    pub(crate) bodies: BTreeMap<BodyRef, BuiltBody>,
+    pub(crate) sketches: BTreeMap<FeatureId, SolvedSketch>,
+    pub(crate) final_bodies: Vec<BodyRef>,
+    pub(crate) live: Vec<BodyId>,
+    pub(crate) deleted: usize,
+    pub(crate) lifecycle_error: Option<kernel::Error>,
 }
 
 impl RegenResult {
+    /// The model of an empty document in a new session of `kernel`.
+    pub(crate) fn empty(kernel: &Kernel) -> RegenResult {
+        let mut session = kernel.create_session();
+        let part = session.create_part();
+        RegenResult {
+            session,
+            part,
+            scope: Scope::new(),
+            parameter_errors: BTreeMap::new(),
+            records: Vec::new(),
+            bodies: BTreeMap::new(),
+            sketches: BTreeMap::new(),
+            final_bodies: Vec::new(),
+            live: Vec::new(),
+            deleted: 0,
+            lifecycle_error: None,
+        }
+    }
+
+    /// Output bodies of one feature, in output order.
+    pub(crate) fn outputs_of(&self, id: FeatureId) -> Vec<BodyRef> {
+        let bodies = self.bodies.range(BodyRef::first(id)..);
+        bodies
+            .map(|(body, _)| *body)
+            .take_while(|body| body.feature == id)
+            .collect()
+    }
+
+    /// Choose the final bodies: every output that is not `consumed`.
+    pub(crate) fn settle(&mut self, consumed: &HashSet<BodyRef>) {
+        self.final_bodies = (self.records.iter())
+            .flat_map(|record| record.outputs.iter().copied())
+            .filter(|body| !consumed.contains(body))
+            .collect();
+        self.live.clear();
+        for built in self.final_bodies.iter().filter_map(|r| self.bodies.get(r)) {
+            if !self.live.contains(&built.body) {
+                self.live.push(built.body.clone());
+            }
+        }
+    }
+
     /// Per-feature records in history order.
     pub fn records(&self) -> &[FeatureRecord] {
         &self.records
@@ -324,15 +194,32 @@ impl RegenResult {
             .map(|record| &record.status)
     }
 
-    /// Whether every feature is `Ok` or `Suppressed`, every parameter
+    /// The feature that keeps `id` from being built: the end of the chain of
+    /// [`FeatureStatus::Skipped`] inputs, itself failed, suppressed, or
+    /// rolled back. `None` when `id` was not skipped.
+    pub fn blocked_by(&self, id: FeatureId) -> Option<FeatureId> {
+        let mut at = id;
+        // Inputs come earlier in history, so the chain is shorter than it.
+        for _ in 0..self.records.len() {
+            match self.status(at) {
+                Some(FeatureStatus::Skipped { input }) => at = *input,
+                _ => break,
+            }
+        }
+        (at != id).then_some(at)
+    }
+
+    /// Whether every feature is `Ok`, `Suppressed` or `RolledBack`, every parameter
     /// evaluated, and the part was cleaned up.
     pub fn is_clean(&self) -> bool {
         self.parameter_errors.is_empty()
             && self.lifecycle_error.is_none()
-            && self
-                .records
-                .iter()
-                .all(|r| matches!(r.status, FeatureStatus::Ok | FeatureStatus::Suppressed))
+            && self.records.iter().all(|r| {
+                matches!(
+                    r.status,
+                    FeatureStatus::Ok | FeatureStatus::Suppressed | FeatureStatus::RolledBack
+                )
+            })
     }
 
     /// Evaluated parameters.
@@ -563,7 +450,38 @@ impl RegenResult {
         }
     }
 
-    /// Tessellate a body.
+    /// Mesh a body for display or export within the limits of `options`:
+    /// closed, outward oriented, with a triangle range per face. Its
+    /// [`BodyMesh::to_stl`] and [`BodyMesh::to_obj`] write files.
+    pub fn mesh(&self, body: BodyRef, options: MeshOptions) -> Result<BodyMesh, QueryError> {
+        let built = self.built(body)?;
+        let part = self.session.part(self.part.clone())?;
+        let outcome = part
+            .mesh_body(MeshBodyRequest::new(built.body.clone(), options))?
+            .into_result()?;
+        match outcome {
+            BodyMeshOutcome::Meshed(meshed) => Ok(meshed.into_mesh()),
+            BodyMeshOutcome::Refused(refusal) => Err(QueryError::MeshRefused(refusal)),
+            _ => Err(QueryError::MeshRefused(MeshRefusal::OutsideDomain)),
+        }
+    }
+
+    /// STEP text of the final bodies, one solid each, in final-body order.
+    pub fn export_final_step(&self) -> Result<String, QueryError> {
+        let part = self.session.part(self.part.clone())?;
+        let outcome = part
+            .export_step(ExportStepRequest::new(self.live.clone()))?
+            .into_result()?;
+        match outcome {
+            StepExportOutcome::Written(file) => Ok(file.text().to_owned()),
+            StepExportOutcome::Refused(refusal) => Err(QueryError::StepRefused(refusal)),
+            _ => Err(QueryError::StepRefused(StepExportRefusal::NoBodies)),
+        }
+    }
+
+    /// Tessellate a body through its store topology, sheets included;
+    /// [`RegenResult::mesh`] covers every solid the kernel builds with fewer
+    /// triangles.
     pub fn tessellate(&self, body: BodyRef, options: TessOptions) -> Result<BodyMesh, QueryError> {
         let built = self.built(body)?;
         let part = self.session.part(self.part.clone())?;

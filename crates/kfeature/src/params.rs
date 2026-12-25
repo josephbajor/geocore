@@ -1,6 +1,6 @@
 //! Ordered named parameters with dependency-ordered evaluation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::expr::{EvalError, Expr, ExprError, Scope, is_valid_identifier};
@@ -69,7 +69,7 @@ impl fmt::Display for ParamError {
 
 impl std::error::Error for ParamError {}
 
-/// Maximum number of parameters in one table (bounds evaluation depth).
+/// Maximum number of parameters in one table.
 pub const MAX_PARAMETERS: usize = 1000;
 
 /// Result of evaluating every parameter.
@@ -214,14 +214,15 @@ impl ParameterTable {
     /// parameters still evaluate.
     pub fn evaluate(&self) -> Evaluation {
         let mut state = EvalState {
-            table: self,
+            params: self.params.iter().map(|p| (p.name(), p)).collect(),
             marks: BTreeMap::new(),
-            stack: Vec::new(),
+            path: Vec::new(),
+            acyclic: Vec::new(),
             scope: Scope::new(),
             errors: BTreeMap::new(),
         };
         for param in &self.params {
-            state.visit(&param.name);
+            state.visit(param);
         }
         Evaluation {
             scope: state.scope,
@@ -248,40 +249,70 @@ fn parse_for(name: &str, source: &str) -> Result<Expr, ParamError> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mark {
-    Active,
+    /// On the path, at this position.
+    Active(usize),
     Done,
 }
 
+/// One parameter on the path of the depth-first walk, with the references
+/// still to be followed.
+struct Visit<'a> {
+    param: &'a Parameter,
+    references: std::collections::btree_set::IntoIter<String>,
+}
+
 struct EvalState<'a> {
-    table: &'a ParameterTable,
-    marks: BTreeMap<String, Mark>,
-    stack: Vec<String>,
+    params: BTreeMap<&'a str, &'a Parameter>,
+    marks: BTreeMap<&'a str, Mark>,
+    path: Vec<Visit<'a>>,
+    /// Ascending path positions of the parameters on no recorded cycle.
+    acyclic: Vec<usize>,
     scope: Scope,
     errors: BTreeMap<String, ParamError>,
 }
 
-impl EvalState<'_> {
-    /// Depth-first post-order evaluation with an explicit path stack. The
-    /// recursion depth is bounded by the number of parameters.
-    fn visit(&mut self, name: &str) {
-        if self.marks.contains_key(name) {
+impl<'a> EvalState<'a> {
+    fn enter(&mut self, param: &'a Parameter) {
+        let position = self.path.len();
+        self.marks.insert(&param.name, Mark::Active(position));
+        self.acyclic.push(position);
+        self.path.push(Visit {
+            param,
+            references: param.expr.references().into_iter(),
+        });
+    }
+
+    /// Depth-first post-order evaluation with an explicit path, so a chain
+    /// of dependent parameters costs heap and not stack.
+    fn visit(&mut self, param: &'a Parameter) {
+        if self.marks.contains_key(param.name.as_str()) {
             return;
         }
-        let Some(param) = self.table.get(name) else {
-            return;
-        };
-        self.marks.insert(name.to_owned(), Mark::Active);
-        self.stack.push(name.to_owned());
-        let references: BTreeSet<String> = param.expr.references();
-        for reference in &references {
+        self.enter(param);
+        while let Some(top) = self.path.last_mut() {
+            let Some(reference) = top.references.next() else {
+                let param = top.param;
+                self.path.pop();
+                self.acyclic.pop_if(|position| *position == self.path.len());
+                self.finish(param);
+                continue;
+            };
             match self.marks.get(reference.as_str()) {
-                Some(Mark::Active) => self.record_cycle(reference),
+                Some(Mark::Active(start)) => self.record_cycle(*start),
                 Some(Mark::Done) => {}
-                None => self.visit(reference),
+                None => {
+                    if let Some(&next) = self.params.get(reference.as_str()) {
+                        self.enter(next);
+                    }
+                }
             }
         }
-        self.stack.pop();
-        self.marks.insert(name.to_owned(), Mark::Done);
+    }
+
+    /// Evaluate a parameter whose references are all settled.
+    fn finish(&mut self, param: &'a Parameter) {
+        let name = param.name.as_str();
+        self.marks.insert(name, Mark::Done);
         if self.errors.contains_key(name) {
             self.scope.mark_broken(name);
             return;
@@ -301,16 +332,21 @@ impl EvalState<'_> {
         }
     }
 
-    fn record_cycle(&mut self, back_to: &str) {
-        let Some(start) = self.stack.iter().position(|name| name == back_to) else {
+    /// Record the cycle from path position `start` to the top for each
+    /// member that is on no earlier one. Without such a member nothing is
+    /// done, which bounds the work on densely cyclic tables.
+    fn record_cycle(&mut self, start: usize) {
+        let first = self.acyclic.partition_point(|position| *position < start);
+        let members = self.acyclic.split_off(first);
+        if members.is_empty() {
             return;
-        };
-        let mut cycle: Vec<String> = self.stack.get(start..).unwrap_or_default().to_vec();
-        cycle.push(back_to.to_owned());
-        for member in self.stack.get(start..).unwrap_or_default() {
+        }
+        let names = |visit: &Visit<'a>| visit.param.name.clone();
+        let mut cycle: Vec<String> = self.path.iter().skip(start).map(names).collect();
+        cycle.extend(cycle.first().cloned());
+        for visit in members.into_iter().filter_map(|i| self.path.get(i)) {
             self.errors
-                .entry(member.clone())
-                .or_insert_with(|| ParamError::Cycle(cycle.clone()));
+                .insert(names(visit), ParamError::Cycle(cycle.clone()));
         }
     }
 }

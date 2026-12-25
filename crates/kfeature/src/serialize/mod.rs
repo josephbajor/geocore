@@ -47,20 +47,39 @@
 //!
 //! the name steps `(mirror f)`, `(shell f)`, `(piece j)`, `(instance f k)`,
 //! and the sketch table `(extended-constraints ...)`.
+//! Version 5 adds the rollback marker (the number of active features), the
+//! named configurations, and
+//!
+//! ```text
+//! (settings (combine-strategy general) (rollback 3))
+//! (parameters ...)
+//! (configurations (configuration "M8" (set "d" "8 mm") ...) ...)
+//!
+//! (draft (body f o) (faces <face name> ...) (placement ...) "3 deg")
+//! (move-faces (body f o) (faces <face name> ...) (motion ...))
+//! (replace-face (body f o) <face name> (placement ...)
+//!   (plane) | (cylinder "R") | (sphere "R"))
+//! ```
+//!
 //! Each construct is accepted only under a header of the version that
 //! introduced it or later ([`ParseErrorKind::NewerConstruct`]); older
 //! texts parse unchanged. Version 1 texts have no settings and regenerate
 //! with [`CombineStrategy::Certified`], the only Boolean behavior version 1
-//! had. The writer always emits the current version.
+//! had. The writer keeps the version a document was read from, so an older
+//! canonical text is written back byte for byte, and moves to a newer one
+//! only for a construct that needs it; new documents start at
+//! [`BASE_VERSION`].
 
 mod decode;
 mod encode;
 pub mod sexpr;
 mod sketch;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 mod tests_v4;
+#[cfg(test)]
+pub(crate) mod tests_v5;
 mod version;
 
 use std::fmt;
@@ -74,7 +93,9 @@ use crate::params::ParamError;
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+/// Version a new document is written in while it uses nothing newer.
+pub const BASE_VERSION: u32 = 4;
 /// Oldest version this reader accepts.
 pub const OLDEST_VERSION: u32 = 1;
 
@@ -115,8 +136,8 @@ pub enum ParseErrorKind {
     Document(DocError),
     /// A construct of a later format version than the text's header.
     NewerConstruct {
-        /// The construct (feature kind, face role, name step, or sketch
-        /// table).
+        /// The construct (feature kind, face role, name step, sketch
+        /// table, or document-level list).
         construct: &'static str,
         /// The first version that has it.
         since: u32,

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use super::{Ast, BinOp, Func};
+use super::{BinOp, Func, Node};
 
 /// Largest accepted integer exponent for `^`.
 pub const MAX_EXPONENT: u32 = 1024;
@@ -94,26 +94,33 @@ fn finite(value: f64) -> Result<f64, EvalError> {
     }
 }
 
-/// Evaluate a tree. Depth is bounded by the parser's nesting limit.
-pub(super) fn eval(ast: &Ast, scope: &Scope) -> Result<f64, EvalError> {
-    match ast {
-        Ast::Number(value) => finite(*value),
-        Ast::Pi => Ok(core::f64::consts::PI),
-        Ast::Param { name, .. } => finite(scope.lookup(name)?),
-        Ast::Neg(inner) => Ok(-eval(inner, scope)?),
-        Ast::Binary(op, lhs, rhs) => {
-            let a = eval(lhs, scope)?;
-            let b = eval(rhs, scope)?;
-            binary(*op, a, b)
-        }
-        Ast::Call(func, args) => {
-            let values = args
-                .iter()
-                .map(|arg| eval(arg, scope))
-                .collect::<Result<Vec<_>, _>>()?;
-            call(*func, &values)
-        }
+/// Evaluate a postfix program with an explicit value stack.
+pub(super) fn eval(program: &[Node], scope: &Scope) -> Result<f64, EvalError> {
+    /// The parser emits every operand before its operator, so the stack
+    /// never runs dry; an ill-formed program fails closed.
+    const ILL_FORMED: EvalError = EvalError::NonFinite;
+    let mut stack: Vec<f64> = Vec::new();
+    for node in program {
+        let value = match node {
+            Node::Number(value) => finite(*value)?,
+            Node::Pi => core::f64::consts::PI,
+            Node::Param { name, .. } => finite(scope.lookup(name)?)?,
+            Node::Neg => -stack.pop().ok_or(ILL_FORMED)?,
+            Node::Binary(op) => {
+                let b = stack.pop().ok_or(ILL_FORMED)?;
+                let a = stack.pop().ok_or(ILL_FORMED)?;
+                binary(*op, a, b)?
+            }
+            Node::Call { func, args } => {
+                let first = stack.len().checked_sub(*args).ok_or(ILL_FORMED)?;
+                let value = call(*func, stack.get(first..).unwrap_or_default())?;
+                stack.truncate(first);
+                value
+            }
+        };
+        stack.push(value);
     }
+    stack.pop().ok_or(ILL_FORMED)
 }
 
 fn binary(op: BinOp, a: f64, b: f64) -> Result<f64, EvalError> {

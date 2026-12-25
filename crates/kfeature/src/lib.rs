@@ -4,10 +4,10 @@
 //! the ordered feature history ([`feature`], [`document`]), constrained
 //! sketches whose solved profiles drive extrusions and revolves
 //! ([`sketch`]), primitives (block, cylinder, sphere, cone, torus), persistent
-//! topological naming ([`naming`]), deterministic from-scratch
-//! regeneration ([`regen`]), and a canonical text format ([`serialize`]).
-//! It reaches modeling operations only through the supported `kernel`
-//! facade, all from one execution seam (`exec`).
+//! topological naming ([`naming`]), deterministic regeneration that rebuilds
+//! only what changed ([`incremental`], [`regen`]), and a canonical text
+//! format ([`serialize`]). It reaches modeling operations only through the
+//! supported `kernel` facade, all from one execution seam (`exec`).
 //!
 //! A minimal parametric model: a plate with one through hole whose
 //! diameter is a parameter.
@@ -62,12 +62,15 @@
 //! assert!(model.resolve_face(*result, &top).is_ok());
 //! ```
 
+mod configuration;
 pub mod document;
 mod exec;
 pub mod expr;
 pub mod failure;
 pub mod feature;
 pub mod geom;
+mod history;
+pub mod incremental;
 mod inquiry;
 pub mod naming;
 pub mod params;
@@ -78,18 +81,21 @@ pub mod sketch;
 #[cfg(test)]
 mod tests;
 
+pub use configuration::{Configuration, MAX_CONFIGURATIONS};
 pub use document::{CombineStrategy, DocError, Document, IssueKind, ReferenceIssue};
 pub use exec::{BuiltBody, MAX_PATTERN_COUNT};
 pub use expr::{EvalError, Expr, ExprError, ExprErrorKind, Scope};
 pub use failure::{
-    BlendReason, FeatureFailure, GeneralBooleanReason, InputError, RevolveReason, ShellReason,
-    SweepReason, TransformReason,
+    BlendReason, FeatureFailure, GeneralBooleanReason, InputError, LocalOpReason, RevolveReason,
+    ShellReason, SweepReason, TransformReason,
 };
 pub use feature::{
-    BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
-    MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile,
-    REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
+    BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, FaceSurface, Feature, FeatureId,
+    FeatureKind, HoleDepth, MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase,
+    PolygonProfile, Profile, REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis, RevolveExtent, RigidMotion,
+    ShellSide,
 };
+pub use incremental::{RegenReport, Regenerator};
 pub use naming::edges::{EdgeRef, EdgeRefError};
 pub use naming::{
     BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, VertexName,

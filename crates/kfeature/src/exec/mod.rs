@@ -13,6 +13,7 @@
 //! ([`sweep_part`]).
 
 mod blend;
+mod local;
 mod placement;
 mod region;
 mod revolve;
@@ -21,7 +22,7 @@ mod sweep;
 mod tools;
 mod transform;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use kernel::{
     BodyId, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanRefusal, BooleanResult,
@@ -170,6 +171,23 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
             layout,
             unite,
         } => transform::body_pattern(ctx, id, *target, layout, *unite)?,
+        FeatureKind::Draft {
+            target,
+            faces,
+            neutral,
+            angle,
+        } => local::draft(ctx, *target, faces, neutral, angle)?,
+        FeatureKind::MoveFaces {
+            target,
+            faces,
+            motion,
+        } => local::move_faces(ctx, *target, faces, motion)?,
+        FeatureKind::ReplaceFace {
+            target,
+            face,
+            placement,
+            surface,
+        } => local::replace_face(ctx, *target, face, placement, surface)?,
         FeatureKind::Transform {
             source,
             motion,
@@ -366,7 +384,7 @@ pub(crate) fn delete_bodies(
 pub(crate) fn sweep_part(
     session: &mut Session,
     part: &PartId,
-    keep: &[BodyId],
+    keep: &HashSet<BodyId>,
 ) -> (usize, Option<kernel::Error>) {
     let doomed: Vec<BodyId> = match session.part(part.clone()) {
         Ok(view) => view.bodies().filter(|body| !keep.contains(body)).collect(),

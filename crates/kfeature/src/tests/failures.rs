@@ -114,10 +114,13 @@ fn refused_feature_fails_dependents_skip_and_suppression_restores() {
 }
 
 #[test]
-fn deleting_a_referenced_feature_reports_dangling_references() {
-    let (mut doc, ids) = drilled_plate();
-    let issues = doc.remove_feature(ids.plate).expect("removed");
-    assert!(issues.iter().any(
+fn dangling_references_are_typed_and_later_features_skip() {
+    let (doc, ids) = drilled_plate();
+    // Editing refuses to leave such a history; a file can hold one.
+    let features = doc.features()[1..].to_vec();
+    let doc = crate::Document::from_parts(doc.parameters().clone(), features, doc.next_id())
+        .expect("identities are fine");
+    assert!(doc.check().iter().any(
         |issue| issue.feature == ids.hole && issue.kind == IssueKind::UnknownFeature(ids.plate)
     ));
     let model = doc.regenerate();
@@ -135,6 +138,8 @@ fn deleting_a_referenced_feature_reports_dangling_references() {
         model.status(ids.big),
         Some(&FeatureStatus::Skipped { input: ids.row })
     );
+    assert_eq!(model.blocked_by(ids.big), Some(ids.hole));
+    assert_eq!(model.blocked_by(ids.hole), None);
     assert!(model.final_bodies().is_empty());
 }
 

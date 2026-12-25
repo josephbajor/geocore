@@ -183,14 +183,19 @@ pub enum BinOp {
     Pow,
 }
 
-/// Parsed expression tree.
+/// One instruction of a parsed expression in postfix order: operands come
+/// before their operator, left to right.
+///
+/// The flat form is what keeps every operation on an expression (evaluate,
+/// copy, compare, drop) free of recursion: `1+1+...` has as many levels as
+/// terms, whatever nesting limit the parser applies.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Ast {
-    /// Literal, already converted to SI by its unit suffix.
+pub enum Node {
+    /// Push a literal, already converted to SI by its unit suffix.
     Number(f64),
-    /// The constant `pi`.
+    /// Push the constant `pi`.
     Pi,
-    /// Reference to a named parameter, with its byte span in the source.
+    /// Push a named parameter, with its byte span in the source.
     Param {
         /// Parameter name.
         name: String,
@@ -199,27 +204,17 @@ pub enum Ast {
         /// Byte offset one past the last character.
         end: usize,
     },
-    /// Unary negation.
-    Neg(Box<Ast>),
-    /// Binary operation.
-    Binary(BinOp, Box<Ast>, Box<Ast>),
-    /// Built-in function call.
-    Call(Func, Vec<Ast>),
-}
-
-impl Ast {
-    fn collect_params<'a>(&'a self, out: &mut Vec<(&'a str, usize, usize)>) {
-        match self {
-            Ast::Number(_) | Ast::Pi => {}
-            Ast::Param { name, start, end } => out.push((name, *start, *end)),
-            Ast::Neg(inner) => inner.collect_params(out),
-            Ast::Binary(_, lhs, rhs) => {
-                lhs.collect_params(out);
-                rhs.collect_params(out);
-            }
-            Ast::Call(_, args) => args.iter().for_each(|arg| arg.collect_params(out)),
-        }
-    }
+    /// Negate the top value.
+    Neg,
+    /// Replace the top two values (left operand below) by the result.
+    Binary(BinOp),
+    /// Replace the top `args` values by the function's result.
+    Call {
+        /// Built-in function.
+        func: Func,
+        /// Number of arguments, within the function's arity.
+        args: usize,
+    },
 }
 
 /// Kind of an expression syntax error.
@@ -271,7 +266,8 @@ impl fmt::Display for ExprError {
 
 impl std::error::Error for ExprError {}
 
-/// Maximum nesting depth accepted by the parser.
+/// Maximum nesting depth accepted by the parser. A parenthesis or call
+/// level counts three, a sign two, and the right side of an operator one.
 pub const MAX_DEPTH: usize = 128;
 
 /// Maximum expression source length in bytes.
@@ -294,13 +290,14 @@ pub fn is_valid_identifier(name: &str) -> bool {
         && !is_reserved(name)
 }
 
-/// One expression: verbatim source text plus its parsed tree.
+/// One expression: verbatim source text plus its parsed postfix program.
 ///
-/// Equality compares the source text only; the tree is a pure function of it.
+/// Equality compares the source text only; the program is a pure function of
+/// it.
 #[derive(Debug, Clone)]
 pub struct Expr {
     source: String,
-    ast: Ast,
+    program: Vec<Node>,
 }
 
 impl PartialEq for Expr {
@@ -314,10 +311,10 @@ impl Eq for Expr {}
 impl Expr {
     /// Parse an expression, keeping `source` verbatim.
     pub fn parse(source: &str) -> Result<Expr, ExprError> {
-        let ast = parse::parse(source)?;
+        let program = parse::parse(source)?;
         Ok(Expr {
             source: source.to_owned(),
-            ast,
+            program,
         })
     }
 
@@ -330,21 +327,21 @@ impl Expr {
         if !value.is_finite() {
             return Expr {
                 source: "0/0".to_owned(),
-                ast: Ast::Binary(
-                    BinOp::Div,
-                    Box::new(Ast::Number(0.0)),
-                    Box::new(Ast::Number(0.0)),
-                ),
+                program: vec![
+                    Node::Number(0.0),
+                    Node::Number(0.0),
+                    Node::Binary(BinOp::Div),
+                ],
             };
         }
-        let source = format!("{value}");
-        let magnitude = Ast::Number(value.abs());
-        let ast = if value.is_sign_negative() {
-            Ast::Neg(Box::new(magnitude))
-        } else {
-            magnitude
-        };
-        Expr { source, ast }
+        let mut program = vec![Node::Number(value.abs())];
+        if value.is_sign_negative() {
+            program.push(Node::Neg);
+        }
+        Expr {
+            source: format!("{value}"),
+            program,
+        }
     }
 
     /// Reference to one parameter by name.
@@ -359,35 +356,34 @@ impl Expr {
         &self.source
     }
 
-    /// Parsed tree.
-    pub const fn ast(&self) -> &Ast {
-        &self.ast
+    /// Parsed postfix program.
+    pub fn program(&self) -> &[Node] {
+        &self.program
+    }
+
+    /// Referenced parameters with their byte spans, in source order.
+    fn params(&self) -> impl Iterator<Item = (&str, usize, usize)> {
+        self.program.iter().filter_map(|node| match node {
+            Node::Param { name, start, end } => Some((name.as_str(), *start, *end)),
+            _ => None,
+        })
     }
 
     /// Sorted set of referenced parameter names.
     pub fn references(&self) -> BTreeSet<String> {
-        let mut spans = Vec::new();
-        self.ast.collect_params(&mut spans);
-        spans
-            .into_iter()
-            .map(|(name, _, _)| name.to_owned())
-            .collect()
+        self.params().map(|(name, _, _)| name.to_owned()).collect()
     }
 
     /// Whether the expression references parameter `name`.
     pub fn references_name(&self, name: &str) -> bool {
-        let mut spans = Vec::new();
-        self.ast.collect_params(&mut spans);
-        spans.iter().any(|(found, _, _)| *found == name)
+        self.params().any(|(found, _, _)| found == name)
     }
 
     /// Copy with every reference to `old` rewritten to `new`, preserving all
     /// other source text verbatim.
     pub fn rename(&self, old: &str, new: &str) -> Result<Expr, ExprError> {
-        let mut spans = Vec::new();
-        self.ast.collect_params(&mut spans);
-        let mut spans: Vec<(usize, usize)> = spans
-            .into_iter()
+        let mut spans: Vec<(usize, usize)> = self
+            .params()
             .filter(|(name, _, _)| *name == old)
             .map(|(_, start, end)| (start, end))
             .collect();
@@ -408,7 +404,7 @@ impl Expr {
 
     /// Evaluate against parameter values.
     pub fn eval(&self, scope: &Scope) -> Result<f64, EvalError> {
-        eval::eval(&self.ast, scope)
+        eval::eval(&self.program, scope)
     }
 }
 

@@ -1,9 +1,11 @@
 //! The parametric document: parameters plus ordered feature history.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
+use crate::configuration::Configuration;
 use crate::expr::{Expr, ExprError};
-use crate::feature::{BodyRef, BodyUse, Feature, FeatureId, FeatureKind};
+use crate::feature::{BodyRef, BodyUse, Feature, FeatureId};
 use crate::params::{ParamError, ParameterTable};
 
 /// What is wrong with one reference in the history.
@@ -25,6 +27,9 @@ pub enum IssueKind {
     NotAToolFeature(FeatureId),
     /// A sketch profile references a feature that is not a sketch.
     NotASketch(FeatureId),
+    /// A persistent face name mentions a feature that is not in the
+    /// document (the feature that made or copied the face).
+    UnknownNameSource(FeatureId),
     /// An expression references a name that is not a parameter.
     UnknownParameter(String),
 }
@@ -49,12 +54,20 @@ pub enum DocError {
     WouldBreak(Vec<ReferenceIssue>),
     /// Two features share one identity.
     DuplicateId(FeatureId),
-    /// `next_id` does not exceed every feature identity.
+    /// `next_id` does not exceed every feature identity, or is absurdly
+    /// large.
     IdCounter,
     /// Parameter-table failure.
     Parameter(ParamError),
     /// Expression rewrite failure.
     Expr(ExprError),
+    /// No configuration with this name.
+    UnknownConfiguration(String),
+    /// A configuration with this name already exists.
+    DuplicateConfiguration(String),
+    /// The document already holds [`crate::MAX_CONFIGURATIONS`]
+    /// configurations.
+    TooManyConfigurations,
 }
 
 impl fmt::Display for DocError {
@@ -120,14 +133,40 @@ impl CombineStrategy {
     }
 }
 
+/// Largest identity counter a document is assembled with, far beyond any
+/// history and far enough from overflow.
+const MAX_NEXT_ID: u64 = u64::MAX / 2;
+
 /// Parameters plus ordered feature history with stable identities.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Document {
-    parameters: ParameterTable,
-    features: Vec<Feature>,
-    next_id: u64,
-    strategy: CombineStrategy,
+    pub(crate) parameters: ParameterTable,
+    pub(crate) features: Vec<Feature>,
+    pub(crate) next_id: u64,
+    pub(crate) strategy: CombineStrategy,
+    /// Number of active features when fewer than all.
+    pub(crate) rollback: Option<usize>,
+    /// Named sets of parameter overrides, in declaration order.
+    pub(crate) configurations: Vec<Configuration>,
+    /// Text format version the document was read from; it is written back
+    /// in the same one unless it needs a newer one.
+    pub(crate) format: u32,
 }
+
+/// Equality of content; the text format version a document came from is not
+/// part of it.
+impl PartialEq for Document {
+    fn eq(&self, other: &Document) -> bool {
+        self.parameters == other.parameters
+            && self.features == other.features
+            && self.next_id == other.next_id
+            && self.strategy == other.strategy
+            && self.rollback == other.rollback
+            && self.configurations == other.configurations
+    }
+}
+
+impl Eq for Document {}
 
 impl Default for Document {
     fn default() -> Self {
@@ -143,6 +182,9 @@ impl Document {
             features: Vec::new(),
             next_id: 1,
             strategy: CombineStrategy::default(),
+            rollback: None,
+            configurations: Vec::new(),
+            format: crate::serialize::BASE_VERSION,
         }
     }
 
@@ -153,11 +195,12 @@ impl Document {
         features: Vec<Feature>,
         next_id: u64,
     ) -> Result<Document, DocError> {
-        for (i, feature) in features.iter().enumerate() {
-            if features.iter().skip(i + 1).any(|f| f.id == feature.id) {
+        let mut seen = BTreeSet::new();
+        for feature in &features {
+            if !seen.insert(feature.id) {
                 return Err(DocError::DuplicateId(feature.id));
             }
-            if feature.id.get() >= next_id {
+            if feature.id.get() >= next_id || next_id > MAX_NEXT_ID {
                 return Err(DocError::IdCounter);
             }
         }
@@ -166,6 +209,9 @@ impl Document {
             features,
             next_id,
             strategy: CombineStrategy::default(),
+            rollback: None,
+            configurations: Vec::new(),
+            format: crate::serialize::BASE_VERSION,
         })
     }
 
@@ -216,18 +262,27 @@ impl Document {
         if let Some(error) = failure {
             return Err(DocError::Expr(error));
         }
+        let mut configurations = self.configurations.clone();
+        for configuration in &mut configurations {
+            configuration.rename(old, new).map_err(DocError::Expr)?;
+        }
         self.parameters.rename(old, new)?;
         self.features = features;
+        self.configurations = configurations;
         Ok(())
     }
 
-    /// Remove a parameter; refused while parameters or features use it.
+    /// Remove a parameter; refused while parameters, features or
+    /// configurations use it.
     pub fn remove_parameter(&mut self, name: &str) -> Result<(), DocError> {
         let mut by = self.parameters.referrers(name);
         for feature in &self.features {
             if feature.kind.exprs().iter().any(|e| e.references_name(name)) {
                 by.push(format!("feature {}", feature.id.get()));
             }
+        }
+        for configuration in self.configurations.iter().filter(|c| c.mentions(name)) {
+            by.push(format!("configuration {}", configuration.name()));
         }
         if !by.is_empty() && self.parameters.get(name).is_some() {
             by.sort();
@@ -260,87 +315,9 @@ impl Document {
         self.features.iter().position(|f| f.id == id)
     }
 
-    /// Append a feature and return its new identity.
-    pub fn add_feature(&mut self, name: &str, kind: FeatureKind) -> FeatureId {
-        let id = FeatureId::new(self.next_id);
-        self.next_id += 1;
-        self.features.push(Feature {
-            id,
-            name: name.to_owned(),
-            suppressed: false,
-            kind,
-        });
-        id
-    }
-
-    /// Insert a feature at `index`. Refused (no identity is allocated) if
-    /// its references would not point backward.
-    pub fn insert_feature(
-        &mut self,
-        index: usize,
-        name: &str,
-        kind: FeatureKind,
-    ) -> Result<FeatureId, DocError> {
-        if index > self.features.len() {
-            return Err(DocError::InvalidPosition(index));
-        }
-        let id = FeatureId::new(self.next_id);
-        let mut candidate = self.features.clone();
-        candidate.insert(
-            index,
-            Feature {
-                id,
-                name: name.to_owned(),
-                suppressed: false,
-                kind,
-            },
-        );
-        let new_issues = new_issues(&self.features, &candidate);
-        if !new_issues.is_empty() {
-            return Err(DocError::WouldBreak(new_issues));
-        }
-        self.features = candidate;
-        self.next_id += 1;
-        Ok(id)
-    }
-
-    /// Remove a feature and report the references it breaks. The identity
-    /// is never reused.
-    pub fn remove_feature(&mut self, id: FeatureId) -> Result<Vec<ReferenceIssue>, DocError> {
-        let index = self.position(id).ok_or(DocError::UnknownFeature(id))?;
-        let before = self.features.clone();
-        self.features.remove(index);
-        Ok(new_issues(&before, &self.features))
-    }
-
-    /// Move a feature to history position `index`. Refused, leaving the
-    /// document unchanged, if any reference would stop pointing backward.
-    pub fn move_feature(&mut self, id: FeatureId, index: usize) -> Result<(), DocError> {
-        let from = self.position(id).ok_or(DocError::UnknownFeature(id))?;
-        if index >= self.features.len() {
-            return Err(DocError::InvalidPosition(index));
-        }
-        let mut candidate = self.features.clone();
-        let feature = candidate.remove(from);
-        candidate.insert(index, feature);
-        let new_issues = new_issues(&self.features, &candidate);
-        if !new_issues.is_empty() {
-            return Err(DocError::WouldBreak(new_issues));
-        }
-        self.features = candidate;
-        Ok(())
-    }
-
-    /// Suppress or unsuppress a feature.
-    pub fn set_suppressed(&mut self, id: FeatureId, suppressed: bool) -> Result<(), DocError> {
-        let feature = self.feature_mut(id).ok_or(DocError::UnknownFeature(id))?;
-        feature.suppressed = suppressed;
-        Ok(())
-    }
-
     /// Every reference problem in history order.
     pub fn check(&self) -> Vec<ReferenceIssue> {
-        let mut issues = check_features(&self.features);
+        let mut issues = crate::history::check_features(&self.features);
         for feature in &self.features {
             for expr in feature.kind.exprs() {
                 for name in expr.references() {
@@ -382,67 +359,4 @@ impl Document {
             .and_then(|seed| seed.kind.sketch_ref());
         feature.kind.sketch_ref().into_iter().chain(seed).collect()
     }
-}
-
-fn new_issues(before: &[Feature], after: &[Feature]) -> Vec<ReferenceIssue> {
-    let old = check_features(before);
-    check_features(after)
-        .into_iter()
-        .filter(|issue| !old.contains(issue))
-        .collect()
-}
-
-/// Structural reference checks over a feature list.
-fn check_features(features: &[Feature]) -> Vec<ReferenceIssue> {
-    let mut issues = Vec::new();
-    let mut consumers: Vec<(BodyRef, FeatureId)> = Vec::new();
-    let position = |id: FeatureId| features.iter().position(|f| f.id == id);
-    for (index, feature) in features.iter().enumerate() {
-        let mut push = |kind| {
-            issues.push(ReferenceIssue {
-                feature: feature.id,
-                kind,
-            })
-        };
-        let mut referenced: Vec<(FeatureId, Option<(BodyRef, BodyUse)>)> = feature
-            .kind
-            .body_refs()
-            .into_iter()
-            .map(|r| (r.0.feature, Some(r)))
-            .collect();
-        if let Some(seed) = feature.kind.seed() {
-            referenced.push((seed, None));
-            if let Some(seed_feature) = position(seed).and_then(|i| features.get(i))
-                && !seed_feature.kind.is_tool_feature()
-            {
-                push(IssueKind::NotAToolFeature(seed));
-            }
-        }
-        if let Some(sketch) = feature.kind.sketch_ref() {
-            referenced.push((sketch, None));
-            if let Some(target) = position(sketch).and_then(|i| features.get(i))
-                && !matches!(target.kind, FeatureKind::Sketch(_))
-            {
-                push(IssueKind::NotASketch(sketch));
-            }
-        }
-        for (target, body) in referenced {
-            match position(target) {
-                None => push(IssueKind::UnknownFeature(target)),
-                Some(at) if at >= index => push(IssueKind::ForwardReference(target)),
-                Some(_) => {}
-            }
-            if let Some((body, BodyUse::Consume)) = body {
-                if let Some((_, first)) = consumers.iter().find(|(b, _)| *b == body) {
-                    push(IssueKind::ConsumedTwice {
-                        body,
-                        first: *first,
-                    });
-                } else {
-                    consumers.push((body, feature.id));
-                }
-            }
-        }
-    }
-    issues
 }

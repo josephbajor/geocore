@@ -1,10 +1,10 @@
-//! Precedence-climbing expression parser.
+//! Precedence-climbing expression parser with an explicit stack.
 
 use super::lex::{Tok, Token, tokenize};
-use super::{Ast, BinOp, ExprError, ExprErrorKind, Func, MAX_DEPTH, MAX_SOURCE_LEN, Unit};
+use super::{BinOp, ExprError, ExprErrorKind, Func, MAX_DEPTH, MAX_SOURCE_LEN, Node, Unit};
 
-/// Parse a complete expression.
-pub(super) fn parse(source: &str) -> Result<Ast, ExprError> {
+/// Parse a complete expression to its postfix program.
+pub(super) fn parse(source: &str) -> Result<Vec<Node>, ExprError> {
     if source.len() > MAX_SOURCE_LEN {
         return Err(ExprError {
             kind: ExprErrorKind::TooLong,
@@ -23,21 +23,47 @@ pub(super) fn parse(source: &str) -> Result<Ast, ExprError> {
         tokens,
         pos: 0,
         end_column,
+        frames: Vec::new(),
+        out: Vec::new(),
     };
-    let ast = parser.binary(0, 0)?;
+    parser.run()?;
     if let Some(token) = parser.peek() {
         return Err(ExprError {
             kind: ExprErrorKind::TrailingInput(token.tok.describe()),
             column: token.column,
         });
     }
-    Ok(ast)
+    Ok(parser.out)
+}
+
+/// A construct whose operand is being read.
+enum Frame {
+    /// Operators of precedence at least `min_prec`; `pending` waits for its
+    /// right operand.
+    Binary {
+        min_prec: u8,
+        depth: usize,
+        pending: Option<BinOp>,
+    },
+    /// A minus sign.
+    Neg,
+    /// A parenthesis.
+    Paren,
+    /// The arguments of a call.
+    Call {
+        func: Func,
+        args: usize,
+        depth: usize,
+        column: usize,
+    },
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     end_column: usize,
+    frames: Vec<Frame>,
+    out: Vec<Node>,
 }
 
 const PREC_ADD: u8 = 1;
@@ -84,107 +110,150 @@ impl Parser {
         }
     }
 
-    /// Precedence climbing over binary operators with precedence at least
-    /// `min_prec`.
-    fn binary(&mut self, min_prec: u8, depth: usize) -> Result<Ast, ExprError> {
-        let column = self.peek().map_or(self.end_column, |token| token.column);
-        self.check_depth(depth, column)?;
-        let mut lhs = self.unary(depth + 1)?;
-        while let Some((op, prec, right_assoc)) = self.peek_tok(0).and_then(binop) {
-            if prec < min_prec {
-                break;
-            }
-            self.pos += 1;
-            let next_min = if right_assoc { prec } else { prec + 1 };
-            let rhs = self.binary(next_min, depth + 1)?;
-            lhs = Ast::Binary(op, Box::new(lhs), Box::new(rhs));
+    fn run(&mut self) -> Result<(), ExprError> {
+        self.operand(0, 0)?;
+        while let Some(frame) = self.frames.pop() {
+            self.resume(frame)?;
         }
-        Ok(lhs)
+        Ok(())
     }
 
-    /// Unary sign binds looser than `^` (`-2^2 == -4`) and tighter than `*`.
-    fn unary(&mut self, depth: usize) -> Result<Ast, ExprError> {
-        let column = self.peek().map_or(self.end_column, |token| token.column);
-        self.check_depth(depth, column)?;
-        match self.peek_tok(0) {
-            Some(Tok::Minus) => {
-                self.pos += 1;
-                let operand = self.binary(PREC_POW, depth + 1)?;
-                Ok(Ast::Neg(Box::new(operand)))
-            }
-            Some(Tok::Plus) => {
-                self.pos += 1;
-                self.binary(PREC_POW, depth + 1)
-            }
-            _ => self.primary(depth + 1),
+    /// Open an operator context at `depth` and read its first operand down
+    /// to a literal, name, or the next context. A sign binds looser than `^`
+    /// (`-2^2 == -4`) and tighter than `*`.
+    fn operand(&mut self, mut min_prec: u8, mut depth: usize) -> Result<(), ExprError> {
+        loop {
+            let column = self.peek().map_or(self.end_column, |token| token.column);
+            self.check_depth(depth + 1, column)?;
+            self.frames.push(Frame::Binary {
+                min_prec,
+                depth,
+                pending: None,
+            });
+            (min_prec, depth) = match self.peek_tok(0) {
+                Some(sign @ (Tok::Minus | Tok::Plus)) => {
+                    if *sign == Tok::Minus {
+                        self.frames.push(Frame::Neg);
+                    }
+                    self.pos += 1;
+                    (PREC_POW, depth + 2)
+                }
+                _ => match self.primary(depth + 2)? {
+                    Some(inner) => (0, inner),
+                    None => return Ok(()),
+                },
+            };
         }
     }
 
-    fn primary(&mut self, depth: usize) -> Result<Ast, ExprError> {
+    /// Continue `frame` after its operand was written out.
+    fn resume(&mut self, frame: Frame) -> Result<(), ExprError> {
+        match frame {
+            Frame::Neg => self.out.push(Node::Neg),
+            Frame::Paren => self.expect_rparen()?,
+            Frame::Binary {
+                min_prec,
+                depth,
+                pending,
+            } => {
+                self.out.extend(pending.map(Node::Binary));
+                if let Some((op, prec, right_assoc)) = self.peek_tok(0).and_then(binop)
+                    && prec >= min_prec
+                {
+                    self.pos += 1;
+                    self.frames.push(Frame::Binary {
+                        min_prec,
+                        depth,
+                        pending: Some(op),
+                    });
+                    self.operand(if right_assoc { prec } else { prec + 1 }, depth + 1)?;
+                }
+            }
+            Frame::Call {
+                func,
+                args,
+                depth,
+                column,
+            } => {
+                if self.peek_tok(0) == Some(&Tok::Comma) {
+                    self.pos += 1;
+                    self.frames.push(Frame::Call {
+                        func,
+                        args: args + 1,
+                        depth,
+                        column,
+                    });
+                    return self.operand(0, depth);
+                }
+                self.expect_rparen()?;
+                let (min, max) = func.arity();
+                if args < min || max.is_some_and(|max| args > max) {
+                    return Err(ExprError {
+                        kind: ExprErrorKind::Arity { func, found: args },
+                        column,
+                    });
+                }
+                self.out.push(Node::Call { func, args });
+            }
+        }
+        Ok(())
+    }
+
+    /// Read a literal or name, or open a parenthesis or call and return the
+    /// depth of its content.
+    fn primary(&mut self, depth: usize) -> Result<Option<usize>, ExprError> {
         let token = self.next()?;
-        match token.tok.clone() {
+        let node = match token.tok.clone() {
             Tok::Number(value) => {
                 if let (Some(Tok::Ident(name)), next) = (self.peek_tok(0), self.peek_tok(1))
                     && let Some(unit) = Unit::from_name(name)
                     && next != Some(&Tok::LParen)
                 {
                     self.pos += 1;
-                    return Ok(Ast::Number(unit.to_base(value)));
+                    Node::Number(unit.to_base(value))
+                } else {
+                    Node::Number(value)
                 }
-                Ok(Ast::Number(value))
             }
-            Tok::Ident(name) => self.identifier(name, &token, depth),
-            Tok::LParen => {
-                let inner = self.binary(0, depth + 1)?;
-                self.expect_rparen()?;
-                Ok(inner)
-            }
-            other => Err(ExprError {
-                kind: ExprErrorKind::UnexpectedToken(other.describe()),
-                column: token.column,
-            }),
-        }
-    }
-
-    fn identifier(&mut self, name: String, token: &Token, depth: usize) -> Result<Ast, ExprError> {
-        if self.peek_tok(0) == Some(&Tok::LParen) {
-            let func = Func::from_name(&name).ok_or(ExprError {
-                kind: ExprErrorKind::UnknownFunction(name.clone()),
-                column: token.column,
-            })?;
-            self.pos += 1;
-            let mut args = vec![self.binary(0, depth + 1)?];
-            while self.peek_tok(0) == Some(&Tok::Comma) {
+            Tok::Ident(name) if self.peek_tok(0) == Some(&Tok::LParen) => {
+                let func = Func::from_name(&name).ok_or(ExprError {
+                    kind: ExprErrorKind::UnknownFunction(name),
+                    column: token.column,
+                })?;
                 self.pos += 1;
-                args.push(self.binary(0, depth + 1)?);
+                self.frames.push(Frame::Call {
+                    func,
+                    args: 1,
+                    depth: depth + 1,
+                    column: token.column,
+                });
+                return Ok(Some(depth + 1));
             }
-            self.expect_rparen()?;
-            let (min, max) = func.arity();
-            if args.len() < min || max.is_some_and(|max| args.len() > max) {
+            Tok::Ident(name) if name == "pi" => Node::Pi,
+            Tok::Ident(name) if super::is_reserved(&name) => {
                 return Err(ExprError {
-                    kind: ExprErrorKind::Arity {
-                        func,
-                        found: args.len(),
-                    },
+                    kind: ExprErrorKind::ReservedName(name),
                     column: token.column,
                 });
             }
-            return Ok(Ast::Call(func, args));
-        }
-        if name == "pi" {
-            return Ok(Ast::Pi);
-        }
-        if super::is_reserved(&name) {
-            return Err(ExprError {
-                kind: ExprErrorKind::ReservedName(name),
-                column: token.column,
-            });
-        }
-        Ok(Ast::Param {
-            name,
-            start: token.start,
-            end: token.end,
-        })
+            Tok::Ident(name) => Node::Param {
+                name,
+                start: token.start,
+                end: token.end,
+            },
+            Tok::LParen => {
+                self.frames.push(Frame::Paren);
+                return Ok(Some(depth + 1));
+            }
+            other => {
+                return Err(ExprError {
+                    kind: ExprErrorKind::UnexpectedToken(other.describe()),
+                    column: token.column,
+                });
+            }
+        };
+        self.out.push(node);
+        Ok(None)
     }
 
     fn expect_rparen(&mut self) -> Result<(), ExprError> {

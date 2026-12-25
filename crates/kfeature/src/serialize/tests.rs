@@ -15,7 +15,7 @@ pub(super) fn e3(a: &str, b: &str, c: &str) -> [Expr; 3] {
 }
 
 /// A document exercising every feature kind, placement base, and name form.
-pub(super) fn every_kind() -> Document {
+pub(crate) fn every_kind() -> Document {
     let (mut doc, block, turned) = every_kind_v3_parts();
     super::tests_v4::add_v4(&mut doc, block, turned);
     doc
