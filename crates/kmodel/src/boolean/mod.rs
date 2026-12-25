@@ -31,16 +31,21 @@ mod chart_gen;
 mod chart_pick;
 mod classify;
 mod contact;
+pub(crate) mod cull;
 mod emit;
 pub(crate) mod events;
 pub(crate) mod locate;
+mod many;
 pub(crate) mod model;
+mod parity;
 mod sew;
 pub(crate) mod supports;
 pub mod validate;
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+pub use many::{ManyError, subtract_all, unite_all};
 
 use crate::brep::Brep;
 use kgeom::vec::Vec3;
@@ -192,10 +197,10 @@ pub fn boolean(a: &Brep, b: &Brep, op: BoolOp) -> Result<Brep, BooleanError> {
     apart::verify(&m)?;
     let loc = locate::locate_segments(&m)?;
     let cells = arrange::arrange_faces(&m, &loc)?;
-    let selected = classify::select(&m, &cells, op)?;
+    let selected = classify::select(&m, &loc, &cells, op)?;
     let touches = contact::touching(&m, &loc, &cells, &selected)?;
     let faces = sew::sew(&m, &cells, &selected)?;
-    let out = emit::emit(&m, &faces)?;
+    let out = emit::emit(&m, &cells, &faces)?;
     contact::separate(&faces, &out, &touches)?;
     validate::validate(&out).map_err(|(reason, _)| internal(reason))?;
     Ok(out)

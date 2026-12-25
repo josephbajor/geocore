@@ -8,8 +8,10 @@
 //! each assigned to the innermost exterior containing it by a certified
 //! point-in-shell test. The caller re-validates every convention.
 
-use super::locate::{Region, point_in_regions, shell_is_exterior};
-use super::model::{He, Model, NOV};
+use super::arrange::Cell;
+use super::cull::Tree;
+use super::locate::{Region, Shell, shell_is_exterior};
+use super::model::{He, Model, NOV, in_box};
 use super::sew::RFace;
 use super::{BooleanError, internal};
 use crate::brep::{
@@ -154,7 +156,7 @@ fn push_edge_ids(v: &mut Vec<EdgeId>, ids: &[EdgeId]) {
 }
 
 /// Emit the result form.
-pub fn emit(m: &Model, faces: &[RFace]) -> Result<Brep, BooleanError> {
+pub fn emit(m: &Model, cells: &[Cell], faces: &[RFace]) -> Result<Brep, BooleanError> {
     let chains = chains(m, faces)?;
     let mut b = Brep::default();
     let mut seg_src: BTreeMap<usize, Vec<EdgeId>> = BTreeMap::new();
@@ -245,7 +247,7 @@ pub fn emit(m: &Model, faces: &[RFace]) -> Result<Brep, BooleanError> {
             sources: f.sources.clone(),
         });
     }
-    b.solids = solids(m, faces, &b)?;
+    b.solids = solids(m, cells, faces, &b)?;
     Ok(b)
 }
 
@@ -290,7 +292,12 @@ fn loop_uses(
     Ok(uses)
 }
 
-fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, BooleanError> {
+fn solids(
+    m: &Model,
+    cells: &[Cell],
+    faces: &[RFace],
+    b: &Brep,
+) -> Result<Vec<BrepSolid>, BooleanError> {
     let nf = b.faces.len();
     let mut parent: Vec<usize> = (0..nf).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
@@ -323,6 +330,7 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
     // its outward normal does. Exteriors are ordered for nesting by volume,
     // or by box volume (monotone under nesting) when any is unmeasured.
     let mut outers: Vec<(Vec<usize>, f64, f64)> = Vec::new();
+    let mut outer_boxes = Vec::new();
     let mut cavities: Vec<Vec<usize>> = Vec::new();
     let mut all_measured = true;
     for fs in shells.into_values() {
@@ -341,18 +349,20 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
                 }
                 if v > 0.0 {
                     outers.push((fs, v, box_volume));
+                    outer_boxes.push(bx);
                 } else {
                     cavities.push(fs);
                 }
             }
             Err(_) => {
                 all_measured = false;
-                let regions = shell_regions(m, faces, &fs)?;
+                let shell = shell_of(m, faces, &fs)?;
                 let f0 = &faces[fs[0]];
-                let n = m.supports[f0.support].surf.normal_at(f0.sample)
-                    * if f0.pos { 1.0 } else { -1.0 };
-                if shell_is_exterior(m, &regions, 0, f0.sample, n)? {
+                let p = cells[f0.cell].sample(m)?;
+                let n = m.supports[f0.support].surf.normal_at(p) * if f0.pos { 1.0 } else { -1.0 };
+                if shell_is_exterior(m, &shell, 0, p, n)? {
                     outers.push((fs, box_volume, box_volume));
+                    outer_boxes.push(bx);
                 } else {
                     cavities.push(fs);
                 }
@@ -372,12 +382,18 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
             cavities: Vec::new(),
         })
         .collect();
+    // Exterior shells near a cavity, indexed on first use.
+    let boxes = Tree::new(outer_boxes.into_iter().enumerate().collect());
+    let mut shells: BTreeMap<usize, Shell<'_>> = BTreeMap::new();
     for cav in cavities {
-        let p = faces[cav[0]].sample;
+        let p = cells[faces[cav[0]].cell].sample(m)?;
         let mut best: Option<(f64, usize)> = None;
-        for (oi, (fs, v)) in outers.iter().enumerate() {
-            let regions = shell_regions(m, faces, fs)?;
-            if point_in_regions(m, &regions, p)? && best.is_none_or(|bb| *v < bb.0) {
+        for oi in boxes.query(|b| in_box(p, *b, 1e-6)) {
+            let (fs, v) = &outers[oi];
+            if let std::collections::btree_map::Entry::Vacant(e) = shells.entry(oi) {
+                e.insert(shell_of(m, faces, fs)?);
+            }
+            if shells[&oi].contains(m, p)? && best.is_none_or(|bb| *v < bb.0) {
                 best = Some((*v, oi));
             }
         }
@@ -389,12 +405,9 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
     Ok(solids)
 }
 
-fn shell_regions<'a>(
-    m: &Model,
-    faces: &'a [RFace],
-    fs: &[usize],
-) -> Result<Vec<Region<'a>>, BooleanError> {
-    fs.iter()
+fn shell_of<'a>(m: &Model, faces: &'a [RFace], fs: &[usize]) -> Result<Shell<'a>, BooleanError> {
+    let regions: Vec<Region<'a>> = fs
+        .iter()
         .map(|&f| {
             Region::new(
                 m,
@@ -403,7 +416,8 @@ fn shell_regions<'a>(
                 region_box(m, faces[f].support, &faces[f].region),
             )
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(Shell::new(regions))
 }
 
 fn region_box(m: &Model, support: usize, lps: &[Vec<He>]) -> (kgeom::vec::Vec3, kgeom::vec::Vec3) {

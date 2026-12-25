@@ -15,7 +15,9 @@ use crate::operation::{
 };
 use crate::{BodyId, PartEdit};
 
-pub use general::{BooleanStrategy, GeneralBooleanRefusal};
+pub use general::{
+    BooleanStrategy, BooleanToolsOutcome, BooleanToolsRequest, GeneralBooleanRefusal,
+};
 pub(crate) use pipeline::validate_operand;
 
 #[allow(dead_code)]

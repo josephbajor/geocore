@@ -6,15 +6,18 @@
 //! about the support normal, exact tangent ties broken by signed curvature)
 //! using the "next edge clockwise from the twin" rule, which keeps the cell
 //! on the left. Positive-area loops are outer boundaries; each negative loop
-//! is a hole of the innermost outer loop containing it. Every cell gets a
-//! sample point with certified clearance from all arrangement edges.
+//! is a hole of the innermost outer loop containing it. A sample point with
+//! certified clearance from the cell's boundary is computed for the cells
+//! that classification asks for ([`Cell::sample`]).
 
 use super::chart::{
     CCurve, Chart, P2, area_enclosure, area_term, ccurve, chart_len, crossings, dart, mid_tangent,
     pick_chart, ray_hit,
 };
+use super::cull::Tree;
 use super::locate::{Loc, Locs};
-use super::model::{Contact, He, Model};
+use super::model::{Contact, He, Model, in_box};
+use super::parity::Rays;
 use super::{BooleanError, ambiguous, internal};
 use crate::numeric::{ANGLE_DISTINCT, ANGLE_TIE, SLIVER_FLOOR};
 use kgeom::vec::Vec3;
@@ -27,12 +30,32 @@ pub struct Cell {
     pub face: usize,
     /// Boundary loops, support orientation, cell on the left.
     pub loops: Vec<Vec<He>>,
-    /// Sample point with certified clearance.
-    pub sample: Vec3,
     /// The chart the loops were traced in.
     pub chart: Chart,
     /// The cell holds the chart's unbounded region (parity inverted).
     pub flip: bool,
+}
+
+impl Cell {
+    /// A point inside the cell with certified clearance from its boundary.
+    /// Every arrangement curve that bounds or enters the cell belongs to its
+    /// loops, so the other curves of the face are farther away.
+    pub fn sample(&self, m: &Model) -> Result<Vec3, BooleanError> {
+        if self.loops.is_empty() {
+            return Ok(loop_free_sample(m, self.face, &self.chart));
+        }
+        let segs: BTreeSet<usize> = self.loops.iter().flatten().map(|h| h.0).collect();
+        let curves: Vec<(usize, CCurve)> = segs
+            .into_iter()
+            .map(|g| ccurve(m, &self.chart, g).map(|c| (g, c)))
+            .collect::<Result<_, _>>()?;
+        sample_point(m, &self.chart, &self.loops, self.flip, &curves)
+    }
+
+    /// Number of boundary segments.
+    pub fn size(&self) -> usize {
+        self.loops.iter().map(Vec::len).sum()
+    }
 }
 
 /// A traced region: an optional outer loop and hole loops (indices into
@@ -255,6 +278,12 @@ pub fn inside_loops(
     Ok(n % 2 == 1)
 }
 
+/// Midpoint of a segment, in space and in the chart.
+fn hole_point(m: &Model, ch: &Chart, g: usize) -> (Vec3, P2) {
+    let mid = m.seg_mid(g);
+    (mid, ch.pt(m, mid, Some(m.segs[g].carrier)))
+}
+
 /// Trace and group a half-edge set into regions. On closed supports the
 /// unbounded chart region is a genuine region (the cell holding the sphere
 /// pole; on a torus also the cell across the cut, glued to the region
@@ -280,19 +309,50 @@ pub fn trace_regions(m: &Model, ch: &Chart, hes: &BTreeSet<He>) -> Result<Traced
     let mut regions: Vec<(Option<usize>, Vec<usize>)> =
         outers.iter().map(|&o| (Some(o), Vec::new())).collect();
     let mut unbounded = Vec::new();
+    // Only outer loops whose chart box holds a hole's point can contain it.
+    let around: Vec<Rays> = outers
+        .iter()
+        .map(|&o| Rays::new(m, ch, loops[o].iter().map(|h| h.0)))
+        .collect::<Result<_, _>>()?;
+    let boxes = Tree::new(around.iter().map(Rays::bounds).enumerate().collect());
+    let mut loop_of: BTreeMap<He, usize> = BTreeMap::new();
+    for (i, lp) in loops.iter().enumerate() {
+        loop_of.extend(lp.iter().map(|&h| (h, i)));
+    }
     for h in 0..loops.len() {
         if areas[h] > 0.0 {
             continue;
         }
         let mut best: Option<(f64, usize)> = None;
-        for (ri, &o) in outers.iter().enumerate() {
-            let oseg: BTreeSet<usize> = loops[o].iter().map(|x| x.0).collect();
-            let Some(&(g, _)) = loops[h].iter().find(|x| !oseg.contains(&x.0)) else {
+        // The point of the hole's first segment, for all but the few outer
+        // loops that share that segment.
+        let first = hole_point(m, ch, loops[h][0].0);
+        let slack = 1e-6 * (1.0 + first.1[0].abs() + first.1[1].abs());
+        let at = |q: P2| Vec3::new(q[0], q[1], 0.0);
+        let mut cands = boxes.query(|b| in_box(at(first.1), *b, slack));
+        let on = |g: usize, o: usize| {
+            loop_of.get(&(g, true)) == Some(&o) || loop_of.get(&(g, false)) == Some(&o)
+        };
+        cands.retain(|&ri| !on(loops[h][0].0, outers[ri]));
+        for ri in [(loops[h][0].0, true), (loops[h][0].0, false)]
+            .iter()
+            .filter_map(|x| outers.binary_search(loop_of.get(x)?).ok())
+        {
+            if !cands.contains(&ri) {
+                cands.push(ri);
+            }
+        }
+        cands.sort_unstable();
+        for ri in cands {
+            let o = outers[ri];
+            let Some(&(g, _)) = loops[h].iter().find(|x| !on(x.0, o)) else {
                 continue;
             };
-            let mid = m.seg_mid(g);
-            let q = ch.pt(m, mid, Some(m.segs[g].carrier));
-            if inside_loops(m, ch, &[&loops[o]], q, mid)? && best.is_none_or(|b| areas[o] < b.0) {
+            let (mid, q) = hole_point(m, ch, g);
+            let inside = around[ri]
+                .odd(q)
+                .map_err(|()| ambiguous("loop containment side", mid))?;
+            if inside && best.is_none_or(|b| areas[o] < b.0) {
                 best = Some((areas[o], ri));
             }
         }
@@ -329,27 +389,32 @@ pub fn trace_regions(m: &Model, ch: &Chart, hes: &BTreeSet<He>) -> Result<Traced
     Ok(Traced { loops, regions })
 }
 
-/// Arrangement segments of face `f`.
-fn face_segments(m: &Model, loc: &Locs, f: usize) -> BTreeSet<usize> {
-    let face = &m.faces[f];
-    let mut out: BTreeSet<usize> = face.bnd_set.keys().copied().collect();
-    for &c in &m.supports[face.support].carriers {
-        // A tangential contact curve separates nothing: the material of the
-        // face touching there is the same on both sides of it. Another face
-        // may still cross along the same curve.
-        let touches = |ff: usize| {
-            m.contacts.iter().any(|ct| {
-                ct.carrier == Some(c) && ct.pairs.iter().any(|&p| p == (f, ff) || p == (ff, f))
-            })
-        };
-        for &g in &m.carriers[c].segs {
-            if out.contains(&g) {
-                continue;
-            }
-            let l = &loc[g];
-            if !l.iter().any(|&(ff, k)| ff == f && k == Loc::Interior) {
-                continue;
-            }
+/// Arrangement segments of every face: its boundary, and the segments in
+/// its interior where the other operand's boundary meets it.
+fn face_segments(m: &Model, loc: &Locs) -> Vec<BTreeSet<usize>> {
+    let mut out: Vec<BTreeSet<usize>> = m
+        .faces
+        .iter()
+        .map(|f| f.bnd_set.keys().copied().collect())
+        .collect();
+    let mut along: BTreeMap<usize, Vec<&Contact>> = BTreeMap::new();
+    for ct in &m.contacts {
+        if let Some(c) = ct.carrier {
+            along.entry(c).or_default().push(ct);
+        }
+    }
+    for (g, l) in loc.iter().enumerate() {
+        for &(f, _) in l.iter().filter(|x| x.1 == Loc::Interior) {
+            let face = &m.faces[f];
+            // A tangential contact curve separates nothing: the material of
+            // the face touching there is the same on both sides of it.
+            // Another face may still cross along the same curve.
+            let touches = |ff: usize| {
+                along.get(&m.segs[g].carrier).is_some_and(|cts| {
+                    cts.iter()
+                        .any(|ct| ct.pairs.iter().any(|&p| p == (f, ff) || p == (ff, f)))
+                })
+            };
             let other = l.iter().any(|&(ff, k)| {
                 let o = &m.faces[ff];
                 o.op != face.op
@@ -357,7 +422,7 @@ fn face_segments(m: &Model, loc: &Locs, f: usize) -> BTreeSet<usize> {
                     && (o.support != face.support || k == Loc::Boundary)
             });
             if other {
-                out.insert(g);
+                out[f].insert(g);
             }
         }
     }
@@ -367,17 +432,12 @@ fn face_segments(m: &Model, loc: &Locs, f: usize) -> BTreeSet<usize> {
 /// Build the cells of every operand face.
 pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
     let mut cells = Vec::new();
-    for f in 0..m.faces.len() {
+    for (f, segs) in face_segments(m, loc).into_iter().enumerate() {
         let s = m.faces[f].support;
-        let segs = face_segments(m, loc, f);
         let seg_list: Vec<usize> = segs.iter().copied().collect();
         let ch = pick_chart(m, s, &seg_list)?;
         let hes: BTreeSet<He> = segs.iter().flat_map(|&g| [(g, true), (g, false)]).collect();
         let tr = trace_regions(m, &ch, &hes)?;
-        let curves: Vec<(usize, CCurve)> = segs
-            .iter()
-            .map(|&g| ccurve(m, &ch, g).map(|c| (g, c)))
-            .collect::<Result<_, _>>()?;
         for (outer, holes) in &tr.regions {
             if outer.is_none() && !ch.closed() {
                 continue;
@@ -395,15 +455,9 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
                 // A loop-free region of a bounded face lies outside it.
                 continue;
             }
-            let sample = if lps.is_empty() {
-                loop_free_sample(m, f, &ch)
-            } else {
-                sample_point(m, &ch, &lps, outer.is_none(), &curves)?
-            };
             cells.push(Cell {
                 face: f,
                 loops: lps,
-                sample,
                 chart: ch,
                 flip: outer.is_none(),
             });

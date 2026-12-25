@@ -1,11 +1,13 @@
 //! Internal tables shared by the Boolean stages.
 
 use super::chart::Chart;
+use super::cull::{Anchors, Bx};
 use crate::brep::{BrepCurve, BrepSurface};
 use crate::geom::{Curve, Surface};
 use crate::geom_meet::Extent;
 use kgeom::vec::Vec3;
 use ktopo::entity::{EdgeId, FaceId, VertexId};
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 
 /// Marker for "no vertex" (ring segments).
@@ -125,6 +127,8 @@ pub struct OpFace {
     pub chart: Option<Chart>,
     /// The face contains the chart's unbounded region (closed supports).
     pub flip: bool,
+    /// Index of the boundary, built when points are first located.
+    pub index: OnceCell<super::parity::Boundary>,
 }
 
 /// A tangential contact between supports of the two operands, reached by
@@ -182,6 +186,47 @@ pub struct Model {
     /// Points where two intersection curves of one support pair cross
     /// (the supports touch there), with the pair: vertices of both curves.
     pub crossings: Vec<(Vec3, usize, usize)>,
+    /// Index of the supports, for coincidence lookups.
+    pub known_surfs: Anchors,
+    /// Index of the carriers, for coincidence lookups.
+    pub known_curves: Anchors,
+    /// Exact face boxes in support frames, computed on demand.
+    pub local: LocalBoxes,
+}
+
+/// Boxes of operand faces in the frames of supports, computed on demand:
+/// only pairs that come close to each other are ever asked for.
+#[derive(Debug, Clone, Default)]
+pub struct LocalBoxes {
+    faces: RefCell<BTreeMap<(usize, usize), Bx>>,
+    supports: RefCell<BTreeMap<(usize, usize), Bx>>,
+}
+
+impl Model {
+    /// Exact box of face `f` in the frame of support `s`.
+    pub fn local_box(&self, s: usize, f: usize) -> Bx {
+        if let Some(b) = self.local.faces.borrow().get(&(s, f)) {
+            return *b;
+        }
+        let b = super::supports::face_box_in(self, f, self.supports[s].surf.frame());
+        self.local.faces.borrow_mut().insert((s, f), b);
+        b
+    }
+
+    /// Union of the boxes of the faces of support `t` in the frame of
+    /// support `s` (`None` when `t` carries no face).
+    pub fn local_support_box(&self, s: usize, t: usize) -> Option<Bx> {
+        if let Some(b) = self.local.supports.borrow().get(&(s, t)) {
+            return Some(*b);
+        }
+        let b = self.supports[t]
+            .faces
+            .iter()
+            .map(|&f| self.local_box(s, f))
+            .reduce(box_union)?;
+        self.local.supports.borrow_mut().insert((s, t), b);
+        Some(b)
+    }
 }
 
 /// A separation proof's claim that face `face` lies on one closed side of

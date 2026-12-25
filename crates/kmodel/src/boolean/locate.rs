@@ -12,12 +12,14 @@
 //!   the next direction of a fixed list.
 
 use super::arrange::area_sign;
-use super::chart::{Chart, Kind, ccurve, crossings, pick_chart};
+use super::chart::{Chart, Kind, pick_chart};
+use super::cull::{Tree, line_in_box};
 use super::model::{He, Model, in_box};
+use super::parity::{Boundary, Rays, on_boundary};
 use super::{BooleanError, ambiguous};
 use crate::geom::{Curve, Surface};
 use crate::geom_roots::curve_surface_roots;
-use crate::numeric::{EPS_OFF, GRAZE_COSINE, Mag, Side, mag, side};
+use crate::numeric::{EPS_OFF, GRAZE_COSINE, Side, side};
 use kgeom::vec::Vec3;
 
 /// Location of a point relative to a face region.
@@ -44,6 +46,8 @@ pub struct Region<'a> {
     pub chart: Chart,
     /// The region contains the chart's unbounded part.
     pub flip: bool,
+    /// Index of the boundary, when one was built.
+    pub index: Option<&'a Boundary>,
 }
 
 impl<'a> Region<'a> {
@@ -78,6 +82,7 @@ impl<'a> Region<'a> {
             bbox,
             chart,
             flip,
+            index: None,
         })
     }
 }
@@ -102,32 +107,34 @@ pub fn point_in_region(
             return Ok(Loc::Outside);
         }
     }
-    for lp in r.bnd {
-        for &(g, _) in lp {
-            let sg = &m.segs[g];
-            let d = m.carriers[sg.carrier]
-                .curv
-                .dist_span(p, sg.t0, sg.t1, sg.ring);
-            match mag(d) {
-                Mag::On => return Ok(Loc::Boundary),
-                Mag::Off => {}
-                Mag::Ambiguous => return Err(ambiguous("point near face boundary", p)),
-            }
-        }
+    let on = match r.index {
+        Some(b) => b.touches(m, p)?,
+        None => on_boundary(m, r.bnd.iter().flatten().map(|h| h.0), p)?,
+    };
+    if on {
+        return Ok(Loc::Boundary);
     }
     let q = r.chart.pt(m, p, hint);
-    let mut n = 0usize;
-    for lp in r.bnd {
-        for &(g, _) in lp {
-            let cc = ccurve(m, &r.chart, g)?;
-            n += crossings(&cc, q).map_err(|_| ambiguous("point-in-face crossing side", p))?;
-        }
+    let odd = match r.index {
+        Some(b) => b.odd(q),
+        None => Rays::new(m, &r.chart, r.bnd.iter().flatten().map(|h| h.0))?.odd(q),
     }
-    Ok(if (n % 2 == 1) != r.flip {
+    .map_err(|()| ambiguous("point-in-face crossing side", p))?;
+    Ok(if odd != r.flip {
         Loc::Interior
     } else {
         Loc::Outside
     })
+}
+
+/// The boundary index of an operand face, built on first use.
+fn boundary<'a>(m: &'a Model, f: usize, chart: &Chart) -> Result<&'a Boundary, BooleanError> {
+    let face = &m.faces[f];
+    if face.index.get().is_none() {
+        let b = Boundary::new(m, chart, &face.bnd)?;
+        return Ok(face.index.get_or_init(|| b));
+    }
+    face.index.get().ok_or(super::internal("boundary index"))
 }
 
 /// The located region of an operand face.
@@ -135,6 +142,7 @@ pub fn face_region(m: &Model, f: usize) -> Result<Region<'_>, BooleanError> {
     let face = &m.faces[f];
     match face.chart {
         Some(chart) => Ok(Region {
+            index: Some(boundary(m, f, &chart)?),
             support: face.support,
             bnd: &face.bnd,
             bbox: face.bbox,
@@ -156,31 +164,52 @@ pub fn point_in_face(
 }
 
 /// Location table: for each segment, the faces (on supports containing its
-/// carrier) whose closure contains it.
+/// carrier) whose closure contains it. Only segments that may lie on faces
+/// of both operands are located; for the others the list is empty, because
+/// location only decides where one operand's boundary runs on the other's
+/// faces.
 pub type Locs = Vec<Vec<(usize, Loc)>>;
+
+/// Slack of the box culling here, far above the guard band.
+const CULL: f64 = 10.0 * EPS_OFF;
 
 /// Locate every elementary segment against every face on every support
 /// containing its carrier.
 pub fn locate_segments(m: &Model) -> Result<Locs, BooleanError> {
+    let trees: Vec<Tree> = m
+        .supports
+        .iter()
+        .map(|s| Tree::new(s.faces.iter().map(|&f| (f, m.faces[f].bbox)).collect()))
+        .collect();
     let mut out: Locs = vec![Vec::new(); m.segs.len()];
+    let mut near: Vec<usize> = Vec::new();
     for (g, slot) in out.iter_mut().enumerate() {
         let c = m.segs[g].carrier;
         let mid = m.seg_mid(g);
+        near.clear();
         for &s in &m.carriers[c].supports {
-            for &f in &m.supports[s].faces {
-                if m.faces[f].bnd_set.contains_key(&g) {
-                    slot.push((f, Loc::Boundary));
-                    continue;
-                }
-                match point_in_face(m, f, mid, Some(c))? {
-                    Loc::Interior => slot.push((f, Loc::Interior)),
-                    Loc::Outside => {}
-                    Loc::Boundary => {
-                        return Err(ambiguous(
-                            "segment touches a face boundary off its edges",
-                            mid,
-                        ));
-                    }
+            near.extend(trees[s].query(|b| in_box(mid, *b, CULL)));
+        }
+        let op = |f: &usize| m.faces[*f].op;
+        if near
+            .first()
+            .is_none_or(|a| near.iter().all(|f| op(f) == op(a)))
+        {
+            continue;
+        }
+        for &f in &near {
+            if m.faces[f].bnd_set.contains_key(&g) {
+                slot.push((f, Loc::Boundary));
+                continue;
+            }
+            match point_in_face(m, f, mid, Some(c))? {
+                Loc::Interior => slot.push((f, Loc::Interior)),
+                Loc::Outside => {}
+                Loc::Boundary => {
+                    return Err(ambiguous(
+                        "segment touches a face boundary off its edges",
+                        mid,
+                    ));
                 }
             }
         }
@@ -268,32 +297,73 @@ pub(crate) fn ray_roots(surf: &Surface, p: Vec3, d: Vec3, near: bool) -> Result<
     }
 }
 
-/// Certified point-in-solid by ray casting against the given regions.
-pub fn point_in_regions(m: &Model, regions: &[Region<'_>], p: Vec3) -> Result<bool, BooleanError> {
-    cast(m, regions, p, None)
+/// The faces of a closed boundary, indexed for ray casting.
+#[derive(Debug, Clone)]
+pub struct Shell<'a> {
+    regions: Vec<Region<'a>>,
+    tree: Tree,
+    bbox: Option<(Vec3, Vec3)>,
+}
+
+impl<'a> Shell<'a> {
+    /// Index the regions of a closed boundary.
+    pub fn new(regions: Vec<Region<'a>>) -> Shell<'a> {
+        let boxes: Vec<_> = regions.iter().map(|r| r.bbox).enumerate().collect();
+        let bbox = boxes.iter().map(|b| b.1).reduce(super::model::box_union);
+        Shell {
+            regions,
+            tree: Tree::new(boxes),
+            bbox,
+        }
+    }
+
+    /// The boundary made of the given operand faces.
+    pub fn of_faces(m: &'a Model, faces: &[usize]) -> Result<Shell<'a>, BooleanError> {
+        let regions = faces
+            .iter()
+            .map(|&f| face_region(m, f))
+            .collect::<Result<_, _>>()?;
+        Ok(Shell::new(regions))
+    }
+
+    /// Certified point-in-solid by ray casting.
+    pub fn contains(&self, m: &Model, p: Vec3) -> Result<bool, BooleanError> {
+        // Every ray direction from a point clear of the box can be led away
+        // from the solid: it is outside.
+        if !self.bbox.is_some_and(|b| in_box(p, b, CULL)) {
+            return Ok(false);
+        }
+        cast(m, self, p, None)
+    }
 }
 
 /// Ray-cast parity from `p`. With `own = Some((i, n))`, `p` lies inside
 /// region `i` whose outward normal is `n`: rays leave towards `n`, the hit
 /// at `p` itself is dropped, and the result is the parity of the remaining
 /// crossings (even when `n` points to the unbounded side of the shell).
+/// Faces whose box the ray misses are not crossed and are not examined.
 fn cast(
     m: &Model,
-    regions: &[Region<'_>],
+    shell: &Shell<'_>,
     p: Vec3,
     own: Option<(usize, Vec3)>,
 ) -> Result<bool, BooleanError> {
+    let regions = &shell.regions;
     // Faces whose support passes through p: p must be outside them.
-    let mut near = vec![false; regions.len()];
-    for (i, r) in regions.iter().enumerate() {
-        let surf = m.supports[r.support].surf;
-        if matches!(side(surf.signed_dist(p)), Side::On | Side::Ambiguous) {
-            if own.is_none_or(|(o, _)| o != i)
-                && point_in_region(m, r, surf.project(p), None)? != Loc::Outside
-            {
-                return Err(ambiguous("point on solid boundary", p));
-            }
-            near[i] = true;
+    let near = |r: &Region<'_>| {
+        matches!(
+            side(m.supports[r.support].surf.signed_dist(p)),
+            Side::On | Side::Ambiguous
+        )
+    };
+    for i in shell.tree.query(|b| in_box(p, *b, CULL)) {
+        let r = &regions[i];
+        let foot = m.supports[r.support].surf.project(p);
+        if own.is_none_or(|(o, _)| o != i)
+            && near(r)
+            && point_in_region(m, r, foot, None)? != Loc::Outside
+        {
+            return Err(ambiguous("point on solid boundary", p));
         }
     }
     'dirs: for raw in RAYS {
@@ -310,12 +380,15 @@ fn cast(
             }
         }
         let mut count = 0usize;
-        for (i, r) in regions.iter().enumerate() {
+        let ahead = |b: &(Vec3, Vec3)| line_in_box(p, d, *b, CULL).is_some_and(|t| t.1 >= -CULL);
+        for i in shell.tree.query(ahead) {
+            let r = &regions[i];
+            let near = near(r);
             let surf = m.supports[r.support].surf;
             let mut roots: Vec<f64> = Vec::new();
             if let Surface::Plane(f) = surf {
                 let den = d.dot(f.z);
-                if near[i] {
+                if near {
                     continue;
                 }
                 if den.abs() < 1e-12 {
@@ -323,10 +396,10 @@ fn cast(
                 }
                 roots.push(-(p - f.o).dot(f.z) / den);
             } else {
-                let Ok(mut ts) = ray_roots(&surf, p, d, near[i]) else {
+                let Ok(mut ts) = ray_roots(&surf, p, d, near) else {
                     continue 'dirs;
                 };
-                if near[i] && !ts.is_empty() {
+                if near && !ts.is_empty() {
                     // Drop the crossing at p itself.
                     let k = (0..ts.len())
                         .min_by(|&a, &b| ts[a].abs().total_cmp(&ts[b].abs()))
@@ -366,21 +439,17 @@ fn cast(
 /// the shell's unbounded side.
 pub fn shell_is_exterior(
     m: &Model,
-    regions: &[Region<'_>],
+    shell: &Shell<'_>,
     own: usize,
     p: Vec3,
     n: Vec3,
 ) -> Result<bool, BooleanError> {
-    Ok(!cast(m, regions, p, Some((own, n)))?)
+    Ok(!cast(m, shell, p, Some((own, n)))?)
 }
 
 /// Certified point-in-solid against a set of operand faces.
 pub fn point_in_solid(m: &Model, faces: &[usize], p: Vec3) -> Result<bool, BooleanError> {
-    let regions: Vec<Region<'_>> = faces
-        .iter()
-        .map(|&f| face_region(m, f))
-        .collect::<Result<_, _>>()?;
-    point_in_regions(m, &regions, p)
+    Shell::of_faces(m, faces)?.contains(m, p)
 }
 
 /// Parameters of the certified crossings of the ray `p + t·d`, `t > 0`,

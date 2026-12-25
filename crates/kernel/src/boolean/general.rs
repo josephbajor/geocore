@@ -9,9 +9,14 @@
 //! proofs do not yet cover every boundary it can produce. When a Full proof
 //! exhausts the operation's work budget the result is committed on its Fast
 //! check and no report is returned.
+//!
+//! [`PartEdit::boolean_tools`] applies many tools to one target in one
+//! operation: the result is committed once, with one journal.
 
 use kcore::operation::OperationScope;
+use kcore::tolerance::Tolerances;
 use kmodel::boolean::{BoolOp, BooleanError, Operand};
+use kmodel::brep::Brep;
 
 use super::pipeline::validate_operand;
 use super::{
@@ -116,6 +121,222 @@ fn refused(refusal: GeneralBooleanRefusal) -> BooleanOutcome {
     BooleanOutcome::Refused(BooleanRefusal::General(refusal))
 }
 
+/// Typed request to subtract many tools from one target, or to unite them
+/// with it, with the general engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BooleanToolsRequest {
+    operation: BooleanOperation,
+    target: BodyId,
+    tools: Vec<BodyId>,
+    settings: OperationSettings,
+}
+
+impl BooleanToolsRequest {
+    fn new(operation: BooleanOperation, target: BodyId, tools: Vec<BodyId>) -> Self {
+        Self {
+            operation,
+            target,
+            tools,
+            settings: OperationSettings::default(),
+        }
+    }
+
+    /// Remove the material of every tool from the target.
+    pub fn subtract(target: BodyId, tools: Vec<BodyId>) -> Self {
+        Self::new(BooleanOperation::Subtract, target, tools)
+    }
+
+    /// Add the material of every tool to the target.
+    pub fn unite(target: BodyId, tools: Vec<BodyId>) -> Self {
+        Self::new(BooleanOperation::Unite, target, tools)
+    }
+
+    /// Replace contextual operation settings.
+    pub fn with_settings(mut self, settings: OperationSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Requested regularized CSG operation: `Subtract` or `Unite`.
+    pub const fn operation(&self) -> BooleanOperation {
+        self.operation
+    }
+
+    /// Target body, retained unchanged by the operation.
+    pub fn target(&self) -> BodyId {
+        self.target.clone()
+    }
+
+    /// Tool bodies, retained unchanged by the operation.
+    pub fn tools(&self) -> &[BodyId] {
+        &self.tools
+    }
+
+    /// Contextual operation settings.
+    pub const fn settings(&self) -> &OperationSettings {
+        &self.settings
+    }
+}
+
+/// Complete value outcome of [`PartEdit::boolean_tools`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum BooleanToolsOutcome {
+    /// The operation succeeded, possibly with an empty result.
+    Success(BooleanResult),
+    /// Nothing was committed.
+    Refused {
+        /// Position in the request of the tool the operation stops at when
+        /// the tools are applied in order; `None` when the refusal concerns
+        /// the target or the finished result.
+        tool: Option<usize>,
+        /// The refusal. [`BooleanOperand::Left`] is the target (with the
+        /// earlier tools applied), [`BooleanOperand::Right`] the tool.
+        refusal: BooleanRefusal,
+    },
+}
+
+impl PartEdit<'_> {
+    /// Apply many tools to one target with the general engine, in one
+    /// operation: one scope, one atomic commit, one journal.
+    ///
+    /// The solid is the one the tools give when applied one after another,
+    /// but tools certified clear of each other are applied together, and
+    /// only the finished result is lowered and checked. Face and body order
+    /// may differ from the sequence. The target and the tools stay live; an
+    /// empty tool list copies the target. Result bodies meet the same
+    /// contract as those of [`BooleanStrategy::General`].
+    pub fn boolean_tools(
+        &mut self,
+        request: BooleanToolsRequest,
+    ) -> Result<OperationOutcome<BooleanToolsOutcome>> {
+        let BooleanToolsRequest {
+            operation,
+            target,
+            tools,
+            settings,
+        } = request;
+        validate_operand(self, &target)?;
+        for tool in &tools {
+            validate_operand(self, tool)?;
+        }
+        in_general_scope(self, settings, |edit, tolerances, scope| {
+            let extract = |body: &BodyId, tool: Option<usize>, operand: BooleanOperand| {
+                kmodel::extract::extract_solid(&edit.state.store, body.raw()).map_err(|_| {
+                    BooleanToolsOutcome::Refused {
+                        tool,
+                        refusal: BooleanRefusal::General(
+                            GeneralBooleanRefusal::OperandOutsideDomain { operand },
+                        ),
+                    }
+                })
+            };
+            let read = extract(&target, None, BooleanOperand::Left).and_then(|target| {
+                let tools = tools
+                    .iter()
+                    .enumerate()
+                    .map(|(i, body)| extract(body, Some(i), BooleanOperand::Right))
+                    .collect::<core::result::Result<Vec<_>, _>>()?;
+                Ok((target, tools))
+            });
+            let (target, tools) = match read {
+                Ok(read) => read,
+                Err(refused) => return Ok(refused),
+            };
+            let combined = match operation {
+                BooleanOperation::Unite => kmodel::boolean::unite_all(&target, &tools),
+                _ => kmodel::boolean::subtract_all(&target, &tools),
+            };
+            let brep = match combined {
+                Ok(brep) => brep,
+                Err(error) => {
+                    return Ok(BooleanToolsOutcome::Refused {
+                        tool: error.tool,
+                        refusal: BooleanRefusal::General(GeneralBooleanRefusal::from_engine(
+                            error.error,
+                        )),
+                    });
+                }
+            };
+            Ok(match commit_result(edit, &brep, tolerances, scope)? {
+                BooleanOutcome::Success(result) => BooleanToolsOutcome::Success(result),
+                BooleanOutcome::Refused(refusal) => BooleanToolsOutcome::Refused {
+                    tool: None,
+                    refusal,
+                },
+            })
+        })
+    }
+}
+
+/// Open one operation scope with the budget of general solids and run `body`
+/// under it.
+fn in_general_scope<T>(
+    edit: &mut PartEdit<'_>,
+    settings: OperationSettings,
+    body: impl FnOnce(&mut PartEdit<'_>, Tolerances, &mut OperationScope<'_, '_>) -> Result<T>,
+) -> Result<OperationOutcome<T>> {
+    let tolerances = settings.tolerances();
+    let context = settings.context(edit.policy)?.with_family_budget_defaults(
+        crate::lower::general_budget_defaults(&super::BooleanBudgetProfile::v1_defaults()),
+    );
+    let mut scope = OperationScope::new(&context);
+    let result = body(edit, tolerances, &mut scope);
+    Ok(scope.finish_typed(result))
+}
+
+/// Lower an engine result and commit it atomically.
+fn commit_result(
+    edit: &mut PartEdit<'_>,
+    brep: &Brep,
+    tolerances: Tolerances,
+    scope: &mut OperationScope<'_, '_>,
+) -> Result<BooleanOutcome> {
+    if brep.solids.is_empty() {
+        return Ok(BooleanOutcome::Success(BooleanResult::ProvenEmpty));
+    }
+    let part = edit.id.clone();
+    let lowered = crate::lower::commit_lowered(edit, &[brep], tolerances, scope)?;
+    let (raw_bodies, journal, checks) = match lowered {
+        Lowered::Committed {
+            bodies,
+            journal,
+            checks,
+        } => (bodies, journal, checks),
+        Lowered::LoweringRejected(_) => {
+            return Ok(refused(GeneralBooleanRefusal::LoweringRejected));
+        }
+        Lowered::FastFaults(fault_count) => {
+            return Ok(BooleanOutcome::Refused(
+                BooleanRefusal::CandidateTopologyInvalid { fault_count },
+            ));
+        }
+        Lowered::FullFaults(checks) => {
+            return Ok(BooleanOutcome::Refused(
+                BooleanRefusal::FullValidationRejected {
+                    reports: checks
+                        .iter()
+                        .map(|check| adapt_transaction_check(&part, check))
+                        .collect(),
+                },
+            ));
+        }
+    };
+    Ok(BooleanOutcome::Success(BooleanResult::Created(
+        BooleanCreatedResult {
+            bodies: raw_bodies
+                .into_iter()
+                .map(|body| BodyId::new(part.clone(), body))
+                .collect(),
+            journal: ChangeJournal::from_raw(part.clone(), journal),
+            reports: checks
+                .iter()
+                .map(|check| adapt_transaction_check(&part, check))
+                .collect(),
+        },
+    )))
+}
+
 /// Validate identities, open one operation scope, and run the general
 /// engine under it.
 pub(crate) fn execute_general(
@@ -128,13 +349,7 @@ pub(crate) fn execute_general(
     validate_operand(edit, &left)?;
     validate_operand(edit, &right)?;
 
-    let tolerances = settings.tolerances();
-    let context = settings.context(edit.policy)?.with_family_budget_defaults(
-        crate::lower::general_budget_defaults(&super::BooleanBudgetProfile::v1_defaults()),
-    );
-    let mut scope = OperationScope::new(&context);
-    let part = edit.id.clone();
-    let result = (|| -> Result<BooleanOutcome> {
+    in_general_scope(edit, settings, |edit, tolerances, scope| {
         let mut operands = Vec::with_capacity(2);
         for (operand, body) in [
             (BooleanOperand::Left, &left),
@@ -158,51 +373,8 @@ pub(crate) fn execute_general(
             Ok(brep) => brep,
             Err(error) => return Ok(refused(GeneralBooleanRefusal::from_engine(error))),
         };
-        if brep.solids.is_empty() {
-            return Ok(BooleanOutcome::Success(BooleanResult::ProvenEmpty));
-        }
-
-        let lowered = crate::lower::commit_lowered(edit, &[&brep], tolerances, &mut scope)?;
-        let (raw_bodies, journal, checks) = match lowered {
-            Lowered::Committed {
-                bodies,
-                journal,
-                checks,
-            } => (bodies, journal, checks),
-            Lowered::LoweringRejected(_) => {
-                return Ok(refused(GeneralBooleanRefusal::LoweringRejected));
-            }
-            Lowered::FastFaults(fault_count) => {
-                return Ok(BooleanOutcome::Refused(
-                    BooleanRefusal::CandidateTopologyInvalid { fault_count },
-                ));
-            }
-            Lowered::FullFaults(checks) => {
-                return Ok(BooleanOutcome::Refused(
-                    BooleanRefusal::FullValidationRejected {
-                        reports: checks
-                            .iter()
-                            .map(|check| adapt_transaction_check(&part, check))
-                            .collect(),
-                    },
-                ));
-            }
-        };
-        Ok(BooleanOutcome::Success(BooleanResult::Created(
-            BooleanCreatedResult {
-                bodies: raw_bodies
-                    .into_iter()
-                    .map(|body| BodyId::new(part.clone(), body))
-                    .collect(),
-                journal: ChangeJournal::from_raw(part.clone(), journal),
-                reports: checks
-                    .iter()
-                    .map(|check| adapt_transaction_check(&part, check))
-                    .collect(),
-            },
-        )))
-    })();
-    Ok(scope.finish_typed(result))
+        commit_result(edit, &brep, tolerances, scope)
+    })
 }
 
 #[cfg(test)]
@@ -840,5 +1012,186 @@ mod tests {
             view.body(solid).unwrap().faces().unwrap().len(),
             (sides + 2 + holes) as usize
         );
+    }
+
+    fn many(
+        session: &mut Session,
+        part: &PartId,
+        request: BooleanToolsRequest,
+    ) -> BooleanToolsOutcome {
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .boolean_tools(request)
+            .unwrap()
+            .into_result()
+            .unwrap()
+    }
+
+    /// Volume, area and face count of one body.
+    fn size(session: &Session, part: &PartId, body: &BodyId) -> (f64, f64, usize) {
+        let view = session.part(part.clone()).unwrap();
+        let measured = view
+            .measure_body(MeasureBodyRequest::new(body.clone()))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let m = measured.measure().expect("measured");
+        let faces = view.body(body.clone()).unwrap().faces().unwrap().count();
+        (m.volume(), m.surface_area(), faces)
+    }
+
+    /// Many tools in one operation give the solid of the sequence and of the
+    /// closed form, in one commit whose journal derives faces from every
+    /// tool; operands stay live.
+    #[test]
+    fn many_tools_commit_once_and_match_the_sequence() {
+        let placements = [
+            at([0.0, 0.0, 0.0]),
+            frame([0.3, -0.2, 0.1], [0.36, 0.48, 0.8], [0.8, -0.6, 0.0]),
+        ];
+        let (n, r, h) = (6_u32, 0.3_f64, 0.75_f64);
+        let count = f64::from(n);
+        for placement in placements {
+            for operation in [BooleanOperation::Subtract, BooleanOperation::Unite] {
+                let mut session = Kernel::new().create_session();
+                let part = session.create_part();
+                let shifted = |x: f64, z: f64| placement.with_origin(placement.point_at(x, 0.0, z));
+                let plate = block(&mut session, &part, placement, [count, 2.0, 1.0]);
+                // Through holes, or bosses standing on the top face.
+                let (from, height) = match operation {
+                    BooleanOperation::Subtract => (-1.0, 2.0),
+                    _ => (0.5, h),
+                };
+                let tools: Vec<BodyId> = (0..n)
+                    .map(|i| {
+                        let x = f64::from(i) - 0.5 * (count - 1.0);
+                        cylinder(&mut session, &part, shifted(x, from), r, height)
+                    })
+                    .collect();
+                let mut one = plate.clone();
+                for tool in &tools {
+                    let step = created(run(
+                        &mut session,
+                        &part,
+                        BooleanStrategy::General,
+                        operation,
+                        &one,
+                        tool,
+                    ));
+                    one = step.bodies()[0].clone();
+                }
+                let request = match operation {
+                    BooleanOperation::Subtract => {
+                        BooleanToolsRequest::subtract(plate.clone(), tools.clone())
+                    }
+                    _ => BooleanToolsRequest::unite(plate.clone(), tools.clone()),
+                };
+                let before = session.part(part.clone()).unwrap().bodies().count();
+                let BooleanToolsOutcome::Success(BooleanResult::Created(all)) =
+                    many(&mut session, &part, request)
+                else {
+                    panic!("{operation:?} refused");
+                };
+                let [body] = all.bodies() else {
+                    panic!("one body");
+                };
+                let (disc, wall) = (count * PI * r * r, count * 2.0 * PI * r);
+                let slab = (2.0 * count, 2.0 * (3.0 * count + 2.0));
+                let expected = match operation {
+                    BooleanOperation::Subtract => (slab.0 - disc, slab.1 - 2.0 * disc + wall),
+                    _ => (slab.0 + disc * h, slab.1 + wall * h),
+                };
+                let faces = match operation {
+                    BooleanOperation::Subtract => 6 + n,
+                    _ => 6 + 2 * n,
+                };
+                for solid in [body, &one] {
+                    let (v, a, f) = size(&session, &part, solid);
+                    assert!(close(v, expected.0) && close(a, expected.1), "{v} {a}");
+                    assert_eq!(f, faces as usize);
+                }
+                // One commit made exactly one body, and every tool gave it a
+                // face.
+                let view = session.part(part.clone()).unwrap();
+                assert_eq!(view.bodies().count(), before + 1);
+                for tool in tools.iter().chain([&plate]) {
+                    let own: Vec<_> = view.body(tool.clone()).unwrap().faces().unwrap().collect();
+                    let derived = all.journal().lineage().any(|event| {
+                        matches!(
+                            event,
+                            crate::LineageView::DerivedFrom {
+                                source: crate::JournalEntity::Face(face), ..
+                            } if own.contains(&face)
+                        )
+                    });
+                    assert!(derived, "a face derives from every operand");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_tools_refuse_atomically_and_name_the_tool() {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let plate = block(&mut session, &part, at([0.0, 0.0, 0.0]), [6.0, 6.0, 1.0]);
+        let hole = cylinder(&mut session, &part, at([0.0, 0.0, -1.0]), 0.5, 2.0);
+        let across = cylinder(
+            &mut session,
+            &part,
+            frame([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            0.3,
+            2.0,
+        );
+        let before = session.part(part.clone()).unwrap().bodies().count();
+        let tools = vec![hole.clone(), across.clone()];
+        let refused = many(
+            &mut session,
+            &part,
+            BooleanToolsRequest::subtract(plate.clone(), tools),
+        );
+        assert!(
+            matches!(
+                refused,
+                BooleanToolsOutcome::Refused {
+                    tool: Some(1),
+                    refusal: BooleanRefusal::General(
+                        GeneralBooleanRefusal::NonRepresentableIntersection { .. }
+                    ),
+                }
+            ),
+            "{refused:?}"
+        );
+        // Everything removed: an empty result, nothing committed.
+        let whole = block(&mut session, &part, at([0.0, 0.0, 0.0]), [8.0, 8.0, 3.0]);
+        let empty = many(
+            &mut session,
+            &part,
+            BooleanToolsRequest::subtract(plate.clone(), vec![hole.clone(), whole]),
+        );
+        assert!(
+            matches!(
+                empty,
+                BooleanToolsOutcome::Success(BooleanResult::ProvenEmpty)
+            ),
+            "{empty:?}"
+        );
+        assert_eq!(
+            session.part(part.clone()).unwrap().bodies().count(),
+            before + 1
+        );
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .delete_body(DeleteBodyRequest::new(across.clone()))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let stale = session
+            .edit_part(part)
+            .unwrap()
+            .boolean_tools(BooleanToolsRequest::unite(plate, vec![hole, across]));
+        assert!(matches!(stale, Err(Error::StaleEntity { .. })), "{stale:?}");
     }
 }

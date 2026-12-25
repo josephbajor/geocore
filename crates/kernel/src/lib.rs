@@ -301,7 +301,8 @@ pub use boolean::{
     BOOLEAN_REALIZED_VERTICES, BOOLEAN_SOURCE_EXTRACTION_WORK, BooleanBodiesRequest,
     BooleanBudgetProfile, BooleanCreatedResult, BooleanOperand, BooleanOperandProofFailure,
     BooleanOperandUnsupportedReason, BooleanOperation, BooleanOutcome, BooleanRefusal,
-    BooleanResult, BooleanStrategy, GeneralBooleanRefusal,
+    BooleanResult, BooleanStrategy, BooleanToolsOutcome, BooleanToolsRequest,
+    GeneralBooleanRefusal,
 };
 pub use classify::{
     ClassifyPointInBodyRequest, ClassifyPointOnFaceRequest, POINT_CLASSIFICATION_RAYS,

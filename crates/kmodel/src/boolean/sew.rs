@@ -30,8 +30,8 @@ pub struct RFace {
     pub loops: Vec<Vec<He>>,
     /// Lineage.
     pub sources: Vec<FaceId>,
-    /// A sample point in the face interior.
-    pub sample: Vec3,
+    /// A cell inside the face (index into the cell list).
+    pub cell: usize,
     /// Indices of the selected cells merged into this face.
     pub members: Vec<usize>,
 }
@@ -57,6 +57,36 @@ fn push_unique(v: &mut Vec<FaceId>, ids: &[FaceId]) {
             v.push(*id);
         }
     }
+}
+
+/// Whether a cell with `kept` surviving half-edges is a face region as
+/// traced: nothing was cancelled, and the chart does not depend on the
+/// segments (on closed supports it does, and with it the loop order).
+fn is_region(c: &Cell, kept: usize) -> bool {
+    c.size() == kept && !c.chart.closed()
+}
+
+/// The one region bounded by the surviving half-edges of united cells.
+fn merged_region(m: &Model, sup: usize, hes: &BTreeSet<He>) -> Result<Vec<Vec<He>>, BooleanError> {
+    let segs: Vec<usize> = hes.iter().map(|h| h.0).collect();
+    let ch = pick_chart(m, sup, &segs)?;
+    let mut tr = trace_regions(m, &ch, hes)?;
+    // On a closed chart the unbounded region is always reported; a
+    // merged face with boundary is the one region holding loops.
+    if !hes.is_empty() {
+        tr.regions
+            .retain(|(o, holes)| o.is_some() || !holes.is_empty());
+    }
+    if tr.regions.len() != 1 {
+        return Err(internal("merged cells do not form one region"));
+    }
+    let (outer, holes) = &tr.regions[0];
+    if outer.is_none() && !ch.closed() {
+        return Err(internal("merged region without outer loop"));
+    }
+    let mut region: Vec<Vec<He>> = outer.iter().map(|&o| tr.loops[o].clone()).collect();
+    region.extend(holes.iter().map(|&h| tr.loops[h].clone()));
+    Ok(region)
 }
 
 /// Merge selected cells into maximal faces and verify manifoldness.
@@ -96,24 +126,13 @@ pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, Bo
                     }
                 }
             }
-            let segs: Vec<usize> = hes.iter().map(|h| h.0).collect();
-            let ch = pick_chart(m, sup, &segs)?;
-            let mut tr = trace_regions(m, &ch, &hes)?;
-            // On a closed chart the unbounded region is always reported; a
-            // merged face with boundary is the one region holding loops.
-            if !hes.is_empty() {
-                tr.regions
-                    .retain(|(o, holes)| o.is_some() || !holes.is_empty());
-            }
-            if tr.regions.len() != 1 {
-                return Err(internal("merged cells do not form one region"));
-            }
-            let (outer, holes) = &tr.regions[0];
-            if outer.is_none() && !ch.closed() {
-                return Err(internal("merged region without outer loop"));
-            }
-            let mut region: Vec<Vec<He>> = outer.iter().map(|&o| tr.loops[o].clone()).collect();
-            region.extend(holes.iter().map(|&h| tr.loops[h].clone()));
+            let region = match ks[..] {
+                // A cell that lost no segment is a traced region already.
+                [k] if is_region(&cells[sel[members[k]].cell], hes.len()) => {
+                    cells[sel[members[k]].cell].loops.clone()
+                }
+                _ => merged_region(m, sup, &hes)?,
+            };
             let loops = if pos {
                 region.clone()
             } else {
@@ -136,7 +155,7 @@ pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, Bo
                 region,
                 loops,
                 sources,
-                sample: cells[sel[members[ks[0]]].cell].sample,
+                cell: sel[members[ks[0]]].cell,
                 members: ks.iter().map(|&k| members[k]).collect(),
             });
         }

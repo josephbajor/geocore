@@ -482,7 +482,20 @@ pub fn curve_meet_in(
     relevant: &[Cell],
     budget: usize,
 ) -> CurveMeet {
-    match (c, s) {
+    if let Some(meet) = curve_meet_closed(c, s, ext) {
+        return meet;
+    }
+    match roots_meet(c, s, ext, &[], relevant, budget) {
+        CurveMeet::Ambiguous(_) => CurveMeet::Ambiguous("curve near tangent to surface"),
+        pts => pts,
+    }
+}
+
+/// [`curve_meet`] for the class pairs with a closed form, whose answer does
+/// not depend on a region of interest; `None` for the pairs that need root
+/// isolation.
+pub fn curve_meet_closed(c: &Curve, s: &Surface, ext: &Extent) -> Option<CurveMeet> {
+    Some(match (c, s) {
         (Curve::Line { o, d }, Surface::Plane(f)) => line_plane(*o, *d, f, ext),
         (Curve::Line { o, d }, Surface::Cyl(f, r)) => line_cyl(*o, *d, f, *r),
         (Curve::Line { o, d }, Surface::Sphere(f, r)) => line_sphere(*o, *d, f, *r),
@@ -500,11 +513,8 @@ pub fn curve_meet_in(
         {
             circle_cyl(g, *rr, f, *r)
         }
-        _ => match roots_meet(c, s, ext, &[], relevant, budget) {
-            CurveMeet::Ambiguous(_) => CurveMeet::Ambiguous("curve near tangent to surface"),
-            pts => pts,
-        },
-    }
+        _ => return None,
+    })
 }
 
 /// Crossings of a curve with a surface that does not contain it, when some

@@ -6,6 +6,7 @@
 //! meeting faces of different operands are added as carriers too. Each
 //! carrier then records the supports that contain it.
 
+use super::cull::{Anchors, OffSurface, Tree, line_in_box};
 use super::model::{
     Carrier, Contact, Model, OpEdge, OpFace, RawVert, Support, box_union, boxes_overlap, curve_box,
     in_box,
@@ -83,6 +84,9 @@ pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
         contacts: Vec::new(),
         pending: Vec::new(),
         crossings: Vec::new(),
+        known_surfs: Anchors::default(),
+        known_curves: Anchors::default(),
+        local: super::model::LocalBoxes::default(),
     };
     for (op, b) in ops.iter().enumerate() {
         ingest(&mut m, op, b)?;
@@ -97,13 +101,14 @@ fn add_support(
     s: Surface,
     out: crate::brep::BrepSurface,
 ) -> Result<usize, BooleanError> {
-    for (i, sp) in m.supports.iter().enumerate() {
-        match same_surface(&sp.surf, &s, &m.ext) {
+    for i in m.known_surfs.surfaces_like(&s, &m.ext) {
+        match same_surface(&m.supports[i].surf, &s, &m.ext) {
             Rel::Yes => return Ok(i),
             Rel::No => {}
             Rel::Ambiguous(what) => return Err(ambiguous(what, s.frame().o)),
         }
     }
+    m.known_surfs.add_surface(&s, &m.ext);
     m.supports.push(Support {
         surf: s,
         out,
@@ -117,9 +122,25 @@ fn add_support(
     Ok(m.supports.len() - 1)
 }
 
+/// Carriers that may coincide with `c`. Where an ellipse is involved the
+/// coincidence test compares sample points: carriers whose first sample is
+/// farther than `EPS_OFF` from the box of `c` are certainly distinct.
+fn curves_like(m: &Model, c: &Curve) -> Vec<usize> {
+    let mut out = m.known_curves.curves_like(c, &m.ext);
+    if c.is_closed() && out.len() > 4 {
+        let bx = curve_box(c, 0.0, TAU, true);
+        out.retain(|&i| {
+            let k = &m.carriers[i].curv;
+            k.is_closed() && in_box(k.eval(0.0), bx, 10.0 * EPS_OFF)
+        });
+    }
+    out
+}
+
 /// Cluster a curve into a carrier; returns `(carrier, reversed)`.
 fn add_carrier(m: &mut Model, c: Curve, out: BrepCurve) -> Result<(usize, bool), BooleanError> {
-    for (i, cr) in m.carriers.iter().enumerate() {
+    for i in curves_like(m, &c) {
+        let cr = &m.carriers[i];
         match same_curve(&cr.curv, &c, &m.ext) {
             Rel::Yes => {
                 let rev = match (&cr.curv, &c) {
@@ -134,6 +155,7 @@ fn add_carrier(m: &mut Model, c: Curve, out: BrepCurve) -> Result<(usize, bool),
             Rel::Ambiguous(what) => return Err(ambiguous(what, c.eval(0.0))),
         }
     }
+    m.known_curves.add_curve(&c, &m.ext);
     m.carriers.push(Carrier {
         curv: c,
         out,
@@ -250,6 +272,7 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             bbox,
             chart: None,
             flip: false,
+            index: Default::default(),
         });
     }
     Ok(())
@@ -274,90 +297,85 @@ fn neutral_curve(c: &Curve) -> Result<(Curve, BrepCurve), BooleanError> {
     Ok((cv, out))
 }
 
-/// Parameter interval of a line inside a box inflated by `pad`.
-pub(crate) fn line_in_box(o: Vec3, d: Vec3, b: (Vec3, Vec3), pad: f64) -> Option<(f64, f64)> {
-    let (o, d) = (o.to_array(), d.to_array());
-    let (lo, hi) = (b.0.to_array(), b.1.to_array());
-    let mut t0 = f64::NEG_INFINITY;
-    let mut t1 = f64::INFINITY;
-    for k in 0..3 {
-        if d[k].abs() < 1e-300 {
-            if o[k] < lo[k] - pad || o[k] > hi[k] + pad {
-                return None;
+/// Face pairs of different operands on different supports whose boxes
+/// overlap, in model axes and in the frames of both supports, grouped by
+/// support pair `(s, t)` with `s < t`; each pair lists the face on `s`
+/// first.
+type MeetingPairs = BTreeMap<(usize, usize), Vec<(usize, usize)>>;
+
+fn meeting_pairs(m: &Model) -> MeetingPairs {
+    let mut out = MeetingPairs::new();
+    let (few, many) = {
+        let (a, b) = (m.op_faces(0), m.op_faces(1));
+        if a.len() <= b.len() { (a, b) } else { (b, a) }
+    };
+    let tree = Tree::new(many.into_iter().map(|g| (g, m.faces[g].bbox)).collect());
+    for f in few {
+        let fb = m.faces[f].bbox;
+        for g in tree.query(|b| boxes_overlap(fb, *b, EPS_OFF)) {
+            let (s, t) = (m.faces[f].support, m.faces[g].support);
+            if s == t {
+                continue;
             }
-        } else {
-            let a = (lo[k] - pad - o[k]) / d[k];
-            let c = (hi[k] + pad - o[k]) / d[k];
-            t0 = t0.max(a.min(c));
-            t1 = t1.min(a.max(c));
+            let (key, pair) = if s < t {
+                ((s, t), (f, g))
+            } else {
+                ((t, s), (g, f))
+            };
+            if overlap_in(m, f, g, key.0) && overlap_in(m, f, g, key.1) {
+                out.entry(key).or_default().push(pair);
+            }
         }
     }
-    (t0 <= t1).then_some((t0, t1))
+    for pairs in out.values_mut() {
+        pairs.sort_unstable();
+    }
+    out
 }
 
 fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
     if m.nops < 2 {
         return Ok(());
     }
-    let ns = m.supports.len();
-    for s in 0..ns {
-        for t in (s + 1)..ns {
-            // Meeting face pairs from different operands.
-            let mut pairs = Vec::new();
-            for &f in &m.supports[s].faces {
-                for &g in &m.supports[t].faces {
-                    let (ff, gg) = (&m.faces[f], &m.faces[g]);
-                    if ff.op != gg.op
-                        && boxes_overlap(ff.bbox, gg.bbox, EPS_OFF)
-                        && overlap_in(m, f, g, s)
-                        && overlap_in(m, f, g, t)
-                    {
-                        pairs.push((f, g));
+    for ((s, t), pairs) in meeting_pairs(m) {
+        let (f0, g0) = pairs[0];
+        let at = (m.faces[f0].bbox.0.max(m.faces[g0].bbox.0)
+            + m.faces[f0].bbox.1.min(m.faces[g0].bbox.1))
+            * 0.5;
+        let (curves, tangents, crossings) =
+            match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
+                SurfMeet::Meet {
+                    curves,
+                    tangents,
+                    crossings,
+                } => (curves, tangents, crossings),
+                SurfMeet::NonRepresentable(what) => {
+                    // Alternative proofs per pair; the side checks they
+                    // owe for sphere and torus faces are discharged once
+                    // faces can locate points.
+                    let proofs: Vec<_> = pairs
+                        .iter()
+                        .map(|&(f, g)| super::apart::faces_apart(m, f, g))
+                        .collect();
+                    if proofs.iter().all(|p| !p.is_empty()) {
+                        m.pending.extend(proofs.into_iter().map(|p| (p, what, at)));
+                        continue;
                     }
+                    return Err(BooleanError::NonRepresentableIntersection {
+                        what,
+                        at: at.to_array(),
+                    });
                 }
-            }
-            if pairs.is_empty() {
-                continue;
-            }
-            let (f0, g0) = pairs[0];
-            let at = (m.faces[f0].bbox.0.max(m.faces[g0].bbox.0)
-                + m.faces[f0].bbox.1.min(m.faces[g0].bbox.1))
-                * 0.5;
-            let (curves, tangents, crossings) =
-                match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
-                    SurfMeet::Meet {
-                        curves,
-                        tangents,
-                        crossings,
-                    } => (curves, tangents, crossings),
-                    SurfMeet::NonRepresentable(what) => {
-                        // Alternative proofs per pair; the side checks they
-                        // owe for sphere and torus faces are discharged once
-                        // faces can locate points.
-                        let proofs: Vec<_> = pairs
-                            .iter()
-                            .map(|&(f, g)| super::apart::faces_apart(m, f, g))
-                            .collect();
-                        if proofs.iter().all(|p| !p.is_empty()) {
-                            m.pending.extend(proofs.into_iter().map(|p| (p, what, at)));
-                            continue;
-                        }
-                        return Err(BooleanError::NonRepresentableIntersection {
-                            what,
-                            at: at.to_array(),
-                        });
-                    }
-                    SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
-                };
-            for c in curves {
-                let (cv, out) = neutral_curve(&c)?;
-                add_carrier(m, cv, out)?;
-            }
-            for tg in tangents {
-                tangency(m, &pairs, tg)?;
-            }
-            m.crossings.extend(crossings.into_iter().map(|p| (p, s, t)));
+                SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
+            };
+        for c in curves {
+            let (cv, out) = neutral_curve(&c)?;
+            add_carrier(m, cv, out)?;
         }
+        for tg in tangents {
+            tangency(m, &pairs, tg)?;
+        }
+        m.crossings.extend(crossings.into_iter().map(|p| (p, s, t)));
     }
     Ok(())
 }
@@ -398,8 +416,7 @@ pub(super) fn edge_box_in(m: &Model, f: usize, g: &crate::geom::Fr) -> Option<(V
 /// of support `s` (a frame aligned with a support's axis or plane separates
 /// faces that world-axis boxes cannot).
 fn overlap_in(m: &Model, f: usize, g: usize, s: usize) -> bool {
-    let fr = *m.supports[s].surf.frame();
-    boxes_overlap(face_box_in(m, f, &fr), face_box_in(m, g, &fr), EPS_OFF)
+    boxes_overlap(m.local_box(s, f), m.local_box(s, g), EPS_OFF)
 }
 
 /// A tangential contact of two supports where faces of both operands may
@@ -471,8 +488,10 @@ fn tangency(m: &mut Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(),
 }
 
 fn containment(m: &mut Model) -> Result<(), BooleanError> {
+    let scale = m.ext.center.norm() + m.ext.len;
+    let filter = OffSurface::new(m.supports.iter().map(|s| &s.surf), scale);
     for c in 0..m.carriers.len() {
-        for s in 0..m.supports.len() {
+        for s in filter.candidates(&m.carriers[c].curv, &m.ext, scale) {
             match curve_in_surface(&m.carriers[c].curv, &m.supports[s].surf, &m.ext) {
                 Rel::Yes => {
                     m.carriers[c].supports.push(s);

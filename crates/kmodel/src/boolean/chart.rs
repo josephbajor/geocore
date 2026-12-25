@@ -216,7 +216,17 @@ impl Kind {
                 e2,
             } => {
                 let w = (p - *o) / *rad;
-                let den = (1.0 - w.dot(*pole)).max(1e-300);
+                let mut den = 1.0 - w.dot(*pole);
+                if den < 1e-9 {
+                    // The difference has cancelled. At the pole itself,
+                    // which no charted curve approaches, the image is any
+                    // point of the unbounded part.
+                    let d = (w - *pole).norm();
+                    if d < 1e-8 {
+                        return [2e8 * rad, 0.0];
+                    }
+                    den = 0.5 * d * d;
+                }
                 [rad * w.dot(*e1) / den, -rad * w.dot(*e2) / den]
             }
             _ => {

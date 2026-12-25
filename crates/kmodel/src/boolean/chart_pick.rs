@@ -220,4 +220,32 @@ mod tests {
             "{g:?}"
         );
     }
+
+    /// Points at and beside the pole of a sphere chart lie in its unbounded
+    /// part, wherever rounding leaves the pole.
+    #[test]
+    fn the_pole_is_charted_far_out() {
+        for d in [
+            [-0.2857, -0.0311, -0.9577],
+            [0.0, 0.0, 1.0],
+            [0.6, 0.0, 0.8],
+        ] {
+            let p = Vec3::from_array(d).normalized().unwrap();
+            let e1 = p.cross(Vec3::new(0.3, 0.9, 0.1)).normalized().unwrap();
+            let (o, rad) = (Vec3::new(0.2, 0.1, 0.5), 0.8);
+            let kind = Kind::Stereo {
+                o,
+                rad,
+                p,
+                e1,
+                e2: p.cross(e1),
+            };
+            for beside in [0.0, 1e-17, 1e-12, 1e-9, 1e-7, 1e-6, 1e-5] {
+                let q = kind.map(o + (p + e1 * beside) * rad);
+                let far = (q[0] * q[0] + q[1] * q[1]).sqrt();
+                let exact = 2.0 * rad / f64::max(beside, 1e-8);
+                assert!((far / exact - 1.0).abs() < 1e-3, "{beside}: {q:?}");
+            }
+        }
+    }
 }

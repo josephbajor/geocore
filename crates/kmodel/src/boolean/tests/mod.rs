@@ -4,12 +4,13 @@
 
 mod blends;
 mod corner;
-mod fixtures;
+pub(crate) mod fixtures;
 mod general_position;
 mod matrix;
 mod monge;
 pub(crate) mod occt;
 mod oracles;
+mod random_chains;
 mod revolved;
 mod smoke;
 mod smooth;
