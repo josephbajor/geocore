@@ -103,7 +103,7 @@ Pin: `crates/kgraph/tests/*` and owner tests. Missing: exact persisted analytic 
 
 Pin: `crates/kmodel/src/extract/tests.rs`. Missing: neutral-form carriers beyond Plane/Cylinder faces and Line/Circle edges. Dependencies: critical-path rung 6 (ellipse edges; cone, sphere, and torus faces).
 - [open] <!-- frontier-key: variant::ExtractError::UnsupportedCurve --> `variant::ExtractError::UnsupportedCurve` @ `crates/kmodel/src/extract.rs`; [open] <!-- frontier-key: variant::ExtractError::UnsupportedEdgeForm --> `variant::ExtractError::UnsupportedEdgeForm` @ `crates/kmodel/src/extract.rs`
-- [open] <!-- frontier-key: variant::ExtractError::UnsupportedSurface --> `variant::ExtractError::UnsupportedSurface` @ `crates/kmodel/src/extract.rs`
+- [open] <!-- frontier-key: variant::ExtractError::UnsupportedSurface --> `variant::ExtractError::UnsupportedSurface` @ `crates/kmodel/src/extract.rs`; [open] <!-- frontier-key: variant::MeasureError::UnsupportedEdge --> `variant::MeasureError::UnsupportedEdge` @ `crates/kmodel/src/measure.rs`
 
 ### KOPS
 

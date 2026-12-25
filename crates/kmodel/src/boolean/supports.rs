@@ -1,0 +1,372 @@
+//! Stage 1: supports and carriers.
+//!
+//! Every surface of every operand is clustered into a *support* (a class of
+//! certified-coincident surfaces). Every edge curve is clustered into a
+//! *carrier*; the intersection curves of every pair of supports that carry
+//! meeting faces of different operands are added as carriers too. Each
+//! carrier then records the supports that contain it.
+
+use super::model::{
+    Carrier, Model, OpEdge, OpFace, RawVert, Support, box_union, boxes_overlap, curve_box,
+};
+use super::{BooleanError, Operand, ambiguous, internal};
+use crate::brep::{Brep, BrepCurve, EdgeSpan};
+use crate::geom::{Curv, Surf, TAU};
+use crate::geom_meet::{
+    Extent, Rel, SurfMeet, curve_in_surface, same_curve, same_surface, surface_meet,
+};
+use crate::numeric::EPS_OFF;
+use kgeom::curve::{Circle, Line};
+use kgeom::frame::Frame;
+use kgeom::vec::Vec3;
+use ktopo::entity::Sense;
+use std::collections::BTreeMap;
+
+fn invalid(op: usize, reason: &'static str, index: usize) -> BooleanError {
+    BooleanError::InvalidOperand {
+        operand: if op == 0 { Operand::A } else { Operand::B },
+        reason,
+        index,
+    }
+}
+
+fn extent(ops: &[&Brep]) -> Extent {
+    let mut bx: Option<(Vec3, Vec3)> = None;
+    let mut grow = |b: (Vec3, Vec3)| {
+        bx = Some(match bx {
+            None => b,
+            Some(o) => box_union(o, b),
+        });
+    };
+    for b in ops {
+        for v in &b.vertices {
+            grow((v.point, v.point));
+        }
+        for c in &b.curves {
+            if let Some(cv @ Curv::Circle(f, _)) = Curv::of(c) {
+                let _ = f;
+                grow(curve_box(&cv, 0.0, 0.0, true));
+            }
+        }
+    }
+    match bx {
+        None => Extent {
+            center: Vec3::new(0.0, 0.0, 0.0),
+            len: 1.0,
+        },
+        Some((lo, hi)) => Extent {
+            center: (lo + hi) * 0.5,
+            len: (hi - lo).norm().max(1e-3),
+        },
+    }
+}
+
+/// Build supports and carriers for the given operands.
+pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
+    let ext = extent(ops);
+    let mut m = Model {
+        ext,
+        nops: ops.len(),
+        supports: Vec::new(),
+        carriers: Vec::new(),
+        raw: Vec::new(),
+        raw_canon: Vec::new(),
+        verts: Vec::new(),
+        segs: Vec::new(),
+        edges: Vec::new(),
+        faces: Vec::new(),
+    };
+    for (op, b) in ops.iter().enumerate() {
+        ingest(&mut m, op, b)?;
+    }
+    intersection_carriers(&mut m)?;
+    containment(&mut m)?;
+    Ok(m)
+}
+
+fn add_support(
+    m: &mut Model,
+    s: Surf,
+    out: crate::brep::BrepSurface,
+) -> Result<usize, BooleanError> {
+    for (i, sp) in m.supports.iter().enumerate() {
+        match same_surface(&sp.surf, &s, &m.ext) {
+            Rel::Yes => return Ok(i),
+            Rel::No => {}
+            Rel::Ambiguous(what) => return Err(ambiguous(what, s.frame().o)),
+        }
+    }
+    m.supports.push(Support {
+        surf: s,
+        out,
+        faces: Vec::new(),
+        carriers: Vec::new(),
+        vtheta: BTreeMap::new(),
+        vh: BTreeMap::new(),
+        hmax: 0.0,
+        r0: 0.0,
+    });
+    Ok(m.supports.len() - 1)
+}
+
+/// Cluster a curve into a carrier; returns `(carrier, reversed)`.
+fn add_carrier(m: &mut Model, c: Curv, out: BrepCurve) -> Result<(usize, bool), BooleanError> {
+    for (i, cr) in m.carriers.iter().enumerate() {
+        match same_curve(&cr.curv, &c, &m.ext) {
+            Rel::Yes => {
+                let rev = match (&cr.curv, &c) {
+                    (Curv::Line { d, .. }, Curv::Line { d: d2, .. }) => d.dot(*d2) < 0.0,
+                    (Curv::Circle(f, _), Curv::Circle(g, _)) => f.z.dot(g.z) < 0.0,
+                    _ => return Err(internal("carrier class mismatch")),
+                };
+                return Ok((i, rev));
+            }
+            Rel::No => {}
+            Rel::Ambiguous(what) => return Err(ambiguous(what, c.eval(0.0))),
+        }
+    }
+    m.carriers.push(Carrier {
+        curv: c,
+        out,
+        supports: Vec::new(),
+        events: Vec::new(),
+        segs: Vec::new(),
+    });
+    Ok((m.carriers.len() - 1, false))
+}
+
+fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
+    let vbase = m.raw.len();
+    for v in &b.vertices {
+        m.raw.push(RawVert {
+            p: v.point,
+            source: v.source,
+        });
+    }
+    let mut curve_memo: BTreeMap<usize, (usize, bool)> = BTreeMap::new();
+    let ebase = m.edges.len();
+    for (i, e) in b.edges.iter().enumerate() {
+        let ci = e.curve.0;
+        let (carrier, crev) = match curve_memo.get(&ci) {
+            Some(x) => *x,
+            None => {
+                let bc = b.curves.get(ci).ok_or(invalid(op, "edge curve index", i))?;
+                let c = Curv::of(bc).ok_or(invalid(op, "non-finite curve", ci))?;
+                let x = add_carrier(m, c, *bc)?;
+                curve_memo.insert(ci, x);
+                x
+            }
+        };
+        let own = Curv::of(&b.curves[ci]).ok_or(invalid(op, "non-finite curve", ci))?;
+        let (ring, raw_v, sweep, bbox) = match e.span {
+            EdgeSpan::Ring => (true, [usize::MAX; 2], TAU, curve_box(&own, 0.0, TAU, true)),
+            EdgeSpan::Bounded { range, vertices } => (
+                false,
+                [vbase + vertices[0].0, vbase + vertices[1].0],
+                range.1 - range.0,
+                curve_box(&own, range.0, range.1, false),
+            ),
+        };
+        m.edges.push(OpEdge {
+            op,
+            carrier,
+            rev: crev,
+            ring,
+            raw_v,
+            sweep,
+            bbox,
+            sources: e.sources.clone(),
+            segs: Vec::new(),
+        });
+    }
+    let mut surf_memo: BTreeMap<usize, usize> = BTreeMap::new();
+    for (fi, f) in b.faces.iter().enumerate() {
+        let si = f.surface.0;
+        let bs = b
+            .surfaces
+            .get(si)
+            .ok_or(invalid(op, "face surface index", fi))?;
+        let s = Surf::of(bs).ok_or(invalid(op, "non-finite surface", si))?;
+        let sup = match surf_memo.get(&si) {
+            Some(x) => *x,
+            None => {
+                let x = add_support(m, s, *bs)?;
+                surf_memo.insert(si, x);
+                x
+            }
+        };
+        let agree = match (&m.supports[sup].surf, &s) {
+            (Surf::Plane(a), Surf::Plane(c)) => a.z.dot(c.z) > 0.0,
+            _ => true,
+        };
+        let pos = agree == (f.sense == Sense::Forward);
+        let mut loops = Vec::new();
+        let mut bbox: Option<(Vec3, Vec3)> = None;
+        for lp in &f.loops {
+            let mut l = Vec::new();
+            for u in &lp.uses {
+                let e = ebase + u.edge.0;
+                let oe = m.edges.get(e).ok_or(invalid(op, "edge use index", fi))?;
+                let eb = oe.bbox;
+                bbox = Some(bbox.map_or(eb, |x| box_union(x, eb)));
+                l.push((e, u.sense == Sense::Forward));
+            }
+            loops.push(l);
+        }
+        let bbox = bbox.ok_or(invalid(op, "face without edges", fi))?;
+        m.supports[sup].faces.push(m.faces.len());
+        m.faces.push(OpFace {
+            op,
+            support: sup,
+            pos,
+            loops,
+            sources: f.sources.clone(),
+            bnd: Vec::new(),
+            bnd_set: BTreeMap::new(),
+            bbox,
+        });
+    }
+    Ok(())
+}
+
+fn neutral_curve(c: &Curv) -> Result<(Curv, BrepCurve), BooleanError> {
+    let out = match c {
+        Curv::Line { o, d } => {
+            BrepCurve::Line(Line::new(*o, *d).map_err(|_| internal("degenerate line"))?)
+        }
+        Curv::Circle(f, r) => {
+            let fr = Frame::new(f.o, f.z, f.x).map_err(|_| internal("degenerate circle frame"))?;
+            BrepCurve::Circle(Circle::new(fr, *r).map_err(|_| internal("degenerate circle"))?)
+        }
+    };
+    let cv = Curv::of(&out).ok_or(internal("non-finite intersection curve"))?;
+    Ok((cv, out))
+}
+
+/// Parameter interval of a line inside a box inflated by `pad`.
+fn line_in_box(o: Vec3, d: Vec3, b: (Vec3, Vec3), pad: f64) -> Option<(f64, f64)> {
+    let (o, d) = (o.to_array(), d.to_array());
+    let (lo, hi) = (b.0.to_array(), b.1.to_array());
+    let mut t0 = f64::NEG_INFINITY;
+    let mut t1 = f64::INFINITY;
+    for k in 0..3 {
+        if d[k].abs() < 1e-300 {
+            if o[k] < lo[k] - pad || o[k] > hi[k] + pad {
+                return None;
+            }
+        } else {
+            let a = (lo[k] - pad - o[k]) / d[k];
+            let c = (hi[k] + pad - o[k]) / d[k];
+            t0 = t0.max(a.min(c));
+            t1 = t1.min(a.max(c));
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
+    if m.nops < 2 {
+        return Ok(());
+    }
+    let ns = m.supports.len();
+    for s in 0..ns {
+        for t in (s + 1)..ns {
+            // Meeting face pairs from different operands.
+            let mut pairs = Vec::new();
+            for &f in &m.supports[s].faces {
+                for &g in &m.supports[t].faces {
+                    let (ff, gg) = (&m.faces[f], &m.faces[g]);
+                    if ff.op != gg.op && boxes_overlap(ff.bbox, gg.bbox, EPS_OFF) {
+                        pairs.push((f, g));
+                    }
+                }
+            }
+            if pairs.is_empty() {
+                continue;
+            }
+            let (f0, g0) = pairs[0];
+            let at = (m.faces[f0].bbox.0.max(m.faces[g0].bbox.0)
+                + m.faces[f0].bbox.1.min(m.faces[g0].bbox.1))
+                * 0.5;
+            match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
+                SurfMeet::None => {}
+                SurfMeet::Curves(cs) => {
+                    for c in cs {
+                        let (cv, out) = neutral_curve(&c)?;
+                        add_carrier(m, cv, out)?;
+                    }
+                }
+                SurfMeet::Tangent(Curv::Line { o, d }) => {
+                    // A tangency along an existing edge carrier (a G1 junction
+                    // reused from an earlier result) is decided by that edge.
+                    let line = Curv::Line { o, d };
+                    let mut on_edge = false;
+                    for cr in &m.carriers {
+                        match same_curve(&cr.curv, &line, &m.ext) {
+                            Rel::Yes => on_edge = true,
+                            Rel::No => {}
+                            Rel::Ambiguous(what) => return Err(ambiguous(what, o)),
+                        }
+                    }
+                    if on_edge {
+                        continue;
+                    }
+                    for &(f, g) in &pairs {
+                        let a = line_in_box(o, d, m.faces[f].bbox, EPS_OFF);
+                        let b = line_in_box(o, d, m.faces[g].bbox, EPS_OFF);
+                        if let (Some(a), Some(b)) = (a, b)
+                            && a.1.min(b.1) - a.0.max(b.0) > 3.0 * EPS_OFF
+                        {
+                            let t = 0.5 * (a.0.max(b.0) + a.1.min(b.1));
+                            return Err(BooleanError::TangentContact {
+                                what: "surfaces tangent along a ruling",
+                                at: (o + d * t).to_array(),
+                            });
+                        }
+                    }
+                }
+                SurfMeet::Tangent(_) => return Err(internal("tangent contact class")),
+                SurfMeet::NonRepresentable(what) => {
+                    return Err(BooleanError::NonRepresentableIntersection {
+                        what,
+                        at: at.to_array(),
+                    });
+                }
+                SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn containment(m: &mut Model) -> Result<(), BooleanError> {
+    for c in 0..m.carriers.len() {
+        for s in 0..m.supports.len() {
+            match curve_in_surface(&m.carriers[c].curv, &m.supports[s].surf, &m.ext) {
+                Rel::Yes => {
+                    m.carriers[c].supports.push(s);
+                    m.supports[s].carriers.push(c);
+                }
+                Rel::No => {}
+                Rel::Ambiguous(what) => {
+                    return Err(ambiguous(what, m.carriers[c].curv.eval(0.0)));
+                }
+            }
+        }
+    }
+    for (fi, f) in m.faces.iter().enumerate() {
+        for lp in &f.loops {
+            for &(e, _) in lp {
+                let c = m.edges[e].carrier;
+                if !m.carriers[c].supports.contains(&f.support) {
+                    return Err(invalid(
+                        f.op,
+                        "edge carrier not certified on its face surface",
+                        fi,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}

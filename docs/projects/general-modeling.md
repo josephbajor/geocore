@@ -134,3 +134,68 @@ shape is pinned below.
   face chart, crossing-interval classification along the carrier, and exact
   matching against shared edges. It must feed the existing general shell
   certifiers, not add a cascade step.
+
+## General Boolean engine
+
+### Contract
+
+- `boolean::boolean(&Brep, &Brep, BoolOp) -> Result<Brep, BooleanError>`:
+  one cell-complex algorithm for Plane/Cylinder solids with Line/Circle
+  edges (any face topology, coincident supports, cavities, several lumps,
+  earlier results as operands). Output is validated against every `brep`
+  convention; faces are maximal; empty results are an empty `Brep`.
+  Deterministic; never panics; refusals are typed.
+- `boolean::point_in_brep(&Brep, Point3) -> Result<bool, BooleanError>`:
+  certified membership (errors on or near the boundary).
+- `measure::{volume, area, mass_properties, face_terms, shell_volume}`:
+  closed-form divergence/Green integrals (exact arc and band terms).
+- `numeric`: the single three-way policy. `EPS_ON = 1e-8` (same),
+  `EPS_OFF = 1e-7` (distinct), guard band between them refuses; interval
+  enclosures for every coincidence, containment, distance and crossing-side
+  decision; angular questions become linear deviations over the extent.
+- Stages (one module each under `crates/kmodel/src/boolean/`): `supports`
+  (coincident-surface classes, carriers, support-pair intersection curves),
+  `events` (global vertex clustering, elementary segments), `locate`
+  (point-in-face by chart parity, point-in-solid by ray casting with retry),
+  `arrange` (rotation-system loop tracing, hole grouping, cell samples with
+  clearance `SLIVER_FLOOR = 2e-7`), `classify` (material above/below each
+  cell), `sew` (cancel shared segments per support/orientation, manifold
+  edge and vertex-fan checks), `emit` (edge chaining, rings, shells by
+  signed volume, cavity assignment by point-in-shell), `validate`.
+- Refusals: `InvalidOperand`, `AmbiguousGeometry`, `TangentContact` (faces
+  meeting tangentially along a ruling), `NonRepresentableIntersection`
+  (oblique plane/cylinder, non-parallel cylinders), `NonManifoldResult`
+  (edge or vertex contact), `DegenerateSliver`, `InternalInconsistency`.
+
+### Status
+
+Implemented slice: rung 1 engine for Plane/Cylinder × Line/Circle.
+OpenCascade differential: 313/319 succeed, 6 refuse, 0 disagree; max
+relative volume error 8.1e-15; merged face counts match on all 313.
+
+### Evidence
+
+`crates/kmodel/src/boolean/tests/`: `occt::occt_differential_ratchet`
+(fixtures `crates/kmodel/tests/fixtures/csg/`), `matrix::capability_matrix`
+(44 rows), `matrix::set_algebra_identities`,
+`oracles::csg_membership_oracle`,
+`oracles::random_grid_pairs_match_membership_oracle`,
+`oracles::composition_chain_of_twelve_operations`,
+`oracles::general_frames_preserve_topology_and_volume`,
+`oracles::results_are_bit_identical_across_runs`,
+`oracles::near_degenerate_offsets`,
+`oracles::corrupted_operands_are_typed_errors`,
+`smoke::fixtures_are_valid_with_closed_form_measures`.
+
+### Open items
+
+- Ratcheted refusals: five ellipse/crossing-cylinder cases and
+  `grid_blocks_chain_25` (non-manifold edge-contact intermediate).
+- Ellipse edges (oblique plane/cylinder), crossing cylinders, tangent face
+  contact along rulings, cones/spheres/tori.
+- Tangent-ruling and non-representable relevance use face bounding boxes
+  (may over-refuse); rotation-system tie/distinct thresholds
+  (`ANGLE_TIE`, `ANGLE_DISTINCT`) are float comparisons, not intervals.
+- Lineage (`sources`) is filled but not yet exercised by tests (needs store
+  handles; cover once extraction feeds the engine).
+- Facade strategy wiring through `extract`/`materialize`.

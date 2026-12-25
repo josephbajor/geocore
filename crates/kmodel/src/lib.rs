@@ -6,9 +6,14 @@
 //! every topological question with certified tolerant predicates and refuse
 //! what they cannot decide, and lowered back through checked transactions.
 
+pub mod boolean;
 pub mod brep;
 pub mod build;
 pub mod check;
 pub mod extract;
+mod geom;
+mod geom_meet;
 pub mod materialize;
+pub mod measure;
 pub mod normalize;
+pub mod numeric;

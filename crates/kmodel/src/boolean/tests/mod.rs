@@ -1,0 +1,9 @@
+//! Boolean engine tests against independent oracles.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, missing_docs)]
+
+mod fixtures;
+mod matrix;
+mod occt;
+mod oracles;
+mod smoke;
