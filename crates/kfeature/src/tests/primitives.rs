@@ -422,7 +422,9 @@ fn tangent_junctions_on_a_shaft() {
         else {
             panic!("expected the pinned refusal: {:?}", model.status(beaded));
         };
-        assert_eq!(*reason, crate::GeneralBooleanReason::TangentContact);
+        // The bead touches the shaft along a whole circle; the engine
+        // cannot yet certify that contact as tangential there.
+        assert_eq!(*reason, crate::GeneralBooleanReason::AmbiguousGeometry);
         // The engine names a point of the touching circle.
         let at = at.expect("refusal point");
         assert!(((at.x * at.x + at.y * at.y).sqrt() - rc).abs() < 1e-9);

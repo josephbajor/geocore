@@ -11,7 +11,7 @@
 use core::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Maximum number of distinct unknowns one constraint row may touch.
-pub(crate) const SLOTS: usize = 8;
+pub(crate) const SLOTS: usize = 16;
 
 /// A value with its gradient over local slots.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +65,22 @@ impl Dual {
         } else {
             Self::constant(0.0)
         }
+    }
+
+    /// `atan2(self, x)` in `(-π, π]` through the kernel's deterministic
+    /// `atan2`; the derivative is `(x dy - y dx) / (x² + y²)` (zero at the
+    /// origin).
+    pub(crate) fn atan2(self, x: Dual) -> Self {
+        let v = kcore::math::atan2(self.v, x.v);
+        let den = self.v * self.v + x.v * x.v;
+        if den <= 0.0 {
+            return Self::constant(v);
+        }
+        let mut g = [0.0; SLOTS];
+        for ((out, dy), dx) in g.iter_mut().zip(self.g).zip(x.g) {
+            *out = (x.v * dy - self.v * dx) / den;
+        }
+        Self { v, g }
     }
 
     /// Multiplication by a constant.

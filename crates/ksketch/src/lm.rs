@@ -1,0 +1,519 @@
+//! The Levenberg-Marquardt core shared by solving, continuation, and
+//! diagnosis: component decomposition, damped minimum-norm steps (dense QR
+//! for small components, an envelope Gram factorization for large ones),
+//! and residual shifts for homotopy continuation.
+
+use crate::linalg::min_norm_lstsq_counted;
+use crate::solve::{SolveOptions, SolveStatus, StallCause};
+use crate::sparse::{GramFactor, SparseRow, adjacency, rcm};
+use crate::system::{Group, Row, System};
+
+/// Components with more unknowns than this use the sparse step.
+pub(crate) const STEP_DENSE_LIMIT: usize = 64;
+
+/// Components with more unknowns than this use the sparse rank analysis.
+pub(crate) const DENSE_LIMIT: usize = 200;
+
+/// Relative pivot below which the sparse step drops a (dependent) row.
+const SPARSE_DROP_TOLERANCE: f64 = 1e-12;
+
+/// A pure Gauss-Newton step whose predicted decrease of `|F|^2` is at most
+/// this fraction of `|F|^2` (residual above tolerance) ends the solve as
+/// [`StallCause::NoDescent`].
+const STATIONARY_DECREASE: f64 = 1e-10;
+
+/// Internal outcome of one system solve.
+#[derive(Debug, Clone)]
+pub(crate) struct Outcome {
+    pub(crate) x: Vec<f64>,
+    pub(crate) status: SolveStatus,
+    pub(crate) iterations: usize,
+    pub(crate) max_residual: f64,
+    pub(crate) residual_norm: f64,
+    /// Multiply-adds spent in step factorizations and solves.
+    pub(crate) ops: u64,
+    /// Continuation substeps (1 for a direct solve).
+    pub(crate) substeps: usize,
+}
+
+/// Per-row residual offsets: the solved system is `F(x) - shift = 0`.
+/// Indexed by group, then row within the group; empty means no shift.
+pub(crate) type Shift = [[f64; 2]];
+
+/// Evaluates the active groups; `None` on non-finite data.
+pub(crate) fn eval_active(sys: &System, active: &[bool], x: &[f64]) -> Option<Vec<(usize, Row)>> {
+    eval_shifted(sys, active, x, &[])
+}
+
+fn eval_shifted(
+    sys: &System,
+    active: &[bool],
+    x: &[f64],
+    shift: &Shift,
+) -> Option<Vec<(usize, Row)>> {
+    let mut rows = Vec::new();
+    let mut scratch = Vec::new();
+    for (gi, group) in sys.groups.iter().enumerate() {
+        if !active.get(gi).copied().unwrap_or(false) {
+            continue;
+        }
+        scratch.clear();
+        if !sys.eval_group(group, x, &mut scratch) {
+            return None;
+        }
+        apply_shift(&mut scratch, shift.get(gi));
+        rows.extend(scratch.iter().map(|r| (gi, *r)));
+    }
+    Some(rows)
+}
+
+fn apply_shift(rows: &mut [Row], shift: Option<&[f64; 2]>) {
+    if let Some(s) = shift {
+        for (row, offset) in rows.iter_mut().zip(s) {
+            row.value -= offset;
+        }
+    }
+}
+
+fn residual_stats(rows: &[(usize, Row)]) -> (f64, f64) {
+    let max = rows.iter().fold(0.0_f64, |m, (_, r)| m.max(r.value.abs()));
+    let sum: f64 = rows.iter().map(|(_, r)| r.value * r.value).sum();
+    (max, sum.sqrt())
+}
+
+fn find(parent: &mut [usize], mut i: usize) -> usize {
+    while let Some(&p) = parent.get(i) {
+        if p == i {
+            break;
+        }
+        let grand = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(i) {
+            *slot = grand;
+        }
+        i = grand;
+    }
+    i
+}
+
+/// Connected components: lists of (group indices, sorted var indices),
+/// ordered by smallest var index.
+pub(crate) fn components(
+    sys: &System,
+    active: &[bool],
+    rows: &[(usize, Row)],
+) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let n = sys.x0.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for (_, row) in rows {
+        let vars = row.vars.get(..row.n).unwrap_or(&[]);
+        if let Some(&first) = vars.first() {
+            for &v in vars.iter().skip(1) {
+                let (a, b) = (find(&mut parent, first), find(&mut parent, v));
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                if let Some(slot) = parent.get_mut(hi) {
+                    *slot = lo;
+                }
+            }
+        }
+    }
+    let mut group_root: Vec<Option<usize>> = vec![None; sys.groups.len()];
+    let mut used = vec![false; n];
+    for (gi, row) in rows {
+        if let Some(&v) = row.vars.get(..row.n).and_then(|s| s.first()) {
+            let root = find(&mut parent, v);
+            if let Some(slot) = group_root.get_mut(*gi) {
+                *slot = Some(root);
+            }
+            for &var in row.vars.get(..row.n).unwrap_or(&[]) {
+                if let Some(u) = used.get_mut(var) {
+                    *u = true;
+                }
+            }
+        }
+    }
+    // Component slot per root, in order of the smallest var.
+    let mut slot_of_root: Vec<Option<usize>> = vec![None; n];
+    let mut out: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for var in 0..n {
+        if !used.get(var).copied().unwrap_or(false) {
+            continue;
+        }
+        let root = find(&mut parent, var);
+        let slot = match slot_of_root.get(root).copied().flatten() {
+            Some(slot) => slot,
+            None => {
+                out.push((Vec::new(), Vec::new()));
+                if let Some(entry) = slot_of_root.get_mut(root) {
+                    *entry = Some(out.len() - 1);
+                }
+                out.len() - 1
+            }
+        };
+        if let Some((_, vars)) = out.get_mut(slot) {
+            vars.push(var);
+        }
+    }
+    for (gi, root) in group_root.iter().enumerate() {
+        if !active.get(gi).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some(root) = root
+            && let Some(slot) = slot_of_root.get(*root).copied().flatten()
+            && let Some((groups, _)) = out.get_mut(slot)
+        {
+            groups.push(gi);
+        }
+    }
+    out
+}
+
+/// Solves `F(x) - shift = 0` over the active groups from `x0`. Unknowns
+/// outside any unsatisfied component are returned bit-identical. With
+/// `keep_going`, every component is attempted even after one fails (the
+/// returned `x` is then the last iterate of each component).
+pub(crate) fn solve_system(
+    sys: &System,
+    active: &[bool],
+    x0: &[f64],
+    weights: Option<&[f64]>,
+    opts: &SolveOptions,
+    shift: &Shift,
+    keep_going: bool,
+) -> Outcome {
+    let tol = opts.residual_tolerance * sys.scale;
+    let fail = |cause, x: &[f64], iterations| Outcome {
+        x: x.to_vec(),
+        status: SolveStatus::NotConverged { cause },
+        iterations,
+        max_residual: f64::INFINITY,
+        residual_norm: f64::INFINITY,
+        ops: 0,
+        substeps: 1,
+    };
+    let Some(rows) = eval_shifted(sys, active, x0, shift) else {
+        return fail(StallCause::NonFinite, x0, 0);
+    };
+    // Rows without unknowns are constant: they either hold or never will.
+    if rows.iter().any(|(_, r)| r.n == 0 && r.value.abs() > tol) {
+        let (max, norm) = residual_stats(&rows);
+        let mut out = fail(StallCause::NoDescent, x0, 0);
+        (out.max_residual, out.residual_norm) = (max, norm);
+        return out;
+    }
+    let mut x = x0.to_vec();
+    let mut iterations = 0;
+    let mut ops = 0;
+    let mut status = SolveStatus::Solved;
+    for (groups, vars) in components(sys, active, &rows) {
+        let satisfied = rows
+            .iter()
+            .filter(|(gi, _)| groups.binary_search(gi).is_ok())
+            .all(|(_, r)| r.value.abs() <= tol);
+        if satisfied {
+            continue;
+        }
+        let comp = Component {
+            sys,
+            groups: &groups,
+            vars: &vars,
+            weights,
+            tol,
+            shift,
+        };
+        let (result, used, spent) = comp.run(&mut x, opts.max_iterations);
+        iterations += used;
+        ops += spent;
+        if let Err(cause) = result {
+            if status == SolveStatus::Solved {
+                status = SolveStatus::NotConverged { cause };
+            }
+            if !keep_going {
+                break;
+            }
+        }
+    }
+    if status == SolveStatus::Solved && !radii_positive(sys, &x) {
+        status = SolveStatus::NotConverged {
+            cause: StallCause::NonPositiveRadius,
+        };
+    }
+    let (max_residual, residual_norm) = eval_shifted(sys, active, &x, shift)
+        .map(|r| residual_stats(&r))
+        .unwrap_or((f64::INFINITY, f64::INFINITY));
+    Outcome {
+        x,
+        status,
+        iterations,
+        max_residual,
+        residual_norm,
+        ops,
+        substeps: 1,
+    }
+}
+
+fn radii_positive(sys: &System, x: &[f64]) -> bool {
+    x.iter().skip(2 * sys.points.len()).all(|&r| r > 0.0)
+}
+
+struct Component<'a> {
+    sys: &'a System,
+    groups: &'a [usize],
+    vars: &'a [usize],
+    weights: Option<&'a [f64]>,
+    tol: f64,
+    shift: &'a Shift,
+}
+
+/// Residual vector and sparse Jacobian rows (local columns, unscaled) of
+/// one component.
+struct Linearization {
+    f: Vec<f64>,
+    rows: Vec<SparseRow>,
+}
+
+impl Linearization {
+    /// `|F|^2 - |F + J dx|^2`.
+    fn predicted_decrease(&self, dx: &[f64]) -> f64 {
+        let mut before = 0.0;
+        let mut after = 0.0;
+        for (fi, row) in self.f.iter().zip(&self.rows) {
+            let mut r = *fi;
+            for (c, v) in row.cols.iter().zip(&row.vals) {
+                r += v * dx.get(*c).copied().unwrap_or(0.0);
+            }
+            before += fi * fi;
+            after += r * r;
+        }
+        before - after
+    }
+}
+
+impl Linearization {
+    /// Whether `J^T F` vanishes relative to `|J|_F |F|` (a least-squares
+    /// stationary point).
+    fn stationary(&self, n: usize) -> bool {
+        let mut g = vec![0.0; n];
+        let mut jf = 0.0;
+        for (fi, row) in self.f.iter().zip(&self.rows) {
+            for (&c, v) in row.cols.iter().zip(&row.vals) {
+                if let Some(slot) = g.get_mut(c) {
+                    *slot += v * fi;
+                }
+            }
+            jf += row.norm2();
+        }
+        let f2: f64 = self.f.iter().map(|v| v * v).sum();
+        let g2: f64 = g.iter().map(|v| v * v).sum();
+        g2 <= STATIONARY_GRADIENT * STATIONARY_GRADIENT * jf * f2
+    }
+}
+
+/// Relative gradient `|J^T F| / (|J|_F |F|)` below which the sparse step
+/// treats an unsatisfied system as a least-squares stationary point.
+const STATIONARY_GRADIENT: f64 = 1e-9;
+
+/// Sparse structure of a component, fixed across iterations.
+struct Structure {
+    adj: Vec<Vec<usize>>,
+    order: Vec<usize>,
+}
+
+impl Component<'_> {
+    fn linearize(&self, x: &[f64]) -> Option<Linearization> {
+        let mut raw = Vec::new();
+        for &gi in self.groups {
+            let group: &Group = self.sys.groups.get(gi)?;
+            let start = raw.len();
+            if !self.sys.eval_group(group, x, &mut raw) {
+                return None;
+            }
+            apply_shift(raw.get_mut(start..)?, self.shift.get(gi));
+        }
+        let mut f = Vec::with_capacity(raw.len());
+        let mut rows = Vec::with_capacity(raw.len());
+        for row in &raw {
+            f.push(row.value);
+            let pairs = row
+                .vars
+                .iter()
+                .zip(row.grad)
+                .take(row.n)
+                .filter_map(|(var, g)| self.vars.binary_search(var).ok().map(|j| (j, g)))
+                .collect();
+            rows.push(SparseRow::from_pairs(pairs));
+        }
+        Some(Linearization { f, rows })
+    }
+
+    fn sqrt_weight(&self, j: usize) -> f64 {
+        let var = self.vars.get(j).copied().unwrap_or(usize::MAX);
+        self.weights
+            .and_then(|w| w.get(var))
+            .copied()
+            .unwrap_or(1.0)
+            .sqrt()
+    }
+
+    /// Rows with columns divided by the square-root weights.
+    fn scaled_rows(&self, lin: &Linearization) -> Vec<SparseRow> {
+        lin.rows
+            .iter()
+            .map(|r| SparseRow {
+                cols: r.cols.clone(),
+                vals: r
+                    .cols
+                    .iter()
+                    .zip(&r.vals)
+                    .map(|(&c, v)| v / self.sqrt_weight(c))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    fn step(
+        &self,
+        lin: &Linearization,
+        lambda: f64,
+        structure: Option<&Structure>,
+        ops: &mut u64,
+    ) -> Vec<f64> {
+        let n = self.vars.len();
+        let scaled = self.scaled_rows(lin);
+        let dz = match structure {
+            Some(st) => {
+                // Dual form: dz = A^T (A A^T + lambda I)^-1 (-F), the
+                // minimum-norm step when lambda = 0 (dependent rows dropped).
+                let mut factor = GramFactor::new(
+                    &scaled,
+                    st.order.clone(),
+                    &st.adj,
+                    lambda,
+                    SPARSE_DROP_TOLERANCE,
+                );
+                let b: Vec<f64> = lin.f.iter().map(|v| -v).collect();
+                let y = factor.solve(&b);
+                *ops += factor.ops;
+                let mut dz = vec![0.0; n];
+                for (row, yi) in scaled.iter().zip(&y) {
+                    for (&c, v) in row.cols.iter().zip(&row.vals) {
+                        if let Some(slot) = dz.get_mut(c) {
+                            *slot += v * yi;
+                        }
+                    }
+                    *ops += row.cols.len() as u64;
+                }
+                dz
+            }
+            None => {
+                let m = lin.f.len();
+                let mut b: Vec<f64> = lin.f.iter().map(|v| -v).collect();
+                let mut cols = vec![vec![0.0; m]; n];
+                for (i, row) in scaled.iter().enumerate() {
+                    for (&c, v) in row.cols.iter().zip(&row.vals) {
+                        if let Some(entry) = cols.get_mut(c).and_then(|col| col.get_mut(i)) {
+                            *entry = *v;
+                        }
+                    }
+                }
+                if lambda > 0.0 {
+                    let sl = lambda.sqrt();
+                    for (j, col) in cols.iter_mut().enumerate() {
+                        col.resize(m + n, 0.0);
+                        if let Some(entry) = col.get_mut(m + j) {
+                            *entry = sl;
+                        }
+                    }
+                    b.resize(m + n, 0.0);
+                }
+                let (dz, _, spent) = min_norm_lstsq_counted(&cols, &b);
+                *ops += spent;
+                dz
+            }
+        };
+        dz.iter()
+            .enumerate()
+            .map(|(j, v)| v / self.sqrt_weight(j))
+            .collect()
+    }
+
+    /// Runs LM in place on `x`; returns the result, steps used, and ops.
+    fn run(&self, x: &mut [f64], max_iterations: usize) -> (Result<(), StallCause>, usize, u64) {
+        let Some(mut lin) = self.linearize(x) else {
+            return (Err(StallCause::NonFinite), 0, 0);
+        };
+        let structure = (self.vars.len() > STEP_DENSE_LIMIT).then(|| {
+            let adj = adjacency(&lin.rows, None);
+            let order = rcm(&adj);
+            Structure { adj, order }
+        });
+        let mut ops = 0;
+        let mut cost: f64 = lin.f.iter().map(|v| v * v).sum();
+        let mut lambda = 0.0;
+        let mut col_norms = vec![0.0; self.vars.len()];
+        for row in &lin.rows {
+            for (&c, v) in row.cols.iter().zip(&row.vals) {
+                let sw = self.sqrt_weight(c);
+                if let Some(slot) = col_norms.get_mut(c) {
+                    *slot += (v / sw) * (v / sw);
+                }
+            }
+        }
+        let max_col = col_norms.iter().copied().fold(0.0_f64, f64::max);
+        let lambda0 = 1e-3 * max_col;
+        let lambda_max = lambda0 * 1e8;
+        let mut used = 0;
+        loop {
+            if lin.f.iter().all(|v| v.abs() <= self.tol) {
+                return (Ok(()), used, ops);
+            }
+            if lambda0 <= 0.0 {
+                return (Err(StallCause::NoDescent), used, ops);
+            }
+            if used >= max_iterations {
+                return (Err(StallCause::IterationLimit), used, ops);
+            }
+            used += 1;
+            let dx = self.step(&lin, lambda, structure.as_ref(), &mut ops);
+            if lambda == 0.0 && lin.predicted_decrease(&dx) <= STATIONARY_DECREASE * cost {
+                // Gauss-Newton predicts no progress with the residual above
+                // tolerance. The dense step is a least-squares step, so this
+                // is a least-squares minimum of an unsatisfiable system; the
+                // sparse step ignores dropped (dependent) rows, so it only
+                // stops at a stationary point and otherwise damps.
+                if structure.is_none() || lin.stationary(self.vars.len()) {
+                    return (Err(StallCause::NoDescent), used, ops);
+                }
+                lambda = lambda0;
+                continue;
+            }
+            let mut trial = x.to_vec();
+            for (&var, d) in self.vars.iter().zip(&dx) {
+                if let Some(slot) = trial.get_mut(var) {
+                    *slot += d;
+                }
+            }
+            let accepted = self.linearize(&trial).and_then(|next| {
+                let next_cost: f64 = next.f.iter().map(|v| v * v).sum();
+                (next_cost < cost).then_some((next, next_cost))
+            });
+            match accepted {
+                Some((next, next_cost)) => {
+                    x.copy_from_slice(&trial);
+                    lin = next;
+                    cost = next_cost;
+                    lambda = if lambda <= lambda0 { 0.0 } else { lambda * 0.1 };
+                }
+                None => {
+                    lambda = if lambda == 0.0 {
+                        lambda0
+                    } else {
+                        lambda * 10.0
+                    };
+                    if lambda > lambda_max {
+                        return (Err(StallCause::NoDescent), used, ops);
+                    }
+                }
+            }
+        }
+    }
+}

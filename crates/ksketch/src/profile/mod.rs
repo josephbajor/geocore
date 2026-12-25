@@ -4,8 +4,13 @@
 //!
 //! * Only non-construction lines, arcs, and circles participate, at their
 //!   current (normally just-solved) coordinates.
-//! * Tolerance: `tol = PROFILE_TOLERANCE * S`, `S` the extent of the
-//!   participating geometry (floored at `1e-6`).
+//! * Tolerance: `tol = t * S`, `S` the extent of the participating geometry
+//!   (floored at `1e-6`) and `t` the relative tolerance of
+//!   [`ProfileOptions`] (default [`PROFILE_TOLERANCE`], admissible range
+//!   [`ProfileOptions::MIN_RELATIVE_TOLERANCE`]..=
+//!   [`ProfileOptions::MAX_RELATIVE_TOLERANCE`], else
+//!   [`ProfileError::InvalidTolerance`]). Every geometric decision below
+//!   compares a closed-form distance with `tol`; nothing else is tuned.
 //! * Junctions: endpoint point ids are merged by a union-find, first
 //!   topologically (identical [`PointId`], or a [`Constraint::Coincident`]
 //!   between the two points), then geometrically (endpoints within `tol`).
@@ -13,12 +18,23 @@
 //!   consecutive segments share bit-identical end/start points.
 //! * Every junction must have exactly two profile edges (else
 //!   [`ProfileError::OpenChain`] / [`ProfileError::Branching`], reported for
-//!   the first offending junction by smallest point id).
-//! * No two segments may cross, overlap, or touch except at shared
-//!   junctions ([`ProfileError::Crossing`]). Line/line tests use the exact
-//!   `orient2d` predicate on junction coordinates plus a `tol` proximity
-//!   test; line/arc and arc/arc tests are closed-form with `tol`
-//!   (tangential touching away from a shared junction is a conflict).
+//!   the first offending junction by smallest point id;
+//!   [`Sketch::junction_entities`] lists the edges there).
+//! * Contacts: for each pair of segments, the closest pairs of points are
+//!   enumerated in closed form (piece ends against the other piece, carrier
+//!   intersections and carrier normal pairs on both pieces, membership
+//!   decided without tolerance). A pair within `tol` is ignored when it is
+//!   a shared junction seen through the tolerance band: both sub-segments
+//!   from the junction to the pair stay within `tol` of the other
+//!   segment's carrier (this covers transversal corners, G1 line/arc and
+//!   arc/arc joins, and tangent cusps alike; it never applies at an
+//!   unshared end). Any other pair within `tol` is a conflict:
+//!   [`ProfileError::Crossing`] when it is a carrier intersection with
+//!   crossing depth above `tol` clear of every segment end (line/line by
+//!   the exact `orient2d` predicate), or when two segments share a carrier
+//!   over a length above `tol`; otherwise [`ProfileError::NearContact`]
+//!   (touching, or a near-contact that neither provably crosses nor
+//!   provably separates).
 //! * Orientation uses the exact-formula signed area (shoelace chords plus
 //!   circular-segment terms); a loop with `|area| <= tol * S` is
 //!   [`ProfileError::Degenerate`].
@@ -31,16 +47,47 @@
 //!   start, and keep that edge first after orientation. Profiles and holes
 //!   are listed in discovery order.
 
+mod contact;
 mod geom;
 
 use crate::constraint::Constraint;
 use crate::error::ProfileError;
 use crate::id::{ArcId, CircleId, LineId, PointId};
 use crate::sketch::Sketch;
+use contact::Contact;
 use geom::{Pt, Seg, Shape};
 
-/// Relative tolerance of profile extraction (see the module docs).
+/// Default relative tolerance of profile extraction (see the module docs).
 pub const PROFILE_TOLERANCE: f64 = 1e-9;
+
+/// Options of [`Sketch::profiles_with`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileOptions {
+    /// Tolerance relative to the extent `S` of the profile geometry; the
+    /// absolute tolerance is `relative_tolerance * S`.
+    pub relative_tolerance: f64,
+}
+
+impl ProfileOptions {
+    /// Smallest admissible [`ProfileOptions::relative_tolerance`].
+    pub const MIN_RELATIVE_TOLERANCE: f64 = f64::EPSILON;
+    /// Largest admissible [`ProfileOptions::relative_tolerance`].
+    pub const MAX_RELATIVE_TOLERANCE: f64 = 1e-2;
+
+    /// Options with the given relative tolerance.
+    #[must_use]
+    pub const fn with_relative_tolerance(relative_tolerance: f64) -> Self {
+        Self { relative_tolerance }
+    }
+}
+
+impl Default for ProfileOptions {
+    fn default() -> Self {
+        Self {
+            relative_tolerance: PROFILE_TOLERANCE,
+        }
+    }
+}
 
 /// The sketch entity a profile segment came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -144,15 +191,64 @@ struct Extractor<'a> {
 }
 
 impl Sketch {
-    /// Extracts closed profiles from the non-construction geometry.
+    /// Extracts closed profiles from the non-construction geometry with the
+    /// default [`ProfileOptions`].
     pub fn profiles(&self) -> Result<Vec<Profile>, ProfileError> {
-        let scale = self.profile_scale();
-        let ex = Extractor {
-            sketch: self,
-            tol: PROFILE_TOLERANCE * scale,
-            scale,
+        self.profiles_with(&ProfileOptions::default())
+    }
+
+    /// Extracts closed profiles with explicit options (see the module
+    /// docs for the rules).
+    pub fn profiles_with(&self, options: &ProfileOptions) -> Result<Vec<Profile>, ProfileError> {
+        self.extractor(options)?.run()
+    }
+
+    /// The profile entities (non-construction lines and arcs, by id) whose
+    /// ends lie on the junction containing `point`, under the junction rules
+    /// of [`Sketch::profiles_with`]. Names the edges behind
+    /// [`ProfileError::OpenChain`] and [`ProfileError::Branching`]; empty
+    /// when `point` is not a profile end or the options are invalid.
+    #[must_use]
+    pub fn junction_entities(
+        &self,
+        point: PointId,
+        options: &ProfileOptions,
+    ) -> Vec<ProfileSource> {
+        let Ok(ex) = self.extractor(options) else {
+            return Vec::new();
         };
-        ex.run()
+        let Ok(edges) = ex.edges(false) else {
+            return Vec::new();
+        };
+        let (ends, ids, mut parent) = ex.junctions(&edges);
+        let Ok(index) = ids.binary_search(&point) else {
+            return Vec::new();
+        };
+        let root = find(&mut parent, index);
+        let mut out: Vec<ProfileSource> = edges
+            .iter()
+            .zip(&ends)
+            .filter(|(_, ends)| ends.0 == root || ends.1 == root)
+            .map(|(e, _)| e.source)
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn extractor(&self, options: &ProfileOptions) -> Result<Extractor<'_>, ProfileError> {
+        let t = options.relative_tolerance;
+        if !(ProfileOptions::MIN_RELATIVE_TOLERANCE..=ProfileOptions::MAX_RELATIVE_TOLERANCE)
+            .contains(&t)
+        {
+            return Err(ProfileError::InvalidTolerance { value: t });
+        }
+        let scale = self.profile_scale();
+        Ok(Extractor {
+            sketch: self,
+            tol: t * scale,
+            scale,
+        })
     }
 
     fn profile_scale(&self) -> f64 {
@@ -194,11 +290,13 @@ impl Extractor<'_> {
             .unwrap_or([f64::NAN, f64::NAN])
     }
 
-    fn edges(&self) -> Result<Vec<Edge>, ProfileError> {
+    /// Profile edges; with `validate`, degenerate and unsolved entities are
+    /// refused.
+    fn edges(&self, validate: bool) -> Result<Vec<Edge>, ProfileError> {
         let mut edges = Vec::new();
         for (id, l) in self.sketch.lines().filter(|(_, l)| !l.construction) {
             let source = ProfileSource::Line(id);
-            if geom::dist(self.pt(l.start), self.pt(l.end)) <= self.tol {
+            if validate && geom::dist(self.pt(l.start), self.pt(l.end)) <= self.tol {
                 return Err(ProfileError::Degenerate { source });
             }
             edges.push(Edge {
@@ -212,11 +310,11 @@ impl Extractor<'_> {
             let source = ProfileSource::Arc(id);
             let c = self.pt(a.center);
             let r = geom::dist(self.pt(a.start), c);
-            if r.is_nan() || r <= self.tol {
+            if validate && (r.is_nan() || r <= self.tol) {
                 return Err(ProfileError::Degenerate { source });
             }
             let drift = (geom::dist(self.pt(a.end), c) - r).abs();
-            if drift.is_nan() || drift > self.tol {
+            if validate && (drift.is_nan() || drift > self.tol) {
                 return Err(ProfileError::InconsistentArc { arc: id });
             }
             edges.push(Edge {
@@ -229,8 +327,10 @@ impl Extractor<'_> {
         Ok(edges)
     }
 
-    /// Junction index per edge end, plus junction representative points.
-    fn junctions(&self, edges: &[Edge]) -> (Vec<(usize, usize)>, Vec<PointId>) {
+    /// Junction index per edge end, plus the sorted end point ids (a
+    /// junction's index is that of its smallest point id) and the merged
+    /// union-find forest over them.
+    fn junctions(&self, edges: &[Edge]) -> (Vec<(usize, usize)>, Vec<PointId>, Vec<usize>) {
         let mut ids: Vec<PointId> = edges.iter().flat_map(|e| [e.start, e.end]).collect();
         ids.sort();
         ids.dedup();
@@ -263,12 +363,12 @@ impl Extractor<'_> {
                 )
             })
             .collect();
-        (ends, ids)
+        (ends, ids, parent)
     }
 
     fn run(&self) -> Result<Vec<Profile>, ProfileError> {
-        let edges = self.edges()?;
-        let (ends, ids) = self.junctions(&edges);
+        let edges = self.edges(true)?;
+        let (ends, ids, _) = self.junctions(&edges);
         let rep = |j: usize| ids.get(j).copied().unwrap_or(PointId::from_raw(0));
         let mut incident: Vec<Vec<usize>> = vec![Vec::new(); ids.len()];
         for (e, &(a, b)) in ends.iter().enumerate() {
@@ -385,14 +485,20 @@ impl Extractor<'_> {
         let all: Vec<&Seg> = loops.iter().flatten().collect();
         for (i, a) in all.iter().enumerate() {
             for b in all.iter().skip(i + 1) {
-                if geom::segments_conflict(a, b, self.tol) {
-                    let (first, second) = if a.source <= b.source {
-                        (a.source, b.source)
-                    } else {
-                        (b.source, a.source)
-                    };
-                    return Err(ProfileError::Crossing { first, second });
+                let contact = contact::classify(a, b, self.tol);
+                if contact == Contact::Clear {
+                    continue;
                 }
+                let (first, second) = if a.source <= b.source {
+                    (a.source, b.source)
+                } else {
+                    (b.source, a.source)
+                };
+                return Err(if contact == Contact::Crossing {
+                    ProfileError::Crossing { first, second }
+                } else {
+                    ProfileError::NearContact { first, second }
+                });
             }
         }
         Ok(())

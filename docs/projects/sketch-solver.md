@@ -4,8 +4,9 @@ Rung 3 ("Sketch to solid") of the critical path: a deterministic 2D
 parametric sketch, geometric constraint solver, and closed-profile
 extraction feeding extrude/revolve.
 
-Status: model, 26 constraint kinds, min-norm LM solver, rank diagnostics,
-dragging, and profile extraction landed; no downstream consumer yet.
+Status: 26 base + 7 extended constraint kinds, min-norm LM with sparse
+steps and homotopy continuation, rank-certified diagnosis, robust profile
+extraction; consumed by `kfeature` sketch features.
 
 ## Contract — model
 
@@ -30,6 +31,15 @@ dragging, and profile extraction landed; no downstream consumer yet.
   otherwise distance form. The curve/curve contact form does not
   distinguish external from internal (nearest configuration kept).
 - Jacobians are forward-mode dual numbers over the same expression.
+- `ExtendedConstraint` (own enum so exhaustive `Constraint` matches keep
+  compiling; `Sketch::add_extended_constraint`, `any_constraint`,
+  `all_constraints`, `remove_any_constraint`, snapshot field
+  `extended_constraints`, shared id space): `PointOnArc` (span),
+  `PointOnSegment`, `ArcLength`, `EqualAngle`, `SignedDistancePointLine`,
+  `ParallelOffset`, `TangentLineCurveSided { side: LineSide }`.
+- Span constraints add one-sided hinge rows (zero with zero gradient while
+  satisfied). Contact-form tangencies use a half-angle residual with one
+  root, so `TangencyKind` and `LineSide` survive large changes.
 
 ## Contract — solver
 
@@ -41,26 +51,48 @@ dragging, and profile extraction landed; no downstream consumer yet.
 - `Solved` iff every `|r| <= residual_tolerance (1e-10) * S` and all radii
   are positive; otherwise `NotConverged { IterationLimit | NoDescent |
   NonFinite | NonPositiveRadius }` with the sketch bit-identical.
-- `drag` starts at the target with weight `DRAG_WEIGHT` on the dragged point.
-- Diagnostics: bisection over constraint prefixes for conflicts, then an
-  incremental Gram-Schmidt row basis (`RANK_TOLERANCE = 1e-7`) for rank,
-  DOF, redundant constraints, and `Fixed`/`Free` per point and per circle
-  radius (`Diagnostics::circles`).
+- `drag` weights the dragged point by `DRAG_WEIGHT` and moves its target
+  from the current position to the requested one.
+- Components above 64 unknowns take the min-norm step in dual form via an
+  envelope `L D L^T` of the row Gram matrix (RCM order, dependent rows
+  dropped); `SolveReport::factorization_ops` counts multiply-adds.
+- `SolveOptions::continuation` (default): homotopy `F(x) - (1-t) F(x0)`
+  with predictor/corrector substeps accepted only if converged, motion
+  `<= MAX_SUBSTEP_MOTION * S` and corrector `<= 2 x` predictor; halving
+  down to `MIN_SUBSTEP`, else `NotConverged`, sketch unchanged.
+- Diagnostics (`ksketch::diagnose` docs): rank analysis per component at
+  the least-squares point; a conflict needs a dependent row with
+  first-order inconsistency `|delta| > tol (1 + sum|c|)`; set-aside groups
+  are re-admitted if the rest solves with them. `conflict_sets` /
+  `redundancy_sets` give each verdict's circuit (`Dependency`);
+  `unsatisfied` lists stalls without a certificate; `entities` gives
+  `EntityFreedom { dof, directions }`. Dense Gram-Schmidt up to 200
+  unknowns (`RANK_TOLERANCE`), else envelope Gram factor + selected
+  inverse (`SPARSE_RANK_TOLERANCE`, `SPARSE_FREEDOM_TOLERANCE`).
 
 ## Contract — profiles
 
 - Non-construction lines/arcs/circles; junctions by union-find (same id,
   Coincident, then within `PROFILE_TOLERANCE (1e-9) * extent`).
-- Typed refusals: `OpenChain`, `Branching`, `Crossing` (exact `orient2d`
-  line/line; closed-form line/arc, arc/arc; touching counts), `Degenerate`,
-  `InconsistentArc`.
+- Tolerance `t * S` with `t = ProfileOptions::relative_tolerance` (default
+  `PROFILE_TOLERANCE`, range `MIN/MAX_RELATIVE_TOLERANCE`, else
+  `InvalidTolerance`); `profiles()` = `profiles_with(&default)`.
+- Contacts: closed-form candidate closest pairs (segment ends, carrier
+  roots, carrier normal pairs). A pair within tolerance is the shared
+  junction if both stretches from it stay within tolerance of the other
+  carrier (G1 joins, tangent cusps); never at unshared ends.
+- Typed refusals: `OpenChain`, `Branching` (edges via
+  `Sketch::junction_entities`), `Crossing` (root deeper than tol clear of
+  ends, exact `orient2d` line/line, shared-carrier overlap), `NearContact`
+  (touching or ambiguous within tol), `Degenerate`, `InconsistentArc`,
+  `InvalidTolerance`; `ProfileError::entities()` names the sources.
 - Outer loops CCW, holes CW (exact-formula signed area with segment terms);
   nesting by winding numbers with arc correction; an island in a hole starts
   a new profile. Consecutive segments share bit-identical endpoints.
 
 ## Evidence
 
-Unit tests in `cargo test -p ksketch` (lib target, < 1 s debug):
+Unit tests in `cargo test -p ksketch` (lib target, ~1 s debug):
 
 - Jacobians: `tests::jacobian::jacobian_matches_central_differences_for_every_constraint_kind`,
   `tests::jacobian::residuals_vanish_on_hand_built_satisfying_configurations`.
@@ -83,6 +115,21 @@ Unit tests in `cargo test -p ksketch` (lib target, < 1 s debug):
   `tests::solve::degenerate_direction_fails_closed_without_moving`,
   `tests::solve::already_satisfied_sketch_takes_no_steps_and_does_not_move`.
 - Determinism: `tests::solve::solving_is_bit_deterministic_and_survives_snapshot_rebuild`.
+- Extended kinds: `tests::constraints::*` (span clamping, segment
+  clamping, arc length, equal angle, signed distance and offset, sided
+  tangent picks the far tangent, contact tangency honours kind, id space
+  and snapshot round trip).
+- Continuation: `tests::continuation::four_bar_crank_jumps_track_the_assembly_branch`,
+  `impossible_dimension_fails_typed_and_leaves_the_sketch_unchanged`,
+  `drag_far_across_keeps_the_coupler_branch`,
+  `slider_crank_sweeps_keep_the_slider_side`,
+  `sided_tangent_slot_survives_length_jumps`,
+  `bracket_solves_identically_at_every_scale_and_through_width_jumps`.
+- Scale: `tests::scale::sparse_step_work_grows_linearly_with_chain_length`,
+  `tests::scale::two_thousand_unknowns_solve_and_diagnose`.
+- Certified diagnosis: `tests::freedom::*` (stall is not a conflict,
+  redundant vs conflicting with circuits, triangle-inequality minimal set,
+  entity freedom directions, sparse analysis verdicts at 248 unknowns).
 - Diagnostics: `tests::diagnose::dof_counts_match_hand_derivation`,
   `tests::diagnose::per_circle_radius_freedom`,
   `tests::diagnose::duplicate_horizontal_is_redundant_not_conflicting`,
@@ -95,20 +142,29 @@ Unit tests in `cargo test -p ksketch` (lib target, < 1 s debug):
   snapshot round trip, malformed snapshots).
 - Profiles: `tests::profile::*` (rectangle with hole, CW input, slot,
   D-shape, disjoint + island in hole, Coincident joins + construction,
-  typed rejections, unsolved arc).
+  typed rejections, unsolved arc, `solved_g1_slots_from_perturbed_starts`,
+  `s_curve_of_externally_tangent_arcs`,
+  `crescents_of_tangent_and_crossing_arcs`,
+  `tangent_cusp_at_a_junction_is_decided_by_separation`,
+  `nested_profiles_mixing_lines_and_arcs`,
+  `construction_geometry_overlapping_profiles_is_ignored`,
+  `near_miss_is_accepted_and_touching_is_refused_with_entities`,
+  `profiles_are_scale_invariant`, `options_and_junction_diagnostics`).
 - Crate doctest (rectangle, dimension edit, profile).
 
 ## Open items
 
-- "Conflicting" is solver-relative (a non-converging but satisfiable
-  addition is reported as conflicting); bisection assumes prefix
-  solvability is monotone.
-- Dense `O(m n^2)` QR per step; sparse factorization needed past a few
-  hundred unknowns.
-- Drag is a single solve from the target; no substepping for large jumps.
-- No ellipse/spline entities; no equal-angle, point-on-arc-span (only
-  carrier), or arc-length constraints.
-- Profile tolerance is a fixed relative constant; near-tangent contacts
-  within `PROFILE_TOLERANCE` of tangency are refused as touching.
-- No consumer yet: `kfeature` serialization and `kmodel` arc-profile
-  extrude/revolve are the next steps on rung 3/4.
+- Conflict verdicts are first-order at the reached least-squares point: a
+  satisfiable sketch stuck on a singular manifold (e.g. an exactly
+  collinear start) can still be reported conflicting.
+- Large-component (> 200 unknowns) rank and freedom use the Gram form,
+  which squares conditioning (looser tolerances); redundancy attribution
+  there follows canonical order with envelope cost, so hub-heavy sketches
+  approach dense cost. No rigid-cluster (DR-plan) decomposition.
+- Continuation guards branches by motion and contraction, not by a
+  certified path tracker; toggle (singular) positions may switch branch.
+- Hinge (span) rows may stop up to one step's overshoot inside the span.
+- `kfeature` does not yet serialize `ExtendedConstraint`s
+  (`SketchSnapshot::extended_constraints` is dropped on save).
+- No ellipse/spline entities. Profile tolerance is one relative band per
+  call; pairwise contact checks are `O(n^2)` over segments.

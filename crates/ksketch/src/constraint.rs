@@ -5,7 +5,7 @@
 //! be changed later with [`crate::Sketch::set_dimension`].
 
 use crate::entity::CurveId;
-use crate::id::{LineId, PointId};
+use crate::id::{ArcId, LineId, PointId};
 
 /// Which tangency a curve/curve tangent constraint enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -216,6 +216,226 @@ pub enum Constraint {
         /// Target diameter.
         value: f64,
     },
+}
+
+/// A side of a directed line (start toward end).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LineSide {
+    /// Counter-clockwise of the direction (positive signed distance).
+    Left,
+    /// Clockwise of the direction (negative signed distance).
+    Right,
+}
+
+impl LineSide {
+    /// `+1` for [`LineSide::Left`], `-1` for [`LineSide::Right`].
+    pub(crate) fn sign(self) -> f64 {
+        match self {
+            Self::Left => 1.0,
+            Self::Right => -1.0,
+        }
+    }
+}
+
+/// Constraint kinds beyond [`Constraint`].
+///
+/// They live in their own enum so that downstream code matching
+/// [`Constraint`] exhaustively keeps compiling; they are added with
+/// [`crate::Sketch::add_extended_constraint`], share the constraint id space,
+/// and are solved, diagnosed, and dimension-edited exactly like
+/// [`Constraint`]s. Residuals are documented in [`crate::residual`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExtendedConstraint {
+    /// A point lies on an arc's span: on its carrier circle and within its
+    /// counter-clockwise sweep from start to end (endpoints included).
+    PointOnArc {
+        /// The point.
+        point: PointId,
+        /// The arc.
+        arc: ArcId,
+    },
+    /// A point lies on a line segment between its endpoints (inclusive).
+    PointOnSegment {
+        /// The point.
+        point: PointId,
+        /// The line.
+        line: LineId,
+    },
+    /// Length of an arc: radius times its counter-clockwise sweep in
+    /// `(0, 2π]` (`value > 0`).
+    ArcLength {
+        /// The arc.
+        arc: ArcId,
+        /// Target length.
+        value: f64,
+    },
+    /// The counter-clockwise angle from `a` to `b` equals the one from `c`
+    /// to `d` (directed angles, modulo 2π).
+    EqualAngle {
+        /// First line of the first angle.
+        a: LineId,
+        /// Second line of the first angle.
+        b: LineId,
+        /// First line of the second angle.
+        c: LineId,
+        /// Second line of the second angle.
+        d: LineId,
+    },
+    /// Signed distance from a point to a line's carrier, positive on the
+    /// [`LineSide::Left`] of the line's direction (any finite value).
+    SignedDistancePointLine {
+        /// The point.
+        point: PointId,
+        /// The line.
+        line: LineId,
+        /// Target signed distance.
+        value: f64,
+    },
+    /// `b` is parallel to `a` and its carrier lies at signed distance
+    /// `value` to the left of `a`'s direction (any finite value).
+    ParallelOffset {
+        /// Reference line.
+        a: LineId,
+        /// Offset line.
+        b: LineId,
+        /// Signed offset.
+        value: f64,
+    },
+    /// A line's carrier is tangent to a circle or arc carrier, with the
+    /// curve's center on the given side of the directed line. Unlike
+    /// [`Constraint::TangentLineCurve`] the side is part of the equation, so
+    /// it survives dimension changes and large drags.
+    TangentLineCurveSided {
+        /// The line.
+        line: LineId,
+        /// The circle or arc.
+        curve: CurveId,
+        /// Side of the line the curve's center lies on.
+        side: LineSide,
+    },
+}
+
+/// Any constraint: a [`Constraint`] or an [`ExtendedConstraint`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnyConstraint {
+    /// A base constraint kind.
+    Base(Constraint),
+    /// An extended constraint kind.
+    Extended(ExtendedConstraint),
+}
+
+impl From<Constraint> for AnyConstraint {
+    fn from(c: Constraint) -> Self {
+        Self::Base(c)
+    }
+}
+
+impl From<ExtendedConstraint> for AnyConstraint {
+    fn from(c: ExtendedConstraint) -> Self {
+        Self::Extended(c)
+    }
+}
+
+impl ExtendedConstraint {
+    /// The dimension value of a dimensional constraint, `None` otherwise.
+    pub fn dimension(&self) -> Option<f64> {
+        match *self {
+            Self::ArcLength { value, .. }
+            | Self::SignedDistancePointLine { value, .. }
+            | Self::ParallelOffset { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    fn value_range(&self) -> Option<ValueRange> {
+        match self {
+            Self::ArcLength { .. } => Some(ValueRange::Positive),
+            Self::SignedDistancePointLine { .. } | Self::ParallelOffset { .. } => {
+                Some(ValueRange::Finite)
+            }
+            _ => None,
+        }
+    }
+
+    fn with_dimension(&self, new: f64) -> Option<Self> {
+        let mut out = *self;
+        match &mut out {
+            Self::ArcLength { value, .. }
+            | Self::SignedDistancePointLine { value, .. }
+            | Self::ParallelOffset { value, .. } => *value = new,
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    fn references(&self) -> References {
+        let mut r = References::default();
+        match *self {
+            Self::PointOnArc { point, arc } => {
+                r.points = vec![point];
+                r.curves = vec![CurveId::Arc(arc)];
+            }
+            Self::PointOnSegment { point, line }
+            | Self::SignedDistancePointLine { point, line, .. } => {
+                r.points = vec![point];
+                r.lines = vec![line];
+            }
+            Self::ArcLength { arc, .. } => r.curves = vec![CurveId::Arc(arc)],
+            Self::EqualAngle { a, b, c, d } => r.lines = vec![a, b, c, d],
+            Self::ParallelOffset { a, b, .. } => r.lines = vec![a, b],
+            Self::TangentLineCurveSided { line, curve, .. } => {
+                r.lines = vec![line];
+                r.curves = vec![curve];
+            }
+        }
+        r
+    }
+}
+
+impl AnyConstraint {
+    /// The dimension value of a dimensional constraint, `None` otherwise.
+    pub fn dimension(&self) -> Option<f64> {
+        match self {
+            Self::Base(c) => c.dimension(),
+            Self::Extended(c) => c.dimension(),
+        }
+    }
+
+    pub(crate) fn value_range(&self) -> Option<ValueRange> {
+        match self {
+            Self::Base(c) => c.value_range(),
+            Self::Extended(c) => c.value_range(),
+        }
+    }
+
+    pub(crate) fn with_dimension(&self, new: f64) -> Option<Self> {
+        match self {
+            Self::Base(c) => c.with_dimension(new).map(Self::Base),
+            Self::Extended(c) => c.with_dimension(new).map(Self::Extended),
+        }
+    }
+
+    /// Whether the dimension is a length (used for the solver's scale).
+    pub(crate) fn length_dimension(&self) -> Option<f64> {
+        match self {
+            Self::Base(c) => c.length_dimension(),
+            Self::Extended(c) => c.dimension().map(f64::abs),
+        }
+    }
+
+    pub(crate) fn references(&self) -> References {
+        match self {
+            Self::Base(c) => c.references(),
+            Self::Extended(c) => c.references(),
+        }
+    }
+
+    pub(crate) fn fixed_coordinates_finite(&self) -> bool {
+        match self {
+            Self::Base(c) => c.fixed_coordinates_finite(),
+            Self::Extended(_) => true,
+        }
+    }
 }
 
 /// The admissible range of a dimension value.

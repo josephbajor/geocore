@@ -29,6 +29,8 @@ pub mod error_code {
     pub const NOT_DIMENSIONAL: ErrorCode = known_error_code("ksketch.edit.not-dimensional");
     /// A point is still used by a line, circle, or arc.
     pub const POINT_IN_USE: ErrorCode = known_error_code("ksketch.edit.point-in-use");
+    /// A [`crate::Constraint`]-only operation named an extended constraint.
+    pub const EXTENDED_CONSTRAINT: ErrorCode = known_error_code("ksketch.edit.extended-constraint");
     /// The per-kind id space is exhausted.
     pub const ID_SPACE_EXHAUSTED: ErrorCode = known_error_code("ksketch.limit.id-space");
     /// A snapshot is not a valid sketch description.
@@ -43,6 +45,11 @@ pub mod error_code {
     pub const DEGENERATE_ENTITY: ErrorCode = known_error_code("ksketch.profile.degenerate");
     /// An arc's end point is not on its carrier circle (sketch not solved).
     pub const INCONSISTENT_ARC: ErrorCode = known_error_code("ksketch.profile.inconsistent-arc");
+    /// Two profile segments come within tolerance away from shared
+    /// junctions without provably crossing (touching or ambiguous).
+    pub const NEAR_CONTACT: ErrorCode = known_error_code("ksketch.profile.near-contact");
+    /// The profile options' relative tolerance is outside its range.
+    pub const INVALID_TOLERANCE: ErrorCode = known_error_code("ksketch.profile.invalid-tolerance");
 
     /// Every code owned by this crate, in deterministic order.
     pub const ALL: &[ErrorCode] = &[
@@ -51,6 +58,7 @@ pub mod error_code {
         DEGENERATE_REFERENCE,
         NOT_DIMENSIONAL,
         POINT_IN_USE,
+        EXTENDED_CONSTRAINT,
         ID_SPACE_EXHAUSTED,
         INVALID_SNAPSHOT,
         OPEN_CHAIN,
@@ -58,6 +66,8 @@ pub mod error_code {
         CROSSING,
         DEGENERATE_ENTITY,
         INCONSISTENT_ARC,
+        NEAR_CONTACT,
+        INVALID_TOLERANCE,
     ];
 }
 
@@ -88,6 +98,9 @@ pub enum SketchError {
     PointInUse(PointId),
     /// No more ids can be issued for this entity kind.
     IdSpaceExhausted,
+    /// The id names an [`crate::ExtendedConstraint`] but the operation only
+    /// handles [`crate::Constraint`]s (use the `any_constraint` variants).
+    ExtendedConstraint(ConstraintId),
     /// The snapshot has unordered, duplicate, or out-of-range ids.
     InvalidSnapshot,
 }
@@ -106,6 +119,7 @@ impl fmt::Display for SketchError {
             Self::PointInUse(id) => write!(f, "point {id} is used by a curve"),
             Self::IdSpaceExhausted => f.write_str("id space exhausted"),
             Self::InvalidSnapshot => f.write_str("invalid sketch snapshot"),
+            Self::ExtendedConstraint(id) => write!(f, "constraint {id} is an extended constraint"),
         }
     }
 }
@@ -133,6 +147,7 @@ impl ClassifiedError for SketchError {
             Self::PointInUse(_) => error_code::POINT_IN_USE,
             Self::IdSpaceExhausted => error_code::ID_SPACE_EXHAUSTED,
             Self::InvalidSnapshot => error_code::INVALID_SNAPSHOT,
+            Self::ExtendedConstraint(_) => error_code::EXTENDED_CONSTRAINT,
         }
     }
 }
@@ -170,6 +185,41 @@ pub enum ProfileError {
         /// The arc.
         arc: ArcId,
     },
+    /// Two segments come within tolerance of each other away from their
+    /// shared junctions without provably crossing: tangential touching, or
+    /// a near-contact that neither provably crosses nor provably separates.
+    NearContact {
+        /// First offending entity (smaller in profile edge order).
+        first: ProfileSource,
+        /// Second offending entity.
+        second: ProfileSource,
+    },
+    /// [`crate::ProfileOptions::relative_tolerance`] is non-finite or
+    /// outside its admissible range.
+    InvalidTolerance {
+        /// The rejected relative tolerance.
+        value: f64,
+    },
+}
+
+impl ProfileError {
+    /// The sketch entities this error names, in profile edge order (empty
+    /// for [`ProfileError::OpenChain`], [`ProfileError::Branching`], which
+    /// name a point: see [`crate::Sketch::junction_entities`], and for
+    /// [`ProfileError::InvalidTolerance`]).
+    #[must_use]
+    pub fn entities(&self) -> Vec<ProfileSource> {
+        match *self {
+            Self::Crossing { first, second } | Self::NearContact { first, second } => {
+                vec![first, second]
+            }
+            Self::Degenerate { source } => vec![source],
+            Self::InconsistentArc { arc } => vec![ProfileSource::Arc(arc)],
+            Self::OpenChain { .. } | Self::Branching { .. } | Self::InvalidTolerance { .. } => {
+                Vec::new()
+            }
+        }
+    }
 }
 
 impl fmt::Display for ProfileError {
@@ -182,6 +232,13 @@ impl fmt::Display for ProfileError {
             }
             Self::Degenerate { source } => write!(f, "degenerate profile entity {source:?}"),
             Self::InconsistentArc { arc } => write!(f, "arc {arc} is not on its circle"),
+            Self::NearContact { first, second } => write!(
+                f,
+                "profile segments {first:?} and {second:?} touch within tolerance"
+            ),
+            Self::InvalidTolerance { value } => {
+                write!(f, "invalid profile tolerance {value}")
+            }
         }
     }
 }
@@ -200,6 +257,8 @@ impl ClassifiedError for ProfileError {
             Self::Crossing { .. } => error_code::CROSSING,
             Self::Degenerate { .. } => error_code::DEGENERATE_ENTITY,
             Self::InconsistentArc { .. } => error_code::INCONSISTENT_ARC,
+            Self::NearContact { .. } => error_code::NEAR_CONTACT,
+            Self::InvalidTolerance { .. } => error_code::INVALID_TOLERANCE,
         }
     }
 }

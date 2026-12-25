@@ -3,11 +3,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 
+mod constraints;
+mod continuation;
 mod diagnose;
+mod freedom;
 mod jacobian;
 mod linalg;
 mod model;
 mod profile;
+mod scale;
 mod solve;
 
 use crate::{LineId, PointId, Sketch, SolveOptions, SolveReport, SolveStatus};

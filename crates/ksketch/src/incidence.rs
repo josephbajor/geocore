@@ -9,7 +9,7 @@
 //! double root (the residual is quadratic in the contact position, which
 //! both degrades accuracy to `sqrt(tol)` and hides a rank).
 
-use crate::constraint::Constraint;
+use crate::constraint::{AnyConstraint, Constraint, ExtendedConstraint};
 use crate::entity::CurveId;
 use crate::id::PointId;
 use crate::sketch::Sketch;
@@ -39,9 +39,15 @@ impl Incidence {
             on.push((inc.root(arc.start), CurveId::Arc(id)));
             on.push((inc.root(arc.end), CurveId::Arc(id)));
         }
-        for (_, c) in sketch.constraints() {
-            if let Constraint::PointOnCurve { point, curve } = c {
-                on.push((inc.root(point), curve));
+        for (_, c) in sketch.all_constraints() {
+            match c {
+                AnyConstraint::Base(Constraint::PointOnCurve { point, curve }) => {
+                    on.push((inc.root(point), curve));
+                }
+                AnyConstraint::Extended(ExtendedConstraint::PointOnArc { point, arc }) => {
+                    on.push((inc.root(point), CurveId::Arc(arc)));
+                }
+                _ => {}
             }
         }
         on.sort();

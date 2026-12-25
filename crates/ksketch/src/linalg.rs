@@ -66,8 +66,16 @@ impl Reflector {
 /// ([`STEP_RANK_TOLERANCE`]); `[R11 R12]` is then reduced by a second
 /// Householder QR of its transpose (complete orthogonal decomposition) and
 /// the minimum-norm solution is assembled.
+#[cfg(test)]
 pub fn min_norm_lstsq(columns: &[Vec<f64>], b: &[f64]) -> (Vec<f64>, usize) {
+    let (x, rank, _) = min_norm_lstsq_counted(columns, b);
+    (x, rank)
+}
+
+/// [`min_norm_lstsq`] that also returns its multiply-add count.
+pub(crate) fn min_norm_lstsq_counted(columns: &[Vec<f64>], b: &[f64]) -> (Vec<f64>, usize, u64) {
     let n = columns.len();
+    let mut ops: u64 = 0;
     let m = b.len();
     let mut a: Vec<Vec<f64>> = columns.to_vec();
     let mut rhs = b.to_vec();
@@ -87,6 +95,8 @@ pub fn min_norm_lstsq(columns: &[Vec<f64>], b: &[f64]) -> (Vec<f64>, usize) {
         if k == 0 {
             first_norm = best_norm;
         }
+        // Pivot search plus one reflector applied to the trailing block.
+        ops += 2 * ((n - k) * (m - k)) as u64;
         if best_norm <= 0.0 || best_norm <= STEP_RANK_TOLERANCE * first_norm {
             break;
         }
@@ -106,13 +116,14 @@ pub fn min_norm_lstsq(columns: &[Vec<f64>], b: &[f64]) -> (Vec<f64>, usize) {
         rank = k + 1;
     }
     let z = solve_trapezoid(&a, &rhs, rank);
+    ops += (rank * rank * n) as u64;
     let mut x = vec![0.0; n];
     for (k, &p) in perm.iter().enumerate() {
         if let (Some(slot), Some(&value)) = (x.get_mut(p), z.get(k)) {
             *slot = value;
         }
     }
-    (x, rank)
+    (x, rank, ops)
 }
 
 /// Minimum-norm solution of `T z = c`, `T = [R11 R12]` the first `rank` rows
@@ -173,11 +184,13 @@ pub const RANK_TOLERANCE: f64 = 1e-7;
 
 /// An orthonormal basis of a row space, grown one row at a time
 /// (modified Gram-Schmidt, applied twice for stability).
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct RowBasis {
     vectors: Vec<Vec<f64>>,
 }
 
+#[cfg(test)]
 impl RowBasis {
     /// Number of basis vectors (the rank so far).
     pub fn rank(&self) -> usize {
@@ -216,5 +229,64 @@ impl RowBasis {
         }
         self.vectors.push(r.iter().map(|v| v / nr).collect());
         true
+    }
+}
+
+/// An orthonormal row basis that also tracks how each basis vector is
+/// combined from the accepted rows, so a dependent row can be expressed
+/// through the accepted rows (its fundamental circuit).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TrackedBasis {
+    vectors: Vec<Vec<f64>>,
+    /// `trans[t][s]`: coefficient of accepted row `s` in basis vector `t`.
+    trans: Vec<Vec<f64>>,
+    accepted: usize,
+}
+
+impl TrackedBasis {
+    /// Number of basis vectors (the rank so far).
+    pub(crate) fn rank(&self) -> usize {
+        self.vectors.len()
+    }
+
+    /// Basis vectors (orthonormal).
+    pub(crate) fn vectors(&self) -> &[Vec<f64>] {
+        &self.vectors
+    }
+
+    /// Adds `row` if it raises the rank (relative tolerance `tol`) and
+    /// returns `None`; otherwise returns the coefficients `c` (over the
+    /// accepted rows, in acceptance order) with `row ~ sum c_s row_s`.
+    pub(crate) fn add(&mut self, row: &[f64], tol: f64) -> Option<Vec<f64>> {
+        let n0 = norm(row);
+        let mut r = row.to_vec();
+        let mut coef = vec![0.0; self.vectors.len()];
+        if n0 > 0.0 {
+            for _ in 0..2 {
+                for (b, c) in self.vectors.iter().zip(coef.iter_mut()) {
+                    let k = dot(b, &r);
+                    for (ri, bi) in r.iter_mut().zip(b) {
+                        *ri -= k * bi;
+                    }
+                    *c += k;
+                }
+            }
+        }
+        let mut combined = vec![0.0; self.accepted];
+        for (t, c) in self.trans.iter().zip(&coef) {
+            for (out, v) in combined.iter_mut().zip(t) {
+                *out += c * v;
+            }
+        }
+        let nr = norm(&r);
+        if n0 == 0.0 || nr <= tol * n0 {
+            return Some(combined);
+        }
+        let mut t: Vec<f64> = combined.iter().map(|v| -v / nr).collect();
+        t.push(1.0 / nr);
+        self.vectors.push(r.iter().map(|v| v / nr).collect());
+        self.trans.push(t);
+        self.accepted += 1;
+        None
     }
 }

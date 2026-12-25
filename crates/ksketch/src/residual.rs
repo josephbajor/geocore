@@ -21,7 +21,15 @@
 //! | Tangent(l, k) | `|d × (c - a)| / |d| - r` |
 //! | Tangent(l, k) at contact `t` | `d · (t - c) / |d|` (direction ⟂ radius at `t`) |
 //! | Tangent(k1, k2) | external `|c1 - c2| - (r1 + r2)`; internal `|c1 - c2| - |r1 - r2|` |
-//! | Tangent(k1, k2) at contact `t` | `(t - c1) × (t - c2) / sqrt(|t - c1| |t - c2|)` (centers and contact collinear) |
+//! | Tangent(k1, k2) at contact `t` | `H(u1, σ u2) / sqrt(|u1| |u2|)`, `ui = t - ci`, `σ = -1` external, `+1` internal |
+//! | TangentSided(l, k, side) | `d × (c - a) / |d| - σ r`, `σ = +1` left, `-1` right |
+//! | TangentSided(l, k, side) at contact `t` | `H(d, τ) / |d|`, `τ = σ (t - c)` turned a quarter counter-clockwise |
+//! | PointOnArc(p, k) | `|p - c| - r`; hinge `max(0, r (â - û) · m̂)`, `m = (b̂ - â)` turned a quarter clockwise (sweep bisector) |
+//! | PointOnSegment(p, l) | `d × (p - a) / |d|`; hinge `max(0, -s, s - |d|)`, `s = d · (p - a) / |d|` |
+//! | ArcLength(k, v) | `r θ - v`, `θ ∈ (0, 2π]` the counter-clockwise sweep (kernel `atan2`) |
+//! | EqualAngle(l1, l2, l3, l4) | `S · 2 sin(e / 2)`, `e = φ12 - φ34` (directed angles) |
+//! | SignedDistance(p, l, v) | `d × (p - a) / |d| - v` |
+//! | ParallelOffset(l1, l2, v) | `S (d1 × d2) / (|d1| |d2|)`; `d1 × (a2 - a1) / |d1| - v` |
 //! | Concentric | `c1 - c2` (two rows) |
 //! | EqualLength | `|d1| - |d2|` |
 //! | EqualRadius | `r1 - r2` |
@@ -35,13 +43,18 @@
 //! | Radius / Diameter | `r - v` / `2 r - v` |
 //! | implicit arc | `|end - c| - |start - c|` |
 //!
+//! `H(v, w) = |v| |w| · 2 sin(e / 2)` with `e` the angle from `v` to `w`,
+//! formed like the angle residual: zero only when `v` and `w` point the same
+//! way, so contact-form tangencies keep the requested side (external versus
+//! internal, left versus right) instead of the nearest configuration.
+//! Hinge rows are one-sided: zero with a zero gradient while the inequality
+//! holds, so they constrain nothing (and count toward no rank) there.
+//!
 //! The "at contact" forms are used when the contact point is known
 //! statically: a line endpoint or a point shared by both curves that is an arc endpoint or
 //! carries a point-on-curve constraint, possibly through coincident
 //! constraints. They require the contact to lie on the curves through
-//! other equations, and the curve/curve form does not distinguish external
-//! from internal tangency: the configuration nearest the initial guess is
-//! kept.
+//! other equations.
 //!
 //! Angle: with unit directions `u1, u2`, `cos φ = u1 · u2` and
 //! `sin φ = u1 × u2`; `sin e` and `cos e` are formed from these and
@@ -200,11 +213,105 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             let c = ctx.center(k);
             one(d.dot(at.sub(c)) / d.norm())
         }
-        Eq::TangentCurvesAt(k1, k2, at) => {
+        Eq::TangentCurvesAt(k1, k2, at, kind) => {
             let at = ctx.p(at);
             let (c1, c2) = (ctx.center(k1), ctx.center(k2));
-            let (u1, u2) = (at.sub(c1), at.sub(c2));
-            one(u1.cross(u2) / (u1.norm() * u2.norm()).sqrt())
+            let u1 = at.sub(c1);
+            let u2 = at.sub(c2);
+            // External: the radii at the contact point opposite ways.
+            let w = match kind {
+                TangencyKind::External => V2 { x: -u2.x, y: -u2.y },
+                TangencyKind::Internal => u2,
+            };
+            let norms = u1.norm() * w.norm();
+            one(half_angle(u1.cross(w), u1.dot(w), norms) / norms.sqrt())
+        }
+        Eq::TangentLineCurveSided(l, k, sign) => {
+            let (c, r) = ctx.curve(k);
+            one(ctx.signed_distance(c, l) - r * sign)
+        }
+        Eq::TangentLineCurveSidedAt(l, at, k, sign) => {
+            let at = ctx.p(at);
+            let (_, d) = ctx.line(l);
+            let c = ctx.center(k);
+            let u = at.sub(c);
+            // Target direction: sign * (u rotated a quarter turn
+            // counter-clockwise), which puts the center on the requested side.
+            let tau = V2 {
+                x: -u.y * sign,
+                y: u.x * sign,
+            };
+            let dn = d.norm();
+            one(half_angle(d.cross(tau), d.dot(tau), dn * tau.norm()) / dn)
+        }
+        Eq::PointOnArc {
+            point,
+            center,
+            start,
+            end,
+        } => {
+            let (p, c) = (ctx.p(point), ctx.p(center));
+            let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
+            let u = p.sub(c);
+            let (ra, rb, ru) = (a.norm(), b.norm(), u.norm());
+            let ah = V2 {
+                x: a.x / ra,
+                y: a.y / ra,
+            };
+            let bh = V2 {
+                x: b.x / rb,
+                y: b.y / rb,
+            };
+            let uh = V2 {
+                x: u.x / ru,
+                y: u.y / ru,
+            };
+            // Bisector of the counter-clockwise sweep: (b^ - a^) turned a
+            // quarter clockwise. Inside the span iff u^ . m >= a^ . m.
+            let m = V2 {
+                x: bh.y - ah.y,
+                y: ah.x - bh.x,
+            };
+            let outside = ah.sub(uh).dot(m) / m.norm() * ra;
+            two(ru - ra, hinge(outside))
+        }
+        Eq::PointOnSegment(p, l) => {
+            let p = ctx.p(p);
+            let (a, d) = ctx.line(l);
+            let n = d.norm();
+            let along = d.dot(p.sub(a)) / n;
+            let beyond = if along.v < 0.0 { -along } else { along - n };
+            two(d.cross(p.sub(a)) / n, hinge(beyond))
+        }
+        Eq::ArcLength {
+            center,
+            start,
+            end,
+            value,
+        } => {
+            let c = ctx.p(center);
+            let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
+            let mut sweep = a.cross(b).atan2(a.dot(b));
+            if sweep.v <= 0.0 {
+                sweep = sweep + 2.0 * core::f64::consts::PI;
+            }
+            one(a.norm() * sweep - value)
+        }
+        Eq::EqualAngle(l1, l2, l3, l4) => {
+            let (s1, c1) = line_angle(ctx, l1, l2);
+            let (s2, c2) = line_angle(ctx, l3, l4);
+            let sin_e = s1 * c2 - c1 * s2;
+            let cos_e = c1 * c2 + s1 * s2;
+            one(half_angle(sin_e, cos_e, Dual::constant(1.0)) * s)
+        }
+        Eq::SignedDistance(p, l, v) => {
+            let p = ctx.p(p);
+            one(ctx.signed_distance(p, l) - v)
+        }
+        Eq::ParallelOffset(l1, l2, v) => {
+            let ((_, d1), (a2, d2)) = (ctx.line(l1), ctx.line(l2));
+            let par = d1.cross(d2) / (d1.norm() * d2.norm()) * s;
+            two(par, ctx.signed_distance(a2, l1) - v)
         }
         Eq::TangentCurves(k1, k2, kind) => {
             let ((c1, r1), (c2, r2)) = (ctx.curve(k1), ctx.curve(k2));
@@ -283,17 +390,33 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
 /// about `2e-4` rad of the antipodal configuration `e = π`.
 const ANGLE_HALF_COS_FLOOR: f64 = 1e-8;
 
-fn angle_residual(ctx: &mut Ctx<'_>, l1: L, l2: L, theta: f64, s: f64) -> Dual {
-    let ((_, d1), (_, d2)) = (ctx.line(l1), ctx.line(l2));
-    let norms = d1.norm() * d2.norm();
-    let cos_phi = d1.dot(d2) / norms;
-    let sin_phi = d1.cross(d2) / norms;
-    let (st, ct) = sincos(theta);
-    let sin_e = sin_phi * ct - cos_phi * st;
-    let cos_e = cos_phi * ct + sin_phi * st;
-    let mut half = (cos_e + 1.0) * 0.5;
+/// One-sided hinge `max(0, g)` with a zero gradient on the inactive side.
+fn hinge(g: Dual) -> Dual {
+    if g.v > 0.0 { g } else { Dual::constant(0.0) }
+}
+
+/// `sin e / sqrt((1 + cos e) / 2) = 2 sin(e / 2)` (times `norm`) from
+/// `norm sin e` and `norm cos e`, `norm > 0`: smooth on `(-π, π)` with the
+/// single root `e = 0`.
+fn half_angle(sin_e: Dual, cos_e: Dual, norm: Dual) -> Dual {
+    let mut half = (cos_e / norm + 1.0) * 0.5;
     if half.v < ANGLE_HALF_COS_FLOOR {
         half = Dual::constant(ANGLE_HALF_COS_FLOOR);
     }
-    sin_e / half.sqrt() * s
+    sin_e / half.sqrt()
+}
+
+/// `(sin φ, cos φ)` of the counter-clockwise angle from line 1 to line 2.
+fn line_angle(ctx: &mut Ctx<'_>, l1: L, l2: L) -> (Dual, Dual) {
+    let ((_, d1), (_, d2)) = (ctx.line(l1), ctx.line(l2));
+    let norms = d1.norm() * d2.norm();
+    (d1.cross(d2) / norms, d1.dot(d2) / norms)
+}
+
+fn angle_residual(ctx: &mut Ctx<'_>, l1: L, l2: L, theta: f64, s: f64) -> Dual {
+    let (sin_phi, cos_phi) = line_angle(ctx, l1, l2);
+    let (st, ct) = sincos(theta);
+    let sin_e = sin_phi * ct - cos_phi * st;
+    let cos_e = cos_phi * ct + sin_phi * st;
+    half_angle(sin_e, cos_e, Dual::constant(1.0)) * s
 }

@@ -7,8 +7,8 @@
 //!
 //! * [`Sketch`] - entities and constraints with stable ids, editing, read
 //!   access, and exact rebuild through [`SketchSnapshot`].
-//! * [`Constraint`] - constraint kinds; residuals are documented in
-//!   [`residual`].
+//! * [`Constraint`] and [`ExtendedConstraint`] - constraint kinds;
+//!   residuals are documented in [`residual`].
 //! * [`Sketch::solve`] / [`Sketch::drag`] - failure-atomic minimum-norm
 //!   Levenberg-Marquardt ([`solve`] documents the convergence contract).
 //! * [`Sketch::diagnose`] - DOF, redundant and conflicting constraints
@@ -65,21 +65,30 @@ mod error;
 mod id;
 mod incidence;
 mod linalg;
+mod lm;
 pub mod profile;
 pub mod residual;
 mod sketch;
 pub mod solve;
+mod sparse;
 mod system;
 
 #[cfg(test)]
 mod tests;
 
-pub use constraint::{Constraint, TangencyKind};
-pub use diagnose::{ConstraintStatus, Diagnostics, PointFreedom};
+pub use constraint::{AnyConstraint, Constraint, ExtendedConstraint, LineSide, TangencyKind};
+pub use diagnose::{
+    ConstraintStatus, Dependency, Diagnostics, EntityFreedom, PointFreedom, SketchEntity,
+};
 pub use entity::{Arc, Circle, CurveId, Line, Point};
 pub use error::{ProfileError, SketchError, error_code};
 pub use id::{ArcId, CircleId, ConstraintId, ID_LIMIT, LineId, PointId};
 pub use linalg::{RANK_TOLERANCE, STEP_RANK_TOLERANCE};
-pub use profile::{PROFILE_TOLERANCE, Profile, ProfileLoop, ProfileSegment, ProfileSource};
+pub use profile::{
+    PROFILE_TOLERANCE, Profile, ProfileLoop, ProfileOptions, ProfileSegment, ProfileSource,
+};
 pub use sketch::{Sketch, SketchSnapshot};
-pub use solve::{DRAG_WEIGHT, SolveOptions, SolveReport, SolveStatus, StallCause};
+pub use solve::{
+    DRAG_WEIGHT, MAX_SUBSTEP_MOTION, MIN_SUBSTEP, SolveOptions, SolveReport, SolveStatus,
+    StallCause,
+};

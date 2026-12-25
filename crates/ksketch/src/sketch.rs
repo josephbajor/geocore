@@ -1,7 +1,7 @@
 //! The sketch model: entity and constraint tables, editing, read access, and
 //! exact reconstruction through [`SketchSnapshot`].
 
-use crate::constraint::Constraint;
+use crate::constraint::{AnyConstraint, Constraint, ExtendedConstraint};
 use crate::entity::{Arc, Circle, CurveId, Line, Point};
 use crate::error::SketchError;
 use crate::id::{ArcId, Arena, CircleId, ConstraintId, LineId, PointId};
@@ -17,7 +17,7 @@ pub struct Sketch {
     pub(crate) lines: Arena<Line>,
     pub(crate) circles: Arena<Circle>,
     pub(crate) arcs: Arena<Arc>,
-    pub(crate) constraints: Arena<Constraint>,
+    pub(crate) constraints: Arena<AnyConstraint>,
 }
 
 /// Plain-data description of a sketch, sufficient to rebuild it exactly
@@ -35,8 +35,11 @@ pub struct SketchSnapshot {
     pub circles: Vec<(CircleId, Circle)>,
     /// Live arcs.
     pub arcs: Vec<(ArcId, Arc)>,
-    /// Live constraints.
+    /// Live [`Constraint`]s.
     pub constraints: Vec<(ConstraintId, Constraint)>,
+    /// Live [`ExtendedConstraint`]s (ids share the constraint id space with
+    /// `constraints` and must not repeat any of them).
+    pub extended_constraints: Vec<(ConstraintId, ExtendedConstraint)>,
     /// Next point id to issue.
     pub next_point: u32,
     /// Next line id to issue.
@@ -97,12 +100,29 @@ impl Sketch {
             .ok_or(SketchError::UnknownArc(id))
     }
 
-    /// A constraint by id.
+    /// A [`Constraint`] by id. An [`ExtendedConstraint`] id is refused with
+    /// [`SketchError::ExtendedConstraint`]; use [`Self::any_constraint`].
     pub fn constraint(&self, id: ConstraintId) -> Result<Constraint, SketchError> {
+        match self.any_constraint(id)? {
+            AnyConstraint::Base(c) => Ok(c),
+            AnyConstraint::Extended(_) => Err(SketchError::ExtendedConstraint(id)),
+        }
+    }
+
+    /// Any constraint by id.
+    pub fn any_constraint(&self, id: ConstraintId) -> Result<AnyConstraint, SketchError> {
         self.constraints
             .get(id)
             .copied()
             .ok_or(SketchError::UnknownConstraint(id))
+    }
+
+    /// An [`ExtendedConstraint`] by id (a base id is refused as unknown).
+    pub fn extended_constraint(&self, id: ConstraintId) -> Result<ExtendedConstraint, SketchError> {
+        match self.any_constraint(id)? {
+            AnyConstraint::Extended(c) => Ok(c),
+            AnyConstraint::Base(_) => Err(SketchError::UnknownConstraint(id)),
+        }
     }
 
     /// Live points in id order.
@@ -125,8 +145,27 @@ impl Sketch {
         self.arcs.iter().map(|(id, a)| (id, *a))
     }
 
-    /// Live constraints in id order.
+    /// Live [`Constraint`]s in id order ([`ExtendedConstraint`]s are listed
+    /// by [`Self::extended_constraints`] and [`Self::all_constraints`]).
     pub fn constraints(&self) -> impl Iterator<Item = (ConstraintId, Constraint)> + '_ {
+        self.constraints.iter().filter_map(|(id, c)| match c {
+            AnyConstraint::Base(c) => Some((id, *c)),
+            AnyConstraint::Extended(_) => None,
+        })
+    }
+
+    /// Live [`ExtendedConstraint`]s in id order.
+    pub fn extended_constraints(
+        &self,
+    ) -> impl Iterator<Item = (ConstraintId, ExtendedConstraint)> + '_ {
+        self.constraints.iter().filter_map(|(id, c)| match c {
+            AnyConstraint::Extended(c) => Some((id, *c)),
+            AnyConstraint::Base(_) => None,
+        })
+    }
+
+    /// Every live constraint in id order.
+    pub fn all_constraints(&self) -> impl Iterator<Item = (ConstraintId, AnyConstraint)> + '_ {
         self.constraints.iter().map(|(id, c)| (id, *c))
     }
 
@@ -191,7 +230,7 @@ impl Sketch {
         Ok(())
     }
 
-    fn validate_constraint(&self, constraint: &Constraint) -> Result<(), SketchError> {
+    fn validate_constraint(&self, constraint: &AnyConstraint) -> Result<(), SketchError> {
         let refs = constraint.references();
         for &p in &refs.points {
             self.check_point(p)?;
@@ -280,6 +319,23 @@ impl Sketch {
 
     /// Adds a constraint after validating its references and value.
     pub fn add_constraint(&mut self, constraint: Constraint) -> Result<ConstraintId, SketchError> {
+        self.add_any_constraint(AnyConstraint::Base(constraint))
+    }
+
+    /// Adds an [`ExtendedConstraint`] after validating its references and
+    /// value.
+    pub fn add_extended_constraint(
+        &mut self,
+        constraint: ExtendedConstraint,
+    ) -> Result<ConstraintId, SketchError> {
+        self.add_any_constraint(AnyConstraint::Extended(constraint))
+    }
+
+    /// Adds any constraint after validating its references and value.
+    pub fn add_any_constraint(
+        &mut self,
+        constraint: AnyConstraint,
+    ) -> Result<ConstraintId, SketchError> {
         self.validate_constraint(&constraint)?;
         self.constraints
             .insert(constraint)
@@ -296,8 +352,20 @@ impl Sketch {
         })
     }
 
-    /// Removes a constraint, returning it.
+    /// Removes a [`Constraint`], returning it. An [`ExtendedConstraint`] id
+    /// is refused with [`SketchError::ExtendedConstraint`] (nothing is
+    /// removed); use [`Self::remove_any_constraint`].
     pub fn remove_constraint(&mut self, id: ConstraintId) -> Result<Constraint, SketchError> {
+        let c = self.constraint(id)?;
+        self.constraints.remove(id);
+        Ok(c)
+    }
+
+    /// Removes any constraint, returning it.
+    pub fn remove_any_constraint(
+        &mut self,
+        id: ConstraintId,
+    ) -> Result<AnyConstraint, SketchError> {
         self.constraints
             .remove(id)
             .ok_or(SketchError::UnknownConstraint(id))
@@ -311,7 +379,7 @@ impl Sketch {
         let doomed: Vec<ConstraintId> = self
             .constraints
             .iter()
-            .filter(|(_, c): &(ConstraintId, &Constraint)| uses(&c.references()))
+            .filter(|(_, c): &(ConstraintId, &AnyConstraint)| uses(&c.references()))
             .map(|(id, _)| id)
             .collect();
         for &id in &doomed {
@@ -365,7 +433,7 @@ impl Sketch {
 
     /// Changes a dimensional constraint's value.
     pub fn set_dimension(&mut self, id: ConstraintId, value: f64) -> Result<(), SketchError> {
-        let current = self.constraint(id)?;
+        let current = self.any_constraint(id)?;
         let updated = current
             .with_dimension(value)
             .ok_or(SketchError::NotDimensional(id))?;
@@ -437,6 +505,7 @@ impl Sketch {
             circles: self.circles().collect(),
             arcs: self.arcs().collect(),
             constraints: self.constraints().collect(),
+            extended_constraints: self.extended_constraints().collect(),
             next_point: self.points.next_raw(),
             next_line: self.lines.next_raw(),
             next_circle: self.circles.next_raw(),
@@ -477,10 +546,23 @@ impl Sketch {
         fill_ordered(&mut sketch.lines, &snapshot.lines, |_| true)?;
         fill_ordered(&mut sketch.circles, &snapshot.circles, |_| true)?;
         fill_ordered(&mut sketch.arcs, &snapshot.arcs, |_| true)?;
-        for (_, c) in &snapshot.constraints {
+        let base: Vec<(ConstraintId, AnyConstraint)> = snapshot
+            .constraints
+            .iter()
+            .map(|&(id, c)| (id, AnyConstraint::Base(c)))
+            .collect();
+        let extended: Vec<(ConstraintId, AnyConstraint)> = snapshot
+            .extended_constraints
+            .iter()
+            .map(|&(id, c)| (id, AnyConstraint::Extended(c)))
+            .collect();
+        for (_, c) in base.iter().chain(&extended) {
             sketch.validate_constraint(c)?;
         }
-        fill_ordered(&mut sketch.constraints, &snapshot.constraints, |_| true)?;
+        // `fill` refuses an occupied slot, so ids repeated across the two
+        // tables are rejected.
+        fill_ordered(&mut sketch.constraints, &base, |_| true)?;
+        fill_ordered(&mut sketch.constraints, &extended, |_| true)?;
         Ok(sketch)
     }
 }

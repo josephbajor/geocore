@@ -27,10 +27,35 @@
 //! `|F|^2`; on rejection `lambda` grows tenfold from
 //! `1e-3 * max column norm^2` (up to `1e8` times that), and on acceptance it shrinks tenfold (to zero
 //! once below its start value). Every attempted step counts as an iteration.
+//!
+//! Components with more than 64 unknowns take the same minimum-norm step in
+//! dual form, `dz = A^T (A A^T + lambda I)^-1 (-F)` with `A = J W^(-1/2)`,
+//! through an envelope `L D L^T` of the row Gram matrix in reverse
+//! Cuthill-McKee order (rows whose pivot falls below `1e-12` of their
+//! squared norm are dropped as dependent at `lambda = 0`; if that step
+//! predicts no progress away from a least-squares stationary point the
+//! iteration damps instead of stopping). The cost is the sum of squared
+//! envelope widths, not `O(n^3)`; [`SolveReport::factorization_ops`]
+//! counts every multiply-add of either path.
+//!
+//! # Continuation
+//!
+//! With [`SolveOptions::continuation`] (the default) a solve whose start
+//! violates constraints follows the homotopy `F(x) - (1 - t) F(x0) = 0`
+//! from `t = 0` (the start) to `t = 1`; a drag moves the target from the
+//! point's position to the requested one. Each substep runs one damped
+//! Gauss-Newton step (predictor) and then LM (corrector) and is accepted
+//! only if it converges, no unknown moves more than
+//! [`MAX_SUBSTEP_MOTION`]` * S` from the previous solution, and the
+//! corrector moves at most twice as far as the predictor. Rejection halves
+//! the step in `t`, acceptance doubles it; below [`MIN_SUBSTEP`] the solve
+//! is `NotConverged` with the last corrector's cause and the sketch is
+//! unchanged. A small edit is accepted in one substep, which is exactly the
+//! direct solve.
 
 use crate::diagnose::Diagnostics;
-use crate::linalg::min_norm_lstsq;
-use crate::system::{Group, Row, System};
+use crate::lm::{Outcome, solve_system};
+use crate::system::System;
 
 /// Solver limits and tolerances.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +66,9 @@ pub struct SolveOptions {
     pub residual_tolerance: f64,
     /// Whether [`crate::Sketch::solve`] also computes [`Diagnostics`].
     pub diagnose: bool,
+    /// Track the solution branch by homotopy continuation (see the module
+    /// docs); `false` runs a single solve from the start configuration.
+    pub continuation: bool,
 }
 
 impl Default for SolveOptions {
@@ -49,6 +77,7 @@ impl Default for SolveOptions {
             max_iterations: 100,
             residual_tolerance: 1e-10,
             diagnose: true,
+            continuation: true,
         }
     }
 }
@@ -95,352 +124,12 @@ pub struct SolveReport {
     pub tolerance: f64,
     /// Constraint diagnostics, when requested.
     pub diagnostics: Option<Diagnostics>,
-}
-
-/// Internal outcome of one system solve.
-#[derive(Debug, Clone)]
-pub(crate) struct Outcome {
-    pub(crate) x: Vec<f64>,
-    pub(crate) status: SolveStatus,
-    pub(crate) iterations: usize,
-    pub(crate) max_residual: f64,
-    pub(crate) residual_norm: f64,
-}
-
-/// Evaluates the active groups; `None` on non-finite data.
-pub(crate) fn eval_active(sys: &System, active: &[bool], x: &[f64]) -> Option<Vec<(usize, Row)>> {
-    let mut rows = Vec::new();
-    let mut scratch = Vec::new();
-    for (gi, group) in sys.groups.iter().enumerate() {
-        if !active.get(gi).copied().unwrap_or(false) {
-            continue;
-        }
-        scratch.clear();
-        if !sys.eval_group(group, x, &mut scratch) {
-            return None;
-        }
-        rows.extend(scratch.iter().map(|r| (gi, *r)));
-    }
-    Some(rows)
-}
-
-fn residual_stats(rows: &[(usize, Row)]) -> (f64, f64) {
-    let max = rows.iter().fold(0.0_f64, |m, (_, r)| m.max(r.value.abs()));
-    let sum: f64 = rows.iter().map(|(_, r)| r.value * r.value).sum();
-    (max, sum.sqrt())
-}
-
-fn find(parent: &mut [usize], mut i: usize) -> usize {
-    while let Some(&p) = parent.get(i) {
-        if p == i {
-            break;
-        }
-        let grand = parent.get(p).copied().unwrap_or(p);
-        if let Some(slot) = parent.get_mut(i) {
-            *slot = grand;
-        }
-        i = grand;
-    }
-    i
-}
-
-/// Connected components: lists of (group indices, sorted var indices),
-/// ordered by smallest var index.
-fn components(
-    sys: &System,
-    active: &[bool],
-    rows: &[(usize, Row)],
-) -> Vec<(Vec<usize>, Vec<usize>)> {
-    let n = sys.x0.len();
-    let mut parent: Vec<usize> = (0..n).collect();
-    for (_, row) in rows {
-        let vars = row.vars.get(..row.n).unwrap_or(&[]);
-        if let Some(&first) = vars.first() {
-            for &v in vars.iter().skip(1) {
-                let (a, b) = (find(&mut parent, first), find(&mut parent, v));
-                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-                if let Some(slot) = parent.get_mut(hi) {
-                    *slot = lo;
-                }
-            }
-        }
-    }
-    let mut group_root: Vec<Option<usize>> = vec![None; sys.groups.len()];
-    let mut used = vec![false; n];
-    for (gi, row) in rows {
-        if let Some(&v) = row.vars.get(..row.n).and_then(|s| s.first()) {
-            let root = find(&mut parent, v);
-            if let Some(slot) = group_root.get_mut(*gi) {
-                *slot = Some(root);
-            }
-            for &var in row.vars.get(..row.n).unwrap_or(&[]) {
-                if let Some(u) = used.get_mut(var) {
-                    *u = true;
-                }
-            }
-        }
-    }
-    let mut out: Vec<(usize, Vec<usize>, Vec<usize>)> = Vec::new();
-    for var in 0..n {
-        if !used.get(var).copied().unwrap_or(false) {
-            continue;
-        }
-        let root = find(&mut parent, var);
-        match out.iter_mut().find(|(r, _, _)| *r == root) {
-            Some((_, _, vars)) => vars.push(var),
-            None => out.push((root, Vec::new(), vec![var])),
-        }
-    }
-    for (gi, root) in group_root.iter().enumerate() {
-        if !active.get(gi).copied().unwrap_or(false) {
-            continue;
-        }
-        if let Some(root) = root
-            && let Some((_, groups, _)) = out.iter_mut().find(|(r, _, _)| r == root)
-        {
-            groups.push(gi);
-        }
-    }
-    out.into_iter().map(|(_, g, v)| (g, v)).collect()
-}
-
-/// Solves the active groups from `x0`. Unknowns outside any unsatisfied
-/// component are returned bit-identical.
-pub(crate) fn solve_system(
-    sys: &System,
-    active: &[bool],
-    x0: &[f64],
-    weights: Option<&[f64]>,
-    opts: &SolveOptions,
-) -> Outcome {
-    let tol = opts.residual_tolerance * sys.scale;
-    let fail = |cause, x: &[f64], iterations| Outcome {
-        x: x.to_vec(),
-        status: SolveStatus::NotConverged { cause },
-        iterations,
-        max_residual: f64::INFINITY,
-        residual_norm: f64::INFINITY,
-    };
-    let Some(rows) = eval_active(sys, active, x0) else {
-        return fail(StallCause::NonFinite, x0, 0);
-    };
-    // Rows without unknowns are constant: they either hold or never will.
-    if rows.iter().any(|(_, r)| r.n == 0 && r.value.abs() > tol) {
-        let (max, norm) = residual_stats(&rows);
-        let mut out = fail(StallCause::NoDescent, x0, 0);
-        (out.max_residual, out.residual_norm) = (max, norm);
-        return out;
-    }
-    let mut x = x0.to_vec();
-    let mut iterations = 0;
-    let mut status = SolveStatus::Solved;
-    for (groups, vars) in components(sys, active, &rows) {
-        let satisfied = rows
-            .iter()
-            .filter(|(gi, _)| groups.contains(gi))
-            .all(|(_, r)| r.value.abs() <= tol);
-        if satisfied {
-            continue;
-        }
-        let comp = Component {
-            sys,
-            groups: &groups,
-            vars: &vars,
-            weights,
-            tol,
-        };
-        let (result, used) = comp.run(&mut x, opts.max_iterations);
-        iterations += used;
-        if let Err(cause) = result {
-            status = SolveStatus::NotConverged { cause };
-            break;
-        }
-    }
-    if status == SolveStatus::Solved && !radii_positive(sys, &x) {
-        status = SolveStatus::NotConverged {
-            cause: StallCause::NonPositiveRadius,
-        };
-    }
-    let (max_residual, residual_norm) = eval_active(sys, active, &x)
-        .map(|r| residual_stats(&r))
-        .unwrap_or((f64::INFINITY, f64::INFINITY));
-    Outcome {
-        x,
-        status,
-        iterations,
-        max_residual,
-        residual_norm,
-    }
-}
-
-fn radii_positive(sys: &System, x: &[f64]) -> bool {
-    x.iter().skip(2 * sys.points.len()).all(|&r| r > 0.0)
-}
-
-/// A pure Gauss-Newton step whose predicted decrease of `|F|^2` is at most
-/// this fraction of `|F|^2` (residual above tolerance) ends the solve as
-/// [`StallCause::NoDescent`].
-const STATIONARY_DECREASE: f64 = 1e-10;
-
-struct Component<'a> {
-    sys: &'a System,
-    groups: &'a [usize],
-    vars: &'a [usize],
-    weights: Option<&'a [f64]>,
-    tol: f64,
-}
-
-/// Residual vector and column-major Jacobian of one component.
-struct Linearization {
-    f: Vec<f64>,
-    cols: Vec<Vec<f64>>,
-}
-
-impl Linearization {
-    /// `|F|^2 - |F + J dx|^2`.
-    fn predicted_decrease(&self, dx: &[f64]) -> f64 {
-        let mut r = self.f.clone();
-        for (col, d) in self.cols.iter().zip(dx) {
-            for (ri, j) in r.iter_mut().zip(col) {
-                *ri += j * d;
-            }
-        }
-        let before: f64 = self.f.iter().map(|v| v * v).sum();
-        let after: f64 = r.iter().map(|v| v * v).sum();
-        before - after
-    }
-}
-
-impl Component<'_> {
-    fn linearize(&self, x: &[f64]) -> Option<Linearization> {
-        let mut rows = Vec::new();
-        for &gi in self.groups {
-            let group: &Group = self.sys.groups.get(gi)?;
-            if !self.sys.eval_group(group, x, &mut rows) {
-                return None;
-            }
-        }
-        let mut cols = vec![vec![0.0; rows.len()]; self.vars.len()];
-        let mut f = Vec::with_capacity(rows.len());
-        for (i, row) in rows.iter().enumerate() {
-            f.push(row.value);
-            for (var, g) in row.vars.iter().zip(row.grad).take(row.n) {
-                if let Ok(j) = self.vars.binary_search(var)
-                    && let Some(entry) = cols.get_mut(j).and_then(|c| c.get_mut(i))
-                {
-                    *entry += g;
-                }
-            }
-        }
-        Some(Linearization { f, cols })
-    }
-
-    fn sqrt_weight(&self, j: usize) -> f64 {
-        let var = self.vars.get(j).copied().unwrap_or(usize::MAX);
-        self.weights
-            .and_then(|w| w.get(var))
-            .copied()
-            .unwrap_or(1.0)
-            .sqrt()
-    }
-
-    fn step(&self, lin: &Linearization, lambda: f64) -> Vec<f64> {
-        let m = lin.f.len();
-        let mut b: Vec<f64> = lin.f.iter().map(|v| -v).collect();
-        let mut cols: Vec<Vec<f64>> = lin
-            .cols
-            .iter()
-            .enumerate()
-            .map(|(j, c)| {
-                let sw = self.sqrt_weight(j);
-                c.iter().map(|v| v / sw).collect()
-            })
-            .collect();
-        if lambda > 0.0 {
-            let n = cols.len();
-            let sl = lambda.sqrt();
-            for (j, col) in cols.iter_mut().enumerate() {
-                col.resize(m + n, 0.0);
-                if let Some(entry) = col.get_mut(m + j) {
-                    *entry = sl;
-                }
-            }
-            b.resize(m + n, 0.0);
-        }
-        let (dz, _) = min_norm_lstsq(&cols, &b);
-        dz.iter()
-            .enumerate()
-            .map(|(j, v)| v / self.sqrt_weight(j))
-            .collect()
-    }
-
-    /// Runs LM in place on `x`; returns the result and steps used.
-    fn run(&self, x: &mut [f64], max_iterations: usize) -> (Result<(), StallCause>, usize) {
-        let Some(mut lin) = self.linearize(x) else {
-            return (Err(StallCause::NonFinite), 0);
-        };
-        let mut cost: f64 = lin.f.iter().map(|v| v * v).sum();
-        let mut lambda = 0.0;
-        let max_col = lin
-            .cols
-            .iter()
-            .enumerate()
-            .map(|(j, c)| {
-                let sw = self.sqrt_weight(j);
-                c.iter().map(|v| (v / sw) * (v / sw)).sum::<f64>()
-            })
-            .fold(0.0_f64, f64::max);
-        let lambda0 = 1e-3 * max_col;
-        let lambda_max = lambda0 * 1e8;
-        let mut used = 0;
-        loop {
-            if lin.f.iter().all(|v| v.abs() <= self.tol) {
-                return (Ok(()), used);
-            }
-            if lambda0 <= 0.0 {
-                return (Err(StallCause::NoDescent), used);
-            }
-            if used >= max_iterations {
-                return (Err(StallCause::IterationLimit), used);
-            }
-            used += 1;
-            let dx = self.step(&lin, lambda);
-            if lambda == 0.0 && lin.predicted_decrease(&dx) <= STATIONARY_DECREASE * cost {
-                // Gauss-Newton predicts no progress with the residual above
-                // tolerance: a least-squares minimum of an unsatisfiable
-                // system.
-                return (Err(StallCause::NoDescent), used);
-            }
-            let mut trial = x.to_vec();
-            for (&var, d) in self.vars.iter().zip(&dx) {
-                if let Some(slot) = trial.get_mut(var) {
-                    *slot += d;
-                }
-            }
-            let accepted = self.linearize(&trial).and_then(|next| {
-                let next_cost: f64 = next.f.iter().map(|v| v * v).sum();
-                (next_cost < cost).then_some((next, next_cost))
-            });
-            match accepted {
-                Some((next, next_cost)) => {
-                    x.copy_from_slice(&trial);
-                    lin = next;
-                    cost = next_cost;
-                    lambda = if lambda <= lambda0 { 0.0 } else { lambda * 0.1 };
-                }
-                None => {
-                    lambda = if lambda == 0.0 {
-                        lambda0
-                    } else {
-                        lambda * 10.0
-                    };
-                    if lambda > lambda_max {
-                        return (Err(StallCause::NoDescent), used);
-                    }
-                }
-            }
-        }
-    }
+    /// Accepted continuation substeps (1 for a direct solve, 0 when the
+    /// start already satisfied every constraint).
+    pub substeps: usize,
+    /// Multiply-adds spent in step factorizations and solves (a
+    /// timing-independent cost measure).
+    pub factorization_ops: u64,
 }
 
 /// Builds the public report from an outcome.
@@ -452,7 +141,126 @@ pub(crate) fn report(out: &Outcome, sys: &System, opts: &SolveOptions) -> SolveR
         residual_norm: out.residual_norm,
         tolerance: opts.residual_tolerance * sys.scale,
         diagnostics: None,
+        substeps: out.substeps,
+        factorization_ops: out.ops,
     }
+}
+
+/// Largest accepted motion of any unknown in one continuation substep,
+/// relative to the sketch scale.
+pub const MAX_SUBSTEP_MOTION: f64 = 0.25;
+
+/// Smallest continuation step in the homotopy parameter before the solve
+/// is reported as not converged.
+pub const MIN_SUBSTEP: f64 = 1.0 / 1024.0;
+
+/// Largest accepted ratio of the corrector's motion to the predictor's
+/// (both measured from the previous solution, max norm).
+const CORRECTION_RATIO: f64 = 2.0;
+
+/// Cap on attempted continuation substeps (accepted plus rejected).
+const MAX_SUBSTEP_ATTEMPTS: usize = 4096;
+
+/// The problem solved at homotopy parameter `t`, from the previous
+/// accepted solution: start configuration and residual shift.
+type Stage<'a> = dyn Fn(f64, &[f64]) -> (Vec<f64>, Vec<[f64; 2]>) + 'a;
+
+/// Adaptive predictor-corrector continuation over `t` in `[0, 1]`.
+fn track(
+    sys: &System,
+    x0: &[f64],
+    weights: Option<&[f64]>,
+    opts: &SolveOptions,
+    stage: &Stage<'_>,
+) -> Outcome {
+    let active = vec![true; sys.groups.len()];
+    let tol = opts.residual_tolerance * sys.scale;
+    let max_motion = MAX_SUBSTEP_MOTION * sys.scale;
+    let mut x = x0.to_vec();
+    let (mut t, mut h) = (0.0_f64, 1.0_f64);
+    let (mut iterations, mut ops, mut substeps) = (0, 0, 0);
+    let mut last_failure = (StallCause::IterationLimit, f64::INFINITY, f64::INFINITY);
+    let one_step = SolveOptions {
+        max_iterations: 1,
+        ..*opts
+    };
+    let mut attempts = 0;
+    while t < 1.0 {
+        attempts += 1;
+        if h < MIN_SUBSTEP || attempts > MAX_SUBSTEP_ATTEMPTS {
+            let (cause, max_residual, residual_norm) = last_failure;
+            return Outcome {
+                x: x0.to_vec(),
+                status: SolveStatus::NotConverged { cause },
+                iterations,
+                max_residual,
+                residual_norm,
+                ops,
+                substeps,
+            };
+        }
+        let t1 = if t + h >= 1.0 { 1.0 } else { t + h };
+        let (start, shift) = stage(t1, &x);
+        // Predictor: one damped Gauss-Newton step; corrector: LM from it.
+        let pred = solve_system(sys, &active, &start, weights, &one_step, &shift, false);
+        let corr = solve_system(sys, &active, &pred.x, weights, opts, &shift, false);
+        iterations += pred.iterations + corr.iterations;
+        ops += pred.ops + corr.ops;
+        let dist = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .zip(b)
+                .fold(0.0_f64, |m, (p, q)| m.max((p - q).abs()))
+        };
+        // Measured from the previous solution: a drag start (the target)
+        // need not be near the constraint set.
+        let motion = dist(&corr.x, &x);
+        let predicted = dist(&pred.x, &x);
+        let correction = dist(&corr.x, &pred.x);
+        let accepted = corr.status == SolveStatus::Solved
+            && motion <= max_motion
+            && correction <= CORRECTION_RATIO * predicted + 10.0 * tol;
+        if accepted {
+            x = corr.x;
+            t = t1;
+            substeps += 1;
+            h = (2.0 * h).min(1.0);
+        } else {
+            let cause = match corr.status {
+                SolveStatus::NotConverged { cause } => cause,
+                // Converged, but too far or off the predicted branch.
+                SolveStatus::Solved => StallCause::IterationLimit,
+            };
+            last_failure = (cause, corr.max_residual, corr.residual_norm);
+            h *= 0.5;
+        }
+    }
+    let mut out = solve_system(sys, &active, &x, weights, opts, &[], false);
+    out.iterations += iterations;
+    out.ops += ops;
+    out.substeps = substeps;
+    out
+}
+
+/// Residual of every row at `x`, per group (`None` on non-finite data).
+fn initial_residuals(sys: &System, x: &[f64]) -> Option<Vec<[f64; 2]>> {
+    let mut f = vec![[0.0; 2]; sys.groups.len()];
+    let mut rows = Vec::new();
+    for (gi, group) in sys.groups.iter().enumerate() {
+        rows.clear();
+        if !sys.eval_group(group, x, &mut rows) {
+            return None;
+        }
+        if let Some(slot) = f.get_mut(gi) {
+            for (k, row) in rows.iter().enumerate() {
+                if let Some(v) = slot.get_mut(k) {
+                    // An active hinge (positive) shrinks to zero like any
+                    // row; an inactive one is zero and stays unshifted.
+                    *v = row.value;
+                }
+            }
+        }
+    }
+    Some(f)
 }
 
 /// Weight of a dragged point's coordinates in the step metric: moving the
@@ -468,8 +276,7 @@ impl crate::Sketch {
         let Some(sys) = System::build(self) else {
             return internal_failure(opts);
         };
-        let active = vec![true; sys.groups.len()];
-        let out = solve_system(&sys, &active, &sys.x0, None, opts);
+        let out = solve_from(&sys, &sys.x0, None, opts);
         self.finish(&sys, out, opts)
     }
 
@@ -498,18 +305,32 @@ impl crate::Sketch {
         let Some(k) = sys.points.iter().position(|&p| p == point) else {
             return Err(crate::SketchError::UnknownPoint(point));
         };
-        let mut start = sys.x0.clone();
-        let mut weights = vec![1.0; start.len()];
-        for (offset, value) in [(0, x), (1, y)] {
-            if let Some(slot) = start.get_mut(2 * k + offset) {
-                *slot = value;
-            }
+        let mut weights = vec![1.0; sys.x0.len()];
+        for offset in [0, 1] {
             if let Some(slot) = weights.get_mut(2 * k + offset) {
                 *slot = DRAG_WEIGHT;
             }
         }
-        let active = vec![true; sys.groups.len()];
-        let out = solve_system(&sys, &active, &start, Some(&weights), opts);
+        let from = [
+            sys.x0.get(2 * k).copied().unwrap_or(x),
+            sys.x0.get(2 * k + 1).copied().unwrap_or(y),
+        ];
+        let place = |t: f64, prev: &[f64]| {
+            let mut start = prev.to_vec();
+            for (offset, (a, b)) in [(0, (from[0], x)), (1, (from[1], y))] {
+                if let Some(slot) = start.get_mut(2 * k + offset) {
+                    *slot = if t >= 1.0 { b } else { a + t * (b - a) };
+                }
+            }
+            (start, Vec::new())
+        };
+        let out = if opts.continuation {
+            track(&sys, &sys.x0, Some(&weights), opts, &place)
+        } else {
+            let (start, _) = place(1.0, &sys.x0);
+            let active = vec![true; sys.groups.len()];
+            solve_system(&sys, &active, &start, Some(&weights), opts, &[], false)
+        };
         Ok(self.finish(&sys, out, opts))
     }
 
@@ -549,6 +370,40 @@ impl crate::Sketch {
     }
 }
 
+/// Solves from `x0`, by continuation when requested and the start is not
+/// already a solution.
+fn solve_from(sys: &System, x0: &[f64], weights: Option<&[f64]>, opts: &SolveOptions) -> Outcome {
+    let active = vec![true; sys.groups.len()];
+    let direct = || solve_system(sys, &active, x0, weights, opts, &[], false);
+    if !opts.continuation {
+        return direct();
+    }
+    let tol = opts.residual_tolerance * sys.scale;
+    let Some(f0) = initial_residuals(sys, x0) else {
+        return direct();
+    };
+    if f0.iter().flatten().all(|v| v.abs() <= tol) {
+        let mut out = direct();
+        out.substeps = 0;
+        return out;
+    }
+    let shifted = |t: f64, prev: &[f64]| {
+        let keep = 1.0 - t;
+        let shift = f0
+            .iter()
+            .map(|r| {
+                if t >= 1.0 {
+                    [0.0; 2]
+                } else {
+                    [r[0] * keep, r[1] * keep]
+                }
+            })
+            .collect();
+        (prev.to_vec(), shift)
+    };
+    track(sys, x0, weights, opts, &shifted)
+}
+
 fn internal_failure(opts: &SolveOptions) -> SolveReport {
     SolveReport {
         status: SolveStatus::NotConverged {
@@ -559,5 +414,7 @@ fn internal_failure(opts: &SolveOptions) -> SolveReport {
         residual_norm: f64::INFINITY,
         tolerance: opts.residual_tolerance,
         diagnostics: None,
+        substeps: 0,
+        factorization_ops: 0,
     }
 }

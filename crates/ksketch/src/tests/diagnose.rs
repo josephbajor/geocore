@@ -308,7 +308,7 @@ fn several_conflicts_are_all_reported_in_id_order() {
 /// Fix b0, H + Length 1 on bottom segments, V on rungs, Length 1 on rung 0,
 /// H on top segments: 2 + n + n + (n + 1) + 1 + n = 4 (n + 1) equations for
 /// 4 (n + 1) unknowns, all independent -> 0 DOF.
-fn ladder(n: usize) -> (Sketch, Vec<crate::LineId>) {
+pub(crate) fn ladder(n: usize) -> (Sketch, Vec<crate::LineId>) {
     let mut s = Sketch::new();
     let wobble = |i: usize| 0.05 * ((i * 7 % 5) as f64 - 2.0);
     let b: Vec<_> = (0..=n)

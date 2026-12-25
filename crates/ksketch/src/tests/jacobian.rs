@@ -3,10 +3,12 @@
 
 use super::{pt, seg};
 use crate::system::{Eq, System};
-use crate::{Constraint, CurveId, Sketch, TangencyKind};
+use crate::{
+    ArcId, Constraint, CurveId, ExtendedConstraint, LineId, LineSide, PointId, Sketch, TangencyKind,
+};
 
 /// Generic (non-degenerate, kink-free) configuration with every entity kind.
-fn fixture() -> (Sketch, Vec<Constraint>) {
+fn fixture() -> (Sketch, Vec<Constraint>, Vec<ExtendedConstraint>) {
     let mut s = Sketch::new();
     let p: Vec<_> = [
         (0.1, 0.2),
@@ -29,7 +31,9 @@ fn fixture() -> (Sketch, Vec<Constraint>) {
     let l2 = seg(&mut s, p[9], p[3]);
     let circle = CurveId::Circle(s.add_circle(p[6], 1.3, false).unwrap());
     let circle2 = CurveId::Circle(s.add_circle(p[7], 0.45, false).unwrap());
-    let arc = CurveId::Arc(s.add_arc(p[8], p[9], p[10], false).unwrap());
+    let arc_id = s.add_arc(p[8], p[9], p[10], false).unwrap();
+    let arc = CurveId::Arc(arc_id);
+    let extended = extended_table(&p, [l0, l1, l2], circle, arc_id);
     use Constraint as K;
     let table = vec![
         K::Coincident { a: p[4], b: p[5] },
@@ -151,18 +155,73 @@ fn fixture() -> (Sketch, Vec<Constraint>) {
             value: 1.0,
         },
     ];
-    (s, table)
+    (s, table, extended)
+}
+
+/// Extended kinds on the fixture: `p4` lies outside the arc's span and
+/// before `l0`'s start (active hinges); `p2` is inside the span and `p5`
+/// projects inside `l0` (inactive hinges).
+fn extended_table(
+    p: &[PointId],
+    [l0, l1, l2]: [LineId; 3],
+    circle: CurveId,
+    arc: ArcId,
+) -> Vec<ExtendedConstraint> {
+    use ExtendedConstraint as X;
+    vec![
+        X::PointOnArc { point: p[4], arc },
+        X::PointOnArc { point: p[2], arc },
+        X::PointOnSegment {
+            point: p[4],
+            line: l0,
+        },
+        X::PointOnSegment {
+            point: p[5],
+            line: l0,
+        },
+        X::ArcLength { arc, value: 2.0 },
+        X::EqualAngle {
+            a: l0,
+            b: l1,
+            c: l2,
+            d: l0,
+        },
+        X::SignedDistancePointLine {
+            point: p[4],
+            line: l1,
+            value: 0.3,
+        },
+        X::ParallelOffset {
+            a: l0,
+            b: l1,
+            value: -0.7,
+        },
+        X::TangentLineCurveSided {
+            line: l1,
+            curve: circle,
+            side: LineSide::Left,
+        },
+        // l2 starts at the arc's start: contact form.
+        X::TangentLineCurveSided {
+            line: l2,
+            curve: CurveId::Arc(arc),
+            side: LineSide::Right,
+        },
+    ]
 }
 
 #[test]
 fn jacobian_matches_central_differences_for_every_constraint_kind() {
-    let (mut s, table) = fixture();
+    let (mut s, table, extended) = fixture();
     for c in &table {
         s.add_constraint(*c).unwrap();
     }
+    for c in &extended {
+        s.add_extended_constraint(*c).unwrap();
+    }
     let sys = System::build(&s).unwrap();
     // One implicit arc group plus every table entry.
-    assert_eq!(sys.groups.len(), table.len() + 1);
+    assert_eq!(sys.groups.len(), table.len() + extended.len() + 1);
     let forms: Vec<&str> = sys
         .groups
         .iter()
@@ -171,6 +230,8 @@ fn jacobian_matches_central_differences_for_every_constraint_kind() {
             Eq::TangentLineCurveAt(..) => "line-contact",
             Eq::TangentCurves(..) => "curve-distance",
             Eq::TangentCurvesAt(..) => "curve-contact",
+            Eq::TangentLineCurveSided(..) => "sided-distance",
+            Eq::TangentLineCurveSidedAt(..) => "sided-contact",
             _ => "",
         })
         .filter(|f| !f.is_empty())
@@ -183,9 +244,26 @@ fn jacobian_matches_central_differences_for_every_constraint_kind() {
             "line-contact",
             "curve-contact",
             "curve-distance",
-            "curve-distance"
+            "curve-distance",
+            "sided-distance",
+            "sided-contact"
         ]
     );
+    // Hinge rows: active (non-zero) for p4, inactive (zero, zero gradient)
+    // for p2 and p5.
+    let hinges: Vec<f64> = sys
+        .groups
+        .iter()
+        .filter(|g| g.eq.inequality_row().is_some())
+        .map(|g| {
+            let mut rows = Vec::new();
+            assert!(sys.eval_group(g, &sys.x0, &mut rows));
+            assert!(rows[1].inequality && !rows[0].inequality);
+            rows[1].value
+        })
+        .collect();
+    assert_eq!(hinges.len(), 4);
+    assert!(hinges[0] > 0.1 && hinges[1] == 0.0 && hinges[2] > 0.1 && hinges[3] == 0.0);
     let h = 1e-6;
     for group in &sys.groups {
         let mut rows = Vec::new();
@@ -230,6 +308,51 @@ fn residuals_vanish_on_hand_built_satisfying_configurations() {
     let circle = CurveId::Circle(s.add_circle(m, 3.0, false).unwrap());
     let axis_top = pt(&mut s, 2.0, 7.0);
     let axis = seg(&mut s, m, axis_top);
+    let q = pt(&mut s, 0.0, 4.0);
+    let on_arc = pt(&mut s, 2.4, 3.2);
+    let arc = s.add_arc(o, a, q, false).unwrap();
+    let right = seg(&mut s, a, c);
+    use ExtendedConstraint as X;
+    let extended = [
+        X::SignedDistancePointLine {
+            point: c,
+            line: base,
+            value: 3.0,
+        },
+        X::ParallelOffset {
+            a: base,
+            b: top,
+            value: 3.0,
+        },
+        X::TangentLineCurveSided {
+            line: top,
+            curve: circle,
+            side: LineSide::Right,
+        },
+        X::TangentLineCurveSided {
+            line: right,
+            curve: CurveId::Arc(arc),
+            side: LineSide::Left,
+        },
+        X::PointOnSegment {
+            point: m,
+            line: base,
+        },
+        X::PointOnArc { point: on_arc, arc },
+        X::ArcLength {
+            arc,
+            value: 2.0 * core::f64::consts::PI,
+        },
+        X::EqualAngle {
+            a: base,
+            b: side,
+            c: top,
+            d: axis,
+        },
+    ];
+    for k in extended {
+        s.add_extended_constraint(k).unwrap();
+    }
     use Constraint as K;
     let table = [
         K::Midpoint {
