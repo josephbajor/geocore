@@ -6,8 +6,10 @@
 //! value; nothing is committed in that case.
 
 use kcore::operation::OperationScope;
+use kgeom::vec::Vec2;
 use kgraph::{EvalBudgetProfile, EvalLimits};
-use kmodel::build::{self, BuildError, Profile, ProfileSegment};
+use kmodel::brep::Brep;
+use kmodel::build::{self, BuildError, Profile, ProfileSegment, RevolveAxis, RevolveSweep};
 
 use crate::operation::{BodyCreated, ChangeJournal, OperationOutcome, OperationSettings};
 use crate::{BodyId, Error, Frame, PartEdit, Point2, Result};
@@ -163,6 +165,19 @@ pub enum RegionFaultKind {
     NestedHoles,
     /// Placing the region in model space produced invalid geometry.
     Placement,
+    /// The two points of a revolve axis coincide or are not finite.
+    InvalidAxis,
+    /// A revolved region has points on both sides of its axis.
+    CrossesAxis,
+    /// A revolved region touches its axis at an isolated point, where the
+    /// solid would pinch to a point.
+    AxisContact,
+    /// A slanted line of a revolved region ends on the axis, so its cone
+    /// face would reach the apex.
+    ConeApex,
+    /// An arc or circle of a revolved region, not centred on the axis, lies
+    /// on a circle that reaches or crosses the axis.
+    SpindleTorus,
 }
 
 /// A violated region rule with the loops and segments it names.
@@ -259,6 +274,17 @@ impl RegionFault {
                 [Some(1 + first), Some(1 + second)],
                 [None; 2],
             ),
+            BuildError::InvalidAxis => fault(Kind::InvalidAxis, [None; 2], [None; 2]),
+            BuildError::CrossesAxis => fault(Kind::CrossesAxis, [None; 2], [None; 2]),
+            BuildError::AxisContact { loop_index } => {
+                fault(Kind::AxisContact, [Some(loop_index), None], [None; 2])
+            }
+            BuildError::ConeApex { loop_index } => {
+                fault(Kind::ConeApex, [Some(loop_index), None], [None; 2])
+            }
+            BuildError::SpindleTorus { loop_index } => {
+                fault(Kind::SpindleTorus, [Some(loop_index), None], [None; 2])
+            }
             _ => fault(Kind::Placement, [None; 2], [None; 2]),
         }
     }
@@ -366,7 +392,115 @@ impl ExtrudeRegionRequest {
     }
 }
 
+/// How far a region is revolved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RevolveExtent {
+    /// A complete turn.
+    Full,
+    /// A partial turn starting in the region's plane, in radians. A positive
+    /// angle turns right-handed about the axis direction. Its magnitude
+    /// must lie strictly between zero and a full turn.
+    Angle(f64),
+}
+
+/// Typed request to revolve a planar line/arc/circle region about an axis
+/// in its plane.
+///
+/// The region lies in the frame's `(x, y)` plane, on one side of the axis
+/// through `axis[0]` toward `axis[1]` (region coordinates). It may run
+/// along the axis but not cross it or touch it at an isolated point. Lines
+/// sweep planes, cylinders and cones; arcs sweep spheres (centred on the
+/// axis) and tori.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RevolveRegionRequest {
+    frame: Frame,
+    region: PlanarRegion,
+    axis: [Point2; 2],
+    extent: RevolveExtent,
+    settings: OperationSettings,
+}
+
+impl RevolveRegionRequest {
+    /// Construct a request using default operation settings.
+    pub fn new(
+        frame: Frame,
+        region: PlanarRegion,
+        axis: [Point2; 2],
+        extent: RevolveExtent,
+    ) -> Self {
+        Self {
+            frame,
+            region,
+            axis,
+            extent,
+            settings: OperationSettings::default(),
+        }
+    }
+
+    /// Replace contextual operation settings.
+    pub fn with_settings(mut self, settings: OperationSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Placement frame.
+    pub const fn frame(&self) -> Frame {
+        self.frame
+    }
+
+    /// Revolved region.
+    pub const fn region(&self) -> &PlanarRegion {
+        &self.region
+    }
+
+    /// Two points of the axis; it is directed from the first to the second.
+    pub const fn axis(&self) -> [Point2; 2] {
+        self.axis
+    }
+
+    /// How far the region is turned.
+    pub const fn extent(&self) -> RevolveExtent {
+        self.extent
+    }
+
+    /// Contextual operation settings.
+    pub const fn settings(&self) -> &OperationSettings {
+        &self.settings
+    }
+}
+
 impl PartEdit<'_> {
+    /// Revolve a planar line/arc/circle region into one checked solid.
+    ///
+    /// The candidate is Fast-checked and committed atomically; an invalid
+    /// region or axis, an assembly rejection, or a Fast fault is returned
+    /// as a refusal value and leaves the part unchanged. The journal
+    /// records the created topology.
+    pub fn revolve_region(
+        &mut self,
+        request: RevolveRegionRequest,
+    ) -> Result<OperationOutcome<SolidOutcome>> {
+        let RevolveRegionRequest {
+            frame,
+            region,
+            axis: [from, to],
+            extent,
+            settings,
+        } = request;
+        let axis = RevolveAxis {
+            origin: from,
+            direction: Vec2::new(to.x - from.x, to.y - from.y),
+        };
+        let sweep = match extent {
+            RevolveExtent::Full => RevolveSweep::Full,
+            RevolveExtent::Angle(angle) => RevolveSweep::Angle(angle),
+        };
+        self.commit_built(settings, || {
+            build::revolve_profile(&frame, &region.lower(), axis, sweep)
+        })
+    }
+
     /// Sweep a planar line/arc/circle region into one checked solid.
     ///
     /// The candidate is Fast-checked and committed atomically; an invalid
@@ -383,6 +517,18 @@ impl PartEdit<'_> {
             height,
             settings,
         } = request;
+        self.commit_built(settings, || {
+            build::extrude_profile(&frame, &region.lower(), height)
+        })
+    }
+
+    /// Lower a generated boundary into topology, Fast-check it, and commit
+    /// it as one solid, or return the reason nothing was built.
+    fn commit_built(
+        &mut self,
+        settings: OperationSettings,
+        generate: impl FnOnce() -> core::result::Result<Brep, BuildError>,
+    ) -> Result<OperationOutcome<SolidOutcome>> {
         let tolerances = settings.tolerances();
         let context = settings
             .context(self.policy)?
@@ -391,7 +537,7 @@ impl PartEdit<'_> {
         let mut scope = OperationScope::new(&context);
         let part = self.id.clone();
         let result = (|| -> kcore::error::Result<SolidOutcome> {
-            let brep = match build::extrude_profile(&frame, &region.lower(), height) {
+            let brep = match generate() {
                 Ok(brep) => brep,
                 Err(error) => {
                     return Ok(SolidOutcome::Refused(SolidRefusal::InvalidRegion(
@@ -429,7 +575,8 @@ impl PartEdit<'_> {
 mod tests {
     use super::*;
     use crate::{
-        BodyPropertiesRequest, Kernel, PartId, Session, TessOptions, TessellateBodyRequest,
+        BodyPropertiesRequest, Kernel, MeasureBodyRequest, PartId, Session, TessOptions,
+        TessellateBodyRequest,
     };
 
     const PI: f64 = core::f64::consts::PI;
@@ -553,6 +700,213 @@ mod tests {
                 mesh.enclosed_volume()
             );
         }
+    }
+
+    fn revolve(
+        session: &mut Session,
+        part: &PartId,
+        frame: Frame,
+        region: PlanarRegion,
+        axis: [Point2; 2],
+        extent: RevolveExtent,
+    ) -> SolidOutcome {
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .revolve_region(RevolveRegionRequest::new(frame, region, axis, extent))
+            .unwrap()
+            .into_result()
+            .unwrap()
+    }
+
+    #[test]
+    fn regions_revolve_to_solids_with_pappus_volume() {
+        let tilted = Frame::new(
+            crate::Point3::new(3.0, -1.2, 2.5),
+            crate::Vec3::new(0.36, 0.48, 0.8),
+            crate::Vec3::new(0.8, -0.6, 0.0),
+        )
+        .unwrap();
+        // Rectangles given by distance from the axis and height along it;
+        // the axis is the region's y axis, or a slanted line through (1, 2).
+        let ring = [(1.0, 0.0), (2.5, 0.0), (2.5, 1.2), (1.0, 1.2)];
+        let rod = [(0.0, 0.0), (1.5, 0.0), (1.5, 2.0), (0.0, 2.0)];
+        let quarter = 0.5 * PI;
+        // Name, rectangle, extent, turned angle, faces.
+        type Case = (&'static str, [(f64, f64); 4], RevolveExtent, f64, usize);
+        let cases: [Case; 5] = [
+            ("ring", ring, RevolveExtent::Full, 2.0 * PI, 4),
+            (
+                "quarter ring",
+                ring,
+                RevolveExtent::Angle(quarter),
+                quarter,
+                6,
+            ),
+            ("back-turned ring", ring, RevolveExtent::Angle(-2.0), 2.0, 6),
+            ("rod", rod, RevolveExtent::Full, 2.0 * PI, 3),
+            ("rod sector", rod, RevolveExtent::Angle(4.0), 4.0, 5),
+        ];
+        let axes: [([Point2; 2], [f64; 2], [f64; 2]); 2] = [
+            ([point(0.0, 0.0), point(0.0, 3.0)], [0.0, 1.0], [1.0, 0.0]),
+            ([point(1.0, 2.0), point(1.6, 2.8)], [0.6, 0.8], [0.8, -0.6]),
+        ];
+        for frame in [Frame::world(), tilted] {
+            for (axis, along, toward) in axes {
+                for (name, rectangle, extent, angle, faces) in cases {
+                    let corners: Vec<Point2> = rectangle
+                        .iter()
+                        .map(|&(rho, h)| {
+                            point(
+                                axis[0].x + toward[0] * rho + along[0] * h,
+                                axis[0].y + toward[1] * rho + along[1] * h,
+                            )
+                        })
+                        .collect();
+                    let mut session = Kernel::new().create_session();
+                    let part_id = session.create_part();
+                    let outcome = revolve(
+                        &mut session,
+                        &part_id,
+                        frame,
+                        PlanarRegion::polygon(&corners),
+                        axis,
+                        extent,
+                    );
+                    let body = outcome
+                        .body()
+                        .unwrap_or_else(|| panic!("{name} was refused: {:?}", outcome.refusal()));
+                    let part = session.part(part_id).unwrap();
+                    assert_eq!(
+                        part.body(body.clone()).unwrap().faces().unwrap().count(),
+                        faces,
+                        "{name}"
+                    );
+                    let [(inner, low), _, (outer, high), _] = rectangle;
+                    let expected = 0.5 * angle * (outer * outer - inner * inner) * (high - low);
+                    // A complete ring has no Full proof yet (coaxial bands),
+                    // so measure through the general boundary integrals.
+                    let outcome = part
+                        .measure_body(MeasureBodyRequest::new(body.clone()))
+                        .unwrap()
+                        .into_result()
+                        .unwrap();
+                    let measure = outcome
+                        .measure()
+                        .unwrap_or_else(|| panic!("{name}: {:?}", outcome.refusal()));
+                    assert!(
+                        (measure.volume() - expected).abs() <= 1e-11 * expected,
+                        "{name}: {} vs {expected}",
+                        measure.volume()
+                    );
+                    // Pappus: each side sweeps its length times its mean
+                    // distance; a partial turn adds the two end faces.
+                    let swept = (outer * outer - inner * inner) + (high - low) * (outer + inner);
+                    let ends = match extent {
+                        RevolveExtent::Full => 0.0,
+                        _ => 2.0 * (outer - inner) * (high - low),
+                    };
+                    let area = angle * swept + ends;
+                    assert!(
+                        (measure.surface_area() - area).abs() <= 1e-11 * area,
+                        "{name}: area {} vs {area}",
+                        measure.surface_area()
+                    );
+                    // The faceted volume is an independent estimate; one
+                    // placement is enough for it.
+                    if frame != Frame::world() || along != [0.0, 1.0] {
+                        continue;
+                    }
+                    let mesh = part
+                        .tessellate_body(TessellateBodyRequest::new(
+                            body,
+                            TessOptions {
+                                chord_tol: 2e-3,
+                                max_edge_len: None,
+                            },
+                        ))
+                        .unwrap()
+                        .into_result()
+                        .unwrap();
+                    assert!(
+                        (mesh.enclosed_volume() - expected).abs() < 2e-2 * expected,
+                        "{name}: mesh {} vs {expected}",
+                        mesh.enclosed_volume()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn regions_that_cannot_be_revolved_are_refused_with_the_rule() {
+        let mut session = Kernel::new().create_session();
+        let part_id = session.create_part();
+        let y_axis = [point(0.0, 0.0), point(0.0, 1.0)];
+        let square = |low: f64| {
+            PlanarRegion::polygon(&[
+                point(low, 0.0),
+                point(low + 2.0, 0.0),
+                point(low + 2.0, 1.0),
+                point(low, 1.0),
+            ])
+        };
+        let pointed = PlanarRegion::polygon(&[point(0.0, 0.0), point(1.0, 0.0), point(0.0, 1.0)]);
+        let full = RevolveExtent::Full;
+        type Case = (
+            PlanarRegion,
+            [Point2; 2],
+            RevolveExtent,
+            RegionFaultKind,
+            Option<usize>,
+        );
+        let cases: [Case; 6] = [
+            (
+                square(-1.0),
+                y_axis,
+                full,
+                RegionFaultKind::CrossesAxis,
+                None,
+            ),
+            (pointed, y_axis, full, RegionFaultKind::ConeApex, Some(0)),
+            (
+                PlanarRegion::circle(point(1.0, 0.0), 1.0),
+                y_axis,
+                full,
+                RegionFaultKind::SpindleTorus,
+                Some(0),
+            ),
+            (
+                square(1.0),
+                [point(0.0, 0.0), point(0.0, 0.0)],
+                full,
+                RegionFaultKind::InvalidAxis,
+                None,
+            ),
+            (
+                square(1.0),
+                y_axis,
+                RevolveExtent::Angle(0.0),
+                RegionFaultKind::InvalidDimension,
+                None,
+            ),
+            (
+                square(1.0),
+                y_axis,
+                RevolveExtent::Angle(7.0),
+                RegionFaultKind::InvalidDimension,
+                None,
+            ),
+        ];
+        for (region, axis, extent, kind, loop_index) in cases {
+            let outcome = revolve(&mut session, &part_id, Frame::world(), region, axis, extent);
+            let Some(SolidRefusal::InvalidRegion(fault)) = outcome.refusal() else {
+                panic!("expected an invalid-region refusal for {kind:?}: {outcome:?}");
+            };
+            assert_eq!(fault.kind(), kind);
+            assert_eq!(fault.loops(), [loop_index, None]);
+        }
+        assert_eq!(session.part(part_id).unwrap().bodies().count(), 0);
     }
 
     #[test]

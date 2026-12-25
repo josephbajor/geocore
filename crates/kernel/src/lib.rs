@@ -369,8 +369,8 @@ pub use section::{
 };
 pub use session::{Kernel, Part, PartEdit, Session};
 pub use solid::{
-    ExtrudeRegionRequest, PlanarRegion, RegionFault, RegionFaultKind, RegionSegment, SolidOutcome,
-    SolidRefusal,
+    ExtrudeRegionRequest, PlanarRegion, RegionFault, RegionFaultKind, RegionSegment, RevolveExtent,
+    RevolveRegionRequest, SolidOutcome, SolidRefusal,
 };
 pub use step::{
     ExportStepRequest, ExportStepResult, ImportStepRequest, ImportStepResult, StepExportOutcome,

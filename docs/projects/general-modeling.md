@@ -26,6 +26,17 @@ Rungs 1 and 3 of the critical path: general operations over the neutral
   surfaces other than Plane/Cylinder, curve-less or tolerant edges, tolerant
   vertices, other carriers, closed edges with a vertex, seams, non-manifold
   edges, and any convention violation (`ExtractError::Convention`).
+- `build::revolve_profile(frame, profile, RevolveAxis, RevolveSweep::{Full,
+  Angle})` (`build/revolve.rs`; facade `PartEdit::revolve_region`): any
+  axis in the sketch, either side, either turning sense. Lines sweep
+  planes, cylinders, cones; arcs spheres (centred on the axis) and tori.
+  Whole turn: ring edges, one shell per chain between axis stretches
+  (outermost is the boundary, the rest and revolved holes are cavities);
+  partial turn adds two meridian caps. Refuses `CrossesAxis`, `AxisContact`
+  (pinch), `ConeApex`, `SpindleTorus`. Evidence: Pappus volume, area and
+  centroid to 1e-11 over 12 placements × 6 sweeps × 9 shapes
+  (`build::tests_revolve`). Facade lowering covers plane/cylinder results
+  until `materialize` holds the other carriers.
 - `build::{block, cylinder, extrude_profile}` produce `Brep` directly.
   `Profile { outer, holes }` of `ProfileSegment::{Line, Arc, Circle}`;
   lines → planar sides, arcs → partial cylinder faces (two rulings, two

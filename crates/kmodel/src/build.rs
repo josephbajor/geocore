@@ -7,6 +7,10 @@
 //! ring edges, and the two caps are planar faces with one loop per profile
 //! loop. [`block`] and [`cylinder`] are extrusions of a rectangle and a
 //! circle.
+//!
+//! [`revolve_profile`] turns the same kind of profile about an axis in its
+//! plane, through a whole or a partial turn, into faces on planes,
+//! cylinders, cones, spheres and tori.
 
 use core::fmt;
 
@@ -22,11 +26,15 @@ use crate::brep::{
 };
 
 mod profile;
+mod revolve;
 mod revolved;
 
+pub use revolve::{RevolveAxis, RevolveSweep, revolve_profile};
 pub use revolved::{cone, sphere, torus};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_revolve;
 
 pub(crate) use profile::Seg;
 
@@ -157,6 +165,30 @@ pub enum BuildError {
     },
     /// The frame-to-model construction produced invalid geometry.
     Geometry(&'static str),
+    /// A revolve axis has a non-finite point or a direction that is not
+    /// finite and non-zero.
+    InvalidAxis,
+    /// A revolved profile has points on both sides of its axis.
+    CrossesAxis,
+    /// A revolved profile touches its axis at an isolated point, where the
+    /// swept solid would pinch to a point.
+    AxisContact {
+        /// Offending loop.
+        loop_index: usize,
+    },
+    /// A slanted line of a revolved profile ends on the axis: its cone face
+    /// would reach the apex, which the neutral form does not hold.
+    ConeApex {
+        /// Offending loop.
+        loop_index: usize,
+    },
+    /// An arc or circle of a revolved profile, not centred on the axis,
+    /// lies on a circle that reaches or crosses the axis: it sweeps a horn
+    /// or spindle torus, which no carrier represents.
+    SpindleTorus {
+        /// Offending loop.
+        loop_index: usize,
+    },
 }
 
 impl fmt::Display for BuildError {
