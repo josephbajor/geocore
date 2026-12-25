@@ -2,8 +2,10 @@
 
 An open, performant B-rep modeling kernel built for interoperability with
 Parasolid-based CAD systems (SolidWorks, Solid Edge, NX, Onshape) via XT
-round-trip. It is the geometry and topology foundation for an eventual full
-parametric CAD application; feature history and regeneration are later layers.
+round-trip, with a parametric layer on top: constrained sketches, a feature
+history with persistent names, deterministic regeneration, and STEP and
+mesh output. Solids are bounded by planes, cylinders, cones, spheres and
+tori; what is supported, and with what evidence, is in the ledger below.
 
 - **Standing rules for all contributors and agents:** [ORCHESTRATION.md](ORCHESTRATION.md)
 - **Specification:** [docs/kernel-spec.md](docs/kernel-spec.md)
@@ -26,13 +28,13 @@ boundary.
 | [`crates/ktopo`](crates/ktopo) | L2 topology | Parasolid entity hierarchy with independent pcurves, tolerant edges, transaction-owned checked Euler edits, deterministic journals, and pcurve-driven watertight tessellation. |
 | [`crates/kops`](crates/kops) | L3 operations | Provisional M4 intersection foundation: exact analytic special cases plus early sampled NURBS curve/curve, curve/surface, and surface/surface experiments; boolean-ready results remain gated. |
 | [`crates/kxt`](crates/kxt) | L5 interchange | Atomic Parasolid XT (`.x_t`/`.x_b`) import for the supported subset plus a deterministic schema-13006 text writer for self-authored analytic solids, sheets, wires, and acorns. |
-| [`crates/kmodel`](crates/kmodel) | L3 general modeling | Neutral plain-value B-rep form shared by general Booleans, sweeps, and local operations; under construction as the active critical-path slice. |
-| [`crates/kstep`](crates/kstep) | L5 interchange | STEP (ISO 10303-21) import and export of analytic solids over the neutral B-rep form; under construction. |
-| [`crates/ksketch`](crates/ksketch) | Above the kernel | 2D parametric sketches and a deterministic geometric constraint solver; under construction. |
-| [`crates/kfeature`](crates/kfeature) | Above the facade | Parameters, feature history, persistent naming, and deterministic regeneration through the `kernel` facade; under construction. |
+| [`crates/kmodel`](crates/kmodel) | L3 general modeling | Neutral plain-value B-rep form and the general operations over it: Booleans, generators (extrude, revolve, sweep), blends, offsets and shell, draft, transforms, measurement, queries, and chord-bounded meshes. |
+| [`crates/kstep`](crates/kstep) | L5 interchange | STEP (ISO 10303-21, AP203/214/242) import and export of analytic solids over the neutral B-rep form, cross-checked against OpenCascade. |
+| [`crates/ksketch`](crates/ksketch) | Above the kernel | 2D parametric sketches, a deterministic geometric constraint solver with conflict diagnosis, and closed-profile extraction. |
+| [`crates/kfeature`](crates/kfeature) | Above the facade | Parameters and expressions, an ordered feature history, persistent naming, deterministic regeneration through the `kernel` facade, and a text document format. |
 | [`crates/kernel`](crates/kernel) | Supported native facade | Session/part lifecycle, opaque IDs/views, block/cylinder/profile-extrusion construction, rigid copy, certified Plane/Cylinder section graphs, mass properties, body-distance bounds and clearance/clash verdicts, failure-atomic block/block and mixed Plane/Cylinder booleans, checking, tessellation, and typed X_T import/export without raw topology leakage. |
 | [`examples/kernel-lifecycle`](examples/kernel-lifecycle) | Facade-only client | Executable application lifecycle with `kernel` as its only direct kernel dependency. |
-| [`examples/parametric-part`](examples/parametric-part) | Parametric parts | Feature histories (flange, bracket, shaft) regenerated from parameters, measured against closed forms, and written to STEP: `cargo run -p parametric-part -- regen flange --set bolts=8 --step flange.step`. |
+| [`examples/parametric-part`](examples/parametric-part) | Parametric parts | Feature histories (flange, bracket, shaft, enclosure, elbow, mirrored bracket) regenerated from parameters, measured against closed forms, and written to STEP. |
 
 ### Facade quickstart
 
@@ -53,6 +55,16 @@ through holes, then enlarges the first hole using the previous Boolean result:
 
 ```sh
 cargo run --release -p kernel-lifecycle --example drilled_plate -- target/drilled-plate.x_t
+```
+
+### Parametric quickstart
+
+Regenerate a part from its feature history with a parameter changed, and
+write the result to STEP (`list` names the parts, `show PART` prints a
+history in the document format):
+
+```sh
+cargo run --release -p parametric-part -- regen flange --set bolts=8 --step target/flange.step
 ```
 
 ## Building
