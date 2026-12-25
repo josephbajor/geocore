@@ -5,3 +5,11 @@
 *.x_b binary
 *.xtseed binary
 *.nurbsseed binary
+
+# Text fixtures read byte for byte by tests (STEP files, oracle tables and
+# case lists): keep LF on every platform. A CRLF checkout breaks the tests
+# that edit a fixture by exact substring.
+*.step text eol=lf
+*.stp text eol=lf
+*.tsv text eol=lf
+crates/*/tests/fixtures/**/*.txt text eol=lf

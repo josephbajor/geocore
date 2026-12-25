@@ -132,8 +132,63 @@ struct CornerContactTopology {
     host_sign: i8,
 }
 
+/// Whether the shell is certainly outside both representation classes.
+///
+/// The lobe has four faces and the corner contact seven or eight, neither
+/// has wire edges or an isolated vertex, and each owns exactly two edges on
+/// persistent skew-Cylinder spans. The proof bodies keep several family
+/// certificates in their frames (hundreds of kilobytes unoptimized), so the
+/// entry points test this first: a shell that cannot use the theorem must
+/// not pay for that stack. A failed lookup answers `false`, leaving every
+/// inconsistent store to the proof bodies exactly as before.
+fn shell_is_outside_theorem(store: &Store, shell_id: ShellId) -> bool {
+    let Ok(shell) = store.get(shell_id) else {
+        return false;
+    };
+    if !matches!(shell.faces.len(), 4 | 7 | 8) || !shell.edges.is_empty() || shell.vertex.is_some()
+    {
+        return true;
+    }
+    for &face_id in &shell.faces {
+        let Ok(face) = store.get(face_id) else {
+            return false;
+        };
+        for &loop_id in &face.loops {
+            let Ok(loop_) = store.get(loop_id) else {
+                return false;
+            };
+            for &fin_id in &loop_.fins {
+                let Ok(edge) = store.get(fin_id).and_then(|fin| store.get(fin.edge)) else {
+                    return false;
+                };
+                let Some(curve_id) = edge.curve else { continue };
+                let Ok(curve) = store.get(curve_id) else {
+                    return false;
+                };
+                if curve.as_persistent_skew_cylinder_open_span().is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Attempt the bounded-skew lobe theorem.
 pub(super) fn certify_bounded_skew_lobe_shell(
+    store: &Store,
+    shell_id: ShellId,
+    scope: Option<&mut OperationScope<'_, '_>>,
+) -> Result<Option<ShellCertification>> {
+    if shell_is_outside_theorem(store, shell_id) {
+        return Ok(None);
+    }
+    bounded_skew_lobe_shell_proof(store, shell_id, scope)
+}
+
+/// The theorem itself, entered only by candidate shells.
+#[inline(never)]
+fn bounded_skew_lobe_shell_proof(
     store: &Store,
     shell_id: ShellId,
     scope: Option<&mut OperationScope<'_, '_>>,
@@ -187,9 +242,22 @@ pub(crate) fn certify_bounded_skew_cylinder_loop(
 ) -> Result<Option<PredicateOrientation>> {
     let loop_ = store.get(loop_id)?;
     let face = store.get(loop_.face)?;
-    if !matches!(store.get(face.surface)?, SurfaceGeom::Cylinder(_)) {
+    if !matches!(store.get(face.surface)?, SurfaceGeom::Cylinder(_))
+        || shell_is_outside_theorem(store, face.shell)
+    {
         return Ok(None);
     }
+    bounded_skew_cylinder_loop_proof(store, loop_id)
+}
+
+/// The loop result of the theorem, entered only by candidate shells.
+#[inline(never)]
+fn bounded_skew_cylinder_loop_proof(
+    store: &Store,
+    loop_id: LoopId,
+) -> Result<Option<PredicateOrientation>> {
+    let loop_ = store.get(loop_id)?;
+    let face = store.get(loop_.face)?;
     let Some(topology) = recognize_lobe_topology(store, face.shell)? else {
         return certify_bounded_skew_corner_contact_loop(store, loop_id);
     };
@@ -318,9 +386,19 @@ pub(crate) fn certify_bounded_skew_corner_face_layout(
     face_id: FaceId,
 ) -> Result<bool> {
     let face = store.get(face_id)?;
-    if face.loops.len() != 2 || !matches!(store.get(face.surface)?, SurfaceGeom::Cylinder(_)) {
+    if face.loops.len() != 2
+        || !matches!(store.get(face.surface)?, SurfaceGeom::Cylinder(_))
+        || shell_is_outside_theorem(store, face.shell)
+    {
         return Ok(false);
     }
+    bounded_skew_corner_face_layout_proof(store, face_id)
+}
+
+/// The face layout of the corner theorem, entered only by candidate shells.
+#[inline(never)]
+fn bounded_skew_corner_face_layout_proof(store: &Store, face_id: FaceId) -> Result<bool> {
+    let face = store.get(face_id)?;
     let Some(topology) = recognize_corner_contact_topology(store, face.shell)? else {
         return Ok(false);
     };
