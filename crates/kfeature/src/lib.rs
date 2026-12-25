@@ -68,6 +68,7 @@ pub mod expr;
 pub mod failure;
 pub mod feature;
 pub mod geom;
+mod inquiry;
 pub mod naming;
 pub mod params;
 pub mod regen;
@@ -80,11 +81,14 @@ mod tests;
 pub use document::{CombineStrategy, DocError, Document, IssueKind, ReferenceIssue};
 pub use exec::{BuiltBody, MAX_PATTERN_COUNT};
 pub use expr::{EvalError, Expr, ExprError, ExprErrorKind, Scope};
-pub use failure::{BlendReason, FeatureFailure, GeneralBooleanReason, InputError, RevolveReason};
+pub use failure::{
+    BlendReason, FeatureFailure, GeneralBooleanReason, InputError, RevolveReason, ShellReason,
+    SweepReason, TransformReason,
+};
 pub use feature::{
     BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
-    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, REVOLVE_FULL_TURN_TOLERANCE,
-    RevolveAxis, RevolveExtent, RigidMotion,
+    MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile,
+    REVOLVE_FULL_TURN_TOLERANCE, RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
 };
 pub use naming::edges::{EdgeRef, EdgeRefError};
 pub use naming::{
@@ -94,8 +98,8 @@ pub use params::{ParamError, Parameter, ParameterTable};
 pub use regen::{FeatureRecord, FeatureStatus, Measurement, QueryError, RegenResult};
 pub use serialize::{ParseError, ParseErrorKind, parse_document, write_document};
 pub use sketch::{
-    ConstraintRule, DimensionBinding, ProfileSelection, SketchDef, SketchFailure, SketchProfile,
-    SolvedSketch,
+    ConstraintRule, DimensionBinding, ProfileSelection, SketchDef, SketchDiagnosis, SketchFailure,
+    SketchProfile, SolvedSketch,
 };
 
 /// The sketch crate, re-exported so documents can be built without a

@@ -11,8 +11,9 @@
 //! modeling facade; the solved sketch is swept by `exec`.
 
 use ksketch::{
-    ConstraintId, Diagnostics, PointFreedom, PointId, Profile as SketchRegion, ProfileError,
-    ProfileSource, Sketch, SketchError, SolveOptions, SolveReport, SolveStatus,
+    AnyConstraint, ConstraintId, Dependency, Diagnostics, EntityFreedom, PointFreedom, PointId,
+    Profile as SketchRegion, ProfileError, ProfileSource, Sketch, SketchEntity, SketchError,
+    SolveOptions, SolveReport, SolveStatus,
 };
 
 use crate::expr::{Expr, Scope};
@@ -21,8 +22,10 @@ use crate::feature::{FeatureId, Placement};
 /// A dimensional constraint whose value is driven by an expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DimensionBinding {
-    /// Dimensional constraint of the sketch (length, distance, radius,
-    /// diameter, offset, or angle).
+    /// Dimensional constraint of the sketch: a [`ksketch::Constraint`]
+    /// (length, distance, radius, diameter, offset, angle) or a dimensional
+    /// [`ksketch::ExtendedConstraint`] (arc length, signed point-line
+    /// distance, parallel offset).
     pub constraint: ConstraintId,
     /// Value in meters (lengths) or radians (angles).
     pub value: Expr,
@@ -72,6 +75,36 @@ impl SketchDef {
         }
     }
 
+    /// Add any constraint, base or extended, to the stored sketch.
+    pub fn add_constraint(
+        &mut self,
+        constraint: impl Into<AnyConstraint>,
+    ) -> Result<ConstraintId, SketchError> {
+        self.sketch.add_any_constraint(constraint.into())
+    }
+
+    /// Add a dimensional constraint, base or extended, whose value is
+    /// driven by `value`. A constraint without a dimension is refused with
+    /// [`SketchError::NotDimensional`] (naming the id it would have had)
+    /// and leaves the sketch unchanged.
+    pub fn add_dimension(
+        &mut self,
+        constraint: impl Into<AnyConstraint>,
+        value: Expr,
+    ) -> Result<ConstraintId, SketchError> {
+        let constraint = constraint.into();
+        if constraint.dimension().is_none() {
+            let next = ConstraintId::from_raw(self.sketch.snapshot().next_constraint);
+            return Err(SketchError::NotDimensional(next));
+        }
+        let id = self.sketch.add_any_constraint(constraint)?;
+        self.bindings.push(DimensionBinding {
+            constraint: id,
+            value,
+        });
+        Ok(id)
+    }
+
     /// Add a dimension binding.
     pub fn bind(mut self, constraint: ConstraintId, value: Expr) -> SketchDef {
         self.bindings.push(DimensionBinding { constraint, value });
@@ -104,6 +137,48 @@ pub struct SketchProfile {
     pub selection: ProfileSelection,
 }
 
+/// The actionable part of a sketch diagnosis: what to remove, correct, or
+/// dimension.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SketchDiagnosis {
+    /// Remaining first-order degrees of freedom of the whole sketch.
+    pub dof: usize,
+    /// Each constraint certified inconsistent with others, with the minimal
+    /// dependent set (circuit) it closes; removing any one member removes
+    /// that dependency. See [`SketchDiagnosis::members`].
+    pub conflicts: Vec<Dependency>,
+    /// Each consistent constraint implied by others, with its circuit.
+    pub redundant: Vec<Dependency>,
+    /// Constraints left unsatisfied without a rank certificate of conflict
+    /// (the solver stalled; not a proven contradiction).
+    pub unsatisfied: Vec<ConstraintId>,
+    /// Entities that can still move, with their remaining freedom. In
+    /// [`SketchFailure::UnderDetermined`] only profile geometry is listed,
+    /// since construction geometry may stay free there.
+    pub free: Vec<EntityFreedom>,
+}
+
+impl SketchDiagnosis {
+    /// The actionable part of `diagnostics`, every free entity included.
+    pub fn of(diagnostics: &Diagnostics) -> SketchDiagnosis {
+        SketchDiagnosis {
+            dof: diagnostics.dof,
+            conflicts: diagnostics.conflict_sets.clone(),
+            redundant: diagnostics.redundancy_sets.clone(),
+            unsatisfied: diagnostics.unsatisfied.clone(),
+            free: diagnostics.entities.clone(),
+        }
+    }
+
+    /// Every constraint of a dependency's minimal set, in id order.
+    pub fn members(dependency: &Dependency) -> Vec<ConstraintId> {
+        let mut members = dependency.with.clone();
+        members.push(dependency.constraint);
+        members.sort();
+        members
+    }
+}
+
 /// Why a sketch did not regenerate, with the solver's evidence.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SketchFailure {
@@ -120,6 +195,9 @@ pub enum SketchFailure {
     NotSolved {
         /// Solver report with diagnostics.
         report: SolveReport,
+        /// Conflicting sets, redundant and unsatisfied constraints, and
+        /// free entities.
+        diagnosis: SketchDiagnosis,
     },
     /// The sketch solved, but profile geometry is not fully determined
     /// under [`ConstraintRule::ProfileDetermined`].
@@ -130,6 +208,9 @@ pub enum SketchFailure {
         free_radii: Vec<ksketch::CircleId>,
         /// Diagnosis at the solution.
         diagnostics: Diagnostics,
+        /// Free profile entities with their remaining freedom, and
+        /// redundant constraints.
+        diagnosis: SketchDiagnosis,
     },
     /// Closed profiles could not be extracted (open chain, branching,
     /// crossing, degenerate entity).
@@ -141,6 +222,19 @@ pub enum SketchFailure {
     },
     /// The sketch has no profile geometry at all.
     NoProfile,
+}
+
+impl SketchFailure {
+    /// The actionable diagnosis, for the failures that carry one.
+    pub fn diagnosis(&self) -> Option<&SketchDiagnosis> {
+        match self {
+            SketchFailure::NotSolved { diagnosis, .. }
+            | SketchFailure::UnderDetermined { diagnosis, .. } => Some(diagnosis),
+            SketchFailure::Binding { .. }
+            | SketchFailure::Profile { .. }
+            | SketchFailure::NoProfile => None,
+        }
+    }
 }
 
 /// A regenerated sketch: solved geometry, its frame, and its profiles.
@@ -190,18 +284,33 @@ pub(crate) fn solve(
                 })
             })?;
     }
-    let report = sketch.solve(&SolveOptions::default());
+    let options = SolveOptions::default();
+    let report = sketch.solve(&options);
     let diagnostics = match (&report.status, &report.diagnostics) {
         (SolveStatus::Solved, Some(diagnostics)) => diagnostics.clone(),
-        _ => return Err(failed(SketchFailure::NotSolved { report })),
+        _ => {
+            let diagnosis = match &report.diagnostics {
+                Some(diagnostics) => SketchDiagnosis::of(diagnostics),
+                None => sketch
+                    .diagnose(&options)
+                    .map(|diagnostics| SketchDiagnosis::of(&diagnostics))
+                    .unwrap_or_default(),
+            };
+            return Err(failed(SketchFailure::NotSolved { report, diagnosis }));
+        }
     };
     if def.rule == ConstraintRule::ProfileDetermined {
         let (free_points, free_radii) = profile_freedom(&sketch, &diagnostics);
         if !free_points.is_empty() || !free_radii.is_empty() {
+            let mut diagnosis = SketchDiagnosis::of(&diagnostics);
+            diagnosis
+                .free
+                .retain(|freedom| is_profile_entity(&sketch, freedom.entity, &free_points));
             return Err(failed(SketchFailure::UnderDetermined {
                 free_points,
                 free_radii,
                 diagnostics,
+                diagnosis,
             }));
         }
     }
@@ -220,6 +329,17 @@ pub(crate) fn solve(
         profiles,
         diagnostics,
     })
+}
+
+/// Whether a free `entity` is profile geometry (for a point: one of the
+/// profile's `free_points`).
+fn is_profile_entity(sketch: &Sketch, entity: SketchEntity, free_points: &[PointId]) -> bool {
+    match entity {
+        SketchEntity::Point(point) => free_points.contains(&point),
+        SketchEntity::Line(id) => sketch.line(id).is_ok_and(|line| !line.construction),
+        SketchEntity::Circle(id) => sketch.circle(id).is_ok_and(|circle| !circle.construction),
+        SketchEntity::Arc(id) => sketch.arc(id).is_ok_and(|arc| !arc.construction),
+    }
 }
 
 /// Free points and radii of non-construction geometry, in id order.

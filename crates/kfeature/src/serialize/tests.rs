@@ -6,16 +6,27 @@ use crate::feature::{
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
 use crate::{Expr, FeatureId};
 
-fn e(source: &str) -> Expr {
+pub(super) fn e(source: &str) -> Expr {
     Expr::parse(source).expect("expression")
 }
 
-fn e3(a: &str, b: &str, c: &str) -> [Expr; 3] {
+pub(super) fn e3(a: &str, b: &str, c: &str) -> [Expr; 3] {
     [e(a), e(b), e(c)]
 }
 
 /// A document exercising every feature kind, placement base, and name form.
-fn every_kind() -> Document {
+pub(super) fn every_kind() -> Document {
+    let (mut doc, block, turned) = every_kind_v3_parts();
+    super::tests_v4::add_v4(&mut doc, block, turned);
+    doc
+}
+
+/// Every construct of format version 3.
+pub(super) fn every_kind_v3() -> Document {
+    every_kind_v3_parts().0
+}
+
+fn every_kind_v3_parts() -> (Document, FeatureId, FeatureId) {
     let mut doc = Document::new();
     doc.add_parameter("L", "100 mm").expect("param");
     doc.add_parameter("quote", "L * 2 ^ 3").expect("param");
@@ -134,7 +145,7 @@ fn every_kind() -> Document {
     let sketch = add_sketches(&mut doc, block);
     let turned = add_revolved(&mut doc, block, sketch);
     add_blends(&mut doc, block, turned);
-    doc
+    (doc, block, turned)
 }
 
 /// Chamfer and fillet with edge references in both forms, one naming a
@@ -414,7 +425,7 @@ fn version_1_documents_still_parse_with_the_certified_strategy() {
     old.set_combine_strategy(crate::CombineStrategy::Certified);
     let text = write_document(&old);
     let v1 = text
-        .replacen("kfeature-document 3", "kfeature-document 1", 1)
+        .replacen("kfeature-document 4", "kfeature-document 1", 1)
         .replacen("(settings (combine-strategy certified))\n", "", 1);
     let parsed = parse_document(&v1).expect("version 1 parses");
     assert_eq!(parsed, old);
@@ -460,7 +471,7 @@ fn version_2_documents_still_load() {
         },
     );
     add_sketches(&mut doc, block);
-    let v2 = write_document(&doc).replacen("kfeature-document 3", "kfeature-document 2", 1);
+    let v2 = write_document(&doc).replacen("kfeature-document 4", "kfeature-document 2", 1);
     assert_eq!(parse_document(&v2).expect("version 2 parses"), doc);
     let current = write_document(&every_kind());
     for (from, to, expected) in [
@@ -485,7 +496,7 @@ fn version_2_documents_still_load() {
 fn round_trip_is_exact_and_canonical() {
     let doc = every_kind();
     let text = write_document(&doc);
-    assert!(text.starts_with("kfeature-document 3\n"));
+    assert!(text.starts_with("kfeature-document 4\n"));
     let headed = |head: &str| {
         [' ', '\n']
             .iter()

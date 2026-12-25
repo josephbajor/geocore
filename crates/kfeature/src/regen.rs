@@ -13,13 +13,14 @@
 use std::collections::BTreeMap;
 
 use kernel::{
-    BodyId, BodyMeasureRefusal, BodyMesh, BodyPropertiesOutcome, BodyPropertiesRefusal,
-    BodyPropertiesRequest, EdgeId, ExportXtRequest, FaceId, Kernel, MeasureBodyRequest, PartId,
-    Point3, ScalarEnclosure, Session, TessOptions, TessellateBodyRequest, VertexId,
+    BodyBoundsRefusal, BodyId, BodyMeasureRefusal, BodyMesh, BodyPropertiesOutcome,
+    BodyPropertiesRefusal, BodyPropertiesRequest, EdgeId, ExportXtRequest, FaceId, Kernel,
+    MeasureBodyRequest, PartId, PlaneSectionRefusal, Point3, ScalarEnclosure, Session, TessOptions,
+    TessellateBodyRequest, VertexId,
 };
 
 use crate::document::{Document, IssueKind};
-use crate::exec::{Built, BuiltBody, Context, execute, sweep_part};
+use crate::exec::{Built, BuiltBody, Context, View, execute, sweep_part};
 use crate::expr::Scope;
 use crate::failure::FeatureFailure;
 use crate::feature::{BodyRef, BodyUse, Feature, FeatureId};
@@ -78,6 +79,14 @@ pub enum QueryError {
     MeasureRefused(BodyMeasureRefusal),
     /// An edge reference did not resolve.
     Edge(EdgeRefError),
+    /// The body encloses no volume, so it has no inertia.
+    ZeroVolume(BodyRef),
+    /// The bounding box was refused.
+    BoundsRefused(BodyBoundsRefusal),
+    /// The plane section was refused.
+    SectionRefused(PlaneSectionRefusal),
+    /// The placement of a query did not evaluate to a frame.
+    Placement(Box<FeatureFailure>),
 }
 
 /// Closed-form measurement of one body (no Full proof needed).
@@ -394,7 +403,17 @@ impl RegenResult {
         (self.session, self.part)
     }
 
-    fn built(&self, body: BodyRef) -> Result<&BuiltBody, QueryError> {
+    /// The view that evaluates placements against this model.
+    pub(crate) fn view(&self) -> View<'_> {
+        View {
+            session: &self.session,
+            part: &self.part,
+            scope: &self.scope,
+            bodies: &self.bodies,
+        }
+    }
+
+    pub(crate) fn built(&self, body: BodyRef) -> Result<&BuiltBody, QueryError> {
         let built = self
             .bodies
             .get(&body)

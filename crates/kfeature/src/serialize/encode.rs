@@ -5,8 +5,9 @@ use super::{MAGIC, VERSION};
 use crate::document::Document;
 use crate::expr::Expr;
 use crate::feature::{
-    BodyRef, BooleanOp, CombineMode, Feature, FeatureKind, HoleDepth, PatternLayout, Placement,
-    PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
+    BodyRef, BooleanOp, CombineMode, Feature, FeatureKind, HoleDepth, MirrorMode, PathSegment,
+    PatternLayout, Placement, PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
+    ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{FaceName, FaceRole, NameStep};
@@ -91,6 +92,14 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
         items.push(match step {
             NameStep::Split(i) => list(vec![sym("split"), small(*i)]),
             NameStep::Copy(id) => list(vec![sym("copy"), number(id.get())]),
+            NameStep::Mirror(id) => list(vec![sym("mirror"), number(id.get())]),
+            NameStep::Shell(id) => list(vec![sym("shell"), number(id.get())]),
+            NameStep::Piece(j) => list(vec![sym("piece"), small(*j)]),
+            NameStep::Instance { feature, instance } => list(vec![
+                sym("instance"),
+                number(feature.get()),
+                small(*instance),
+            ]),
         });
     }
     list(items)
@@ -170,6 +179,9 @@ fn motion(m: &RigidMotion) -> SExpr {
 }
 
 fn kind(k: &FeatureKind) -> SExpr {
+    if let Some(node) = kind_v4(k) {
+        return node;
+    }
     match k {
         FeatureKind::Sketch(def) => super::sketch::write_sketch(def),
         FeatureKind::Block { placement: p, size } => {
@@ -274,30 +286,7 @@ fn kind(k: &FeatureKind) -> SExpr {
             sym("pattern"),
             number(seed.get()),
             body(*target),
-            match layout {
-                PatternLayout::Linear {
-                    direction,
-                    spacing,
-                    count,
-                } => list(vec![
-                    sym("linear"),
-                    exprs(direction),
-                    expr(spacing),
-                    expr(count),
-                ]),
-                PatternLayout::Circular {
-                    axis_origin,
-                    axis_direction,
-                    angle_step,
-                    count,
-                } => list(vec![
-                    sym("circular"),
-                    exprs(axis_origin),
-                    exprs(axis_direction),
-                    expr(angle_step),
-                    expr(count),
-                ]),
-            },
+            pattern_layout(layout),
         ]),
         FeatureKind::Transform {
             source,
@@ -328,7 +317,142 @@ fn kind(k: &FeatureKind) -> SExpr {
             ),
             expr(size),
         ]),
+        FeatureKind::Shell { .. }
+        | FeatureKind::OffsetFaces { .. }
+        | FeatureKind::Mirror { .. }
+        | FeatureKind::Scale { .. }
+        | FeatureKind::Sweep { .. }
+        | FeatureKind::BodyPattern { .. } => list(vec![sym(k.label())]),
     }
+}
+
+fn pattern_layout(layout: &PatternLayout) -> SExpr {
+    match layout {
+        PatternLayout::Linear {
+            direction,
+            spacing,
+            count,
+        } => list(vec![
+            sym("linear"),
+            exprs(direction),
+            expr(spacing),
+            expr(count),
+        ]),
+        PatternLayout::Circular {
+            axis_origin,
+            axis_direction,
+            angle_step,
+            count,
+        } => list(vec![
+            sym("circular"),
+            exprs(axis_origin),
+            exprs(axis_direction),
+            expr(angle_step),
+            expr(count),
+        ]),
+    }
+}
+
+fn flag(value: bool) -> SExpr {
+    sym(if value { "true" } else { "false" })
+}
+
+fn path_piece(piece: &PathSegment) -> SExpr {
+    match piece {
+        PathSegment::Line { length } => list(vec![sym("line"), expr(length)]),
+        PathSegment::Arc {
+            radius,
+            angle,
+            toward,
+        } => list(vec![sym("arc"), expr(radius), expr(angle), exprs(toward)]),
+    }
+}
+
+/// Feature kinds of format version 4.
+fn kind_v4(k: &FeatureKind) -> Option<SExpr> {
+    Some(match k {
+        FeatureKind::Shell {
+            target,
+            open,
+            thickness,
+            side,
+        } => list(vec![
+            sym("shell"),
+            body(*target),
+            list(
+                std::iter::once(sym("open"))
+                    .chain(open.iter().map(face_name))
+                    .collect(),
+            ),
+            expr(thickness),
+            sym(match side {
+                ShellSide::Inward => "inward",
+                ShellSide::Outward => "outward",
+            }),
+        ]),
+        FeatureKind::OffsetFaces { target, faces } => list(vec![
+            sym("offset-faces"),
+            body(*target),
+            list(
+                std::iter::once(sym("offsets"))
+                    .chain(faces.iter().map(|(face, distance)| {
+                        list(vec![sym("offset"), face_name(face), expr(distance)])
+                    }))
+                    .collect(),
+            ),
+        ]),
+        FeatureKind::Mirror {
+            target,
+            plane,
+            mode,
+        } => list(vec![
+            sym("mirror"),
+            body(*target),
+            placement(plane),
+            sym(match mode {
+                MirrorMode::Image => "image",
+                MirrorMode::Copy => "copy",
+                MirrorMode::Unite => "unite",
+            }),
+        ]),
+        FeatureKind::Scale {
+            target,
+            center,
+            factor,
+        } => list(vec![
+            sym("scale"),
+            body(*target),
+            exprs(center),
+            expr(factor),
+        ]),
+        FeatureKind::Sweep {
+            placement: p,
+            profile: pr,
+            path,
+            mode: m,
+        } => list(vec![
+            sym("sweep"),
+            placement(p),
+            profile(pr),
+            list(
+                std::iter::once(sym("path"))
+                    .chain(path.iter().map(path_piece))
+                    .collect(),
+            ),
+            mode(*m),
+        ]),
+        FeatureKind::BodyPattern {
+            target,
+            layout,
+            unite,
+        } => list(vec![
+            sym("body-pattern"),
+            body(*target),
+            pattern_layout(layout),
+            flag(*unite),
+        ]),
+        _ => return None,
+    })
 }
 
 fn edge_ref(edge: &EdgeRef) -> SExpr {

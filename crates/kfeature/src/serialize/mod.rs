@@ -1,7 +1,7 @@
 //! Canonical, versioned s-expression text format for whole documents.
 //!
 //! ```text
-//! kfeature-document 3
+//! kfeature-document 4
 //! (settings (combine-strategy general))
 //! (parameters (param "L" "40 mm") ...)
 //! (features (feature 1 "plate" false (extrude ...)) ...)
@@ -33,10 +33,25 @@
 //! where `<edge>` is `(edge <face name> <face name>)` or, with an ordinal,
 //! `(edge <face name> <face name> n)`, and the face roles `(cone-side)`,
 //! `(sphere-face)`, `(torus-face)`, `(blend i)`.
-//! Version 2 texts parse unchanged. Version 1 texts still parse; they have
-//! no settings and regenerate with [`CombineStrategy::Certified`], the
-//! only Boolean behavior version 1 had. The writer always emits the
-//! current version.
+//! Version 4 adds
+//!
+//! ```text
+//! (shell (body f o) (open <face name> ...) "t" inward|outward)
+//! (offset-faces (body f o) (offsets (offset <face name> "d") ...))
+//! (mirror (body f o) (placement ...) image|copy|unite)
+//! (scale (body f o) ("x" "y" "z") "k")
+//! (sweep (placement ...) <profile>
+//!   (path (line "L") (arc "R" "angle" ("tx" "ty")) ...) <combine mode>)
+//! (body-pattern (body f o) <layout> true|false)
+//! ```
+//!
+//! the name steps `(mirror f)`, `(shell f)`, `(piece j)`, `(instance f k)`,
+//! and the sketch table `(extended-constraints ...)`.
+//! Each construct is accepted only under a header of the version that
+//! introduced it or later ([`ParseErrorKind::NewerConstruct`]); older
+//! texts parse unchanged. Version 1 texts have no settings and regenerate
+//! with [`CombineStrategy::Certified`], the only Boolean behavior version 1
+//! had. The writer always emits the current version.
 
 mod decode;
 mod encode;
@@ -44,6 +59,9 @@ pub mod sexpr;
 mod sketch;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_v4;
+mod version;
 
 use std::fmt;
 
@@ -56,7 +74,7 @@ use crate::params::ParamError;
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// Oldest version this reader accepts.
 pub const OLDEST_VERSION: u32 = 1;
 
@@ -95,6 +113,14 @@ pub enum ParseErrorKind {
     Sketch(ksketch::SketchError),
     /// The assembled document is inconsistent.
     Document(DocError),
+    /// A construct of a later format version than the text's header.
+    NewerConstruct {
+        /// The construct (feature kind, face role, name step, or sketch
+        /// table).
+        construct: &'static str,
+        /// The first version that has it.
+        since: u32,
+    },
 }
 
 /// Typed parse failure with a 1-based position.

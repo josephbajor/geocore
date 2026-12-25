@@ -30,7 +30,7 @@ fn unit_block(doc: &mut Document, x: &str) -> FeatureId {
     )
 }
 
-fn sketch_failure(status: Option<&FeatureStatus>) -> &SketchFailure {
+pub(super) fn sketch_failure(status: Option<&FeatureStatus>) -> &SketchFailure {
     match status {
         Some(FeatureStatus::Failed(FeatureFailure::Sketch(failure))) => failure,
         other => panic!("expected a sketch failure, got {other:?}"),
@@ -60,7 +60,7 @@ fn conflicting_dimensions_fail_the_sketch_with_its_diagnosis() {
     let body = doc.add_feature("extrude", extrude(sketch, ProfileSelection::All));
     let other = unit_block(&mut doc, "10");
     let model = doc.regenerate();
-    let SketchFailure::NotSolved { report } = sketch_failure(model.status(sketch)) else {
+    let SketchFailure::NotSolved { report, .. } = sketch_failure(model.status(sketch)) else {
         panic!("expected NotSolved: {:?}", model.status(sketch));
     };
     assert!(matches!(report.status, SolveStatus::NotConverged { .. }));
@@ -143,6 +143,7 @@ fn open_under_determined_and_empty_sketches_are_typed() {
         free_points,
         free_radii,
         diagnostics,
+        ..
     } = sketch_failure(model.status(loose))
     else {
         panic!("expected an under-determined failure");

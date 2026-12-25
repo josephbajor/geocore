@@ -3,8 +3,9 @@
 use std::fmt;
 
 use kernel::{
-    BlendEdgeFault, BlendRefusal, BooleanOperand, BooleanRefusal, EdgeId, GeneralBooleanRefusal,
-    Point3, RegionFaultKind, SolidRefusal,
+    BlendEdgeFault, BlendRefusal, BooleanOperand, BooleanRefusal, EdgeId, FaceId,
+    GeneralBooleanRefusal, PatternFault, Point3, RegionFaultKind, ShellRefusal, SolidRefusal,
+    SweepPathFaultKind, SweepRefusal, TransformError, TransformRefusal,
 };
 use ksketch::ProfileSource;
 
@@ -12,9 +13,9 @@ use crate::document::IssueKind;
 use crate::expr::EvalError;
 use crate::feature::{BodyRef, BooleanOp, FaceRef};
 use crate::geom::GeomError;
-use crate::naming::NameError;
 use crate::naming::classify::ClassifyError;
 use crate::naming::edges::{EdgeRef, EdgeRefError};
+use crate::naming::{FaceName, NameError};
 use crate::sketch::SketchFailure;
 
 /// Invalid evaluated feature input.
@@ -69,6 +70,13 @@ pub enum InputError {
         /// Tube radius.
         minor: f64,
     },
+    /// A sweep's profile selects other than exactly one region.
+    SweepNeedsOneProfile {
+        /// Number of selected profiles.
+        count: usize,
+    },
+    /// A face offset lists no face.
+    NoFaces,
 }
 
 /// Rule a `revolve_region` refusal names; one variant per facade
@@ -250,6 +258,196 @@ impl BlendReason {
     }
 }
 
+/// Why the facade's shell or face offset built nothing; one variant per
+/// [`ShellRefusal`] kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellReason {
+    /// The target is not a solid the neutral form holds.
+    OutsideDomain,
+    /// A resolved face is not a face of the target.
+    FaceNotInBody,
+    /// A face is listed twice (two names resolve to one face).
+    DuplicateFace,
+    /// An offset is not finite, or the thickness not positive and finite.
+    InvalidDistance,
+    /// Every face is open: no wall would remain.
+    NothingLeft,
+    /// A face's carrier vanishes (a radius reaches zero).
+    SurfaceCollapses,
+    /// An edge's length or arc vanishes.
+    EdgeCollapses,
+    /// An edge's ends overtake each other (a wall thicker than the part).
+    EdgeReverses,
+    /// The faces of a tangent junction move by different distances.
+    UnequalTangentOffsets,
+    /// Moved faces meet in a curve outside lines, circles and ellipses.
+    NonRepresentableMeeting,
+    /// The moved faces of an edge no longer meet.
+    FacesNoLongerMeet,
+    /// The moved faces around a vertex no longer meet in one point.
+    VertexUnresolved,
+    /// A face's loops reversed, or the volume is no longer positive.
+    Inverted,
+    /// A guarded comparison landed in the guard band.
+    AmbiguousGeometry,
+    /// The moved boundary violates the neutral-form conventions.
+    InvalidResult,
+    /// The general Boolean that hollows the solid refused.
+    BooleanRefused,
+    /// The result could not be lowered into checked topology.
+    LoweringRejected,
+    /// The lowered candidate failed Fast validation.
+    CandidateTopologyInvalid {
+        /// Proven topology fault count.
+        fault_count: usize,
+    },
+    /// Full checking proved a fault in the candidate.
+    FullValidationRejected,
+    /// A refusal kind this crate does not know yet.
+    Unrecognized,
+}
+
+impl ShellReason {
+    /// Reason of a facade refusal, the face it names (if any) and the
+    /// model-space point it names (if any).
+    pub fn of(refusal: &ShellRefusal) -> (ShellReason, Option<&FaceId>, Option<Point3>) {
+        use ShellReason as R;
+        match refusal {
+            ShellRefusal::OutsideDomain => (R::OutsideDomain, None, None),
+            ShellRefusal::FaceNotInBody { face } => (R::FaceNotInBody, Some(face), None),
+            ShellRefusal::DuplicateFace { face } => (R::DuplicateFace, Some(face), None),
+            ShellRefusal::InvalidDistance => (R::InvalidDistance, None, None),
+            ShellRefusal::NothingLeft => (R::NothingLeft, None, None),
+            ShellRefusal::SurfaceCollapses { face } => (R::SurfaceCollapses, Some(face), None),
+            ShellRefusal::EdgeCollapses { at } => (R::EdgeCollapses, None, Some(*at)),
+            ShellRefusal::EdgeReverses { at } => (R::EdgeReverses, None, Some(*at)),
+            ShellRefusal::UnequalTangentOffsets { at } => {
+                (R::UnequalTangentOffsets, None, Some(*at))
+            }
+            ShellRefusal::NonRepresentableMeeting { at } => {
+                (R::NonRepresentableMeeting, None, Some(*at))
+            }
+            ShellRefusal::FacesNoLongerMeet { at } => (R::FacesNoLongerMeet, None, Some(*at)),
+            ShellRefusal::VertexUnresolved { at } => (R::VertexUnresolved, None, Some(*at)),
+            ShellRefusal::Inverted => (R::Inverted, None, None),
+            ShellRefusal::AmbiguousGeometry { at } => (R::AmbiguousGeometry, None, Some(*at)),
+            ShellRefusal::InvalidResult => (R::InvalidResult, None, None),
+            ShellRefusal::BooleanRefused => (R::BooleanRefused, None, None),
+            ShellRefusal::LoweringRejected => (R::LoweringRejected, None, None),
+            ShellRefusal::CandidateTopologyInvalid { fault_count } => (
+                R::CandidateTopologyInvalid {
+                    fault_count: *fault_count,
+                },
+                None,
+                None,
+            ),
+            ShellRefusal::FullValidationRejected { .. } => (R::FullValidationRejected, None, None),
+            _ => (R::Unrecognized, None, None),
+        }
+    }
+}
+
+/// Why the facade's mirror, scale or body pattern built nothing; one
+/// variant per [`TransformRefusal`] kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformReason {
+    /// The mirror plane or scale factor is invalid.
+    InvalidTransform(TransformError),
+    /// The pattern parameters are invalid.
+    InvalidPattern(PatternFault),
+    /// The target has a carrier or boundary form the neutral form does
+    /// not hold.
+    OutsideDomain,
+    /// The image overflows or underflows the representable range.
+    ImageNotRepresentable,
+    /// The image could not be lowered into checked topology.
+    LoweringRejected,
+    /// The image failed Fast validation.
+    CandidateTopologyInvalid {
+        /// Proven topology fault count.
+        fault_count: usize,
+    },
+    /// Full checking proved a fault in the image.
+    FullValidationRejected,
+    /// A refusal kind this crate does not know yet.
+    Unrecognized,
+}
+
+impl TransformReason {
+    /// Reason of a facade refusal.
+    pub fn of(refusal: &TransformRefusal) -> TransformReason {
+        use TransformReason as R;
+        match refusal {
+            TransformRefusal::InvalidTransform(error) => R::InvalidTransform(*error),
+            TransformRefusal::InvalidPattern(fault) => R::InvalidPattern(*fault),
+            TransformRefusal::OutsideDomain => R::OutsideDomain,
+            TransformRefusal::ImageNotRepresentable => R::ImageNotRepresentable,
+            TransformRefusal::LoweringRejected => R::LoweringRejected,
+            TransformRefusal::CandidateTopologyInvalid { fault_count } => {
+                R::CandidateTopologyInvalid {
+                    fault_count: *fault_count,
+                }
+            }
+            TransformRefusal::FullValidationRejected { .. } => R::FullValidationRejected,
+            _ => R::Unrecognized,
+        }
+    }
+}
+
+/// Why the facade's path sweep built nothing; one variant per
+/// [`SweepRefusal`] kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepReason {
+    /// The profile violates a region rule.
+    InvalidRegion(RegionFaultKind),
+    /// The path violates a path rule.
+    InvalidPath(SweepPathFaultKind),
+    /// The profile reaches or crosses the axis of a path arc.
+    RegionReachesAxis,
+    /// Two path pieces sweep overlapping volume.
+    SelfIntersection,
+    /// The path returns to its start without matching the start frame.
+    ClosureMismatch,
+    /// The boundary could not be assembled into checked topology.
+    AssemblyRejected,
+    /// The candidate failed Fast validation.
+    CandidateTopologyInvalid {
+        /// Proven topology fault count.
+        fault_count: usize,
+    },
+    /// A refusal kind this crate does not know yet.
+    Unrecognized,
+}
+
+impl SweepReason {
+    /// Reason of a facade refusal and the path pieces it names.
+    pub fn of(refusal: &SweepRefusal) -> (SweepReason, [Option<u32>; 2]) {
+        use SweepReason as R;
+        let piece = |i: usize| u32::try_from(i).ok();
+        match refusal {
+            SweepRefusal::InvalidRegion { kind, .. } => (R::InvalidRegion(*kind), [None; 2]),
+            SweepRefusal::InvalidPath { kind, segment } => {
+                (R::InvalidPath(*kind), [segment.and_then(piece), None])
+            }
+            SweepRefusal::RegionReachesAxis { segment } => {
+                (R::RegionReachesAxis, [piece(*segment), None])
+            }
+            SweepRefusal::SelfIntersection { first, second } => {
+                (R::SelfIntersection, [piece(*first), piece(*second)])
+            }
+            SweepRefusal::ClosureMismatch => (R::ClosureMismatch, [None; 2]),
+            SweepRefusal::AssemblyRejected => (R::AssemblyRejected, [None; 2]),
+            SweepRefusal::CandidateTopologyInvalid { fault_count } => (
+                R::CandidateTopologyInvalid {
+                    fault_count: *fault_count,
+                },
+                [None; 2],
+            ),
+            _ => (R::Unrecognized, [None; 2]),
+        }
+    }
+}
+
 /// Why one feature could not be built.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeatureFailure {
@@ -369,6 +567,46 @@ pub enum FeatureFailure {
         at: Option<Point3>,
         /// Facade refusal.
         refusal: BlendRefusal,
+    },
+    /// Face name `index` of a shell's open list or an offset's face list
+    /// resolves to no face of the regenerated target.
+    FaceUnresolved {
+        /// Position in the feature's face list.
+        index: u32,
+        /// The name (boxed: names carry a path).
+        face: Box<FaceName>,
+        /// Resolution failure.
+        error: NameError,
+    },
+    /// The facade refused a shell or face offset: the reason, the listed
+    /// face it names (when it names one), the model-space point it names
+    /// (when it names one), and the facade refusal.
+    ShellRefused {
+        /// Refusal kind.
+        reason: ShellReason,
+        /// Name of the face the facade names, when it is a listed face.
+        face: Option<Box<FaceName>>,
+        /// Model-space point near the problem.
+        at: Option<Point3>,
+        /// Facade refusal.
+        refusal: ShellRefusal,
+    },
+    /// The facade refused a mirror, scale, or body pattern.
+    TransformRefused {
+        /// Refusal kind.
+        reason: TransformReason,
+        /// Facade refusal.
+        refusal: TransformRefusal,
+    },
+    /// The facade refused a path sweep: the reason, the path pieces it
+    /// names (0-based), and the facade refusal.
+    PathSweepRefused {
+        /// Refusal kind.
+        reason: SweepReason,
+        /// Path pieces the refusal names.
+        pieces: [Option<u32>; 2],
+        /// Facade refusal.
+        refusal: SweepRefusal,
     },
     /// Faces of a constructed body could not be named.
     Naming(ClassifyError),

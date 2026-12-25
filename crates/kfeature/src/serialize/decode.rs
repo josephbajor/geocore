@@ -6,8 +6,8 @@ use crate::document::{CombineStrategy, Document};
 use crate::expr::Expr;
 use crate::feature::{
     BodyRef, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
-    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RevolveAxis, RevolveExtent,
-    RigidMotion,
+    MirrorMode, PathSegment, PatternLayout, Placement, PlacementBase, PolygonProfile, Profile,
+    RevolveAxis, RevolveExtent, RigidMotion, ShellSide,
 };
 use crate::naming::edges::EdgeRef;
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
@@ -150,6 +150,13 @@ fn body(node: &SExpr) -> R<BodyRef> {
     Ok(BodyRef { feature, output })
 }
 
+fn feature_id(items: &mut Items<'_>) -> R<FeatureId> {
+    Ok(FeatureId::new(integer(
+        items.next("feature id")?,
+        "feature id",
+    )?))
+}
+
 fn face_name(node: &SExpr) -> R<FaceName> {
     let mut items = tagged_as(node, "face")?;
     let feature = FeatureId::new(integer(items.next("feature id")?, "feature id")?);
@@ -187,10 +194,14 @@ fn face_name(node: &SExpr) -> R<FaceName> {
         let (head, mut step_items) = tagged(step, "name step")?;
         path.push(match head {
             "split" => NameStep::Split(small(step_items.next("piece")?, "piece")?),
-            "copy" => NameStep::Copy(FeatureId::new(integer(
-                step_items.next("feature id")?,
-                "feature id",
-            )?)),
+            "copy" => NameStep::Copy(feature_id(&mut step_items)?),
+            "mirror" => NameStep::Mirror(feature_id(&mut step_items)?),
+            "shell" => NameStep::Shell(feature_id(&mut step_items)?),
+            "piece" => NameStep::Piece(small(step_items.next("piece")?, "piece")?),
+            "instance" => NameStep::Instance {
+                feature: feature_id(&mut step_items)?,
+                instance: small(step_items.next("instance")?, "instance")?,
+            },
             _ => return Err(expected("name step", step)),
         });
         step_items.finish()?;
@@ -425,10 +436,89 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
             edges: edge_refs(items.next("edge list")?)?,
             radius: expr(items.next("fillet radius")?)?,
         },
+        "shell" => FeatureKind::Shell {
+            target: body(items.next("target")?)?,
+            open: tagged_as(items.next("open faces")?, "open")?
+                .rest()
+                .iter()
+                .map(face_name)
+                .collect::<R<Vec<_>>>()?,
+            thickness: expr(items.next("shell thickness")?)?,
+            side: {
+                let side = items.next("shell side")?;
+                match side {
+                    SExpr::Symbol(text, _) if text == "inward" => ShellSide::Inward,
+                    SExpr::Symbol(text, _) if text == "outward" => ShellSide::Outward,
+                    _ => return Err(expected("inward or outward", side)),
+                }
+            },
+        },
+        "offset-faces" => {
+            let target = body(items.next("target")?)?;
+            let mut faces = Vec::new();
+            for offset in tagged_as(items.next("offsets")?, "offsets")?.rest() {
+                let mut parts = tagged_as(offset, "offset")?;
+                let face = face_name(parts.next("face name")?)?;
+                let distance = expr(parts.next("offset distance")?)?;
+                parts.finish()?;
+                faces.push((face, distance));
+            }
+            FeatureKind::OffsetFaces { target, faces }
+        }
+        "mirror" => FeatureKind::Mirror {
+            target: body(items.next("target")?)?,
+            plane: placement(items.next("mirror plane")?)?,
+            mode: {
+                let mode = items.next("mirror mode")?;
+                match mode {
+                    SExpr::Symbol(text, _) if text == "image" => MirrorMode::Image,
+                    SExpr::Symbol(text, _) if text == "copy" => MirrorMode::Copy,
+                    SExpr::Symbol(text, _) if text == "unite" => MirrorMode::Unite,
+                    _ => return Err(expected("image, copy, or unite", mode)),
+                }
+            },
+        },
+        "scale" => FeatureKind::Scale {
+            target: body(items.next("target")?)?,
+            center: exprs(items.next("scale center")?)?,
+            factor: expr(items.next("scale factor")?)?,
+        },
+        "sweep" => FeatureKind::Sweep {
+            placement: placement(items.next("placement")?)?,
+            profile: profile(items.next("profile")?)?,
+            path: tagged_as(items.next("path")?, "path")?
+                .rest()
+                .iter()
+                .map(path_piece)
+                .collect::<R<Vec<_>>>()?,
+            mode: mode(items.next("combine mode")?)?,
+        },
+        "body-pattern" => FeatureKind::BodyPattern {
+            target: body(items.next("target")?)?,
+            layout: layout(items.next("layout")?)?,
+            unite: boolean(items.next("unite flag")?)?,
+        },
         _ => return Err(expected("feature kind", node)),
     };
     items.finish()?;
     Ok(kind)
+}
+
+fn path_piece(node: &SExpr) -> R<PathSegment> {
+    let (head, mut items) = tagged(node, "path piece")?;
+    let piece = match head {
+        "line" => PathSegment::Line {
+            length: expr(items.next("length")?)?,
+        },
+        "arc" => PathSegment::Arc {
+            radius: expr(items.next("path radius")?)?,
+            angle: expr(items.next("path angle")?)?,
+            toward: exprs(items.next("arc direction")?)?,
+        },
+        _ => return Err(expected("path piece", node)),
+    };
+    items.finish()?;
+    Ok(piece)
 }
 
 fn edge_refs(node: &SExpr) -> R<Vec<EdgeRef>> {
@@ -450,13 +540,20 @@ fn edge_refs(node: &SExpr) -> R<Vec<EdgeRef>> {
     Ok(out)
 }
 
-fn feature(node: &SExpr) -> R<Feature> {
+fn feature(node: &SExpr, version: u32) -> R<Feature> {
     let mut items = tagged_as(node, "feature")?;
     let id = FeatureId::new(integer(items.next("feature id")?, "feature id")?);
     let name = string(items.next("feature name")?, "feature name")?.to_owned();
     let suppressed = boolean(items.next("suppressed flag")?)?;
-    let kind = kind(items.next("feature kind")?)?;
+    let kind_node = items.next("feature kind")?;
+    let kind = kind(kind_node)?;
     items.finish()?;
+    if let Some((construct, since)) = super::version::newer_construct(&kind, version) {
+        return Err(error(
+            ParseErrorKind::NewerConstruct { construct, since },
+            kind_node.pos(),
+        ));
+    }
     Ok(Feature {
         id,
         name,
@@ -527,7 +624,7 @@ pub(super) fn parse(text: &str) -> R<Document> {
     let features = tagged_as(features_node, "features")?
         .rest()
         .iter()
-        .map(feature)
+        .map(|node| feature(node, version))
         .collect::<R<Vec<_>>>()?;
     let next_node = nodes.next().ok_or_else(|| missing("next-id"))?;
     let mut next_items = tagged_as(next_node, "next-id")?;

@@ -6,14 +6,21 @@ mod blend_failures;
 mod blends;
 mod chain;
 mod edges;
+mod extended_sketch;
 mod failures;
 mod features;
+mod inquiry;
+mod mirrors;
 mod plate;
 mod primitives;
+mod refusals;
 mod revolve;
+mod shells;
 mod sketch;
+mod sketch_diagnosis;
 mod sketch_failures;
 mod sketcher;
+mod sweeps;
 mod turned;
 
 use kernel::{FaceId, Point3, Vec3};
@@ -172,6 +179,24 @@ pub(super) fn assert_cylinder(
     let offset = axis_point - Point3::new(axis_xy.0, axis_xy.1, axis_point.z);
     assert!(offset.norm() < 1e-12, "axis position {axis_point:?}");
     assert!((r - radius).abs() < 1e-12, "radius {r} != {radius}");
+}
+
+/// A frame in general position.
+pub(super) fn tilted() -> Placement {
+    Placement::on(PlacementBase::Explicit {
+        origin: e3("0.3", "-0.2", "0.7"),
+        normal: e3("1", "2", "2"),
+        x_dir: e3("2", "-1", "0"),
+    })
+    .with_rotation(e("25 deg"))
+}
+
+/// The document survives the text format unchanged and canonically.
+pub(super) fn assert_round_trip(doc: &Document) {
+    let text = crate::write_document(doc);
+    let parsed = crate::parse_document(&text).expect("document parses");
+    assert_eq!(&parsed, doc);
+    assert_eq!(crate::write_document(&parsed), text);
 }
 
 /// Identities of the parametric drilled plate.

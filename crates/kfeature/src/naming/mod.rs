@@ -26,6 +26,14 @@
 //!   else the geometric fallback) and names each blend face
 //!   [`FaceRole::Blend`]`(i)` after the edge reference it replaced
 //!   ([`blend`]).
+//! - A shell keeps the names of the faces it keeps (exact `Split`
+//!   lineage) and names each wall face offset from a source face by that
+//!   face's name plus [`NameStep::Shell`] ([`shell`]); offsets, mirrors,
+//!   scales and body patterns follow exact `DerivedFrom` lineage, images
+//!   and copies adding [`NameStep::Mirror`] or [`NameStep::Instance`].
+//! - Faces of a path sweep are classified geometrically ([`sweep`]): caps
+//!   by the start and end frames, sides by profile segment role plus
+//!   [`NameStep::Piece`].
 //! - Edges and vertices are named by the sorted names of their adjacent
 //!   faces plus a deterministic ordinal ([`topology`]); blend features
 //!   reference edges by the two faces they separate ([`edges::EdgeRef`]).
@@ -35,6 +43,8 @@ pub mod classify;
 pub mod edges;
 pub mod propagate;
 pub mod revolve;
+pub mod shell;
+pub mod sweep;
 pub mod topology;
 
 use std::fmt;
@@ -137,6 +147,24 @@ pub enum NameStep {
     /// The face belongs to a copy made by this feature while the original
     /// was kept.
     Copy(FeatureId),
+    /// The face is the mirror image, made by this feature, of the face the
+    /// rest of the name designates (the original was kept or united).
+    Mirror(FeatureId),
+    /// The face is the wall face that shell feature `0` offset from the
+    /// face the rest of the name designates (the inner wall of an inward
+    /// shell, the outer wall of an outward one).
+    Shell(FeatureId),
+    /// The face was swept along path piece `j` (the first piece of a run of
+    /// pieces whose faces merged) of a sweep feature.
+    Piece(u32),
+    /// The face belongs to instance `instance` (from 1) of a body pattern
+    /// feature.
+    Instance {
+        /// Body pattern feature.
+        feature: FeatureId,
+        /// Instance index; instance 0 is the patterned body itself.
+        instance: u32,
+    },
 }
 
 /// Persistent face name.
@@ -198,6 +226,12 @@ impl fmt::Display for FaceName {
             match step {
                 NameStep::Split(i) => write!(f, "/split{i}")?,
                 NameStep::Copy(id) => write!(f, "/copy{}", id.get())?,
+                NameStep::Mirror(id) => write!(f, "/mirror{}", id.get())?,
+                NameStep::Shell(id) => write!(f, "/shell{}", id.get())?,
+                NameStep::Piece(j) => write!(f, "/piece{j}")?,
+                NameStep::Instance { feature, instance } => {
+                    write!(f, "/instance{}.{instance}", feature.get())?;
+                }
             }
         }
         Ok(())

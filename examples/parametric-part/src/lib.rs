@@ -1,11 +1,14 @@
 //! Parametric parts from feature histories.
 //!
 //! Each part here is a `kfeature` document: named parameters with units and
-//! an ordered list of features (revolves, extrusions, holes, patterns).
+//! an ordered list of features (revolves, extrusions, sweeps, holes,
+//! patterns, blends, shells, mirrors).
 //! Changing a parameter and regenerating rebuilds the solid from scratch.
 //! The catalogue doubles as an end-to-end check of the kernel: every part
 //! has a closed-form volume as a function of its parameters, survives a
 //! round trip through the document text format, and exports to STEP.
+
+mod bodies;
 
 use std::fmt::Write as _;
 
@@ -315,6 +318,24 @@ pub fn catalogue() -> Vec<Part> {
             document: shaft,
             volume: shaft_volume,
         },
+        Part {
+            name: "enclosure",
+            summary: "open box: filleted uprights, shelled through the top, mounting holes",
+            document: bodies::enclosure,
+            volume: bodies::enclosure_volume,
+        },
+        Part {
+            name: "elbow",
+            summary: "pipe elbow: annulus swept through a bend, drilled flanges at both ends",
+            document: bodies::elbow,
+            volume: bodies::elbow_volume,
+        },
+        Part {
+            name: "mirrored",
+            summary: "angle bracket modelled as one half, mirrored in its own face, chamfered",
+            document: bodies::mirrored,
+            volume: bodies::mirrored_volume,
+        },
     ]
 }
 
@@ -436,13 +457,54 @@ mod tests {
                     ("flat_l", "25 mm"),
                 ],
             ],
+            "enclosure" => vec![
+                vec![],
+                vec![("wall", "3 mm"), ("length", "140 mm"), ("hole_d", "6 mm")],
+                vec![
+                    ("corner_r", "15 mm"),
+                    ("height", "20 mm"),
+                    ("width", "90 mm"),
+                ],
+            ],
+            "elbow" => vec![
+                vec![],
+                vec![
+                    ("angle", "45 deg"),
+                    ("bend_r", "60 mm"),
+                    ("inlet", "100 mm"),
+                    ("outlet", "95 mm"),
+                ],
+                vec![
+                    ("bore_d", "32 mm"),
+                    ("pipe_d", "46 mm"),
+                    ("bolts", "3"),
+                    ("inlet", "90 mm"),
+                    ("outlet", "85 mm"),
+                    ("flange_t", "14 mm"),
+                ],
+            ],
+            "mirrored" => vec![
+                vec![],
+                vec![
+                    ("width", "90 mm"),
+                    ("thickness", "8 mm"),
+                    ("corner", "12 mm"),
+                ],
+                vec![
+                    ("leg_a", "50 mm"),
+                    ("leg_b", "100 mm"),
+                    ("inner_r", "4 mm"),
+                    ("edge", "3 mm"),
+                ],
+            ],
             _ => vec![vec![]],
         }
     }
 
-    #[test]
-    fn every_part_regenerates_to_its_closed_form_and_survives_text_and_step() {
-        for part in catalogue() {
+    /// Every edit of the named part regenerates to its closed form and
+    /// survives the text format and STEP.
+    fn check(name: &str) {
+        for part in catalogue().into_iter().filter(|part| part.name == name) {
             for edit in edits(part.name) {
                 let mut document = (part.document)();
                 for (name, value) in &edit {
@@ -495,6 +557,53 @@ mod tests {
                 assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
             }
         }
+    }
+
+    #[test]
+    fn flange_follows_its_closed_form() {
+        check("flange");
+    }
+
+    #[test]
+    fn bracket_follows_its_closed_form() {
+        check("bracket");
+    }
+
+    #[test]
+    fn shaft_follows_its_closed_form() {
+        check("shaft");
+    }
+
+    #[test]
+    fn enclosure_follows_its_closed_form() {
+        check("enclosure");
+    }
+
+    #[test]
+    fn elbow_follows_its_closed_form() {
+        check("elbow");
+    }
+
+    #[test]
+    fn mirrored_follows_its_closed_form() {
+        check("mirrored");
+    }
+
+    #[test]
+    fn every_catalogue_part_has_edits() {
+        let names: Vec<&str> = catalogue().iter().map(|part| part.name).collect();
+        assert_eq!(
+            names,
+            [
+                "flange",
+                "bracket",
+                "shaft",
+                "enclosure",
+                "elbow",
+                "mirrored"
+            ]
+        );
+        assert!(names.iter().all(|name| edits(name).len() == 3));
     }
 
     #[test]

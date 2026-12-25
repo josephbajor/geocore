@@ -5,11 +5,9 @@ constrained sketches driving extrusions and revolves, persistent naming
 from lineage journals, deterministic regeneration, and a document format,
 reaching modeling only through the `kernel` facade.
 
-Status: sketch-driven modeler with revolve, curved primitives, chamfer
-and fillet. Sketch profiles extrude (`extrude_region`) and revolve
-(`revolve_region`); sphere, cone, and torus features combine through the
-general Boolean engine; chamfers and fillets (`blend_edges`) take edges
-by persistent `EdgeRef` and name their blend faces.
+Status: sketch-driven modeler with extrude, revolve and path sweep, curved
+primitives, chamfer and fillet, shell and press-pull, mirror, scale, and
+feature and body patterns, with inertia, bounds and section queries.
 
 ## Contract
 
@@ -41,8 +39,9 @@ by persistent `EdgeRef` and name their blend faces.
   through-all along placement `-z`; the tool starts a quarter diameter above
   the plane and through-all length comes from a conservative plane/cylinder
   body extent), `Boolean`, `Pattern` (linear/circular repeats of a hole or
-  combining extrude, sketch profiles included), `Transform` (rigid copy or
-  move), `Chamfer`/`Fillet` (below). Every numeric input is an `Expr`.
+  combining extrude, revolve or sweep), `Transform` (rigid copy or move),
+  `Chamfer`/`Fillet`, `Shell`, `OffsetFaces`, `Mirror`, `Scale`, `Sweep`,
+  `BodyPattern` (below). Every numeric input is an `Expr`.
 - **Profiles**: `Profile::Polygon` (expression points, polygon holes, swept
   with `extrude_profile`) or `Profile::Sketch(SketchProfile { sketch,
   selection })` with `ProfileSelection::{All, Containing(entity)}`, swept
@@ -75,6 +74,34 @@ by persistent `EdgeRef` and name their blend faces.
   (lineage, else geometric fallback); each other face gets `Blend(i)` of
   the feature for the reference `i` whose two faces it borders (nearest
   edge when several do; `Split(k)` if split), else stays unnamed.
+- **Shell and press-pull** (`exec::shell`, `naming::shell`): `Shell
+  { target, open: Vec<FaceName>, thickness, side: Inward | Outward }` and
+  `OffsetFaces { target, faces: Vec<(FaceName, Expr)> }` (signed outward
+  distances). Faces are names on the consumed target, each covering its
+  split pieces (`FaceUnresolved { index, face, error }`). Refusals:
+  `ShellRefused { reason: ShellReason, face, at, refusal }`. A shell's kept
+  faces and rims keep their names; a wall is its source face's name plus
+  `Shell(feature)` (inner wall inward, outer wall outward).
+- **Mirror, scale, body pattern** (`exec::transform`): `Mirror { target,
+  plane: Placement, mode }` with `Image` (replaces the target, names kept),
+  `Copy` (target only read), `Unite`; image faces of the last two append
+  `Mirror(feature)`. A face merged across the plane has both names as
+  sources and keeps the smaller, which is the target's (a name sorts before
+  itself plus a step). `Scale { target, center, factor }` keeps names.
+  `BodyPattern { target, layout, unite }` repeats a whole body where
+  `Pattern` repeats a seed feature's tool; copies append
+  `Instance { feature, instance }`. Refusals: `TransformRefused { reason,
+  refusal }`. `Copy` and non-unite patterns have no output when suppressed.
+- **Sweep** (`exec::sweep`, `naming::sweep`): `Sweep { placement, profile,
+  path: Vec<PathSegment>, mode }`, `PathSegment::{Line { length }, Arc
+  { radius, angle, toward }}`, one region per sweep
+  (`SweepNeedsOneProfile`). Refusals: `PathSweepRefused { reason, pieces,
+  refusal }`. Side faces are the segment's role plus `Piece(j)`, the first
+  path piece of a run that merged into one face; caps as for `Extrude`.
+- **Inquiry** (`inquiry`): `RegenResult::{inertia, bounds, bounds_in,
+  section, placement_frame}` on live bodies; frames and planes are
+  `Placement`s (`OnFace` included), refusals `QueryError::{BoundsRefused,
+  SectionRefused, MeasureRefused, ZeroVolume, Placement}`.
 - **Sketches** (`sketch`): `SketchDef { placement, sketch, bindings, rule }`
   stores a `ksketch::Sketch` (starting coordinates in meters), its plane
   (any placement, `OnFace` included), and `DimensionBinding { constraint,
@@ -82,10 +109,12 @@ by persistent `EdgeRef` and name their blend faces.
   dimension, solves from the stored coordinates (never from an earlier
   regeneration), checks the rule, and extracts profiles. Failures are
   `FeatureFailure::Sketch(SketchFailure)`: `Binding` (sketch refusal),
-  `NotSolved` (solve report with diagnostics: conflicting, redundant,
-  freedom), `UnderDetermined` (free profile points and radii, under the
-  default `ConstraintRule::ProfileDetermined`), `Profile` (open chain,
-  branching, crossing, degenerate), `NoProfile`. Redundant consistent
+  `NotSolved`, `UnderDetermined` (free profile geometry under the default
+  `ConstraintRule::ProfileDetermined`), `Profile` (open chain, branching,
+  crossing, degenerate), `NoProfile`. The first two carry a
+  `SketchDiagnosis` (`SketchFailure::diagnosis`): minimal conflicting sets,
+  redundant sets, unsatisfied constraints, free entities with their dof and
+  directions. `add_constraint`/`add_dimension` take extended constraints. Redundant consistent
   constraints and free construction geometry are accepted;
   `AllowUnderConstrained` accepts any solved sketch. Dependents of a failed
   or suppressed sketch are `Skipped`.
@@ -125,7 +154,8 @@ by persistent `EdgeRef` and name their blend faces.
 - **Naming** (`naming`): `FaceName { feature, instance, role, path }` with
   roles `CapStart CapEnd Side(i) HoleSide{hole,edge} CylinderSide ConeSide
   SphereFace TorusFace BlockFace(±x/±y/±z) SketchSide(entity) Blend(i)`
-  and steps `Split(k)`, `Copy(feature)`. Primitive roles come from construction geometry (normals in
+  and steps `Split(k)`, `Copy(f)`, `Mirror(f)`, `Shell(f)`, `Piece(j)`,
+  `Instance{f,k}`. Primitive roles come from construction geometry (normals in
   the build frame, profile-edge endpoints among side-face vertices), fail
   closed on unmatched/duplicate roles. Sketch sweeps: caps by plane height,
   line sides by both endpoints among the face's vertices, arc and circle
@@ -154,18 +184,15 @@ by persistent `EdgeRef` and name their blend faces.
   `RegenResult::{resolve_edge_ref, edges_between}` fail with
   `QueryError::Edge(EdgeRefError::{NoSuchFace, NoSuchEdge, Ambiguous,
   Geometry})`; coincident keys are `Ambiguous`.
-- **Text format** (`serialize`): `kfeature-document 3` header,
+- **Text format** (`serialize`): `kfeature-document 4` header,
   `(settings (combine-strategy ...))`, then s-expressions; expressions are
   verbatim strings, sketch numbers use shortest round-trip formatting, and
   sketches are rebuilt with `Sketch::from_snapshot` (invalid data is
-  `ParseErrorKind::Sketch`). Version 3 adds `(sphere ..)`, `(cone ..)`,
-  `(torus ..)`, `(revolve placement profile (axis-points p q)|(axis-line
-  id) (full-turn)|(angle "e") mode)`, `(chamfer|fillet (body f o) (edges
-  (edge face face [n]) ..) "size")`, and roles `(cone-side)`,
-  `(sphere-face)`, `(torus-face)`, `(blend i)`; version 2 texts load
-  unchanged.
-  Version 1 texts still parse and get the
-  `Certified` strategy they were written for. `write` is canonical;
+  `ParseErrorKind::Sketch`). The grammar per version is in the module docs;
+  version 4 adds extended sketch constraints and the whole-body and sweep
+  kinds. A construct newer than the header is
+  `NewerConstruct { construct, since }`. Older texts load unchanged, version
+  1 with the `Certified` strategy it was written for. `write` is canonical;
   `parse(write(d)) == d`; errors carry line and column.
 
 ## Facade lineage observed
@@ -176,6 +203,9 @@ by persistent `EdgeRef` and name their blend faces.
 | `revolve_region`, `create_sphere`, `create_cone`, `create_torus` | created topology only (no segment-to-face map); names come from geometric classification |
 | `copy_body_rigid` | exact `DerivedFrom` for every entity |
 | `blend_edges` | face lineage from the source: in the `tests::blends` models every trimmed face was named by lineage, none by geometry |
+| `shell_body` | exact: a kept face is `Split` into piece 0 on its surface and piece 1, its wall; the rim is `DerivedFrom` the open face. Naming tells wall from face by support, not by piece order |
+| `offset_faces`, `mirror_body`, `scale_body`, `pattern_body_*` | exact `DerivedFrom` per face |
+| `sweep_region` | none; names are geometric (carried segment midpoint and normal on the face's support, then segment ends among its vertices) |
 | `boolean_bodies`, `Certified` | `DerivedFrom` face-to-face for every result face; no edge/vertex lineage |
 | `boolean_bodies`, `General` | observed: `DerivedFrom` for faces and edges, binary `Split` for faces; `materialize` also declares two-source `Merge`, and a source shared by more than two pieces gets `DerivedFrom` on each |
 
@@ -189,75 +219,36 @@ by persistent `EdgeRef` and name their blend faces.
 | Fillets on two block edges meeting at a corner | `EngineRefused(NonRepresentableIntersection)`; flip `LWH - (L+W)(1-pi/4)r^2 + (5/3-pi/2)r^3` | `tests::blend_failures::fillets_that_meet_at_a_vertex_are_pinned` |
 | Fillet of a rounded plate's top loop, one parameter set of three (the others and every chamfer build) | `EngineRefused(AmbiguousGeometry)`; flip `(LW-(4-pi)r^2)T - A(s)(2(L-2r)+2(W-2r)) - 2pi(r-c(s))A(s)` | `tests::blend_failures::smooth_edge_chains_are_blended` |
 
+| Shell inward by `t >= r` of a filleted corner | `ShellRefused(SurfaceCollapses)`; flip has a sharp cavity | `tests::refusals::shell_at_least_as_thick_as_a_fillet_is_pinned` |
+| Shell of a body with sphere corners (three fillets) | `ShellRefused(AmbiguousGeometry { at })` | `tests::refusals::shell_with_sphere_corners_is_pinned` |
+| Flange on an elbow whose straight leg is shorter than `R + r + flange` | `General(NonRepresentableIntersection)`; builds with a longer leg | `tests::refusals::flange_on_a_short_elbow_leg_is_pinned` |
+
 ## Evidence
 
-- `kfeature` lib tests (77; the blend tests take about 3 s debug):
-  `tests::blends::{block_edges_are_chamfered_and_filleted,
-  rounded_plate_with_a_chamfered_hole,
-  stepped_shaft_rims_are_chamfered_and_its_shoulder_filleted,
-  l_bracket_inner_corner_filleted_outer_corners_chamfered,
-  blend_after_a_pattern_of_holes}` (section times length: `d^2/2`,
-  `(1-pi/4) r^2`, 135 degrees `e^2 sin(135)/2`; rims by Pappus with
-  centroid offsets `d/3` and `r(10-3pi)/(12-3pi)`; the mitred cube
-  `s^3 - 6sd^2 + 6d^3`; three parameter sets each, names equal across
-  them and a text round trip);
-  `tests::blend_failures::{inputs_and_edge_references_fail_typed,
-  edges_outside_the_domain_are_refused_by_fault,
-  growing_blends_and_vanishing_edges_isolate_their_dependents,
-  every_facade_refusal_class_maps_to_a_reason,
-  an_arc_ending_on_the_axis_plane_is_chamfered_and_filleted,
-  a_second_chamfer_on_a_chamfered_rim}` and the pins above;
-  `tests::revolve::{polygon_revolves_match_pappus_in_any_frame_on_either_side_of_the_axis,
-  angle_sweep_through_a_whole_turn_is_seamless,
-  revolve_failures_are_typed_and_atomic,
-  revolve_cuts_and_adds_on_blocks_match_closed_form}`;
-  `tests::turned::{stepped_shaft_with_groove_dome_and_o_ring_groove_follows_its_parameters,
-  flanged_bushing_on_a_tilted_plane_left_of_its_axis,
-  pulley_with_a_v_groove_about_a_horizontal_sketch_line,
-  sketch_revolve_refusals_are_typed}`;
-  `tests::primitives::{primitives_match_closed_form_and_name_their_faces,
-  primitives_combine_by_booleans_in_closed_form,
-  torus_handle_on_a_block_top_matches_closed_form,
-  tangent_junctions_on_a_shaft, invalid_primitive_dimensions_are_typed}`;
-  `tests::edges::{block_edges_resolve_by_their_two_faces,
-  drilled_plate_hole_rims_follow_the_holes,
-  arc_extrusion_edges_follow_the_sketch,
-  revolved_body_edges_survive_parameter_changes}`;
-  `expr::tests::*` (8); `params::tests::*` (5);
-  `geom::tests::quarter_turn_rotation_and_composition`;
-  `tests::plate::{drilled_plate_matches_closed_form_volume_and_names_every_face,
-  parameter_change_keeps_names_on_the_moved_faces,
-  edges_and_vertices_are_named_by_adjacent_faces,
-  regeneration_is_deterministic_and_survives_text_round_trip}`;
-  `tests::failures::{refused_feature_fails_dependents_skip_and_suppression_restores,
-  deleting_a_referenced_feature_reports_dangling_references,
-  dangling_face_name_and_expression_errors_are_typed,
-  history_edits_validate_backward_references}`;
-  `tests::features::{block_and_cylinder_faces_follow_their_frames,
-  negative_extrusion_and_profile_holes_are_named_geometrically,
-  circular_pattern_of_holes_matches_closed_form,
-  copy_keeps_the_original_and_move_consumes_it,
-  through_slot_splits_the_plate_into_two_outputs,
-  boss_union_adds_the_protruding_cylinder,
-  blind_hole_and_extruded_boss_match_closed_form,
-  split_face_pieces_still_define_a_placement_plane, facade_lineage_facts}`;
-  `tests::sketch::{slotted_bracket_follows_its_parameters_in_closed_form,
-  sketch_on_a_face_and_a_hole_on_a_sketch_side_survive_upstream_changes,
-  sketch_cut_that_splits_a_plate_orders_pieces_by_centroid,
-  tangent_stadium_slot_survives_parameter_changes_in_any_frame,
-  multi_profile_cuts_patterned_sketch_pockets_and_suppressed_sketches}`;
-  `tests::sketch_failures::{conflicting_dimensions_fail_the_sketch_with_its_diagnosis,
-  open_under_determined_and_empty_sketches_are_typed,
-  bad_bindings_and_selections_are_typed,
-  crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate}`;
-  `tests::chain::{eight_feature_chain_matches_closed_form_at_two_parameter_sets,
-  regeneration_is_deterministic_and_text_round_trip_regenerates_identically}`;
-  `serialize::tests::{round_trip_is_exact_and_canonical,
-  malformed_input_reports_typed_positions,
-  truncations_and_corruptions_never_panic,
-  version_1_documents_still_parse_with_the_certified_strategy,
-  version_2_documents_still_load}` (the fuzz document carries every
-  version-3 construct).
+- `cargo test -p kfeature` (108 lib tests, one doctest). Models are
+  regenerated at several parameter sets, mostly in a world and a tilted
+  frame, with names compared across the sets and a text round trip.
+  - `tests::{plate, features, chain, failures}`: plates, holes, patterns,
+    slots, history edits, isolation of failures, `facade_lineage_facts`.
+  - `tests::{sketch, sketch_failures, sketch_diagnosis, extended_sketch}`:
+    sketch profiles, typed failures, hand-derived conflict and freedom sets,
+    all seven extended constraint kinds driving one extrusion.
+  - `tests::{revolve, turned, primitives}`: Pappus and sphere-cap forms.
+  - `tests::{edges, blends, blend_failures}`: edge references; section area
+    times length, rims by Pappus, the mitred cube `s^3 - 6sd^2 + 6d^3`.
+  - `tests::shells`: `LWH - (L-2t)(W-2t)(H-t)`, outward and closed shells,
+    offset of a drilled block, `facade_lineage_of_new_operations`.
+  - `tests::mirrors`: `2V` across a face, reflected centroids, `V k^3`, body
+    patterns end to end and as a plus `(4Rw - w^2)T`.
+  - `tests::sweeps`: elbows, channels, U-bends, jogs, rings by Pappus;
+    handles added and patterned, a groove cut.
+  - `tests::inquiry`: block-minus-cylinder inertia, rotated box extents,
+    sections across, along and oblique to a bore.
+  - `tests::refusals` and the pins above: flip values in closed form.
+  - `expr`, `params`, `geom`, `serialize` unit tests; the round-trip and
+    corruption tests run on a document with every construct.
+- `examples/parametric-part`: six parts with closed-form volumes at three
+  parameter sets each, through text and STEP.
 - Closed forms are hand-derived: the bracket's slot is a rectangle plus two
   90-degree circular segments `r^2 (pi/4 - 1/2)`; the chain is
   `L W T - n pi r^2 T + pi R^2 HB - C^2 T`. Revolves use Pappus with the
@@ -291,10 +282,15 @@ by persistent `EdgeRef` and name their blend faces.
   exact.
 - `RevolveReason::{AssemblyRejected, CandidateTopologyInvalid}` are mapped
   but no test input reaches them.
-- The reader accepts version-3 tokens under a version-2 header.
+- Sphere corner patches where three fillets meet stay unnamed.
+- The work and memory of uniting a row of drilled blocks grow steeply with
+  the holes in line (`BodyPattern`: 8 holes 114 MB, 10 holes 1.2 GB).
+- Sweep names would be exact with a (segment, piece) -> face map from
+  `sweep_region`; two coplanar legs of a circle profile fall back to
+  `Split(k)`.
 - Blends inherit the facade's limits (see `local-features.md`): convex
   rim fillets are `ToolRejected` from `r = R/2` (the torus would reach
   the axis). `BodyOutsideDomain`, `EdgeNotOnBody`, `InvalidSize`,
   `LoweringRejected`, `CandidateTopologyInvalid`, `FullValidationRejected`
   and the `Smooth`/`Sharp` faults are mapped but not reached by a model.
-- No shell or incremental regeneration (per-feature input cache).
+- No incremental regeneration (per-feature input cache).

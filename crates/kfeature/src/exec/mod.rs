@@ -16,7 +16,10 @@ mod blend;
 mod placement;
 mod region;
 mod revolve;
+mod shell;
+mod sweep;
 mod tools;
+mod transform;
 
 use std::collections::BTreeMap;
 
@@ -26,6 +29,7 @@ use kernel::{
 };
 
 pub use placement::MAX_PATTERN_COUNT;
+pub(crate) use placement::View;
 
 use crate::document::{CombineStrategy, Document};
 use crate::expr::Scope;
@@ -95,17 +99,17 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
         | FeatureKind::Torus { .. } => {
             vec![tools::build_tool(ctx, &feature.kind, id, 0, None, None)?]
         }
-        FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => {
-            match (mode.op(), mode.target()) {
-                (Some(op), Some(target)) => {
-                    let target_body = ctx.input(target)?.clone();
-                    let tools =
-                        tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
-                    apply_tools(ctx, op, (target_body, false), tools, 0)?
-                }
-                _ => tools::build_tools(ctx, &feature.kind, id, 0, None, None)?,
+        FeatureKind::Extrude { mode, .. }
+        | FeatureKind::Revolve { mode, .. }
+        | FeatureKind::Sweep { mode, .. } => match (mode.op(), mode.target()) {
+            (Some(op), Some(target)) => {
+                let target_body = ctx.input(target)?.clone();
+                let tools =
+                    tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
+                apply_tools(ctx, op, (target_body, false), tools, 0)?
             }
-        }
+            _ => tools::build_tools(ctx, &feature.kind, id, 0, None, None)?,
+        },
         FeatureKind::Hole { target, .. } => {
             let target_body = ctx.input(*target)?.clone();
             let tool = tools::build_tool(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
@@ -144,6 +148,28 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
             let size = ctx.positive(radius, "fillet radius")?;
             blend::blend(ctx, id, *target, edges, blend::Shape::Fillet(size))?
         }
+        FeatureKind::Shell {
+            target,
+            open,
+            thickness,
+            side,
+        } => shell::shell(ctx, id, *target, open, thickness, *side)?,
+        FeatureKind::OffsetFaces { target, faces } => shell::offset(ctx, *target, faces)?,
+        FeatureKind::Mirror {
+            target,
+            plane,
+            mode,
+        } => transform::mirror(ctx, id, *target, plane, *mode)?,
+        FeatureKind::Scale {
+            target,
+            center,
+            factor,
+        } => transform::scale(ctx, *target, center, factor)?,
+        FeatureKind::BodyPattern {
+            target,
+            layout,
+            unite,
+        } => transform::body_pattern(ctx, id, *target, layout, *unite)?,
         FeatureKind::Transform {
             source,
             motion,
@@ -376,7 +402,9 @@ fn pattern(
         .kind;
     let op = match seed_kind {
         FeatureKind::Hole { .. } => BooleanOp::Subtract,
-        FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => mode
+        FeatureKind::Extrude { mode, .. }
+        | FeatureKind::Revolve { mode, .. }
+        | FeatureKind::Sweep { mode, .. } => mode
             .op()
             .ok_or(FeatureFailure::InvalidInput(InputError::NotAToolFeature))?,
         _ => return Err(InputError::NotAToolFeature.into()),

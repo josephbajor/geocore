@@ -1,19 +1,30 @@
 //! Evaluation of expressions, placements, and rigid motions.
 
-use kernel::{Frame, Point3, Vec3};
+use std::collections::BTreeMap;
+
+use kernel::{Frame, PartId, Point3, Session, Vec3};
 
 use super::{BuiltBody, Context};
-use crate::expr::Expr;
+use crate::expr::{Expr, Scope};
 use crate::failure::{FeatureFailure, InputError};
-use crate::feature::{Placement, PlacementBase, RigidMotion};
+use crate::feature::{BodyRef, Placement, PlacementBase, RigidMotion};
 use crate::geom::{Rigid, Support, face_support};
 
 /// Largest accepted pattern count.
 pub const MAX_PATTERN_COUNT: u32 = 1000;
 
-impl Context<'_> {
-    /// Evaluate one expression.
-    pub(crate) fn eval(&self, expr: &Expr) -> Result<f64, FeatureFailure> {
+/// Read-only evaluation of expressions and placements against the bodies
+/// built so far; also serves queries on a regenerated model.
+#[derive(Clone, Copy)]
+pub(crate) struct View<'a> {
+    pub session: &'a Session,
+    pub part: &'a PartId,
+    pub scope: &'a Scope,
+    pub bodies: &'a BTreeMap<BodyRef, BuiltBody>,
+}
+
+impl View<'_> {
+    fn eval(&self, expr: &Expr) -> Result<f64, FeatureFailure> {
         expr.eval(self.scope)
             .map_err(|error| FeatureFailure::Expression {
                 source: expr.source().to_owned(),
@@ -21,45 +32,12 @@ impl Context<'_> {
             })
     }
 
-    /// Evaluate an expression that must be strictly positive.
-    pub(crate) fn positive(&self, expr: &Expr, input: &'static str) -> Result<f64, FeatureFailure> {
-        let value = self.eval(expr)?;
-        if value > 0.0 {
-            Ok(value)
-        } else {
-            Err(InputError::NonPositive { input, value }.into())
-        }
-    }
-
-    /// Evaluate a count: an integer in `1..=MAX_PATTERN_COUNT`.
-    pub(crate) fn count(&self, expr: &Expr) -> Result<u32, FeatureFailure> {
-        let value = self.eval(expr)?;
-        if value.floor() == value && value >= 1.0 && value <= f64::from(MAX_PATTERN_COUNT) {
-            // Exact: integral and in range.
-            Ok(value as u32)
-        } else {
-            Err(InputError::InvalidCount(value).into())
-        }
-    }
-
-    /// Evaluate a vector.
-    pub(crate) fn vec3(&self, exprs: &[Expr; 3]) -> Result<Vec3, FeatureFailure> {
+    fn vec3(&self, exprs: &[Expr; 3]) -> Result<Vec3, FeatureFailure> {
         Ok(Vec3::new(
             self.eval(&exprs[0])?,
             self.eval(&exprs[1])?,
             self.eval(&exprs[2])?,
         ))
-    }
-
-    /// Evaluate a unit direction.
-    pub(crate) fn direction(
-        &self,
-        exprs: &[Expr; 3],
-        input: &'static str,
-    ) -> Result<Vec3, FeatureFailure> {
-        self.vec3(exprs)?
-            .normalized()
-            .ok_or(InputError::DegenerateDirection(input).into())
     }
 
     /// Evaluate a placement to a frame.
@@ -80,7 +58,10 @@ impl Context<'_> {
             } => Frame::new(self.vec3(origin)?, self.vec3(normal)?, self.vec3(x_dir)?)
                 .map_err(degenerate)?,
             PlacementBase::OnFace(face_ref) => {
-                let body = self.input(face_ref.body)?;
+                let body = self
+                    .bodies
+                    .get(&face_ref.body)
+                    .ok_or(FeatureFailure::DanglingBody(face_ref.body))?;
                 self.face_frame(body, face_ref)?
             }
         };
@@ -152,6 +133,64 @@ impl Context<'_> {
         };
         Frame::new(origin, normal, hint)
             .map_err(|_| FeatureFailure::InvalidInput(InputError::DegenerateFrame))
+    }
+}
+
+impl Context<'_> {
+    /// Evaluate one expression.
+    pub(crate) fn eval(&self, expr: &Expr) -> Result<f64, FeatureFailure> {
+        self.view().eval(expr)
+    }
+
+    /// Evaluate an expression that must be strictly positive.
+    pub(crate) fn positive(&self, expr: &Expr, input: &'static str) -> Result<f64, FeatureFailure> {
+        let value = self.eval(expr)?;
+        if value > 0.0 {
+            Ok(value)
+        } else {
+            Err(InputError::NonPositive { input, value }.into())
+        }
+    }
+
+    /// Evaluate a count: an integer in `1..=MAX_PATTERN_COUNT`.
+    pub(crate) fn count(&self, expr: &Expr) -> Result<u32, FeatureFailure> {
+        let value = self.eval(expr)?;
+        if value.floor() == value && value >= 1.0 && value <= f64::from(MAX_PATTERN_COUNT) {
+            // Exact: integral and in range.
+            Ok(value as u32)
+        } else {
+            Err(InputError::InvalidCount(value).into())
+        }
+    }
+
+    /// Evaluate a vector.
+    pub(crate) fn vec3(&self, exprs: &[Expr; 3]) -> Result<Vec3, FeatureFailure> {
+        self.view().vec3(exprs)
+    }
+
+    /// Evaluate a unit direction.
+    pub(crate) fn direction(
+        &self,
+        exprs: &[Expr; 3],
+        input: &'static str,
+    ) -> Result<Vec3, FeatureFailure> {
+        self.vec3(exprs)?
+            .normalized()
+            .ok_or(InputError::DegenerateDirection(input).into())
+    }
+
+    /// Evaluate a placement to a frame.
+    pub(crate) fn frame(&self, placement: &Placement) -> Result<Frame, FeatureFailure> {
+        self.view().frame(placement)
+    }
+
+    fn view(&self) -> View<'_> {
+        View {
+            session: self.session,
+            part: &self.part,
+            scope: self.scope,
+            bodies: self.bodies,
+        }
     }
 
     /// Evaluate a rigid motion.

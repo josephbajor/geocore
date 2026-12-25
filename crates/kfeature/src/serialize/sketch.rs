@@ -7,7 +7,8 @@
 //!   (circles (c 0 4 0.004 false) ...)
 //!   (arcs (a 0 5 6 7 false) ...)
 //!   (constraints (k 0 (fix 0 0.0 0.0)) (k 1 (radius (circle 0) 0.004)) ...)
-//!   (next 8 4 1 1 2)
+//!   (extended-constraints (k 2 (arc-length 0 0.01)) ...)
+//!   (next 8 4 1 1 3)
 //!   (bindings (bind 1 "R")))
 //! ```
 //!
@@ -16,10 +17,16 @@
 //! the sketch's own, and `next` lists the next point, line, circle, arc,
 //! and constraint ids. The sketch is rebuilt with
 //! [`ksketch::Sketch::from_snapshot`], which validates it like an edit.
+//!
+//! Version 4 adds the `extended-constraints` table (written only when the
+//! sketch has one): `(point-on-arc p a)`, `(point-on-segment p l)`,
+//! `(arc-length a v)`, `(equal-angle l1 l2 l3 l4)`,
+//! `(signed-distance-point-line p l v)`, `(parallel-offset l1 l2 v)`,
+//! `(tangent-line-curve-sided l (arc|circle id) left|right)`.
 
 use ksketch::{
-    Arc, ArcId, Circle, CircleId, Constraint, ConstraintId, CurveId, Line, LineId, Point, PointId,
-    ProfileSource, Sketch, SketchSnapshot, TangencyKind,
+    Arc, ArcId, Circle, CircleId, Constraint, ConstraintId, CurveId, ExtendedConstraint, Line,
+    LineId, LineSide, Point, PointId, ProfileSource, Sketch, SketchSnapshot, TangencyKind,
 };
 
 use super::ParseErrorKind;
@@ -110,6 +117,56 @@ fn constraint(c: &Constraint) -> SExpr {
     list(items)
 }
 
+fn extended(c: &ExtendedConstraint) -> SExpr {
+    let p = |p: PointId| id(p.raw());
+    let l = |l: LineId| id(l.raw());
+    let a = |a: ArcId| id(a.raw());
+    let items = match *c {
+        ExtendedConstraint::PointOnArc { point, arc } => {
+            vec![sym("point-on-arc"), p(point), a(arc)]
+        }
+        ExtendedConstraint::PointOnSegment { point, line } => {
+            vec![sym("point-on-segment"), p(point), l(line)]
+        }
+        ExtendedConstraint::ArcLength { arc, value } => {
+            vec![sym("arc-length"), a(arc), real(value)]
+        }
+        ExtendedConstraint::EqualAngle {
+            a: l1,
+            b: l2,
+            c: l3,
+            d: l4,
+        } => vec![sym("equal-angle"), l(l1), l(l2), l(l3), l(l4)],
+        ExtendedConstraint::SignedDistancePointLine { point, line, value } => vec![
+            sym("signed-distance-point-line"),
+            p(point),
+            l(line),
+            real(value),
+        ],
+        ExtendedConstraint::ParallelOffset {
+            a: l1,
+            b: l2,
+            value,
+        } => {
+            vec![sym("parallel-offset"), l(l1), l(l2), real(value)]
+        }
+        ExtendedConstraint::TangentLineCurveSided {
+            line,
+            curve: k,
+            side,
+        } => vec![
+            sym("tangent-line-curve-sided"),
+            l(line),
+            curve(k),
+            sym(match side {
+                LineSide::Left => "left",
+                LineSide::Right => "right",
+            }),
+        ],
+    };
+    list(items)
+}
+
 fn table<T>(head: &str, rows: impl Iterator<Item = T>, row: impl Fn(T) -> SExpr) -> SExpr {
     list(std::iter::once(sym(head)).chain(rows.map(row)).collect())
 }
@@ -121,7 +178,7 @@ pub(super) fn write_sketch(def: &SketchDef) -> SExpr {
         ConstraintRule::ProfileDetermined => "profile-determined",
         ConstraintRule::AllowUnderConstrained => "allow-under-constrained",
     };
-    list(vec![
+    let mut items = vec![
         sym("sketch"),
         placement_node(&def.placement),
         list(vec![sym("rule"), sym(rule)]),
@@ -159,6 +216,15 @@ pub(super) fn write_sketch(def: &SketchDef) -> SExpr {
         table("constraints", s.constraints.iter(), |(i, c)| {
             list(vec![sym("k"), id(i.raw()), constraint(c)])
         }),
+    ];
+    if !s.extended_constraints.is_empty() {
+        items.push(table(
+            "extended-constraints",
+            s.extended_constraints.iter(),
+            |(i, c)| list(vec![sym("k"), id(i.raw()), extended(c)]),
+        ));
+    }
+    items.extend([
         list(vec![
             sym("next"),
             id(s.next_point),
@@ -174,7 +240,8 @@ pub(super) fn write_sketch(def: &SketchDef) -> SExpr {
                 expr_node(&b.value),
             ])
         }),
-    ])
+    ]);
+    list(items)
 }
 
 /// `(sketch-profile <feature> all)` or `(... (containing line 3))`.
@@ -366,6 +433,64 @@ fn constraint_args(head: &str, it: &mut Items<'_>) -> R<Option<Constraint>> {
     }))
 }
 
+fn read_extended(node: &SExpr) -> R<ExtendedConstraint> {
+    let (head, mut it) = tagged(node, "extended constraint")?;
+    let point = |it: &mut Items<'_>| -> R<PointId> {
+        Ok(PointId::from_raw(small(it.next("point id")?, "point id")?))
+    };
+    let line = |it: &mut Items<'_>| -> R<LineId> {
+        Ok(LineId::from_raw(small(it.next("line id")?, "line id")?))
+    };
+    let arc = |it: &mut Items<'_>| -> R<ArcId> {
+        Ok(ArcId::from_raw(small(it.next("arc id")?, "arc id")?))
+    };
+    let value = |it: &mut Items<'_>| read_real(it.next("value")?, "finite number");
+    let c = match head {
+        "point-on-arc" => ExtendedConstraint::PointOnArc {
+            point: point(&mut it)?,
+            arc: arc(&mut it)?,
+        },
+        "point-on-segment" => ExtendedConstraint::PointOnSegment {
+            point: point(&mut it)?,
+            line: line(&mut it)?,
+        },
+        "arc-length" => ExtendedConstraint::ArcLength {
+            arc: arc(&mut it)?,
+            value: value(&mut it)?,
+        },
+        "equal-angle" => ExtendedConstraint::EqualAngle {
+            a: line(&mut it)?,
+            b: line(&mut it)?,
+            c: line(&mut it)?,
+            d: line(&mut it)?,
+        },
+        "signed-distance-point-line" => ExtendedConstraint::SignedDistancePointLine {
+            point: point(&mut it)?,
+            line: line(&mut it)?,
+            value: value(&mut it)?,
+        },
+        "parallel-offset" => ExtendedConstraint::ParallelOffset {
+            a: line(&mut it)?,
+            b: line(&mut it)?,
+            value: value(&mut it)?,
+        },
+        "tangent-line-curve-sided" => {
+            let line = line(&mut it)?;
+            let curve = read_curve(it.next("curve")?)?;
+            let side_node = it.next("line side")?;
+            let side = match side_node {
+                SExpr::Symbol(text, _) if text == "left" => LineSide::Left,
+                SExpr::Symbol(text, _) if text == "right" => LineSide::Right,
+                _ => return Err(expected("left or right", side_node)),
+            };
+            ExtendedConstraint::TangentLineCurveSided { line, curve, side }
+        }
+        _ => return Err(expected("extended constraint", node)),
+    };
+    it.finish()?;
+    Ok(c)
+}
+
 fn rows<'a>(node: &'a SExpr, head: &'static str, row: &'static str) -> R<Vec<Items<'a>>> {
     tagged_as(node, head)?
         .rest()
@@ -450,7 +575,19 @@ pub(super) fn read_sketch(items: &mut Items<'_>) -> R<SketchDef> {
         it.finish()?;
         snapshot.constraints.push((i, c));
     }
-    let next_node = items.next("next ids")?;
+    let mut next_node = items.next("next ids")?;
+    if matches!(
+        tagged(next_node, "next ids"),
+        Ok(("extended-constraints", _))
+    ) {
+        for mut it in rows(next_node, "extended-constraints", "k")? {
+            let i = ConstraintId::from_raw(small(it.next("constraint id")?, "constraint id")?);
+            let c = read_extended(it.next("extended constraint")?)?;
+            it.finish()?;
+            snapshot.extended_constraints.push((i, c));
+        }
+        next_node = items.next("next ids")?;
+    }
     let mut next = tagged_as(next_node, "next")?;
     snapshot.next_point = small(next.next("next point id")?, "next point id")?;
     snapshot.next_line = small(next.next("next line id")?, "next line id")?;

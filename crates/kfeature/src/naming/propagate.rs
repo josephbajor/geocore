@@ -33,13 +33,13 @@ pub struct Propagation {
     pub from_geometry: usize,
 }
 
-struct Edge {
-    result: FaceId,
-    source: FaceId,
-    split_index: Option<u32>,
+pub(crate) struct Edge {
+    pub(crate) result: FaceId,
+    pub(crate) source: FaceId,
+    pub(crate) split_index: Option<u32>,
 }
 
-fn face_lineage(journal: &ChangeJournal) -> Vec<Edge> {
+pub(crate) fn face_lineage(journal: &ChangeJournal) -> Vec<Edge> {
     let mut out = Vec::new();
     for event in journal.lineage() {
         match event {
@@ -93,7 +93,7 @@ fn lookup<'a>(operands: &[&'a FaceNames], face: &FaceId) -> Option<&'a FaceName>
     operands.iter().find_map(|names| names.name_of(face))
 }
 
-fn same_support(a: Support, b: Support, tol: f64) -> bool {
+pub(crate) fn same_support(a: Support, b: Support, tol: f64) -> bool {
     let same_point = |p: Point3, q: Point3| (p - q).norm() <= tol;
     // Same axis line (either direction).
     let same_axis = |pa: Point3, aa: Vec3, pb: Point3, ab: Vec3| {
@@ -180,7 +180,7 @@ fn same_support(a: Support, b: Support, tol: f64) -> bool {
     }
 }
 
-fn geometric_match(
+pub(crate) fn geometric_match(
     part: &Part<'_>,
     face: &FaceId,
     operands: &[&FaceNames],

@@ -300,6 +300,53 @@ pub enum RevolveExtent {
 /// seamless.
 pub const REVOLVE_FULL_TURN_TOLERANCE: f64 = 1e-8;
 
+/// Side of the boundary a [`FeatureKind::Shell`] adds its walls on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ShellSide {
+    /// Walls inside the boundary: the solid is hollowed.
+    #[default]
+    Inward,
+    /// Walls outside the boundary: the solid becomes the cavity.
+    Outward,
+}
+
+/// What a [`FeatureKind::Mirror`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MirrorMode {
+    /// The image replaces the target (consumed); faces keep their names.
+    Image,
+    /// The target stays a separate body (read); the image is a new body
+    /// whose faces carry [`crate::naming::NameStep::Mirror`].
+    Copy,
+    /// The target (consumed) and its image are united; image faces carry
+    /// [`crate::naming::NameStep::Mirror`], a face merged across the plane
+    /// keeps the target's name.
+    Unite,
+}
+
+/// One piece of a [`FeatureKind::Sweep`] path, continuing tangentially
+/// from the previous piece (the first starts at the placement origin
+/// heading along its local `z`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathSegment {
+    /// Straight run along the current heading.
+    Line {
+        /// Positive length.
+        length: Expr,
+    },
+    /// Circular arc turning the heading toward a direction of the
+    /// profile's current plane.
+    Arc {
+        /// Positive path radius.
+        radius: Expr,
+        /// Positive turned angle in radians (write `deg` for degrees).
+        angle: Expr,
+        /// Direction from the path to the arc's centre, in the profile's
+        /// current `(x, y)` coordinates (any non-zero length).
+        toward: [Expr; 2],
+    },
+}
+
 /// One feature kind and its inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -444,6 +491,75 @@ pub enum FeatureKind {
         /// Blend radius.
         radius: Expr,
     },
+    /// Hollow a body into walls of constant thickness through
+    /// `shell_body`; the open faces are removed (none: a closed cavity).
+    Shell {
+        /// Body to hollow (consumed).
+        target: BodyRef,
+        /// Faces of the target to open, by persistent name (each name
+        /// covers its split pieces).
+        open: Vec<FaceName>,
+        /// Wall thickness.
+        thickness: Expr,
+        /// Side of the boundary the walls are added on.
+        side: ShellSide,
+    },
+    /// Press-pull: move faces of a body along their outward normals by
+    /// signed distances through `offset_faces`.
+    OffsetFaces {
+        /// Body whose faces move (consumed).
+        target: BodyRef,
+        /// Faces by persistent name (each covers its split pieces) and
+        /// their signed outward distances.
+        faces: Vec<(FaceName, Expr)>,
+    },
+    /// Reflection of a body in the plane of a placement (its local `x, y`
+    /// plane; an `OnFace` base mirrors in a planar face).
+    Mirror {
+        /// Body to mirror.
+        target: BodyRef,
+        /// Mirror plane.
+        plane: Placement,
+        /// What is kept.
+        mode: MirrorMode,
+    },
+    /// Uniform scale of a body about a point.
+    Scale {
+        /// Body to scale (consumed).
+        target: BodyRef,
+        /// Fixed point.
+        center: [Expr; 3],
+        /// Positive factor.
+        factor: Expr,
+    },
+    /// Profile swept along a path of line and arc pieces through
+    /// `sweep_region`. Placement and profile follow [`FeatureKind::Extrude`]
+    /// (a sketch profile's placement is relative to the sketch frame); the
+    /// profile must select exactly one region.
+    Sweep {
+        /// Profile plane; the path starts at its origin along local `z`.
+        placement: Placement,
+        /// Closed profile.
+        profile: Profile,
+        /// Path pieces.
+        path: Vec<PathSegment>,
+        /// Combination with an earlier body.
+        mode: CombineMode,
+    },
+    /// Copies of a whole body in a linear or circular layout through the
+    /// facade's body patterns (rigid copies). Unlike [`FeatureKind::Pattern`],
+    /// which repeats a seed feature's tool and combines it into a target,
+    /// this repeats the body itself.
+    BodyPattern {
+        /// Body to repeat.
+        target: BodyRef,
+        /// Instance layout (`count` includes the target).
+        layout: PatternLayout,
+        /// Unite the instances with the target into one body (target
+        /// consumed); otherwise the target is read and the copies are
+        /// outputs `0..count-1` in instance order.
+        unite: bool,
+    },
 }
 
 /// How a feature uses a referenced body.
@@ -473,6 +589,12 @@ impl FeatureKind {
             FeatureKind::Sketch(_) => "sketch",
             FeatureKind::Chamfer { .. } => "chamfer",
             FeatureKind::Fillet { .. } => "fillet",
+            FeatureKind::Shell { .. } => "shell",
+            FeatureKind::OffsetFaces { .. } => "offset-faces",
+            FeatureKind::Mirror { .. } => "mirror",
+            FeatureKind::Scale { .. } => "scale",
+            FeatureKind::Sweep { .. } => "sweep",
+            FeatureKind::BodyPattern { .. } => "body-pattern",
         }
     }
 
@@ -486,6 +608,10 @@ impl FeatureKind {
             | FeatureKind::Torus { placement, .. }
             | FeatureKind::Extrude { placement, .. }
             | FeatureKind::Revolve { placement, .. }
+            | FeatureKind::Sweep { placement, .. }
+            | FeatureKind::Mirror {
+                plane: placement, ..
+            }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&def.placement),
             _ => None,
@@ -496,12 +622,27 @@ impl FeatureKind {
     /// feature is suppressed.
     pub const fn primary_target(&self) -> Option<BodyRef> {
         match self {
-            FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => mode.target(),
+            FeatureKind::Extrude { mode, .. }
+            | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Sweep { mode, .. } => mode.target(),
             FeatureKind::Hole { target, .. }
             | FeatureKind::Boolean { target, .. }
             | FeatureKind::Pattern { target, .. }
             | FeatureKind::Chamfer { target, .. }
-            | FeatureKind::Fillet { target, .. } => Some(*target),
+            | FeatureKind::Fillet { target, .. }
+            | FeatureKind::Shell { target, .. }
+            | FeatureKind::OffsetFaces { target, .. }
+            | FeatureKind::Scale { target, .. }
+            | FeatureKind::Mirror {
+                target,
+                mode: MirrorMode::Image | MirrorMode::Unite,
+                ..
+            }
+            | FeatureKind::BodyPattern {
+                target,
+                unite: true,
+                ..
+            } => Some(*target),
             FeatureKind::Transform {
                 source,
                 keep_original: false,
@@ -516,9 +657,9 @@ impl FeatureKind {
     pub const fn is_tool_feature(&self) -> bool {
         match self {
             FeatureKind::Hole { .. } => true,
-            FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => {
-                mode.target().is_some()
-            }
+            FeatureKind::Extrude { mode, .. }
+            | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Sweep { mode, .. } => mode.target().is_some(),
             _ => false,
         }
     }
@@ -534,9 +675,9 @@ impl FeatureKind {
     /// Sketch feature whose profiles this feature sweeps, if any.
     pub const fn sketch_ref(&self) -> Option<FeatureId> {
         match self {
-            FeatureKind::Extrude { profile, .. } | FeatureKind::Revolve { profile, .. } => {
-                profile.sketch()
-            }
+            FeatureKind::Extrude { profile, .. }
+            | FeatureKind::Revolve { profile, .. }
+            | FeatureKind::Sweep { profile, .. } => profile.sketch(),
             _ => None,
         }
     }
@@ -559,7 +700,9 @@ impl FeatureKind {
             refs.push((face.body, BodyUse::Read));
         }
         match self {
-            FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => {
+            FeatureKind::Extrude { mode, .. }
+            | FeatureKind::Revolve { mode, .. }
+            | FeatureKind::Sweep { mode, .. } => {
                 if let Some(target) = mode.target() {
                     refs.push((target, BodyUse::Consume));
                 }
@@ -567,9 +710,28 @@ impl FeatureKind {
             FeatureKind::Hole { target, .. }
             | FeatureKind::Pattern { target, .. }
             | FeatureKind::Chamfer { target, .. }
-            | FeatureKind::Fillet { target, .. } => {
+            | FeatureKind::Fillet { target, .. }
+            | FeatureKind::Shell { target, .. }
+            | FeatureKind::OffsetFaces { target, .. }
+            | FeatureKind::Scale { target, .. } => {
                 refs.push((*target, BodyUse::Consume));
             }
+            FeatureKind::Mirror { target, mode, .. } => refs.push((
+                *target,
+                if *mode == MirrorMode::Copy {
+                    BodyUse::Read
+                } else {
+                    BodyUse::Consume
+                },
+            )),
+            FeatureKind::BodyPattern { target, unite, .. } => refs.push((
+                *target,
+                if *unite {
+                    BodyUse::Consume
+                } else {
+                    BodyUse::Read
+                },
+            )),
             FeatureKind::Boolean { target, tool, .. } => {
                 refs.push((*target, BodyUse::Consume));
                 refs.push((*tool, BodyUse::Consume));
@@ -594,6 +756,28 @@ impl FeatureKind {
             | FeatureKind::Sketch(_) => {}
         }
         refs
+    }
+
+    /// Persistent face names this feature's inputs mention (placement
+    /// faces, edge references, shell and offset faces), in input order.
+    pub fn face_names(&self) -> Vec<&FaceName> {
+        let mut out = Vec::new();
+        if let Some(Placement {
+            base: PlacementBase::OnFace(face),
+            ..
+        }) = self.placement()
+        {
+            out.push(&face.face);
+        }
+        match self {
+            FeatureKind::Chamfer { edges, .. } | FeatureKind::Fillet { edges, .. } => {
+                out.extend(edges.iter().flat_map(|edge| edge.faces.iter()));
+            }
+            FeatureKind::Shell { open, .. } => out.extend(open.iter()),
+            FeatureKind::OffsetFaces { faces, .. } => out.extend(faces.iter().map(|(f, _)| f)),
+            _ => {}
+        }
+        out
     }
 
     /// Every expression input, in a fixed order.
@@ -651,31 +835,37 @@ impl FeatureKind {
                 }
             }
             FeatureKind::Boolean { .. } => {}
-            FeatureKind::Pattern { layout, .. } => match layout {
-                PatternLayout::Linear {
-                    direction,
-                    spacing,
-                    count,
-                } => {
-                    out.extend(direction.iter());
-                    out.extend([spacing, count]);
-                }
-                PatternLayout::Circular {
-                    axis_origin,
-                    axis_direction,
-                    angle_step,
-                    count,
-                } => {
-                    out.extend(axis_origin.iter().chain(axis_direction.iter()));
-                    out.extend([angle_step, count]);
-                }
-            },
+            FeatureKind::Pattern { layout, .. } => layout_exprs(layout, &mut out),
             FeatureKind::Transform { motion, .. } => {
                 out.extend(motion.translation.iter().chain(motion.axis.iter()));
                 out.push(&motion.angle);
             }
             FeatureKind::Chamfer { distance: size, .. }
             | FeatureKind::Fillet { radius: size, .. } => out.push(size),
+            FeatureKind::Shell { thickness, .. } => out.push(thickness),
+            FeatureKind::OffsetFaces { faces, .. } => out.extend(faces.iter().map(|(_, d)| d)),
+            FeatureKind::Mirror { .. } => {}
+            FeatureKind::Scale { center, factor, .. } => {
+                out.extend(center.iter());
+                out.push(factor);
+            }
+            FeatureKind::Sweep { profile, path, .. } => {
+                profile_exprs(profile, &mut out);
+                for piece in path {
+                    match piece {
+                        PathSegment::Line { length } => out.push(length),
+                        PathSegment::Arc {
+                            radius,
+                            angle,
+                            toward,
+                        } => {
+                            out.extend([radius, angle]);
+                            out.extend(toward.iter());
+                        }
+                    }
+                }
+            }
+            FeatureKind::BodyPattern { layout, .. } => layout_exprs(layout, &mut out),
         }
         out
     }
@@ -744,30 +934,7 @@ impl FeatureKind {
                 }
             }
             FeatureKind::Boolean { .. } => {}
-            FeatureKind::Pattern { layout, .. } => match layout {
-                PatternLayout::Linear {
-                    direction,
-                    spacing,
-                    count,
-                } => {
-                    direction.iter_mut().for_each(&mut *f);
-                    f(spacing);
-                    f(count);
-                }
-                PatternLayout::Circular {
-                    axis_origin,
-                    axis_direction,
-                    angle_step,
-                    count,
-                } => {
-                    axis_origin
-                        .iter_mut()
-                        .chain(axis_direction.iter_mut())
-                        .for_each(&mut *f);
-                    f(angle_step);
-                    f(count);
-                }
-            },
+            FeatureKind::Pattern { layout, .. } => layout_exprs_mut(layout, f),
             FeatureKind::Transform { motion, .. } => {
                 motion
                     .translation
@@ -778,6 +945,31 @@ impl FeatureKind {
             }
             FeatureKind::Chamfer { distance: size, .. }
             | FeatureKind::Fillet { radius: size, .. } => f(size),
+            FeatureKind::Shell { thickness, .. } => f(thickness),
+            FeatureKind::OffsetFaces { faces, .. } => faces.iter_mut().for_each(|(_, d)| f(d)),
+            FeatureKind::Mirror { .. } => {}
+            FeatureKind::Scale { center, factor, .. } => {
+                center.iter_mut().for_each(&mut *f);
+                f(factor);
+            }
+            FeatureKind::Sweep { profile, path, .. } => {
+                profile_exprs_mut(profile, f);
+                for piece in path {
+                    match piece {
+                        PathSegment::Line { length } => f(length),
+                        PathSegment::Arc {
+                            radius,
+                            angle,
+                            toward,
+                        } => {
+                            f(radius);
+                            f(angle);
+                            toward.iter_mut().for_each(&mut *f);
+                        }
+                    }
+                }
+            }
+            FeatureKind::BodyPattern { layout, .. } => layout_exprs_mut(layout, f),
         }
     }
 
@@ -790,9 +982,62 @@ impl FeatureKind {
             | FeatureKind::Torus { placement, .. }
             | FeatureKind::Extrude { placement, .. }
             | FeatureKind::Revolve { placement, .. }
+            | FeatureKind::Sweep { placement, .. }
+            | FeatureKind::Mirror {
+                plane: placement, ..
+            }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&mut def.placement),
             _ => None,
+        }
+    }
+}
+
+fn layout_exprs<'a>(layout: &'a PatternLayout, out: &mut Vec<&'a Expr>) {
+    match layout {
+        PatternLayout::Linear {
+            direction,
+            spacing,
+            count,
+        } => {
+            out.extend(direction.iter());
+            out.extend([spacing, count]);
+        }
+        PatternLayout::Circular {
+            axis_origin,
+            axis_direction,
+            angle_step,
+            count,
+        } => {
+            out.extend(axis_origin.iter().chain(axis_direction.iter()));
+            out.extend([angle_step, count]);
+        }
+    }
+}
+
+fn layout_exprs_mut(layout: &mut PatternLayout, f: &mut dyn FnMut(&mut Expr)) {
+    match layout {
+        PatternLayout::Linear {
+            direction,
+            spacing,
+            count,
+        } => {
+            direction.iter_mut().for_each(&mut *f);
+            f(spacing);
+            f(count);
+        }
+        PatternLayout::Circular {
+            axis_origin,
+            axis_direction,
+            angle_step,
+            count,
+        } => {
+            axis_origin
+                .iter_mut()
+                .chain(axis_direction.iter_mut())
+                .for_each(&mut *f);
+            f(angle_step);
+            f(count);
         }
     }
 }

@@ -62,6 +62,16 @@ pub(super) fn build_tools(
         };
         return super::revolve::revolve(ctx, &inputs, motion, (feature, instance));
     }
+    if let FeatureKind::Sweep {
+        placement,
+        profile,
+        path,
+        ..
+    } = kind
+    {
+        return super::sweep::sweep(ctx, placement, profile, path, motion, (feature, instance))
+            .map(|tool| vec![tool]);
+    }
     build_tool(ctx, kind, feature, instance, motion, target).map(|tool| vec![tool])
 }
 
