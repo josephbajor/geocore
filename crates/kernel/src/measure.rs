@@ -4,8 +4,10 @@
 //! body whose Full check is not valid. This query evaluates the exact
 //! boundary integrals of a solid in floating point instead (planes,
 //! cylinders, cones, spheres and tori bounded by lines, circles and
-//! ellipses): volume, area, centroid and the unit-density inertia tensor,
-//! with values that carry no error bound.
+//! ellipses, and spline faces and edges): volume, area, centroid and the
+//! unit-density inertia tensor. The values carry no error bound by
+//! themselves; [`MeasureBodyRequest::with_bounds`] asks for certified
+//! enclosures beside them.
 
 use kcore::operation::OperationScope;
 use kgraph::EvalBudgetProfile;
@@ -20,6 +22,7 @@ use crate::{BodyId, FaceId, Point3, Vec3};
 pub struct MeasureBodyRequest {
     body: BodyId,
     settings: OperationSettings,
+    bounds: bool,
 }
 
 impl MeasureBodyRequest {
@@ -28,7 +31,15 @@ impl MeasureBodyRequest {
         Self {
             body,
             settings: OperationSettings::default(),
+            bounds: false,
         }
+    }
+
+    /// Also enclose the measures ([`BodyMeasure::bounds`]). On spline faces
+    /// that takes from ten to some hundred times as long as the values.
+    pub fn with_bounds(mut self) -> Self {
+        self.bounds = true;
+        self
     }
 
     /// Replace contextual operation settings.
@@ -57,6 +68,22 @@ pub struct BodyMeasure {
     centroid: Option<Point3>,
     face_areas: Vec<(FaceId, f64)>,
     inertia: Option<Box<BodyInertia>>,
+    bounds: Option<Box<BodyMeasureBounds>>,
+}
+
+/// Certified enclosures of a solid's measures: each pair is a lower and an
+/// upper bound. They hold for every boundary within the distance that edges
+/// keep from their faces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyMeasureBounds {
+    /// Enclosed volume.
+    pub volume: (f64, f64),
+    /// Total boundary area.
+    pub surface_area: (f64, f64),
+    /// Coordinates of the centroid.
+    pub centroid: [(f64, f64); 3],
+    /// Unit-density inertia tensor about the centroid.
+    pub inertia_about_centroid: [[(f64, f64); 3]; 3],
 }
 
 /// Unit-density inertia of a solid's enclosed volume.
@@ -116,6 +143,12 @@ impl BodyMeasure {
     /// Unit-density inertia, absent when the volume is zero.
     pub fn inertia(&self) -> Option<&BodyInertia> {
         self.inertia.as_deref()
+    }
+
+    /// Certified enclosures, when they were asked for and the integrals
+    /// resolved.
+    pub fn bounds(&self) -> Option<&BodyMeasureBounds> {
+        self.bounds.as_deref()
     }
 
     /// Area of every face, in the body's face order.
@@ -181,7 +214,11 @@ impl Part<'_> {
         &self,
         request: MeasureBodyRequest,
     ) -> Result<OperationOutcome<BodyMeasureOutcome>> {
-        let MeasureBodyRequest { body, settings } = request;
+        let MeasureBodyRequest {
+            body,
+            settings,
+            bounds,
+        } = request;
         self.body(body.clone())?;
         let context = settings
             .context(self.policy)?
@@ -231,6 +268,18 @@ impl Part<'_> {
                     }
                     Err(_) => return Ok(refused),
                 };
+            let ends = |x: kmodel::ssi::num::Iv| (x.lo(), x.hi());
+            let bounds = bounds
+                .then(|| kmodel::measure::enclosed(&brep).ok())
+                .flatten()
+                .map(|m| {
+                    Box::new(BodyMeasureBounds {
+                        volume: ends(m.volume),
+                        surface_area: ends(m.area),
+                        centroid: m.centroid.map(ends),
+                        inertia_about_centroid: m.inertia_centroid.map(|row| row.map(ends)),
+                    })
+                });
             Ok(BodyMeasureOutcome::Measured(BodyMeasure {
                 body,
                 volume,
@@ -238,6 +287,7 @@ impl Part<'_> {
                 centroid,
                 face_areas,
                 inertia,
+                bounds,
             }))
         })();
         Ok(scope.finish_typed(result))
@@ -253,6 +303,52 @@ mod tests {
     };
 
     const PI: f64 = core::f64::consts::PI;
+
+    #[test]
+    fn requested_bounds_hold_the_closed_forms_of_a_far_cylinder() {
+        let mut session = Kernel::new().create_session();
+        let part_id = session.create_part();
+        let (r, h) = (0.5, 2.0);
+        let at = Point3::new(240.0, -320.0, 80.0);
+        let frame = Frame::new(at, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        let body = session
+            .edit_part(part_id.clone())
+            .unwrap()
+            .create_cylinder(CylinderRequest::new(frame, r, h))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body();
+        let part = session.part(part_id).unwrap();
+        let measured = |request| {
+            let outcome = part.measure_body(request).unwrap().into_result().unwrap();
+            outcome.measure().unwrap().clone()
+        };
+        let request = MeasureBodyRequest::new(body);
+        assert!(measured(request.clone()).bounds().is_none());
+        let found = measured(request.with_bounds());
+        let bounds = found.bounds().unwrap();
+        let v = PI * r * r * h;
+        let across = v * (3.0 * r * r + h * h) / 12.0;
+        let pairs = [
+            (bounds.volume, v),
+            (bounds.surface_area, 2.0 * PI * r * (r + h)),
+            (bounds.inertia_about_centroid[0][0], across),
+            (bounds.inertia_about_centroid[1][1], across),
+            (bounds.inertia_about_centroid[2][2], v * r * r / 2.0),
+            (bounds.inertia_about_centroid[0][1], 0.0),
+            (bounds.centroid[0], at.x),
+            (bounds.centroid[2], at.z + h / 2.0),
+        ];
+        for (i, ((lo, hi), exact)) in pairs.into_iter().enumerate() {
+            let slack = 1e-15 * exact.abs();
+            assert!(
+                lo - slack <= exact && exact <= hi + slack,
+                "{i}: {lo} {exact} {hi}"
+            );
+            assert!(hi - lo < 1e-7, "{i}: {}", hi - lo);
+        }
+    }
 
     fn close(actual: f64, expected: f64) -> bool {
         (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0)

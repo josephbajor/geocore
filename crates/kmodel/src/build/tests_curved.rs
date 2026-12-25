@@ -475,11 +475,10 @@ fn consumers_without_spline_support_refuse() {
     assert!(crate::resurface::resurface(&brep, &[]).is_err());
     let chamfer = crate::blend::EdgeBlend::Chamfer { distance: 0.1 };
     assert!(crate::blend::blend_edges(&brep, &[EdgeIx(0)], chamfer).is_err());
-    assert!(matches!(
+    assert_eq!(
         crate::embed::check_embedding(&brep, Tolerances::default()),
-        Err(crate::embed::EmbedError::Indeterminate(i))
-            if i.kind == crate::embed::GapKind::SplineCarrier
-    ));
+        Ok(())
+    );
 }
 
 #[test]

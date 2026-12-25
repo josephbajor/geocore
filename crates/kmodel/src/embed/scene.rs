@@ -10,6 +10,7 @@ use kgeom::aabb::Aabb3;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
+use super::sheet::Sheet;
 use super::track::{Edge, Track};
 use super::{EmbedError, Entity, GapKind, Indeterminate, Unsure, walk};
 use crate::boolean::BooleanError;
@@ -20,11 +21,14 @@ use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, CurveIx,
     EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
+use crate::freeform::SplineSurface;
+use crate::freeform::arc::Arc;
 use crate::geom::{Curve, Fr, Surface};
 use crate::geom_meet::Extent;
 use crate::numeric::{EPS_OFF, Mag, same_point};
 use crate::ssi::fiber::Quad;
 use crate::ssi::model::Model;
+use crate::ssi::num::Iv;
 
 /// An axis-aligned box `(lo, hi)`.
 pub(super) type Bx = (Vec3, Vec3);
@@ -37,11 +41,17 @@ const WORLD: Fr = Fr {
     z: Vec3::new(0.0, 0.0, 1.0),
 };
 
+/// Answer of a question that only faces on analytic carriers take.
+const ON_SPLINE: Unsure = Unsure {
+    what: "closed form of a spline carrier",
+    near: None,
+};
+
 /// A face with its geometry and topology.
 pub(super) struct Face {
-    pub surf: Surface,
-    /// The carrier in the form jets of a curve take.
-    pub quad: Quad,
+    /// The carrier in closed form and in the form jets of a curve take; none
+    /// for a spline.
+    plain: Option<(Surface, Quad)>,
     /// Outward normal agrees with the natural normal.
     pub forward: bool,
     /// Edges of every loop.
@@ -60,9 +70,22 @@ pub(super) struct Face {
     /// Points are located by walks on the carrier ([`super::walk`]): the
     /// engine's model does not read an edge or knows no chart for them.
     pub walked: bool,
+    /// The carrier or an edge is a spline: the face is examined as a
+    /// [`Sheet`] throughout.
+    pub free: bool,
 }
 
 impl Face {
+    /// The carrier in closed form.
+    pub fn surf(&self) -> Result<&Surface, Unsure> {
+        self.plain.as_ref().map(|p| &p.0).ok_or(ON_SPLINE)
+    }
+
+    /// The carrier in the form jets of a curve take.
+    pub fn quad(&self) -> Result<&Quad, Unsure> {
+        self.plain.as_ref().map(|p| &p.1).ok_or(ON_SPLINE)
+    }
+
     pub fn has_edge(&self, e: usize) -> bool {
         self.edges.binary_search(&e).is_ok()
     }
@@ -82,6 +105,8 @@ pub(super) struct Shell {
 
 pub(super) struct Scene<'a> {
     pub brep: &'a Brep,
+    /// Distance the edges may keep from their faces.
+    tolerance: f64,
     pub points: Vec<Vec3>,
     pub edges: Vec<Edge>,
     pub faces: Vec<Face>,
@@ -89,6 +114,7 @@ pub(super) struct Scene<'a> {
     /// Shell indices of every solid, outer first.
     pub solids: Vec<Vec<usize>>,
     models: Vec<OnceCell<Result<FaceModel, Unsure>>>,
+    sheets: Vec<OnceCell<Result<Sheet, Unsure>>>,
 }
 
 pub(super) fn face_entity(f: usize) -> Entity {
@@ -229,7 +255,7 @@ fn face_model(brep: &Brep, f: usize) -> Result<FaceModel, Unsure> {
 
 impl<'a> Scene<'a> {
     /// Tables of a form that passed [`crate::check::check_brep`].
-    pub fn new(brep: &'a Brep) -> Result<Scene<'a>, EmbedError> {
+    pub fn new(brep: &'a Brep, tolerance: f64) -> Result<Scene<'a>, EmbedError> {
         let bad = |what, e| {
             EmbedError::Indeterminate(Indeterminate {
                 kind: GapKind::Undecided,
@@ -238,22 +264,7 @@ impl<'a> Scene<'a> {
                 near: None,
             })
         };
-        let face = |f: &BrepFace| matches!(brep.surfaces[f.surface.0], BrepSurface::Spline(_));
-        let edge = |e: &BrepEdge| matches!(brep.curves[e.curve.0], BrepCurve::Spline(_));
-        let face = brep
-            .faces
-            .iter()
-            .position(face)
-            .map(|f| Entity::Face(FaceIx(f)));
-        let place = face.or_else(|| brep.edges.iter().position(edge).map(edge_entity));
-        if let Some(place) = place {
-            return Err(EmbedError::Indeterminate(Indeterminate {
-                kind: GapKind::SplineCarrier,
-                what: "spline carrier",
-                entities: [place; 2],
-                near: None,
-            }));
-        }
+        let splined = |e: usize| matches!(brep.curves[brep.edges[e].curve.0], BrepCurve::Spline(_));
         let mut users: Vec<Vec<usize>> = vec![Vec::new(); brep.edges.len()];
         for (f, face) in brep.faces.iter().enumerate() {
             for u in face.loops.iter().flat_map(|l| &l.uses) {
@@ -272,10 +283,14 @@ impl<'a> Scene<'a> {
             };
             let curve = match carrier {
                 BrepCurve::Intersection(c) => Model::new(c, (t0, t1), ring)
-                    .map(|m| Track::Section(Rc::new(m)))
+                    .map(|m| Track::Section(Rc::new(m.bare())))
                     .ok_or_else(|| {
                         bad("intersection curve without an enclosure", edge_entity(i))
                     })?,
+                BrepCurve::Spline(_) => Arc::of(carrier, &brep.splines)
+                    .and_then(|arc| Model::of_spline(&arc, (t0, t1), ring))
+                    .map(|m| Track::Section(Rc::new(m)))
+                    .ok_or_else(|| bad("spline without an enclosure", edge_entity(i)))?,
                 plain => Track::Plain(Curve::of(plain).ok_or_else(outside)?),
             };
             let faces = match users[i][..] {
@@ -294,13 +309,23 @@ impl<'a> Scene<'a> {
         }
         let mut faces = Vec::with_capacity(brep.faces.len());
         for (f, face) in brep.faces.iter().enumerate() {
-            let surf = Surface::of(&brep.surfaces[face.surface.0])
-                .ok_or_else(|| bad("surface outside the supported classes", face_entity(f)))?;
-            let quad = Quad::of(&brep.surfaces[face.surface.0]);
-            faces.push(
-                face_tables((surf, quad), face, &edges)
-                    .ok_or_else(|| bad("face without extent", face_entity(f)))?,
-            );
+            let made = match &brep.surfaces[face.surface.0] {
+                BrepSurface::Spline(handle) => {
+                    let surface = brep.splines.surface(*handle);
+                    surface.map(|s| spline_tables(s, face, &edges))
+                }
+                plain => {
+                    let surf = Surface::of(plain).ok_or_else(|| {
+                        bad("surface outside the supported classes", face_entity(f))
+                    })?;
+                    let mut made = face_tables((surf, Quad::of(plain)), face, &edges);
+                    if let Some(made) = &mut made {
+                        made.free = made.edges.iter().any(|&e| splined(e));
+                    }
+                    made
+                }
+            };
+            faces.push(made.ok_or_else(|| bad("face without extent", face_entity(f)))?);
         }
         let mut shells = Vec::new();
         let mut solids = Vec::new();
@@ -335,9 +360,11 @@ impl<'a> Scene<'a> {
         }
         Ok(Scene {
             brep,
+            tolerance,
             points: brep.vertices.iter().map(|v| v.point).collect(),
             edges,
             models: (0..faces.len()).map(|_| OnceCell::new()).collect(),
+            sheets: (0..faces.len()).map(|_| OnceCell::new()).collect(),
             faces,
             shells,
             solids,
@@ -348,6 +375,14 @@ impl<'a> Scene<'a> {
     pub fn model(&self, f: usize) -> Result<&FaceModel, Unsure> {
         self.models[f]
             .get_or_init(|| face_model(self.brep, f))
+            .as_ref()
+            .map_err(|e| *e)
+    }
+
+    /// A face as a traced spline surface.
+    pub fn sheet(&self, f: usize) -> Result<&Sheet, Unsure> {
+        self.sheets[f]
+            .get_or_init(|| Sheet::new(self.brep, f, self.tolerance))
             .as_ref()
             .map_err(|e| *e)
     }
@@ -431,7 +466,9 @@ fn common(a: &[usize], b: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-fn face_tables((surf, quad): (Surface, Quad), face: &BrepFace, edges: &[Edge]) -> Option<Face> {
+/// Edges of every loop, all edges and all vertices of a face, the last two
+/// sorted.
+fn topology(face: &BrepFace, edges: &[Edge]) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
     let loops: Vec<Vec<usize>> = face
         .loops
         .iter()
@@ -446,6 +483,40 @@ fn face_tables((surf, quad): (Surface, Quad), face: &BrepFace, edges: &[Edge]) -
         .collect();
     verts.sort_unstable();
     verts.dedup();
+    (loops, all, verts)
+}
+
+/// Tables of a face on a spline surface, in the box of the whole surface.
+fn spline_tables(surface: &SplineSurface, face: &BrepFace, edges: &[Edge]) -> Face {
+    let (loops, all, verts) = topology(face, edges);
+    let bx = surface
+        .patches()
+        .iter()
+        .map(|p| p.over(p.domain(), false).p)
+        .map(|b| {
+            let end = |f: fn(Iv) -> f64| Vec3::from_array(b.map(f));
+            (end(Iv::lo), end(Iv::hi))
+        })
+        .chain(all.iter().map(|&e| edges[e].bx))
+        .reduce(box_union)
+        .unwrap_or_default();
+    Face {
+        plain: None,
+        forward: face.sense == Sense::Forward,
+        loops,
+        edges: all,
+        verts,
+        bx,
+        own: bx,
+        shell: 0,
+        solid: 0,
+        walked: false,
+        free: true,
+    }
+}
+
+fn face_tables((surf, quad): (Surface, Quad), face: &BrepFace, edges: &[Edge]) -> Option<Face> {
+    let (loops, all, verts) = topology(face, edges);
     // Extremes of a linear function over plane, cylinder and cone faces lie
     // on their edges; a sphere or torus face may hold interior ones.
     let frame = *surf.frame();
@@ -463,8 +534,7 @@ fn face_tables((surf, quad): (Surface, Quad), face: &BrepFace, edges: &[Edge]) -
     };
     let walked = !all.iter().all(charted);
     Some(Face {
-        surf,
-        quad,
+        plain: Some((surf, quad)),
         forward: face.sense == Sense::Forward,
         loops,
         edges: all,
@@ -474,5 +544,6 @@ fn face_tables((surf, quad): (Surface, Quad), face: &BrepFace, edges: &[Edge]) -
         shell: 0,
         solid: 0,
         walked,
+        free: false,
     })
 }

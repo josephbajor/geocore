@@ -39,7 +39,7 @@ pub(crate) fn is_closed(surface: &BrepSurface, splines: &SplineTable) -> bool {
 }
 
 /// The parameter range an edge covers.
-pub(super) fn range_of(edge: &BrepEdge, curve: &BrepCurve) -> Option<(f64, f64)> {
+pub(crate) fn range_of(edge: &BrepEdge, curve: &BrepCurve) -> Option<(f64, f64)> {
     match edge.span {
         EdgeSpan::Bounded { range, .. } => Some(range),
         EdgeSpan::Ring => curve.period().map(|p| (0.0, p)),

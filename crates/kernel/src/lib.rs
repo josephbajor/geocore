@@ -362,7 +362,8 @@ pub use localop::{
 };
 pub use lower::{LoweringFailure, LoweringReason};
 pub use measure::{
-    BodyInertia, BodyMeasure, BodyMeasureOutcome, BodyMeasureRefusal, MeasureBodyRequest,
+    BodyInertia, BodyMeasure, BodyMeasureBounds, BodyMeasureOutcome, BodyMeasureRefusal,
+    MeasureBodyRequest,
 };
 pub use operation::{
     BlockRequest, BodyCheckReport, BodyCreated, BoundedCurve, ChangeJournal, CheckBodyRequest,

@@ -34,6 +34,7 @@ use crate::brep::{
     Brep, BrepCurve, BrepShell, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx, VertexIx,
 };
 
+use crate::freeform::embed_simple::visits_once;
 use crate::ssi::Domain;
 use crate::ssi::metric::{self, Angle};
 
@@ -44,6 +45,8 @@ mod orientation;
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_placement;
+#[cfg(test)]
+mod tests_seam;
 
 /// One full turn of a circle parameter.
 pub(crate) const FULL_TURN: f64 = core::f64::consts::TAU;
@@ -459,7 +462,7 @@ fn check_simple(
             if !brep
                 .splines
                 .curve(*handle)
-                .is_some_and(|c| c.is_simple(range)) =>
+                .is_some_and(|c| visits_once(c, range)) =>
         {
             Err(BrepCheckError::SelfCrossingEdge(edge))
         }

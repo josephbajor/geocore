@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use kgeom::vec::Vec3;
 
+use super::Unsure;
 use super::scene::{Face, Scene, clip};
 use crate::boolean::locate::Loc;
 use crate::geom::Surface;
@@ -103,9 +104,16 @@ pub(super) struct Stock {
 pub(super) struct Site<'a> {
     pub scene: &'a Scene<'a>,
     pub index: usize,
+    /// Its carrier.
+    pub surf: &'a Surface,
 }
 
 impl<'a> Site<'a> {
+    pub fn new(scene: &'a Scene<'a>, index: usize) -> Result<Site<'a>, Unsure> {
+        let surf = scene.faces[index].surf()?;
+        Ok(Site { scene, index, surf })
+    }
+
     pub fn face(&self) -> &'a Face {
         &self.scene.faces[self.index]
     }
@@ -164,7 +172,7 @@ impl<'a> Site<'a> {
     /// without rising: the part below is connected. If no edge of the face
     /// enters it, one located point of the side decides.
     fn keeps_beyond_level(&self, stock: &Stock, c: Vec3, reach: f64, o: Vec3, n: Vec3) -> bool {
-        let surf = &self.face().surf;
+        let surf = self.surf;
         let fr = surf.frame();
         let l = fr.local(c);
         let rho = (l.x * l.x + l.y * l.y).sqrt();
@@ -287,7 +295,7 @@ impl<'a> Site<'a> {
     /// the plane, that part is inside or outside the face as a whole, and
     /// one located point decides.
     pub fn keeps(&self, stock: &Stock, c: Vec3, reach: f64, o: Vec3, n: Vec3) -> bool {
-        let surf = &self.face().surf;
+        let surf = self.surf;
         let height = |p: Vec3| (p - o).dot(n);
         if height(c) > reach + EPS_ON || self.keeps_beyond_level(stock, c, reach, o, n) {
             return true;

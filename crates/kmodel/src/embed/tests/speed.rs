@@ -10,7 +10,7 @@ use crate::check::check_brep;
 use crate::ssi::solids;
 
 /// Best of a few runs of the check behind the form check, in milliseconds.
-fn time(what: &str, brep: &Brep) -> f64 {
+pub(super) fn time(what: &str, brep: &Brep) -> f64 {
     let run = |step: &dyn Fn()| {
         let start = Instant::now();
         step();
@@ -60,4 +60,50 @@ fn times() {
             100.0 * check / whole
         );
     }
+}
+
+/// Extruded closed cubics of growing piece counts.
+#[test]
+#[ignore = "timing"]
+fn times_by_pieces() {
+    for n in [64, 128, 256, 512] {
+        let brep = many_pieces(n);
+        let cpu = |step: &dyn Fn()| {
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    step();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let form = cpu(&|| check_brep(&brep, Tolerances::default()).unwrap());
+        println!("{n} pieces: form check {form:.0} ms");
+        time(&format!("{n} pieces"), &brep);
+    }
+}
+
+/// An outline of `n` cubic pieces about a circle with waves, extruded.
+fn many_pieces(n: usize) -> Brep {
+    use crate::build::{CurveProfile, CurveSegment, extrude_curves};
+    use core::f64::consts::TAU;
+    let at = |k: usize| {
+        let (s, c) = kcore::math::sincos(TAU * k as f64 / n as f64);
+        let (wave, _) = kcore::math::sincos(5.0 * TAU * k as f64 / n as f64);
+        let r = 10.0 + 0.5 * wave;
+        Point2::new(r * c, r * s)
+    };
+    let outer = vec![CurveSegment::ClosedThrough {
+        points: (0..n).map(at).collect(),
+    }];
+    extrude_curves(
+        &Frame::world(),
+        &CurveProfile {
+            outer,
+            holes: vec![],
+        },
+        2.0,
+    )
+    .unwrap()
+    .brep
 }

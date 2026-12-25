@@ -223,7 +223,11 @@ the facade's lowering path, like the general Boolean.
   one region, cavities nest and solids share no volume (touching is
   allowed); otherwise a violation with entities and a witness, or an
   explicit indeterminate with its kind (guard band `1e-8`/`1e-7`,
-  unsupported pair, spline carrier). Every edge is certified against
+  unsupported pair, two touching solids of which one has a spline
+  carrier). Spline faces are trees of enclosed cells bounded by certified
+  traces of their edges; pairs and single faces are decided by
+  subdivision, with certified zones about shared edges, vertices and
+  poles. Every edge is certified against
   nearby foreign faces first; then one located point decides each arc of
   a carrier intersection; pairs without a known carrier intersection are
   decided by subdivision. Edges on intersection curves enter through
@@ -242,8 +246,13 @@ the facade's lowering path, like the general Boolean.
   `a_cross_drilled_shaft_is_embedded_until_its_top_reaches_the_hole`);
   `sections::*` (13 fixtures in 3 placements; five families against
   closed-form clearance), `angled::*`, `campaign::*` (walls of 5e-6 and
-  2e-7, rings with a moved end).
-- Open (undecided): tangential continuation across an edge without a
-  known carrier intersection or a separating plane; edges tangent in a
-  shared vertex, one on an intersection curve; spline carriers. Boolean
-  cuts that graze an edge are built (the check reports them).
+  2e-7, rings with a moved end), `splines::*` (eight fixtures in three
+  placements; five families with known clearance of both signs down to
+  `1e-6`), `tangent::*`. Form check of a shaft with 200 cross holes:
+  4.3 s before, 30 ms now.
+- Open (undecided): two solids that touch, one with a spline carrier;
+  with a spline face or edge involved, faces folding back at angle zero
+  along a shared edge or leaving a shared vertex in one direction; a
+  spline face without a normal away from a pole. The spline generators
+  do not call the gate yet (about 0.3-3 s per solid). Boolean cuts that
+  graze an edge are built (the check reports them).

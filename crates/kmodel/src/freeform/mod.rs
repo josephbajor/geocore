@@ -24,6 +24,8 @@ use kgeom::vec::Point3;
 pub mod arc;
 pub mod bern;
 pub mod curve;
+pub(crate) mod embed_pole;
+pub(crate) mod embed_simple;
 pub mod expand;
 pub mod form;
 pub mod invert;

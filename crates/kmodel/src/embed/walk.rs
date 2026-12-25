@@ -186,11 +186,12 @@ struct Anchor {
 struct Walker<'a> {
     scene: &'a Scene<'a>,
     face: &'a Face,
+    surf: &'a Surface,
     passes: Vec<Pass>,
 }
 
 impl<'a> Walker<'a> {
-    fn new(scene: &'a Scene<'a>, f: usize) -> Walker<'a> {
+    fn new(scene: &'a Scene<'a>, f: usize) -> Result<Walker<'a>, Unsure> {
         let loops = scene.brep.faces[f].loops.iter().enumerate();
         let passes = loops
             .flat_map(|(lp, l)| {
@@ -201,11 +202,13 @@ impl<'a> Walker<'a> {
                 })
             })
             .collect();
-        Walker {
+        let face = &scene.faces[f];
+        Ok(Walker {
             scene,
-            face: &scene.faces[f],
+            face,
+            surf: face.surf()?,
             passes,
-        }
+        })
     }
 
     fn anchor(&self, pass: usize, place: usize) -> Anchor {
@@ -239,7 +242,7 @@ impl<'a> Walker<'a> {
     ) -> Option<Crossing> {
         let Pass { edge, forward, .. } = self.passes[pass];
         let along = self.scene.edges[edge].heading(t)?;
-        let left = self.face.surf.normal_at(at).cross(along).normalized()?;
+        let left = self.surf.normal_at(at).cross(along).normalized()?;
         let turned = forward == self.face.forward;
         let rise = left.dot(d) * if turned { 1.0 } else { -1.0 };
         (rise.abs() >= CROSSING).then_some(Crossing {
@@ -338,7 +341,7 @@ impl<'a> Walker<'a> {
     /// Walks from one point of the carrier to another.
     fn routes(&self, a: Vec3, b: Vec3) -> Vec<Vec<Leg>> {
         let mut out: Vec<Vec<Leg>> = Vec::new();
-        match self.face.surf {
+        match *self.surf {
             Surface::Plane(fr) => out.extend(Leg::segment(a, b, fr.z).map(|l| vec![l])),
             Surface::Cyl(..) | Surface::Cone(_) => {
                 // Climb, turn at one height, climb again: at the height of
@@ -416,10 +419,10 @@ impl<'a> Walker<'a> {
     /// The ruling through a point of a cylinder or cone: the frame, its unit
     /// direction and its point at height zero, from the frame's origin.
     fn ruling_of(&self, p: Vec3) -> (Fr, Vec3, Vec3) {
-        let fr = *self.face.surf.frame();
+        let fr = *self.surf.frame();
         let l = fr.local(p);
         let radial = (fr.x * l.x + fr.y * l.y).normalized().unwrap_or(fr.x);
-        match self.face.surf {
+        match *self.surf {
             Surface::Cone(c) => {
                 let sign = if c.srad(l.z) < 0.0 { -1.0 } else { 1.0 };
                 let along = radial * (sign * c.sa) + fr.z * c.ca;
@@ -432,14 +435,14 @@ impl<'a> Walker<'a> {
 
     /// The part of a ruling between two of its points.
     fn ruling(&self, a: Vec3, b: Vec3) -> Option<Leg> {
-        let normal = self.face.surf.normal_at(a);
+        let normal = self.surf.normal_at(a);
         Leg::segment(a, b, normal)
     }
 
     /// The arc of a parallel between two points of one height, turning in
     /// the sense `way`.
     fn parallel(&self, a: Vec3, b: Vec3, way: f64) -> Option<Leg> {
-        let fr = self.face.surf.frame();
+        let fr = self.surf.frame();
         let o = fr.o + fr.z * (a - fr.o).dot(fr.z);
         let x = (a - o).normalized()?;
         let z = fr.z * way;
@@ -455,7 +458,7 @@ impl<'a> Walker<'a> {
     /// A parallel of the torus at tube angle `v`, between two longitudes;
     /// none where its plane touches the torus.
     fn torus_parallel(&self, v: f64, from: f64, to: f64, way: f64) -> Option<Leg> {
-        let Surface::Torus(fr, big, small) = self.face.surf else {
+        let Surface::Torus(fr, big, small) = *self.surf else {
             return None;
         };
         let (s, c) = kcore::math::sincos(v);
@@ -473,7 +476,7 @@ impl<'a> Walker<'a> {
 
     /// The meridian of the torus at longitude `u`, between two tube angles.
     fn meridian(&self, u: f64, from: f64, to: f64, way: f64) -> Leg {
-        let (fr, big, small) = match self.face.surf {
+        let (fr, big, small) = match *self.surf {
             Surface::Torus(fr, big, small) => (fr, big, small),
             ref other => (*other.frame(), 0.0, 1.0),
         };
@@ -495,7 +498,7 @@ impl<'a> Walker<'a> {
     /// closed carrier.
     fn line_through(&self, a: Anchor) -> Option<Leg> {
         let past = 1.0 + 2.0 * (self.face.bx.1 - self.face.bx.0).norm();
-        match self.face.surf {
+        match *self.surf {
             Surface::Plane(fr) => {
                 let along = self.scene.edges[self.passes[a.pass].edge].heading(a.t)?;
                 let d = fr.z.cross(along).normalized()?;
@@ -510,7 +513,7 @@ impl<'a> Walker<'a> {
                 // keeps away from the face.
                 let apex = c.apex();
                 let d = (a.p - apex).normalized()?;
-                let normal = self.face.surf.normal_at(a.p);
+                let normal = self.surf.normal_at(a.p);
                 Leg::segment(apex, a.p + d * past, normal)
             }
             _ => None,
@@ -535,9 +538,10 @@ pub(super) fn locate(scene: &Scene<'_>, f: usize, p: Vec3) -> Result<Loc, Unsure
             Mag::Ambiguous => return Err(Unsure::at("point near a face boundary", p)),
         }
     }
-    let p = face.surf.project(p);
-    let walker = Walker::new(scene, f);
-    if let Surface::Cone(c) = face.surf {
+    let walker = Walker::new(scene, f)?;
+    let surf = *walker.surf;
+    let p = surf.project(p);
+    if let Surface::Cone(c) = surf {
         let height = |q: Vec3| c.srad(c.f.local(q).z);
         if height(p) * height(walker.anchor(0, 0).p) <= 0.0 {
             return Ok(Loc::Outside);
@@ -587,7 +591,8 @@ impl Joined {
 /// point of it. The loops are certified disjoint and simple but for vertices
 /// they pass twice.
 pub(super) fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usize, Vec3)>, Unsure> {
-    let walker = Walker::new(scene, f);
+    let walker = Walker::new(scene, f)?;
+    let surf = *walker.surf;
     let face = &scene.faces[f];
     let passes = &walker.passes;
     let blame = |c: &Crossing| Ok(Some((passes[c.pass].lp, c.at)));
@@ -619,7 +624,7 @@ pub(super) fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usiz
             joined.join(a, b);
         }
     }
-    let torus = matches!(face.surf, Surface::Torus(..));
+    let torus = matches!(surf, Surface::Torus(..));
     for pass in 1..passes.len() {
         // All uses before this one are joined.
         let near = walker.nearest_first(walker.anchor(pass, 0).p, pass)[0];
@@ -660,10 +665,10 @@ pub(super) fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usiz
             ));
         }
     }
-    if let Surface::Torus(fr, big, _) = face.surf {
+    if let Surface::Torus(fr, big, _) = surf {
         return turns(&walker, &fr, big);
     }
-    if face.surf.is_closed() {
+    if surf.is_closed() {
         return Ok(None);
     }
     for place in 0..PLACES.len() {

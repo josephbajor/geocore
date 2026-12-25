@@ -47,9 +47,11 @@ use kgeom::vec::{Point3, Vec3};
 use crate::brep::{BrepCurve, BrepSurface};
 use crate::ssi::fiber::Quad;
 use crate::ssi::metric::{self, Trace};
+use crate::ssi::model::Model;
 use crate::ssi::num::{Iv, JV, Jet};
 use crate::ssi::{Prepared, num::Num};
 
+mod moved;
 mod series;
 
 /// Absolute error of `kcore::math::{sin, cos, sincos}` (< 1 ulp of a value
@@ -613,26 +615,55 @@ fn quad_reach(quad: &Quad, p: Point3) -> f64 {
 }
 
 /// [`distance_bound`] of an intersection arc.
+///
+/// The defining surfaces hold the arc by construction, under any frame that
+/// places them alike ([`moved`]). Another surface is tried by the arc's
+/// Taylor model first, whose cells cost a fraction of a sweep that has to
+/// find its own.
 fn arc_distance_bound(curve: &Prepared, range: (f64, f64), surface: &BrepSurface) -> Option<f64> {
     let own = curve.curve();
     let quad = Quad::of(surface);
-    if quad == Quad::of(&own.host()) || quad == Quad::of(&own.cutter()) {
+    let defining = [own.host(), own.cutter()].map(|s| Quad::of(&s));
+    let same = defining.contains(&quad);
+    let mut least: Option<f64> = None;
+    if same || defining.iter().any(|d| d.class() == quad.class()) {
         // The same implicit equation: on it by construction, up to the
         // rounding of the root (relative to the arc's size) and of its
         // coordinates.
         let middle = curve.eval(0.5 * (range.0 + range.1));
         let size = metric::extent_about(curve, range, middle)?;
-        let placed = PLACEMENT * (middle.norm() + quad_reach(&quad, middle));
-        let bound = f64::EPSILON * (ROUNDING * size.max(1.0) + placed);
-        // A long arc's allowance outgrows the tolerance; certify it instead.
-        if bound <= SETTLED {
-            return Some(bound);
+        for d in &defining {
+            let shift = if *d == quad {
+                0.0
+            } else if let Some(shift) = moved::apart(d, &quad, middle, size) {
+                shift
+            } else {
+                continue;
+            };
+            let placed = PLACEMENT * (middle.norm() + quad_reach(d, middle));
+            let bound = f64::EPSILON * (ROUNDING * size.max(1.0) + placed) + shift;
+            // A long arc's allowance outgrows the tolerance; certify it
+            // instead.
+            if bound <= SETTLED {
+                return Some(bound);
+            }
+            least = Some(least.map_or(bound, |b: f64| b.min(bound)));
         }
-        let certified = metric::surface_distance(curve, range, surface);
-        let least = certified.map_or(bound, |found| found.min(bound));
-        return least.is_finite().then_some(least);
     }
-    metric::surface_distance(curve, range, surface)
+    let modelled = || {
+        let ring = own.period().is_some_and(|p| range.1 - range.0 >= p);
+        let series = Model::new(own, range, ring)?.series(&|x| quad.dist(x), false)?;
+        Some(series.mag())
+    };
+    if !same && let Some(bound) = modelled().filter(|b| *b <= SETTLED) {
+        return Some(bound);
+    }
+    let certified = metric::surface_distance(curve, range, surface);
+    let least = match (least, certified) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b)?,
+    };
+    least.is_finite().then_some(least)
 }
 
 /// Apex of a cone and a bound on its rounding error.

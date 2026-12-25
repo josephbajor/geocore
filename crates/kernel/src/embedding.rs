@@ -128,8 +128,8 @@ impl BodyEmbeddingViolation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BodyEmbeddingGapKind {
-    /// Inside the tolerance guard band, or carriers whose meeting is not
-    /// decided or not read; the gap's reason tells which.
+    /// Inside the tolerance guard band, or a meeting beyond what is decided;
+    /// the gap's reason tells which.
     Undecided,
 }
 

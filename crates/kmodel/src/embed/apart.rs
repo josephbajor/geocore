@@ -39,17 +39,20 @@ pub(super) fn separated(scene: &Scene<'_>, f: usize, g: usize) -> bool {
         }
     };
     for x in [f, g] {
-        let fr = scene.faces[x].surf.frame();
-        offer(fr.z);
+        let Ok(surf) = scene.faces[x].surf() else {
+            return false;
+        };
+        offer(surf.frame().z);
     }
     for e in scene.shared_edges(f, g) {
         scene.edges[e].plane().into_iter().for_each(&mut offer);
     }
     for x in [f, g] {
         let face = &scene.faces[x];
-        let fr = face.surf.frame();
-        offer(fr.x);
-        offer(fr.y);
+        if let Ok(surf) = face.surf() {
+            offer(surf.frame().x);
+            offer(surf.frame().y);
+        }
         for &e in face.edges.iter().take(16) {
             scene.edges[e].plane().into_iter().for_each(&mut offer);
         }
@@ -92,7 +95,10 @@ pub(super) fn edge_apart(scene: &Scene<'_>, e: usize, f: usize) -> bool {
     if edge.verts.is_some() {
         normals.extend([edge.t0, edge.t1].iter().filter_map(|&t| edge.heading(t)));
     }
-    let fr = face.surf.frame();
+    let Ok(surf) = face.surf() else {
+        return false;
+    };
+    let fr = surf.frame();
     normals.extend([fr.z, fr.x, fr.y]);
     normals
         .into_iter()
@@ -123,8 +129,9 @@ fn edge_above(scene: &Scene<'_>, e: usize, f: usize, n: Vec3) -> bool {
 fn lowest(scene: &Scene<'_>, f: usize, n: Vec3) -> Option<f64> {
     let face = &scene.faces[f];
     if face.edges.is_empty() {
-        let c = face.surf.frame().o.dot(n);
-        return match &face.surf {
+        let surf = face.surf().ok()?;
+        let c = surf.frame().o.dot(n);
+        return match surf {
             Surface::Sphere(_, r) => Some(c - r),
             Surface::Torus(fr, big, small) => Some(c - fr.z.cross(n).norm() * big - small),
             _ => None,
@@ -151,7 +158,10 @@ fn hold(scene: &Scene<'_>, f: usize, n: Vec3, level: f64) -> Hold {
     };
     let clear =
         |p: Vec3| p.dot(n) - level > EPS_OFF || matches!(scene.locate(f, p), Ok(Loc::Outside));
-    match &face.surf {
+    let Ok(surf) = face.surf() else {
+        return Hold::Open;
+    };
+    match surf {
         Surface::Plane(fr) => {
             if fr.z.cross(n).norm() > 1e-6 {
                 Hold::Strict
@@ -195,7 +205,7 @@ fn hold(scene: &Scene<'_>, f: usize, n: Vec3, level: f64) -> Hold {
 /// A torus face seen along its axis: the critical set is the circle of the
 /// tube's lowest points, met by no edge below `level`.
 fn crown(scene: &Scene<'_>, f: usize, n: Vec3, level: f64) -> Hold {
-    let Surface::Torus(fr, big, small) = &scene.faces[f].surf else {
+    let Ok(Surface::Torus(fr, big, small)) = scene.faces[f].surf() else {
         return Hold::Open;
     };
     let h = fr.o.dot(n) - small;

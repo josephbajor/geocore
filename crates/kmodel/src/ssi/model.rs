@@ -1,5 +1,5 @@
 //! A certified piecewise polynomial model of one arc of an intersection
-//! curve, for the inquiries that evaluate a curve thousands of times.
+//! curve or a spline, for the inquiries that evaluate a curve thousands of times.
 //!
 //! The arc's range is cut into cells. On each, the curve is its Taylor
 //! polynomial about the cell's middle with interval coefficients
@@ -15,7 +15,8 @@ use kgeom::vec::{Point3, Vec3};
 use super::ball::Ball;
 use super::curve::{Domain, Prepared, SsiCurve};
 use super::fiber::Quad;
-use super::num::{Iv, JV, Jet};
+use super::num::{Iv, JV, Jet, Num};
+use crate::freeform::arc::{Arc, Span};
 use crate::numeric::{EPS_OFF, EPS_ON, Mag};
 
 /// Number of Taylor coefficients, the last one the remainder.
@@ -65,20 +66,19 @@ struct Cell {
 }
 
 impl Cell {
-    fn new(mid: f64, half: f64, prep: &Prepared, reach: f64) -> Option<Cell> {
+    /// The cell of a curve given by its Taylor coefficients at `mid`, the
+    /// last one over all of `mid ± half`.
+    fn new(
+        mid: f64,
+        half: f64,
+        reach: f64,
+        taylor: impl Fn(f64) -> [[Iv; 3]; ORDER],
+    ) -> Option<Cell> {
         // Cover the rounding of the parameters that select the cell.
         let half = half * (1.0 + 1e-12) + 16.0 * f64::EPSILON * reach;
-        let point = prep.point_t::<Ball, ORDER>(Jet::var(Ball::about(mid, 0.0)));
-        let whole = prep.point_t::<Ball, ORDER>(Jet::var(Ball::about(mid, half)));
-        let mut at = [[Iv::pt(0.0); 3]; ORDER];
-        for (j, row) in at.iter_mut().enumerate() {
-            for (k, c) in row.iter_mut().enumerate() {
-                let from = if j + 1 == ORDER { &whole } else { &point };
-                if !from[k].c[j].is_finite() {
-                    return None;
-                }
-                *c = from[k].c[j].interval();
-            }
+        let at = taylor(half);
+        if !at.iter().flatten().all(|c| c.is_finite()) {
+            return None;
         }
         let value = at.map(|row| row.map(Iv::mid));
         // |s|^k over the cell, rounded up.
@@ -217,10 +217,10 @@ impl Height {
     }
 }
 
-/// The model of an arc.
+/// The model of an arc, with what it was made from.
 #[derive(Debug, Clone)]
-pub(crate) struct Model {
-    prep: Prepared,
+pub(crate) struct Model<S = Prepared> {
+    prep: S,
     range: (f64, f64),
     /// Period when the arc is the complete closed curve.
     ring: Option<f64>,
@@ -255,38 +255,14 @@ impl Model {
         let prep = curve.prepare();
         let reach = t0.abs().max(t1.abs()) + (t1 - t0);
         let mut cells = Vec::new();
-        let mut from = t0;
-        let mut step = (t1 - t0) / START;
-        while from < t1 {
-            // Equal shares of the rest once it is only a few steps long.
-            let rest = t1 - from;
-            let share = (rest / step).ceil().max(1.0);
-            let last = share <= 1.0;
-            let width = if share <= 3.0 { rest / share } else { step };
-            let to = if last { t1 } else { from + width };
-            if cells.len() >= MAX_CELLS || to <= from {
-                return None;
-            }
-            let half = 0.5 * (to - from);
-            let cell = Cell::new(from + half, half, &prep, reach);
-            let tiny = width <= 1e-6 * (t1 - t0);
-            let remainder = cell
-                .as_ref()
-                .map_or(f64::INFINITY, |c| c.remainder() / c.size[0].max(1.0));
-            match cell {
-                Some(cell) if remainder <= REMAINDER || tiny => {
-                    cells.push(cell);
-                    from = to;
-                    // The remainder goes with the eleventh power of the width.
-                    if remainder <= 0.05 * REMAINDER {
-                        step = width * 1.25;
-                    }
-                }
-                None if tiny => return None,
-                _ if remainder <= 100.0 * REMAINDER => step = width * 0.7,
-                _ => step = width * 0.5,
-            }
-        }
+        cover(range, (START, reach), &mut cells, |mid, half| {
+            let point = prep.point_t::<Ball, ORDER>(Jet::var(Ball::about(mid, 0.0)));
+            let whole = prep.point_t::<Ball, ORDER>(Jet::var(Ball::about(mid, half)));
+            core::array::from_fn(|j| {
+                let from = if j + 1 == ORDER { &whole } else { &point };
+                [0, 1, 2].map(|k| from[k].c[j].interval())
+            })
+        })?;
         Some(Model {
             prep,
             range,
@@ -295,14 +271,105 @@ impl Model {
         })
     }
 
-    /// The arc's parameter range.
-    pub(crate) fn range(&self) -> (f64, f64) {
-        self.range
-    }
-
     /// The curve.
     pub(crate) fn curve(&self) -> &SsiCurve {
         self.prep.curve()
+    }
+
+    /// The model alone.
+    pub(crate) fn bare(self) -> Model<()> {
+        Model {
+            prep: (),
+            range: self.range,
+            ring: self.ring,
+            cells: self.cells,
+        }
+    }
+}
+
+/// Cut a range into cells whose remainder is at rounding level.
+fn cover(
+    (t0, t1): (f64, f64),
+    (start, reach): (f64, f64),
+    cells: &mut Vec<Cell>,
+    taylor: impl Fn(f64, f64) -> [[Iv; 3]; ORDER],
+) -> Option<()> {
+    let mut from = t0;
+    let mut step = (t1 - t0) / start;
+    while from < t1 {
+        // Equal shares of the rest once it is only a few steps long.
+        let rest = t1 - from;
+        let share = (rest / step).ceil().max(1.0);
+        let last = share <= 1.0;
+        let width = if share <= 3.0 { rest / share } else { step };
+        let to = if last { t1 } else { from + width };
+        if cells.len() >= MAX_CELLS || to <= from {
+            return None;
+        }
+        let half = 0.5 * (to - from);
+        let mid = from + half;
+        let cell = Cell::new(from + half, half, reach, |half| taylor(mid, half));
+        let tiny = width <= 1e-6 * (t1 - t0);
+        let remainder = cell
+            .as_ref()
+            .map_or(f64::INFINITY, |c| c.remainder() / c.size[0].max(1.0));
+        match cell {
+            Some(cell) if remainder <= REMAINDER || tiny => {
+                cells.push(cell);
+                from = to;
+                // The remainder goes with the eleventh power of the width.
+                if remainder <= 0.05 * REMAINDER {
+                    step = width * 1.25;
+                }
+            }
+            None if tiny => return None,
+            _ if remainder <= 100.0 * REMAINDER => step = width * 0.7,
+            _ => step = width * 0.5,
+        }
+    }
+    Some(())
+}
+
+impl Model<()> {
+    /// The model of a spline over `range`, the complete closed curve when
+    /// `ring`; `None` when no finite enclosure exists.
+    pub(crate) fn of_spline(arc: &Arc, range: (f64, f64), ring: bool) -> Option<Model<()>> {
+        if !(range.0.is_finite() && range.1.is_finite() && range.0 < range.1) {
+            return None;
+        }
+        let reach = range.0.abs().max(range.1.abs()) + (range.1 - range.0);
+        let mut cells = Vec::new();
+        // The curve is analytic between its knots only.
+        for span in arc.spans(range) {
+            let taylor = |mid: f64, half: f64| -> [[Iv; 3]; ORDER] {
+                // In `x` with `t = mid + half x`.
+                let along = |x: Iv| arc.about::<ORDER>(&span, mid, mid + half, Jet::var(x));
+                let (point, whole) = (along(Iv::ZERO), along(Iv::new(-1.0, 1.0)));
+                let step = Iv::pt(mid + half) - Iv::pt(mid);
+                let mut power = Iv::pt(1.0);
+                core::array::from_fn(|j| {
+                    let from = if j + 1 == ORDER { &whole } else { &point };
+                    let row = [0, 1, 2].map(|k| from[k].c[j].div(power));
+                    power = power * step;
+                    row
+                })
+            };
+            let Span { lo, hi, .. } = span;
+            cover((lo, hi), (1.0, reach), &mut cells, taylor)?;
+        }
+        Some(Model {
+            prep: (),
+            range,
+            ring: ring.then_some(range.1 - range.0),
+            cells,
+        })
+    }
+}
+
+impl<S> Model<S> {
+    /// The arc's parameter range.
+    pub(crate) fn range(&self) -> (f64, f64) {
+        self.range
     }
 
     /// Index of the cell holding `t`, and `t` moved into the range.

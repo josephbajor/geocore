@@ -40,6 +40,15 @@
 //!    plane) and [`sift`] (subdivision of the distance between the faces);
 //! 4. [`nest`] — shells and solids by certified ray casting.
 //!
+//! Faces on spline carriers and faces with spline edges go another way, as
+//! does a pair the above leaves open. Such a face is a *sheet* ([`sheet`]):
+//! a spline surface, exact for an analytic carrier up to rounding, with its
+//! edges as certified paths in the parameter plane. The loops are laid out
+//! there; two sheets, and a spline sheet and itself, are compared by
+//! subdivision of both ([`weave`]), which ends because the surroundings of
+//! shared edges and vertices are certified by an argument of first order
+//! ([`seal`]). Rays cross a sheet in certified roots.
+//!
 //! Candidate pairs come from bounding-volume hierarchies, so the cost is
 //! near-linear in the number of faces. It is quadratic in the number of
 //! edges of a single face, through the engine's model of that face.
@@ -49,12 +58,20 @@
 //! # What it does not see
 //!
 //! A boundary can be embedded and still not be the one asked for (a blend
-//! that removes a whole neighbouring face). Undecided: two faces that
-//! continue each other tangentially across a shared edge, on carriers whose
-//! intersection is not available (a torus against a cylinder, cone or torus
-//! in general position), without a plane between them; two edges tangent to
-//! each other in a shared vertex, one of them on an intersection curve. A
-//! form with a spline carrier is not examined: [`GapKind::SplineCarrier`].
+//! that removes a whole neighbouring face).
+//!
+//! Undecided, on every carrier, is what lies in the guard band. Beyond it:
+//!
+//! * faces, one of them a sheet, that fold back on each other at an angle of
+//!   zero along a shared edge, or leave a shared vertex in one direction
+//!   without sharing the edge there (a cusp): only first derivatives are
+//!   compared;
+//! * a spline face that has no normal somewhere but at a pole;
+//! * two *different* solids that touch, one of them with a spline carrier
+//!   ([`GapKind::SplineCarrier`]): whether they share volume is asked of the
+//!   Boolean engine, which reads no splines. Solids apart, one in a cavity
+//!   or in the material of the other, and walls that certainly cross are
+//!   decided.
 //!
 //! # Producers
 //!
@@ -75,16 +92,20 @@ use crate::check::{BrepCheckError, check_brep};
 
 mod apart;
 mod arcs;
+mod chart;
 mod face;
 mod meet;
 mod nest;
 mod pair;
 mod scene;
+mod seal;
+mod sheet;
 mod sift;
 mod site;
 mod thread;
 mod track;
 mod walk;
+mod weave;
 
 #[cfg(test)]
 mod tests;
@@ -165,7 +186,7 @@ pub struct Violation {
 pub enum GapKind {
     /// Inside the guard band, or carriers whose meeting is not decided.
     Undecided,
-    /// The form has a spline carrier, a class the check does not read.
+    /// Two different solids, one with a spline carrier, touch or nearly do.
     SplineCarrier,
 }
 
@@ -288,12 +309,18 @@ fn violation(kind: ViolationKind, a: Entity, b: Entity, at: Point3) -> EmbedErro
 /// never panics.
 pub fn check_embedding(brep: &Brep, tolerances: Tolerances) -> Result<(), EmbedError> {
     check_brep(brep, tolerances).map_err(EmbedError::Form)?;
-    check_boundary(brep)
+    check_within(brep, tolerances.linear())
 }
 
-/// [`check_embedding`] for a form known to satisfy [`check_brep`].
+/// [`check_embedding`] for a form known to satisfy [`check_brep`] with the
+/// default tolerance.
 fn check_boundary(brep: &Brep) -> Result<(), EmbedError> {
-    let scene = scene::Scene::new(brep)?;
+    check_within(brep, Tolerances::default().linear())
+}
+
+/// The check of a form whose edges are within `tolerance` of their faces.
+fn check_within(brep: &Brep, tolerance: f64) -> Result<(), EmbedError> {
+    let scene = scene::Scene::new(brep, tolerance)?;
     face::check_faces(&scene)?;
     let contacts = pair::check_pairs(&scene)?;
     nest::check_nesting(&scene, &contacts)

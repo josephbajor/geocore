@@ -26,6 +26,13 @@ impl Lcg {
         (self.0 >> 11) as f64 / (1u64 << 53) as f64
     }
 
+    /// A size from `1e-6` to `4e-2`, every decade as likely.
+    pub fn size(&mut self) -> f64 {
+        let decade = self.within(-6.0, -1.7);
+        let whole = decade.floor();
+        10.0_f64.powi(whole as i32) * (1.0 + 9.0 * (decade - whole))
+    }
+
     pub fn within(&mut self, lo: f64, hi: f64) -> f64 {
         lo + (hi - lo) * self.next()
     }

@@ -12,7 +12,7 @@ use kgeom::vec::Vec3;
 
 use super::meet::edge_face;
 use super::scene::{Bx, Scene, aabb, clip, edge_entity, extent, face_entity, vertex_entity};
-use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, apart, sift, violation};
+use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, apart, sift, violation, weave};
 use crate::boolean::cull::line_in_box;
 use crate::boolean::locate::Loc;
 use crate::boolean::model::{box_union, curve_box};
@@ -29,6 +29,17 @@ pub(super) struct Contact {
     pub solids: (usize, usize),
     /// What was found.
     pub finding: EmbedError,
+}
+
+impl Contact {
+    /// A point where they do, when one is known.
+    pub fn at(&self) -> Option<Vec3> {
+        match &self.finding {
+            EmbedError::Violation(v) => Some(v.at),
+            EmbedError::Indeterminate(i) => i.near,
+            EmbedError::Form(_) => None,
+        }
+    }
 }
 
 /// Fractions of an arc at which its position is tried; any decided one
@@ -84,7 +95,9 @@ pub(super) fn check_pairs(scene: &Scene<'_>) -> Result<Vec<Contact>, EmbedError>
         .overlapping_pairs(&faces, 2.0 * EPS_OFF)
         .map_err(bounds)?;
     for (e, f) in near {
-        if scene.faces[f].has_edge(e) {
+        // Faces with splines are compared whole, their edges included.
+        let free = |f: usize| scene.faces[f].free;
+        if scene.faces[f].has_edge(e) || free(f) || scene.edges[e].faces.into_iter().all(free) {
             continue;
         }
         let solids = (
@@ -113,12 +126,19 @@ pub(super) fn check_pairs(scene: &Scene<'_>) -> Result<Vec<Contact>, EmbedError>
         .map_err(bounds)?;
     for (f, g) in near.into_iter().filter(|(f, g)| f < g) {
         let solids = (scene.faces[f].solid, scene.faces[g].solid);
-        match interiors(scene, f, g) {
+        // Sheets that cross certainly pass through each other.
+        let sheets = scene.faces[f].free || scene.faces[g].free;
+        let found = if sheets {
+            weave::decide(scene, (f, g))
+        } else {
+            interiors(scene, f, g)
+        };
+        match found {
             Ok(None) => {}
             Ok(Some((kind, at))) => settle(
                 solids,
                 violation(kind, face_entity(f), face_entity(g), at),
-                None,
+                (sheets && kind == ViolationKind::FacesMeet).then_some(at),
             )?,
             Err(u) => settle(
                 solids,
@@ -134,7 +154,8 @@ pub(super) fn check_pairs(scene: &Scene<'_>) -> Result<Vec<Contact>, EmbedError>
 /// Conservative box of a face in another frame.
 fn box_in(scene: &Scene<'_>, f: usize, fr: &Fr) -> Option<Bx> {
     let face = &scene.faces[f];
-    let closed = face.surf.closed_in_frame(fr).and_then(|s| s.closed_box());
+    let closed = face.surf().ok()?.closed_in_frame(fr);
+    let closed = closed.and_then(|s| s.closed_box());
     face.edges
         .iter()
         .map(|&e| scene.edges[e].box_in(fr))
@@ -153,6 +174,7 @@ struct Shared {
 /// Common points of the interiors of two faces whose edges are clear.
 fn interiors(scene: &Scene<'_>, f: usize, g: usize) -> Result<Meeting, Unsure> {
     let (ff, gg) = (&scene.faces[f], &scene.faces[g]);
+    let (fs, gs) = (ff.surf()?, gg.surf()?);
     let Some(world) = clip(ff.bx, gg.bx, EPS_OFF) else {
         return Ok(None);
     };
@@ -164,7 +186,7 @@ fn interiors(scene: &Scene<'_>, f: usize, g: usize) -> Result<Meeting, Unsure> {
             .collect(),
         edges: scene.shared_edges(f, g),
     };
-    let flat = matches!((&ff.surf, &gg.surf), (Surface::Plane(_), Surface::Plane(_)));
+    let flat = matches!((fs, gs), (Surface::Plane(_), Surface::Plane(_)));
     if shared.edges.is_empty() {
         let (few, many) = if ff.edges.len() <= gg.edges.len() {
             (f, g)
@@ -172,15 +194,15 @@ fn interiors(scene: &Scene<'_>, f: usize, g: usize) -> Result<Meeting, Unsure> {
             (g, f)
         };
         let host = &scene.faces[many];
-        if box_in(scene, few, host.surf.frame())
+        if box_in(scene, few, host.surf()?.frame())
             .is_some_and(|b| clip(b, host.own, EPS_OFF).is_none())
         {
             return Ok(None);
         }
     }
     let ext = extent(box_union(ff.bx, gg.bx));
-    let found = match same_surface(&ff.surf, &gg.surf, &ext) {
-        Rel::Yes => return Ok(coincident(scene, f, g, &shared)),
+    let found = match same_surface(fs, gs, &ext) {
+        Rel::Yes => return coincident(scene, f, g, &shared),
         Rel::Ambiguous(what) => Err(Unsure::at(what, world.0)),
         // Two planes meet in one line, which no pair of faces shares
         // without two common ends.
@@ -190,7 +212,10 @@ fn interiors(scene: &Scene<'_>, f: usize, g: usize) -> Result<Meeting, Unsure> {
     };
     match found {
         Err(_) if apart::separated(scene, f, g) => Ok(None),
-        Err(_) => sift::decide(scene, (f, g), world, &shared.vertices, &shared.edges),
+        // Subdivision with the closed forms, then the two as spline sheets,
+        // whose argument along a shared edge takes every angle.
+        Err(_) => sift::decide(scene, (f, g), world, &shared.vertices, &shared.edges)
+            .or_else(|u| weave::decide(scene, (f, g)).map_err(|_| u)),
         other => other,
     }
 }
@@ -199,21 +224,22 @@ fn interiors(scene: &Scene<'_>, f: usize, g: usize) -> Result<Meeting, Unsure> {
 /// each other's interiors overlap only when they are the same region: then
 /// they share edges and lie on the same side of them, which opposed uses
 /// show as opposite senses.
-fn coincident(scene: &Scene<'_>, f: usize, g: usize, shared: &Shared) -> Meeting {
+fn coincident(scene: &Scene<'_>, f: usize, g: usize, shared: &Shared) -> Result<Meeting, Unsure> {
     let (ff, gg) = (&scene.faces[f], &scene.faces[g]);
-    let agree = match (&ff.surf, &gg.surf) {
+    let surf = ff.surf()?;
+    let agree = match (surf, gg.surf()?) {
         (Surface::Plane(a), Surface::Plane(b)) => a.z.dot(b.z) > 0.0,
         _ => true,
     };
     let same_side = (ff.forward == gg.forward) != agree;
     if let Some(&e) = shared.edges.first() {
-        return same_side.then(|| (ViolationKind::FacesOverlap, scene.edges[e].mid()));
+        return Ok(same_side.then(|| (ViolationKind::FacesOverlap, scene.edges[e].mid())));
     }
-    (ff.edges.is_empty() && gg.edges.is_empty()).then(|| {
-        let fr = ff.surf.frame();
-        let p = ff.surf.project(fr.o + fr.x);
+    Ok((ff.edges.is_empty() && gg.edges.is_empty()).then(|| {
+        let fr = surf.frame();
+        let p = surf.project(fr.o + fr.x);
         (ViolationKind::FacesOverlap, p)
-    })
+    }))
 }
 
 /// One connected component of a carrier intersection.
@@ -243,7 +269,7 @@ fn carriers(
         curves,
         tangents,
         crossings,
-    } = surface_meet(&ff.surf, &gg.surf, ext)
+    } = surface_meet(ff.surf()?, gg.surf()?, ext)
     {
         out.pieces.extend(curves.into_iter().map(Piece::Conic));
         out.nodes = crossings;

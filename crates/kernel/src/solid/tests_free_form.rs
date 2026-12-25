@@ -563,12 +563,12 @@ fn an_oval_is_meshed_and_answers_queries() {
 }
 
 #[test]
-fn the_embedding_check_is_undecided() {
+fn the_embedding_check_certifies_an_oval() {
     let o = oval();
     let view = o.session.part(o.part.clone()).unwrap();
     let request = BodyEmbeddingRequest::new(o.body.clone());
     let found = told(view.check_body_embedding(request));
-    assert!(found.starts_with("Undecided"), "{found}");
+    assert_eq!(found, "Embedded");
 }
 
 /// The file is read back as the volume OpenCascade finds in it

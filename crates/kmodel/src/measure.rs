@@ -43,8 +43,11 @@ pub(crate) mod tests;
 #[cfg(test)]
 mod tests_charts;
 #[cfg(test)]
+mod tests_enclosed;
+#[cfg(test)]
 mod tests_inertia;
 
+pub use freeform::{EnclosedMass, enclosed};
 pub use inertia::{AXIS_SEPARATION, PrincipalInertia, face_second_moments, principal_inertia};
 
 use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx, SplineTable};

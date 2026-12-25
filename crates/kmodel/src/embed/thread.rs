@@ -43,9 +43,9 @@ pub(super) fn decide(
     shared: &[usize],
 ) -> Result<Option<Hit>, Unsure> {
     let edge = &scene.edges[e];
-    let site = Site { scene, index: f };
+    let site = Site::new(scene, f)?;
     let face = site.face();
-    let surf = &face.surf;
+    let (surf, quad) = (site.surf, face.quad()?);
     let frame = *surf.frame();
     let size = world.0.norm().max(world.1.norm()) + (face.bx.1 - face.bx.0).norm();
     let noise = 64.0 * f64::EPSILON * size;
@@ -101,7 +101,7 @@ pub(super) fn decide(
             .iter()
             .find(|(t, _)| (piece.mid - t).abs() <= h * (1.0 + 1e-9));
         if let Some(&start) = from
-            && leaves_carrier(edge, &face.quad, span, start)
+            && leaves_carrier(edge, quad, span, start)
         {
             continue;
         }

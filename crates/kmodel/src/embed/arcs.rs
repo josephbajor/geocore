@@ -7,8 +7,9 @@
 //! distance `d` are decided by pieces of length `√d`. Two pieces that leave
 //! a shared vertex are never separated; they are dropped when a plane
 //! through the vertex has all tangents of one on its upper side and all of
-//! the other on its lower side: the arcs then stay on their sides of it. A
-//! common point is sought by Newton steps and certified on both edges.
+//! the other on its lower side: the arcs then stay on their sides of it. Two
+//! that leave it in one direction are told apart by how they bend. A common
+//! point is sought by Newton steps and certified on both edges.
 
 use kgeom::vec::Vec3;
 
@@ -16,7 +17,7 @@ use super::Unsure;
 use super::scene::Scene;
 use super::track::Edge;
 use crate::numeric::{EPS_OFF, EPS_ON, Mag};
-use crate::ssi::num::{Iv, jdot, jvec};
+use crate::ssi::num::{Iv, Num, jdot, jvec};
 
 /// Most pairs of pieces examined for two edges.
 const MAX_PAIRS: usize = 40_000;
@@ -94,7 +95,7 @@ pub(super) fn meeting(
             .iter()
             .find(|[(s, _), (t, _)]| a.ends_at(*s) && b.ends_at(*t));
         if let Some(from) = from
-            && part_ways([(e, &a), (g, &b)], *from)
+            && (part_ways([(e, &a), (g, &b)], *from) || bend_away([(e, &a), (g, &b)], *from))
         {
             continue;
         }
@@ -153,6 +154,60 @@ fn part_ways([(e, a), (g, b)]: [(&Edge, &Piece); 2], from: [(f64, f64); 2]) -> b
         jdot(&over, &jvec(n.to_array())).c[1] * Iv::pt(way)
     };
     climb(e, a, along).lo() > 0.0 && climb(g, b, back).hi() < 0.0
+}
+
+/// Whether two pieces that leave one vertex in one direction `T`, with the
+/// senses in `from`, meet nowhere but there, because one bends away from the
+/// other.
+///
+/// Over the distance `h` run along `T` let `y(h)` be the place along a
+/// direction `m` across. With `y''` larger on one piece than on the other by
+/// `κ` all along, the two have at `h` the distance `δ h + κ h² / 2`, where
+/// `δ` is what the slopes differ at the vertex. That is rounding for tangent
+/// edges, and a second zero lies within `2 |δ| / κ` of the vertex.
+fn bend_away([(e, a), (g, b)]: [(&Edge, &Piece); 2], from: [(f64, f64); 2]) -> bool {
+    let [(s, along), (t, back)] = from;
+    let (Some(p), Some(q)) = (e.heading(s), g.heading(t)) else {
+        return false;
+    };
+    let (p, q) = (p * along, q * back);
+    let Some(dir) = (p + q).normalized().filter(|_| p.dot(q) > 0.9) else {
+        return false;
+    };
+    // The curvature vectors at the vertex.
+    let bow = |x: &Edge, t: f64| {
+        let at = x.jets::<3>(Iv::pt(t));
+        let [d, dd] = [1, 2].map(|k| Vec3::from_array([0, 1, 2].map(|i| at[i].c[k].mid())));
+        let speed = d.norm_sq();
+        (dd * 2.0 - d * (dd.dot(d) * 2.0 / speed)) * (1.0 / speed)
+    };
+    let gap = bow(g, t) - bow(e, s);
+    let Some(m) = (gap - dir * gap.dot(dir)).normalized() else {
+        return false;
+    };
+    let (dir, m) = (jvec(dir.to_array()), jvec(m.to_array()));
+    // Slope and second derivative of `y` over `h`.
+    let shape = |x: &Edge, over: Iv, way: f64| -> Option<(Iv, Iv)> {
+        let jets = x.jets::<3>(over);
+        let (h, y) = (jdot(&jets, &dir), jdot(&jets, &m));
+        let pace = h.c[1] * Iv::pt(way);
+        let cube = pace * pace * pace;
+        let bend = (y.c[2] * h.c[1] - y.c[1] * h.c[2]) * Iv::pt(2.0 * way);
+        (pace.lo() > 0.0).then(|| (y.c[1].div(h.c[1]), bend.div(cube)))
+    };
+    let whole = |x: &Piece| Iv::new(x.mid - x.half, x.mid + x.half);
+    let shapes = [
+        shape(e, whole(a), along),
+        shape(g, whole(b), back),
+        shape(e, Iv::pt(s), along),
+        shape(g, Iv::pt(t), back),
+    ];
+    let [Some((_, low)), Some((_, high)), Some((x, _)), Some((y, _))] = shapes else {
+        return false;
+    };
+    let bend = (high - low).lo();
+    let slope = (y - x).lo();
+    bend > 0.0 && (slope >= 0.0 || -2.0 * slope <= 0.5 * EPS_ON * bend)
 }
 
 /// A point of both edges, sought from the middles of two pieces and no

@@ -1,6 +1,6 @@
 //! Edges as the check sees them: a carrier in closed form (line, circle,
 //! ellipse) or the certified polynomial model of an arc of an intersection
-//! curve ([`crate::ssi::model`]), behind one set of certified questions.
+//! curve or a spline ([`crate::ssi::model`]), behind one set of certified questions.
 //!
 //! The rest of the check asks an edge for positions, derivative bounds,
 //! distances, boxes and extreme heights, and does not see the class. Only
@@ -24,8 +24,8 @@ use crate::ssi::num::{Iv, JV, Jet, Num};
 pub(super) enum Track {
     /// Closed form.
     Plain(Curve),
-    /// The arc of an intersection curve over the edge's range.
-    Section(Rc<Model>),
+    /// The arc of an intersection curve or a spline over the edge's range.
+    Section(Rc<Model<()>>),
 }
 
 /// An edge with its geometry and topology.

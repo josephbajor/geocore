@@ -227,9 +227,9 @@ pub(super) fn decide(
         let (lo, hi) = scene.faces[x].bx;
         lo.norm().max(hi.norm()) + size(x)
     });
-    let host = Host::new(&scene.faces[pair[0]].surf);
+    let host = Host::new(scene.faces[pair[0]].surf()?);
     let (mid, half) = host.domain(&scene.faces[pair[0]]);
-    let pair = pair.map(|index| Site { scene, index });
+    let pair = [Site::new(scene, pair[0])?, Site::new(scene, pair[1])?];
     let sift = Sift {
         scene,
         pair,
@@ -283,7 +283,7 @@ impl Sift<'_> {
     }
 
     fn judge(&self, cell: &mut Cell) -> Result<Verdict, Unsure> {
-        let other = &self.face(1).surf;
+        let other = self.pair[1].surf;
         let jet = self.host.at(cell.mid);
         let turn = jet.du.norm();
         let [hu, hs] = cell.half;
@@ -295,7 +295,7 @@ impl Sift<'_> {
         if off(jet.p, self.world)
             || (0..2).any(|k| {
                 let face = self.face(k);
-                off(face.surf.frame().local(jet.p), face.own)
+                off(self.pair[k].surf.frame().local(jet.p), face.own)
             })
         {
             return Ok(Verdict::Clear);
@@ -344,7 +344,7 @@ impl Sift<'_> {
     /// A point certified on both carriers and inside both faces, sought from
     /// `from` on no farther than a few times `reach`.
     fn common(&self, from: [f64; 2], reach: f64) -> Option<([f64; 2], Vec3)> {
-        let other = &self.face(1).surf;
+        let other = self.pair[1].surf;
         let start = self.host.at(from).p;
         let mut at = from;
         for _ in 0..STEPS {
@@ -378,7 +378,7 @@ impl Sift<'_> {
     /// descent under a curvature bound, so a shallow overlap is followed to
     /// its deepest point.
     fn crosses(&self, from: [f64; 2]) -> bool {
-        let other = &self.face(1).surf;
+        let other = self.pair[1].surf;
         let size = |x: usize| {
             let (lo, hi) = self.face(x).bx;
             (hi - lo).norm()
@@ -445,7 +445,7 @@ impl Sift<'_> {
     /// continuation, a piece of the carriers' intersection that leaves both
     /// faces or none (see [`super`]): one of its points decides.
     fn only_edge(&self, c: Vec3, reach: f64) -> bool {
-        let surfs = [0, 1].map(|k| &self.face(k).surf);
+        let surfs = [0, 1].map(|k| self.pair[k].surf);
         self.edges.iter().any(|&e| {
             let edge = &self.scene.edges[e];
             if clip((c, c), edge.bx, reach).is_none() || edge.clears(c, 2.0 * reach) {
@@ -502,7 +502,7 @@ impl Sift<'_> {
     /// Whether the intersection of the carriers, continued from the end `p`
     /// of a shared edge by `step`, is outside one of the faces.
     fn leaves_beyond(&self, p: Vec3, step: Vec3) -> bool {
-        let surfs = [0, 1].map(|k| &self.face(k).surf);
+        let surfs = [0, 1].map(|k| self.pair[k].surf);
         let mut x = p + step;
         for _ in 0..STEPS {
             let [f, g] = surfs.map(|s| {
@@ -544,7 +544,7 @@ fn planes(scene: &Scene<'_>, pair: [usize; 2], vertices: &[Vec3], edges: &[usize
         let p = edge.mid();
         let along = edge.heading(0.5 * (edge.t0 + edge.t1))?;
         let face = &scene.faces[f];
-        let across = face.surf.normal_at(p).cross(along).normalized()?;
+        let across = face.surf().ok()?.normal_at(p).cross(along).normalized()?;
         Some(if scene.runs_along(f, e) == face.forward {
             across
         } else {

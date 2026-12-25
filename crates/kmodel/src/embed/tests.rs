@@ -25,6 +25,8 @@ mod producers;
 mod random;
 mod sections;
 mod speed;
+mod splines;
+mod tangent;
 mod thin;
 mod valid;
 

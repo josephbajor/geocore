@@ -1,7 +1,8 @@
 //! Measures of forms with spline carriers.
 //!
 //! A face on a spline surface is integrated over the parameter region its
-//! traced edges bound ([`crate::freeform::quad2`]). [`enclosed`] measures a
+//! traced edges bound ([`crate::freeform::quad2`]), with an estimated error
+//! for [`super::mass_properties`]. [`enclosed`] measures a
 //! whole form in interval arithmetic: its bounds contain the measures of the
 //! solid whose faces are bounded by the stored edges, whatever the carriers.
 
@@ -18,6 +19,7 @@ use crate::freeform::quad2::{
 };
 use crate::freeform::{FreeformError, SplineCurve, SplineSurface, make};
 use crate::ssi::num::{Iv, Jet, Num};
+use crate::transform::{Transform, transform};
 
 /// Distance an edge may keep from its face, as the checks allow it.
 const TOLERANCE: f64 = 1e-7;
@@ -25,17 +27,30 @@ const TOLERANCE: f64 = 1e-7;
 /// Distance traces are refined to.
 const AIM: f64 = 1e-11;
 
+/// [`AIM`], or what the rounding of the coordinates allows.
+pub(crate) fn aim(surface: &SplineSurface) -> f64 {
+    AIM.max(128.0 * f64::EPSILON * surface.reach())
+}
+
 /// Measures of a form with certified bounds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnclosedMass {
+    /// The point the integrals were taken about: near the form, or the world
+    /// origin when that is near enough.
+    pub about: Point3,
     /// Enclosed volume.
     pub volume: Iv,
     /// Boundary area.
     pub area: Iv,
-    /// Centroid.
+    /// Centroid in world coordinates.
     pub centroid: [Iv; 3],
-    /// `∫x_i x_j dV` for `xx, yy, zz, xy, yz, zx`.
-    pub second_moments: [Iv; 6],
+    /// Second moments `∫y_i y_j dV` with `y` taken from
+    /// [`EnclosedMass::about`].
+    pub second_moments: [[Iv; 3]; 3],
+    /// Unit-density inertia tensor about [`EnclosedMass::about`].
+    pub inertia_about: [[Iv; 3]; 3],
+    /// Unit-density inertia tensor about the centroid.
+    pub inertia_centroid: [[Iv; 3]; 3],
 }
 
 /// The face's loops with the region on the left as seen against the
@@ -133,8 +148,8 @@ pub(super) fn clearance(
 pub(super) fn terms(b: &Brep, face: usize, about: Vec3) -> Result<[f64; TERMS], MeasureError> {
     let f = b.faces.get(face).ok_or(MeasureError::InvalidIndex)?;
     let surface = carrier(b, f).ok_or(MeasureError::InvalidIndex)?;
-    let loops =
-        trace_loops(surface, &steps(b, f, face)?, TOLERANCE, AIM, false).map_err(refused(face))?;
+    let loops = trace_loops(surface, &steps(b, f, face)?, TOLERANCE, aim(surface), false)
+        .map_err(refused(face))?;
     let found = region_about(surface, &loops, false, about).map_err(refused(face))?;
     Ok(oriented(found, f.sense).map(Iv::mid))
 }
@@ -153,7 +168,14 @@ fn oriented(mut terms: Terms, sense: Sense) -> Terms {
 pub(super) fn shapes(b: &Brep, face: usize) -> Option<Vec<LoopShape>> {
     let f = b.faces.get(face)?;
     let surface = carrier(b, f)?;
-    let loops = trace_loops(surface, &steps(b, f, face).ok()?, TOLERANCE, AIM, false).ok()?;
+    let loops = trace_loops(
+        surface,
+        &steps(b, f, face).ok()?,
+        TOLERANCE,
+        aim(surface),
+        false,
+    )
+    .ok()?;
     loops
         .iter()
         .map(|l| {
@@ -175,32 +197,133 @@ pub(crate) fn whole_area(surface: &SplineSurface) -> Option<f64> {
     region(surface, &[], false).ok().map(|t| t[0].mid())
 }
 
-/// Volume, area, centroid and second moments with certified bounds.
+/// Volume, area, centroid and inertia with certified bounds, for every class
+/// of carriers.
 ///
 /// The bounds account for the quadrature, for rounding, and for the distance
 /// between the edges and the surfaces they bound: any boundary within that
-/// distance gives measures inside them.
+/// distance gives measures inside them. A form far from the world origin is
+/// measured from a point near it, and the bounds are as narrow there. They
+/// cost from ten to some hundred times what [`super::mass_properties`] takes on spline
+/// faces, most on doubly curved ones.
 pub fn enclosed(b: &Brep) -> Result<EnclosedMass, MeasureError> {
+    let about = super::reference(b);
+    // Positions relative to `about` are formed once, on the stored data: in
+    // an enclosure of `X / w − about` the distance would swamp the shape.
+    let near = if about == Point3::default() {
+        None
+    } else {
+        let back = Transform::translation(-about).and_then(|t| transform(b, &t));
+        Some(back.map_err(|_| MeasureError::InvalidIndex)?)
+    };
+    let b = near.as_ref().unwrap_or(b);
     let mut sum = [Iv::ZERO; TERMS];
     for face in 0..b.faces.len() {
         for (s, t) in sum.iter_mut().zip(enclosed_face(b, face)?) {
             *s = *s + t;
         }
     }
+    if near.is_some() {
+        // The differences round at the scale of the form, and directions of
+        // frames turn by rounding about their origins.
+        let lever = lever(b);
+        let size = b.vertices.iter().map(|v| v.point.norm());
+        let size = size.fold(lever.1, f64::max);
+        let slack = 16.0 * f64::EPSILON * (lever.0 + size) * size;
+        sum = widen(sum, slack * b.faces.len() as f64, size);
+    }
     let volume = sum[1];
     if volume.has_zero() || !volume.is_finite() {
         return Err(MeasureError::ZeroVolume);
     }
+    let c: [Iv; 3] = core::array::from_fn(|k| sum[2 + k].div(volume));
+    // The pairs are `xy, yz, zx`.
+    let near: [[Iv; 3]; 3] = core::array::from_fn(|i| {
+        core::array::from_fn(|j| match (i.min(j), i.max(j)) {
+            (i, j) if i == j => sum[5 + i],
+            (0, 1) => sum[8],
+            (1, 2) => sum[9],
+            _ => sum[10],
+        })
+    });
+    let central = core::array::from_fn(|i| {
+        core::array::from_fn(|j| {
+            let part = if i == j { c[i].sqr() } else { c[i] * c[j] };
+            near[i][j] - volume * part
+        })
+    });
+    let o = about.to_array();
     Ok(EnclosedMass {
+        about,
         volume,
         area: sum[0],
-        centroid: [2, 3, 4].map(|k| sum[k].div(volume)),
-        second_moments: core::array::from_fn(|k| sum[5 + k]),
+        centroid: core::array::from_fn(|k| {
+            if o[k] == 0.0 {
+                c[k]
+            } else {
+                c[k] + Iv::pt(o[k])
+            }
+        }),
+        second_moments: near,
+        inertia_about: inertia(&near),
+        inertia_centroid: inertia(&central),
     })
 }
 
-/// Integrals of one face with the outward normal: area, volume, first and
-/// second moments (the order of [`crate::freeform::quad2`]).
+/// `tr(S) 1 − S`.
+fn inertia(s: &[[Iv; 3]; 3]) -> [[Iv; 3]; 3] {
+    core::array::from_fn(|i| {
+        core::array::from_fn(|j| {
+            if i == j {
+                s[(i + 1) % 3][(i + 1) % 3] + s[(i + 2) % 3][(i + 2) % 3]
+            } else {
+                -s[i][j]
+            }
+        })
+    })
+}
+
+/// Largest distance of a carrier's frame from the origin, and a bound of the
+/// size of the form from its curves and spline surfaces.
+fn lever(b: &Brep) -> (f64, f64) {
+    use crate::brep::BrepCurve;
+    let mut far = 0.0_f64;
+    let mut size = 0.0_f64;
+    for s in &b.surfaces {
+        match s {
+            BrepSurface::Plane(s) => far = far.max(s.frame().origin().norm()),
+            BrepSurface::Cylinder(s) => far = far.max(s.frame().origin().norm()),
+            BrepSurface::Cone(s) => far = far.max(s.frame().origin().norm()),
+            BrepSurface::Sphere(s) => size = size.max(s.frame().origin().norm() + s.radius()),
+            BrepSurface::Torus(s) => {
+                let r = s.major_radius() + s.minor_radius();
+                size = size.max(s.frame().origin().norm() + r);
+            }
+            BrepSurface::Spline(_) => {}
+        }
+    }
+    for c in &b.curves {
+        match c {
+            BrepCurve::Line(l) => far = far.max(l.origin().norm()),
+            BrepCurve::Circle(c) => size = size.max(c.frame().origin().norm() + c.radius()),
+            BrepCurve::Ellipse(e) => {
+                size = size.max(e.frame().origin().norm() + e.major_radius());
+            }
+            BrepCurve::Intersection(_) | BrepCurve::Spline(_) => {}
+        }
+    }
+    for s in &b.splines.surfaces {
+        size = size.max(1.8 * s.reach());
+    }
+    for c in &b.splines.curves {
+        size = size.max(1.8 * c.reach());
+    }
+    (far, size)
+}
+
+/// Integrals of one face about the world origin with the outward normal:
+/// area, volume, first and second moments (the order of
+/// [`crate::freeform::quad2`]).
 pub fn enclosed_face(b: &Brep, face: usize) -> Result<Terms, MeasureError> {
     let f = b.faces.get(face).ok_or(MeasureError::InvalidIndex)?;
     let loops = steps(b, f, face)?;
@@ -212,11 +335,11 @@ pub fn enclosed_face(b: &Brep, face: usize) -> Result<Terms, MeasureError> {
         BrepSurface::Plane(plane) => planar(plane.frame(), surface, &loops),
         BrepSurface::Spline(_) => {
             let surface = carrier(b, f).ok_or(MeasureError::InvalidIndex)?;
-            trace_loops(surface, &loops, TOLERANCE, AIM, true)
+            trace_loops(surface, &loops, TOLERANCE, aim(surface), true)
                 .and_then(|loops| region(surface, &loops, true))
         }
         _ => cover(surface, &loops).and_then(|cover| {
-            let traced = trace_loops(&cover, &loops, TOLERANCE, AIM, true)?;
+            let traced = trace_loops(&cover, &loops, TOLERANCE, aim(&cover), true)?;
             let found = region(&cover, &traced, true)?;
             // The copy differs from the carrier by rounding of its controls.
             let r = cover.reach();
@@ -225,6 +348,30 @@ pub fn enclosed_face(b: &Brep, face: usize) -> Result<Terms, MeasureError> {
     }
     .map_err(refused(face))?;
     Ok(oriented(found, f.sense))
+}
+
+/// The carrier of a face as a spline surface: itself, or an exact copy, up to
+/// rounding, of the part that holds the face, with room around its loops.
+pub(crate) fn carrier_sheet(b: &Brep, face: usize) -> Option<std::sync::Arc<SplineSurface>> {
+    let f = b.faces.get(face)?;
+    let surface = b.surfaces.get(f.surface.0)?;
+    if let BrepSurface::Spline(handle) = surface {
+        return b.splines.surface(*handle).cloned();
+    }
+    let loops = steps(b, f, face).ok()?;
+    let made = if let BrepSurface::Plane(plane) = surface {
+        let fr = plane.frame();
+        let (x, y) = (
+            heights(fr.origin(), fr.x(), &loops).ok()?,
+            heights(fr.origin(), fr.y(), &loops).ok()?,
+        );
+        let at = |a: f64, b: f64| fr.origin() + fr.x() * a + fr.y() * b;
+        let side = make::segment(at(x.0, y.0), at(x.1, y.0)).ok()?;
+        make::extrusion(&side, fr.y() * (y.1 - y.0))
+    } else {
+        cover(surface, &loops)
+    };
+    made.ok().map(std::sync::Arc::new)
 }
 
 /// An exact spline copy, up to rounding, of the part of a curved analytic
@@ -330,7 +477,12 @@ fn planar(
     loops: &[Vec<Step>],
 ) -> Result<Terms, FreeformError> {
     let v = |p: Vec3| p.to_array().map(Iv::pt);
-    let (o, x, y, z) = (v(frame.origin()), v(frame.x()), v(frame.y()), v(frame.z()));
+    let (x, y, z) = (v(frame.x()), v(frame.y()), v(frame.z()));
+    // The point of the plane next to the origin is the chart's.
+    let w = -frame.origin();
+    let (a, b) = (Iv::pt(w.dot(frame.x())), Iv::pt(w.dot(frame.y())));
+    let base = v(frame.origin());
+    let o: [Iv; 3] = core::array::from_fn(|k| base[k] + x[k] * a + y[k] * b);
     let form = Form::of(surface).ok_or(FreeformError::Invalid("plane"))?;
     let mut m = [[Iv::ZERO; 4]; 4];
     let (mut slack, mut reach) = (0.0, 0.0_f64);
@@ -387,7 +539,9 @@ fn planar(
         out[5 + i] = third(square(i, i) * z[i]);
         out[8 + i] = half(square(i, (i + 1) % 3) * z[i]);
     }
-    // The stored frame is orthonormal up to rounding.
+    // The reach so far is from the chart's origin; the stored frame is
+    // orthonormal up to rounding.
+    let reach = reach + o.iter().fold(0.0_f64, |m, x| m.max(x.mag()));
     Ok(widen(out, slack + 1e-14 * reach * reach, reach))
 }
 
@@ -437,7 +591,7 @@ fn boundary_moments(
             out
         };
         let place = arc.about::<2>(span, middle, b, Jet::var(low.hull(Iv::pt(1.0))));
-        let size = place.iter().fold(0.0_f64, |m, p| m.max(p.c[0].mag()));
+        let size = (0..3).fold(0.0_f64, |m, k| m.max((place[k].c[0] - o[k]).mag()));
         *reach = reach.max(size);
         let (centre, whole) = (forms(Iv::ZERO), forms(low.hull(Iv::pt(1.0))));
         let mut part = [[Iv::ZERO; 4]; 4];

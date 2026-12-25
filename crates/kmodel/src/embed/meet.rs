@@ -157,7 +157,7 @@ fn walls(scene: &Scene<'_>, g: &Edge, curve: &Curve, on: &Surface) -> Vec<Surfac
         }
         Curve::Ellipse(f, ..) => out.push(Surface::Plane(f)),
     }
-    out.extend(g.faces.map(|f| scene.faces[f].surf));
+    out.extend(g.faces.iter().filter_map(|&f| scene.faces[f].surf().ok()));
     out
 }
 
@@ -172,13 +172,13 @@ fn lines_part_at(a: &Curve, b: &Curve, p: Vec3) -> bool {
     angle > 1e-6 && 2.0 * miss <= EPS_ON * angle
 }
 
-/// Meeting of two different edges on the surface `on`, away from the
-/// vertices they share.
+/// Meeting of two different edges of one face, away from the vertices they
+/// share; `on` is the face's surface when it has a closed form.
 pub(super) fn edge_edge(
     scene: &Scene<'_>,
     e: usize,
     g: usize,
-    on: &Surface,
+    on: Option<&Surface>,
 ) -> Result<Option<Hit>, Unsure> {
     let (ex, gx) = (&scene.edges[e], &scene.edges[g]);
     let Some(common) = clip(ex.bx, gx.bx, EPS_OFF) else {
@@ -212,7 +212,7 @@ pub(super) fn edge_edge(
             }
         }
     }
-    let (Track::Plain(ec), Track::Plain(gc)) = (&ex.curve, &gx.curve) else {
+    let (Track::Plain(ec), Track::Plain(gc), Some(on)) = (&ex.curve, &gx.curve, on) else {
         return Ok(arcs::meeting(scene, ex, gx, &shared)?.and_then(|p| hit(p, None)));
     };
     if let [v] = shared[..]
@@ -261,17 +261,21 @@ pub(super) fn edge_edge(
             }
         }
     }
-    Err(open)
+    // Two ellipses of one plane, for instance: no wall of either is known.
+    arcs::meeting(scene, ex, gx, &shared)
+        .map(|found| found.and_then(|p| hit(p, None)))
+        .map_err(|_| open)
 }
 
 /// Meeting of edge `e` with face `f`, which does not use it, away from the
 /// vertices they share.
 pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<Hit>, Unsure> {
     let (ex, face) = (&scene.edges[e], &scene.faces[f]);
+    let surf = face.surf()?;
     let Some(world) = clip(ex.bx, face.bx, EPS_OFF) else {
         return Ok(None);
     };
-    let frame = *face.surf.frame();
+    let frame = *surf.frame();
     let Some(own) = clip(ex.box_in(&frame), face.own, EPS_OFF) else {
         return Ok(None);
     };
@@ -280,11 +284,11 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
         ends.into_iter().partition(|&v| face.has_vertex(v));
     for v in free {
         let p = scene.points[v];
-        let near = side(face.surf.signed_dist(p));
+        let near = side(surf.signed_dist(p));
         if !matches!(near, Side::On | Side::Ambiguous) {
             continue;
         }
-        let kind = match scene.locate(f, face.surf.project(p))? {
+        let kind = match scene.locate(f, surf.project(p))? {
             Loc::Outside => continue,
             Loc::Interior => ViolationKind::VertexOnFace,
             Loc::Boundary => ViolationKind::EdgeMeetsBoundary,
@@ -301,10 +305,10 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
     }
     let curve = match &ex.curve {
         Track::Plain(c) => c,
-        Track::Section(m) if m.follows(&face.quad) => return edge_on_carrier(scene, e, f),
+        Track::Section(m) if m.follows(face.quad()?) => return edge_on_carrier(scene, e, f),
         Track::Section(_) => return thread::decide(scene, e, f, world, &shared),
     };
-    match curve_in_surface(curve, &face.surf, &extent(ex.bx)) {
+    match curve_in_surface(curve, surf, &extent(ex.bx)) {
         Rel::Yes => return edge_on_carrier(scene, e, f),
         Rel::No => {}
         Rel::Ambiguous(_) => return thread::decide(scene, e, f, world, &shared),
@@ -313,7 +317,7 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
     let known: Vec<Vec3> = shared.iter().map(|&v| scene.points[v]).collect();
     let found = crossings(
         curve,
-        &face.surf,
+        surf,
         ex.bx,
         &cells,
         &known,
@@ -347,7 +351,7 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
                 kind,
                 at: p,
                 vertex: None,
-                through: away && kind == ViolationKind::EdgeMeetsFace && crosses(ex, &face.surf, p),
+                through: away && kind == ViolationKind::EdgeMeetsFace && crosses(ex, surf, p),
             }))
         },
     );
@@ -371,9 +375,10 @@ pub(super) fn crosses(e: &Edge, s: &Surface, p: Vec3) -> bool {
 /// except at shared vertices, and then lies inside or outside as a whole.
 fn edge_on_carrier(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<Hit>, Unsure> {
     let face = &scene.faces[f];
+    let surf = face.surf()?;
     let mut open = None;
     for &g in &face.edges {
-        match edge_edge(scene, e, g, &face.surf) {
+        match edge_edge(scene, e, g, Some(surf)) {
             Ok(None) => {}
             Ok(found) => return Ok(found),
             Err(u) => {

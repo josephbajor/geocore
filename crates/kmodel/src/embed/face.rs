@@ -34,7 +34,7 @@ use ktopo::entity::Sense;
 
 use super::meet::edge_edge;
 use super::scene::{Scene, edge_entity, face_entity, refused, vertex_entity};
-use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, violation, walk};
+use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, violation, walk, weave};
 use crate::boolean::arrange::{area_sign, inside_loops, trace_regions};
 use crate::boolean::chart::Kind;
 use crate::boolean::model::{He, NOV, in_box};
@@ -100,12 +100,20 @@ pub(super) fn check_faces(scene: &Scene<'_>) -> Result<(), EmbedError> {
 fn check_face(scene: &Scene<'_>, f: usize, findings: &mut Findings) -> Result<(), EmbedError> {
     let face = &scene.faces[f];
     let own = face_entity(f);
+    if face.free {
+        match weave::alone(scene, f) {
+            Ok(None) => {}
+            Ok(Some((kind, at))) => return Err(violation(kind, own, own, at)),
+            Err(u) => findings.unsure(u.with(own, own)),
+        }
+    }
     if face.loops.is_empty() {
         return Ok(());
     }
     let mut certain = true;
+    let on = face.surf().ok().filter(|_| !face.free);
     for (e, g) in candidate_pairs(scene, &face.edges) {
-        match edge_edge(scene, e, g, &face.surf) {
+        match edge_edge(scene, e, g, on) {
             Ok(None) => {}
             Ok(Some(hit)) => {
                 return Err(violation(
@@ -172,7 +180,7 @@ fn candidate_pairs(scene: &Scene<'_>, edges: &[usize]) -> Vec<(usize, usize)> {
 /// could change the sign.
 fn lone_loop(scene: &Scene<'_>, f: usize) -> Option<Option<(usize, Vec3)>> {
     let face = &scene.faces[f];
-    let (Surface::Plane(fr), [edges]) = (&face.surf, &face.loops[..]) else {
+    let (Ok(Surface::Plane(fr)), [edges]) = (face.surf(), &face.loops[..]) else {
         return None;
     };
     // A simple loop has as many vertices as edges (a ring has none).
@@ -215,6 +223,9 @@ fn lone_loop(scene: &Scene<'_>, f: usize) -> Option<Option<(usize, Vec3)>> {
 /// point of it.
 fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usize, Vec3)>, Unsure> {
     let face = &scene.faces[f];
+    if face.free {
+        return scene.sheet(f)?.misplaced_loop(scene);
+    }
     if face.walked {
         return walk::misplaced_loop(scene, f);
     }
