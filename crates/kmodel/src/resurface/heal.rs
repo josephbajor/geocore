@@ -34,7 +34,7 @@ use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
 use super::carrier::{curve_eval, project};
-use super::gap::{Closing, Filler, NewEdge, Rim, Side, Stub};
+use super::gap::{Closing, Filler, Memo, NewEdge, Rim, Side, Stub, Work};
 use super::vanish::{Attempt, Meeting, Settling};
 use super::vertex::{Extent, reduced};
 use super::weave::{Tangled, Weave, ends, opposite};
@@ -42,13 +42,20 @@ use super::{
     FaceChange, Hint, ResurfaceError, assemble, carrier, edge_params, face_changes, listed,
     model_scale, not_embedded, refuse_splines,
 };
-use crate::brep::{Brep, BrepCurve, BrepLoop, EdgeIx, EdgeSpan, EdgeUse, FaceIx, VertexIx};
+use crate::brep::{
+    Brep, BrepCurve, BrepLoop, BrepSurface, EdgeIx, EdgeSpan, EdgeUse, FaceIx, VertexIx,
+};
 use crate::check::check_brep;
 use crate::embed::Unfit;
 use crate::measure;
 
 /// Proposals solved and certified for one region.
 const PROPOSALS: usize = 24;
+
+/// Crossings, meeting curves and proposals solved for one deletion, however
+/// many regions it has. The deletions of the tests that succeed take at most
+/// 1,100; a unit takes up to some 2 ms on intersection curves.
+pub(crate) const WORK: usize = 20_000;
 
 /// Remove faces and close the gaps by extending their neighbours.
 ///
@@ -59,14 +66,16 @@ const PROPOSALS: usize = 24;
 /// by side become one. Lineage is kept for the faces and edges that remain;
 /// a moved vertex has no source.
 pub fn delete_faces(brep: &Brep, faces: &[FaceIx]) -> Result<Brep, ResurfaceError> {
-    delete_tracked(brep, faces).map(|(out, _)| out)
+    delete_tracked(brep, faces, WORK).map(|(out, _)| out)
 }
 
 /// [`delete_faces`], with the face of the result each input face became
-/// (`None` for a deleted face and one absorbed by another).
+/// (`None` for a deleted face and one absorbed by another), spending at most
+/// `work` (see [`WORK`]).
 pub(crate) fn delete_tracked(
     brep: &Brep,
     faces: &[FaceIx],
+    work: usize,
 ) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
     check_brep(brep, Tolerances::default()).map_err(ResurfaceError::InvalidInput)?;
     let marks: Vec<(FaceIx, ())> = faces.iter().map(|&f| (f, ())).collect();
@@ -79,10 +88,14 @@ pub(crate) fn delete_tracked(
     let mut track: Vec<Option<FaceIx>> = (0..brep.faces.len()).map(|f| Some(FaceIx(f))).collect();
     let mut left: Vec<FaceIx> = faces.to_vec();
     left.sort();
+    if !can_enclose(brep, &marked) {
+        return Err(ResurfaceError::GapNotClosed { face: left[0] });
+    }
+    let work = &Work::new(work);
     while !left.is_empty() {
         // A region that does not heal may do so once another is gone, or
         // piece by piece.
-        let whole = regions(&out, &track, &left);
+        let whole = regions_of(&left, |f| edges_of(&out, &track, f));
         let parts = whole.iter().flat_map(|region| pieces(&out, &track, region));
         let parts: Vec<Vec<FaceIx>> = parts.collect();
         let (mut first, count) = (None, left.len());
@@ -93,7 +106,7 @@ pub(crate) fn delete_tracked(
             if !part.iter().all(|f| left.contains(f)) {
                 continue;
             }
-            let (next, moved) = match heal(&out, &track, part) {
+            let (next, moved) = match heal(&out, &track, part, work) {
                 Ok(done) => done,
                 Err(refusal) => {
                     first = first.or(Some(refusal));
@@ -111,11 +124,28 @@ pub(crate) fn delete_tracked(
         }
         if left.len() == count {
             let face = left[0];
+            if work.exhausted() {
+                return Err(ResurfaceError::SearchExhausted { face });
+            }
             return Err(first.unwrap_or(ResurfaceError::GapNotClosed { face }));
         }
     }
     crate::embed::certify(&out).map_err(|unfit| not_embedded(unfit, &track))?;
     Ok((out, track))
+}
+
+/// Whether the faces not marked may bound a solid by themselves. Planes
+/// alone bound none if there are fewer than four: nothing is searched then.
+fn can_enclose(brep: &Brep, marked: &[Option<()>]) -> bool {
+    let kept = brep.faces.iter().zip(marked).filter(|(_, m)| m.is_none());
+    let mut planes = 0;
+    for (face, _) in kept {
+        match brep.surfaces[face.surface.0] {
+            BrepSurface::Plane(_) => planes += 1,
+            _ => return true,
+        }
+    }
+    planes >= 4
 }
 
 /// The edges of a deleted face in the current form.
@@ -125,9 +155,16 @@ fn edges_of(brep: &Brep, track: &[Option<FaceIx>], face: FaceIx) -> Vec<EdgeIx> 
     uses.map(|u| u.edge).collect()
 }
 
-/// The faces `left`, by region of the current form.
-fn regions(brep: &Brep, track: &[Option<FaceIx>], left: &[FaceIx]) -> Vec<Vec<FaceIx>> {
-    let edges = |f: FaceIx| edges_of(brep, track, f);
+/// The listed faces of a form, by connected region.
+pub(super) fn regions(brep: &Brep, faces: &[FaceIx]) -> Vec<Vec<FaceIx>> {
+    regions_of(faces, |f| {
+        let uses = brep.faces[f.0].loops.iter().flat_map(|l| &l.uses);
+        uses.map(|u| u.edge).collect()
+    })
+}
+
+/// The faces `left`, by region; `edges` gives those of a face.
+fn regions_of(left: &[FaceIx], edges: impl Fn(FaceIx) -> Vec<EdgeIx>) -> Vec<Vec<FaceIx>> {
     let mut rest = left.to_vec();
     let mut out = Vec::new();
     while !rest.is_empty() {
@@ -201,6 +238,8 @@ struct Healing<'a> {
     scale: f64,
     /// The outlines' and the region's own edges.
     edges: Vec<EdgeIx>,
+    work: &'a Work,
+    memo: Memo,
 }
 
 /// Heal one region, given by input faces; returns the new form and the face
@@ -209,6 +248,7 @@ fn heal(
     brep: &Brep,
     track: &[Option<FaceIx>],
     region: &[FaceIx],
+    work: &Work,
 ) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
     let mut gone = vec![false; brep.faces.len()];
     for face in region.iter().filter_map(|f| track[f.0]) {
@@ -244,6 +284,8 @@ fn heal(
         changes,
         scale,
         edges: Vec::new(),
+        work,
+        memo: Memo::default(),
     };
     let weave = Weave::of(brep);
     let outlines = healing.outlines(&weave).map_err(|_| Tangled);
@@ -263,7 +305,7 @@ fn heal(
         let mut sizes: Vec<[f64; 2]> = Vec::new();
         let mut solved: Vec<Vec<usize>> = Vec::new();
         for (drawing, proposal) in healing.proposals(&weave, &outlines, plan) {
-            if budget == 0 {
+            if budget == 0 || !work.spend() {
                 break;
             }
             if solved.contains(&drawing) {
@@ -547,7 +589,8 @@ impl Healing<'_> {
         for mut gap in gaps {
             // Joined to islands, not from them.
             gap.sort_by_key(|o| matches!(o, Outline::Loop(..)));
-            let mut filler = Filler::new(&self.changes, self.scale, self.edges[0]);
+            let known = (self.work, &self.memo);
+            let mut filler = Filler::new(&self.changes, self.scale, self.edges[0], known);
             let (fronts, seams) = self.fronts(&gap);
             filler.run(fronts, &self.seeds(weave, &gap));
             let mut next = Vec::new();
@@ -579,7 +622,8 @@ impl Healing<'_> {
         face: FaceIx,
         uses: &[EdgeUse],
     ) {
-        let filler = Filler::new(&self.changes, self.scale, uses[0].edge);
+        let known = (self.work, &self.memo);
+        let filler = Filler::new(&self.changes, self.scale, uses[0].edge, known);
         let joined = filler.coincide(face, cap, self.middle(uses[0].edge));
         let ring = match uses {
             [u] if self.source.edges[u.edge.0].span == EdgeSpan::Ring => Some(*u),

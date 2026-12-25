@@ -124,6 +124,7 @@ mod embed;
 mod gap;
 mod general;
 pub(crate) mod heal;
+mod image;
 mod meet;
 mod motion;
 mod pipes;
@@ -145,6 +146,8 @@ mod tests_general;
 mod tests_heal;
 #[cfg(test)]
 mod tests_motion;
+#[cfg(test)]
+mod tests_small;
 mod vanish;
 mod vertex;
 mod weave;
@@ -279,6 +282,12 @@ pub enum ResurfaceError {
     },
     /// The faces around a deleted one close the gap in more than one way.
     GapAmbiguous {
+        /// A deleted face of the gap.
+        face: FaceIx,
+    },
+    /// The search for a way to close the gap a deleted face leaves reached
+    /// its work limit before it found one: whether there is one is open.
+    SearchExhausted {
         /// A deleted face of the gap.
         face: FaceIx,
     },
@@ -565,29 +574,33 @@ pub(crate) fn substitute(
     collapsed: &[FaceIx],
     motion: Option<&Transform>,
 ) -> Result<Brep, ResurfaceError> {
-    substitute_tracked(brep, new, collapsed, motion).map(|(out, _)| out)
+    let made = in_place(brep, new, collapsed, motion);
+    let made = made.or_else(|refusal| cut_anew(brep, new, collapsed, motion, refusal));
+    made.map(|(out, _)| out)
 }
 
-/// [`substitute`], with the face of the result each input face became
-/// (`None` for one that vanished or was absorbed by a coincident one, and
-/// for every face when the changed ones were cut anew, see [`recut`]).
-pub(crate) fn substitute_tracked(
+/// The solid with the changed faces cut anew (see [`recut`]) where the
+/// `refusal` of [`in_place`] says that they left their faces; no face of the
+/// result has a known origin then. The refusal stands where they bound no
+/// feature, unless the search for that reached its limit.
+pub(crate) fn cut_anew(
     brep: &Brep,
     asked: &[Option<BrepSurface>],
     collapsed: &[FaceIx],
     motion: Option<&Transform>,
+    refusal: ResurfaceError,
 ) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
-    in_place(brep, asked, collapsed, motion).or_else(|refusal| {
-        if !collapsed.is_empty() || !recut::left_its_faces(&refusal) {
-            return Err(refusal);
-        }
-        let out = recut::recut(brep, asked, motion).ok_or(refusal)?;
-        Ok((out, vec![None; brep.faces.len()]))
-    })
+    if !collapsed.is_empty() || !recut::left_its_faces(&refusal) {
+        return Err(refusal);
+    }
+    let out = recut::recut(brep, asked, motion)?.ok_or(refusal)?;
+    Ok((out, vec![None; brep.faces.len()]))
 }
 
-/// The substitution on the topology of the input.
-fn in_place(
+/// The substitution on the topology of the input, and the face of the result
+/// each input face became (`None` for one that vanished or was absorbed by a
+/// coincident one).
+pub(crate) fn in_place(
     brep: &Brep,
     asked: &[Option<BrepSurface>],
     collapsed: &[FaceIx],
@@ -762,6 +775,7 @@ fn edge_curve(
     if edge.span == EdgeSpan::Ring {
         ring_carrier(edge_ix, &curve, crossed)?;
     }
+    let at = image::carried(faces, hint, (old, &curve), old_point).unwrap_or(at);
     let near = curve_eval(&curve, project(&curve, at)).0;
     for (face, change) in users {
         let closed = matches!(change.new, BrepSurface::Sphere(_) | BrepSurface::Torus(_));

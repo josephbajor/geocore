@@ -63,13 +63,13 @@ use crate::brep::{Brep, EdgeIx, FaceIx};
 use crate::check::check_brep;
 use crate::resurface::carrier::surface_origin;
 use crate::resurface::{
-    cone_nappe, edge_samples, edge_users, face_changes, listed, model_scale, rolling,
-    substitute_tracked, tangent_junction,
+    cone_nappe, cut_anew, edge_samples, edge_users, face_changes, in_place, listed, model_scale,
+    rolling, tangent_junction,
 };
 
 pub(crate) mod carrier;
 mod clear;
-mod parts;
+pub(crate) mod parts;
 mod sew;
 #[cfg(test)]
 mod tests;
@@ -94,14 +94,16 @@ pub use crate::resurface::ResurfaceError as OffsetError;
 /// edges that remain; a moved vertex has no source. See the
 /// module documentation for the construction and the refusals.
 pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, OffsetError> {
-    offset_tracked(brep, offsets).map(|(out, _)| out)
+    let (made, _) = moved(brep, offsets, true)?;
+    Ok(made)
 }
 
-/// [`offset_faces`], with the face of the result each input face became.
-fn offset_tracked(
-    brep: &Brep,
-    offsets: &[(FaceIx, f64)],
-) -> Result<(Brep, Vec<Option<FaceIx>>), OffsetError> {
+/// The solid with faces moved, and the face of it each input face became.
+type Moved = (Brep, Vec<Option<FaceIx>>);
+
+/// [`offset_faces`]; `anew`: whether a feature that leaves its faces may be
+/// cut anew, which keeps no track of faces.
+fn moved(brep: &Brep, offsets: &[(FaceIx, f64)], anew: bool) -> Result<Moved, OffsetError> {
     check_brep(brep, Tolerances::default()).map_err(OffsetError::InvalidInput)?;
     crate::resurface::refuse_splines(brep)?;
     let distances = listed(brep, offsets)?;
@@ -159,7 +161,10 @@ fn offset_tracked(
             });
         }
     }
-    substitute_tracked(brep, &listed, &collapsed, None)
+    in_place(brep, &listed, &collapsed, None).or_else(|refusal| match anew {
+        true => cut_anew(brep, &listed, &collapsed, None, refusal),
+        false => Err(refusal),
+    })
 }
 
 /// Validated shell inputs: the per-face open flags.
@@ -209,13 +214,10 @@ pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, Offse
 /// The solid with all of `moves` made, and the face of it each face became;
 /// where walls run into each other, combined from parts, which leaves no
 /// such correspondence.
-fn walled(
-    brep: &Brep,
-    moves: &[(FaceIx, f64)],
-) -> Result<(Brep, Vec<Option<FaceIx>>), OffsetError> {
-    offset_tracked(brep, moves).or_else(|refusal| {
-        let whole = parts::combined(brep, moves, &refusal).ok_or(refusal)?;
-        Ok((whole, vec![None; brep.faces.len()]))
+fn walled(brep: &Brep, moves: &[(FaceIx, f64)]) -> Result<Moved, OffsetError> {
+    moved(brep, moves, false).or_else(|refusal| match parts::combined(brep, moves, &refusal)? {
+        Some(whole) => Ok((whole, vec![None; brep.faces.len()])),
+        None => moved(brep, moves, true),
     })
 }
 

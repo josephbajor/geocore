@@ -108,21 +108,25 @@ the facade's lowering path, like the general Boolean.
   blends. Open faces of a shell stay in place. `shell` is the Boolean
   difference of the solid and its inner offset; where the engine refuses,
   the wall is sewn along planar open faces once outer and inner faces are
-  certified clear of each other; walls that run into each other are one
-  wall, built from parts that do not cross (`offset/parts.rs`). Typed
-  `OffsetError`. Facade: `PartEdit::{offset_faces,
+  certified clear of each other; walls that cannot be moved together,
+  for whatever reason, are built from parts that can and combined by the
+  Boolean engine (`offset/parts.rs`), within a work bound that ends in
+  `SearchExhausted`. Typed `OffsetError`. Facade: `PartEdit::{offset_faces,
   shell_body}` (`ShellSide::{Inward, Outward}`), new body, source live.
 - Evidence: `offset::tests::*`, `offset::tests_shell::*`,
   `offset::tests_vanish::*` (blends, holes, slots, bosses, bent rods:
   closed forms in two frames, worst relative error `2.3e-15`, meshes),
   `offset::tests_chain::*`, `resurface::{roots,pipes}::tests::*`; kernel
-  `shell::tests::*` (Fast check, STEP round trip).
+  `shell::tests::*` (Fast check, STEP round trip); two slotted shells that
+  took 264 s and 235 s take 0.24 s and 0.04 s (chain fixtures).
 - Open: shells of bodies with intersection-curve edges (the engine
   refuses such operands); vertex splits (every edge of a face reversed,
   sides not concurrent), bosses pushed below their base, a cone past its
   apex (`ApexInFace`), loopless spheres and tori, a listed fillet offset
   alone, flips on curved edges, sewing along curved or adjacent open
-  faces, and holes that cross their face's outline are refused.
+  faces, a single wall that crosses a feature which cannot be removed
+  first, torus grooves whose tube outgrows the ring, and open faces
+  tangent to a wall are refused.
 
 ## Carrier substitution: draft, move, replace
 
@@ -131,7 +135,10 @@ the facade's lowering path, like the general Boolean.
   re-solves every affected edge and vertex from the new carriers alone
   (transversal meetings and tangential contacts); a moved vertex is the
   nearest crossing that passes the face as the old one did, certified
-  nearer than the next; what is certified to have vanished is taken out.
+  nearer than the next; what is certified to have vanished is taken out
+  (arcs are followed by the normals of their curved face; a face with two
+  sides left is empty only if neither lies inside the other; faces that
+  fold the other way along an edge are refused as `TangencyGained`).
   Where two new carriers meet in no line, circle or ellipse the edge takes
   the `ssi` component nearest the old edge, every other component
   certified farther away; existing intersection-curve edges are re-solved
@@ -151,7 +158,8 @@ the facade's lowering path, like the general Boolean.
   remove faces and extend their neighbours until the gap closes; carriers
   never change. The ways the neighbours can meet are searched nearest
   first, solved and certified like any substitution; no closing, or
-  several, is refused (`GapNotClosed`, `GapAmbiguous`). Holes, pockets and
+  several, is refused (`GapNotClosed`, `GapAmbiguous`), and a search that
+  reaches its work limit says so (`SearchExhausted`). Holes, pockets and
   bosses moved or grown past their faces are cut anew from the healed
   solid (`resurface/recut.rs`).
 - Evidence: `resurface::tests*::*` (prismatoids, frusta, rounded prisms
@@ -161,12 +169,16 @@ the facade's lowering path, like the general Boolean.
   in 3 placements against rebuilt solids, `1e-10`), `offset::tests_campaign`,
   `resurface::tests_heal::*` (21 features, blends on eight solids, 19
   solids against OpenCascade's defeaturing, `defeature_reference.py`);
-  kernel `localop::{tests, section_tests}::*`.
+  `resurface::tests_small` (features smaller and larger than the change,
+  closed forms), `offset_recipes.py` (1,800 edits, 1,221 equal to twins
+  built from scratch, none different); kernel
+  `localop::{tests, section_tests}::*`.
 - Open: a torus against a cylinder, cone or torus in general position;
   edges that must split (`BoundaryCrosses`); fillets with a non-circular
   spine (a draft beside end fillets); bosses pushed over a fillet; conic
   crossings on curved faces; no draft of faces on spheres or tori; no
-  parting-line draft; deletion tries at most 24 closings per region.
+  parting-line draft; a wall drafted past a step at one end only
+  (`EdgeReverses`); deletion tries at most 24 closings per region.
 
 ## Sweep along a line and arc path
 

@@ -372,6 +372,8 @@ pub enum ShellReason {
     NothingLeft,
     /// A face's carrier vanishes (a radius reaches zero).
     SurfaceCollapses,
+    /// The search for the walls reached its work limit first.
+    SearchExhausted,
     /// An edge's length or arc vanishes.
     EdgeCollapses,
     /// An edge's ends overtake each other (a wall thicker than the part).
@@ -421,6 +423,7 @@ impl ShellReason {
             ShellRefusal::InvalidDistance => (R::InvalidDistance, None, None),
             ShellRefusal::NothingLeft => (R::NothingLeft, None, None),
             ShellRefusal::SurfaceCollapses { face } => (R::SurfaceCollapses, Some(face), None),
+            ShellRefusal::SearchExhausted { face } => (R::SearchExhausted, Some(face), None),
             ShellRefusal::EdgeCollapses { at } => (R::EdgeCollapses, None, Some(*at)),
             ShellRefusal::EdgeReverses { at } => (R::EdgeReverses, None, Some(*at)),
             ShellRefusal::UnequalTangentOffsets { at } => {

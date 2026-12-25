@@ -24,6 +24,9 @@
 //! ([`meet`], [`continuation`]). A tree is only a proposal: what is made of
 //! it is solved again and has to pass every gate (see [`super::heal`]).
 
+use core::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+
 use kgeom::vec::Vec3;
 
 use super::carrier::{curve_distance, curve_eval, decide, distance, project};
@@ -38,6 +41,49 @@ use crate::numeric::Side as Sign;
 /// completely.
 const STEPS: usize = 400;
 
+/// What a deletion may still spend, in crossings, meeting curves and
+/// proposals solved. Shared by all its regions, so that no order of trying
+/// them multiplies it.
+#[derive(Debug)]
+pub(super) struct Work(Cell<usize>);
+
+impl Work {
+    pub(super) fn new(units: usize) -> Work {
+        Work(Cell::new(units))
+    }
+
+    /// Spend one unit; `false` when none is left.
+    pub(super) fn spend(&self) -> bool {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        left > 0
+    }
+
+    pub(super) fn exhausted(&self) -> bool {
+        self.0.get() == 0
+    }
+}
+
+type Place = [u64; 3];
+
+fn place(p: Vec3) -> Place {
+    p.to_array().map(f64::to_bits)
+}
+
+/// Crossings with the stubs they were solved for.
+type Crossings = Vec<(Vec<Stub>, Vec<(f64, Vec3)>)>;
+
+/// The meeting curves of two faces near a place.
+type Meetings = BTreeMap<([FaceIx; 2], Place), Vec<Option<BrepCurve>>>;
+
+/// What was solved for a form's carriers. Closing one side of a gap leaves
+/// the choices at all others as they were.
+#[derive(Debug, Default)]
+pub(super) struct Memo {
+    points: RefCell<BTreeMap<([FaceIx; 3], Place), Crossings>>,
+    curves: RefCell<Meetings>,
+}
+
 /// The end of an edge at a gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
@@ -48,7 +94,7 @@ pub(super) enum End {
 }
 
 /// An edge running into the gap between two sides.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Stub {
     pub(super) faces: [FaceIx; 2],
     pub(super) end: End,
@@ -241,16 +287,25 @@ pub(super) struct Filler<'a> {
     pub(super) edge: EdgeIx,
     pub(super) found: Vec<Closing>,
     steps: usize,
+    work: &'a Work,
+    memo: &'a Memo,
 }
 
 impl<'a> Filler<'a> {
-    pub(super) fn new(changes: &'a [FaceChange], scale: f64, edge: EdgeIx) -> Filler<'a> {
+    pub(super) fn new(
+        changes: &'a [FaceChange],
+        scale: f64,
+        edge: EdgeIx,
+        (work, memo): (&'a Work, &'a Memo),
+    ) -> Filler<'a> {
         Filler {
             changes,
             scale,
             edge,
             found: Vec::new(),
             steps: STEPS,
+            work,
+            memo,
         }
     }
 
@@ -325,11 +380,29 @@ impl<'a> Filler<'a> {
         }
     }
 
+    /// [`Filler::crossings`], solved once.
+    fn meets(&self, stubs: &[Stub], faces: [FaceIx; 3]) -> Vec<(f64, Vec3)> {
+        let key = (faces, place(stubs[0].from));
+        if let Some(known) = self.memo.points.borrow().get(&key)
+            && let Some((_, found)) = known.iter().find(|(of, _)| of == stubs)
+        {
+            return found.clone();
+        }
+        if !self.work.spend() {
+            return Vec::new();
+        }
+        let found = self.crossings(stubs, faces);
+        let mut points = self.memo.points.borrow_mut();
+        let known = points.entry(key).or_default();
+        known.push((stubs.to_vec(), found.clone()));
+        found
+    }
+
     /// Points common to three carriers on the given stubs' curves, with
     /// their total distance from where the stubs end now, by which they are
     /// tried. Where two of the
     /// faces lie on one carrier the point is free.
-    fn meets(&self, stubs: &[Stub], faces: [FaceIx; 3]) -> Vec<(f64, Vec3)> {
+    fn crossings(&self, stubs: &[Stub], faces: [FaceIx; 3]) -> Vec<(f64, Vec3)> {
         let at = stubs[0].from;
         let pairs = [[0, 1], [1, 2], [0, 2]];
         if pairs
@@ -406,20 +479,29 @@ impl<'a> Filler<'a> {
         if self.coincide(a, b, p) {
             return vec![None];
         }
+        let key = ([a, b], place(p));
+        if let Some(known) = self.memo.curves.borrow().get(&key) {
+            return known.clone();
+        }
+        if !self.work.spend() {
+            return Vec::new();
+        }
         let faces = [a, b].map(|f| (f, &self.changes[f.0]));
         let found = meet::on_faces(self.edge, faces, self.scale, p).unwrap_or_default();
         let curves = found.into_iter().filter_map(|c| c.curve.ok());
-        curves
+        let curves: Vec<_> = curves
             .filter(|c| decide(curve_distance(c, p), self.scale) == Sign::On)
             .map(Some)
-            .collect()
+            .collect();
+        self.memo.curves.borrow_mut().insert(key, curves.clone());
+        curves
     }
 
     fn close(&mut self, plan: &Closing, fronts: &[Front], banned: &[Ban]) {
         let Some((front, others)) = fronts.split_first() else {
             return;
         };
-        if self.steps == 0 {
+        if self.steps == 0 || self.work.exhausted() {
             return;
         }
         self.steps -= 1;

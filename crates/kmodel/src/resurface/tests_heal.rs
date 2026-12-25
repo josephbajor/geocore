@@ -5,6 +5,7 @@ use kcore::tolerance::Tolerances;
 use kgeom::frame::Frame;
 use kgeom::vec::{Point2, Vec2, Vec3};
 
+use super::heal::delete_tracked;
 use super::tests::{frames, line, polygon};
 use super::*;
 use crate::blend::{EdgeBlend, blend_edges};
@@ -391,6 +392,21 @@ fn a_deleted_blend_restores_the_sharp_edge_of_a_wedge() {
 #[test]
 fn a_deleted_blend_restores_the_sharp_edge_of_a_hexagon() {
     restore("hexagon");
+}
+
+/// With next to no work allowed, a deletion is made rightly or stops at the
+/// limit; it never says that there is no closing.
+#[test]
+fn a_deletion_stops_at_its_work_limit() {
+    let mut stopped = 0;
+    for (what, solid, plain) in features(&Frame::world()) {
+        match delete_tracked(&solid, &extra(&solid, &plain), 1) {
+            Ok((healed, _)) => assert_same(&healed, &plain, what),
+            Err(ResurfaceError::SearchExhausted { .. }) => stopped += 1,
+            Err(other) => panic!("{what}: {other:?}"),
+        }
+    }
+    assert!(stopped > 0);
 }
 
 /// Slopes that meet in one point: the frustum becomes the pyramid.

@@ -31,11 +31,14 @@
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
+use super::vanish::along_spine;
+use super::{edge_samples, edge_users, face_changes, tangent_junction};
 use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex, CurveIx,
     EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::measure;
+use crate::offset::parts::convexity;
 
 /// An edit has no unambiguous outcome; nothing may be built from the weave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +64,10 @@ pub(super) struct Weave {
     pub(super) edge_touched: Vec<bool>,
     /// Vertices whose faces changed.
     pub(super) vertex_touched: Vec<bool>,
+    /// How the solid turns along each edge, `1` convex, `-1` concave, where
+    /// that is certified. A new edge has the turn of the two edges it
+    /// replaces when they agree (see [`turn`]).
+    pub(super) turns: Vec<Option<f64>>,
     /// Source vertices merged into each vertex.
     mass: Vec<f64>,
     /// Faces that had no loop in the source.
@@ -89,6 +96,38 @@ pub(super) fn ends(brep: &Brep, u: EdgeUse) -> Option<[VertexIx; 2]> {
     }
 }
 
+/// How the solid turns along an edge of `brep` between `faces`. Along a
+/// smooth edge it turns the way the round one of its faces does: a fillet's
+/// edges are what is left of the sharp edge it took away.
+fn turn(brep: &Brep, edge: EdgeIx, faces: [FaceIx; 2]) -> Option<f64> {
+    if let Some(sign) = convexity(brep, edge, faces) {
+        return Some(sign);
+    }
+    let changes = face_changes(brep, &vec![None; brep.faces.len()], None);
+    let record = brep.edges.get(edge.0)?;
+    let sides = faces.map(|f| changes.get(f.0));
+    let [Some(a), Some(b)] = sides else {
+        return None;
+    };
+    if !tangent_junction(edge, &edge_samples(brep, record), [a, b]).ok()? {
+        return None;
+    }
+    let curve = &brep.curves[record.curve.0];
+    let mut sign = None;
+    for change in [a, b] {
+        let round = match &change.old {
+            BrepSurface::Plane(_) => continue,
+            BrepSurface::Sphere(_) => true,
+            surface => along_spine(surface, curve, 1.0).ok()?,
+        };
+        if !round || sign.is_some_and(|s| s != change.sign) {
+            return None;
+        }
+        sign = Some(change.sign);
+    }
+    sign
+}
+
 impl Weave {
     pub(super) fn of(source: &Brep) -> Weave {
         let mut brep = source.clone();
@@ -102,7 +141,10 @@ impl Weave {
             edge.curve = CurveIx(index);
         }
         let (edges, vertices) = (brep.edges.len(), brep.vertices.len());
+        let users = edge_users(source).into_iter().enumerate();
+        let turns = users.map(|(e, faces)| turn(source, EdgeIx(e), faces));
         Weave {
+            turns: turns.collect(),
             edges: vec![true; edges],
             faces: vec![true; brep.faces.len()],
             fresh: vec![false; edges],
@@ -239,6 +281,7 @@ impl Weave {
                 ] {
                     flags.push(false);
                 }
+                self.turns.push(None);
                 slot
             });
             self.brep.curves[edge.0] = *curve;
@@ -319,6 +362,7 @@ impl Weave {
         ] {
             flags.push(value);
         }
+        self.turns.push(None);
         slot
     }
 
@@ -352,6 +396,7 @@ impl Weave {
         self.edges[u.edge.0] = true;
         self.fresh[u.edge.0] = true;
         self.edge_touched[u.edge.0] = true;
+        self.turns[u.edge.0] = None;
         self.brep.edges[u.edge.0].sources.clear();
         for (face, sense) in faces.into_iter().zip([u.sense, opposite(u.sense)]) {
             let edge = u.edge;
@@ -713,6 +758,9 @@ impl Weave {
         let uses = &mut self.brep.faces[f].loops[l].uses;
         uses.splice(at..=at, side.iter().copied());
         for u in side {
+            if self.turns[u.edge.0] != self.turns[single.edge.0] {
+                self.turns[u.edge.0] = None;
+            }
             self.fresh[u.edge.0] = true;
             self.edge_touched[u.edge.0] = true;
             self.brep.edges[u.edge.0].sources.clear();
@@ -825,6 +873,7 @@ impl Weave {
             uses.insert(at + 1, EdgeUse { edge, sense });
         }
         self.fresh[edge.0] = true;
+        self.turns[edge.0] = None;
         self.flipped[edge.0] = true;
         self.edge_touched[edge.0] = true;
         self.brep.edges[edge.0].sources.clear();

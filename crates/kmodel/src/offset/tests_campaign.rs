@@ -318,8 +318,11 @@ fn a_hole_leaves_its_plate_through_a_wall() {
         };
         let faces = inside(&pocket);
         assert_eq!(faces.len(), 5);
-        // The wall that ends up outside has nothing left to bound.
-        let out = move_faces(&pocket, &faces, &to(18.0, 0.0));
+        // The wall that ends up outside has nothing left to bound: a notch
+        // 6 by 10 by 6 stays. Moved off altogether, nothing does.
+        let out = move_faces(&pocket, &faces, &to(18.0, 0.0)).unwrap();
+        assert_solid(&out, 32000.0 - 360.0, "a pocket opened to the side");
+        let out = move_faces(&pocket, &faces, &to(30.0, 0.0));
         assert!(
             matches!(out, Err(OffsetError::BoundaryCrosses { .. })),
             "{out:?}"

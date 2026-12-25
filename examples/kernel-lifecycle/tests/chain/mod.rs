@@ -273,7 +273,7 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-1036 agree
+1071 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
 8 chamfer EngineRefused:NonRepresentableIntersection
 1 chamfer2 Interference
@@ -291,7 +291,7 @@ const EXPECTED: &str = "
 1 mirror General:AmbiguousGeometry
 5 mirror General:NonRepresentableIntersection
 6 move BoundaryCrosses
-10 no reference
+11 no reference
 1 offset AmbiguousGeometry
 1 offset EdgeCollapses
 1 offset EdgeReverses
@@ -299,7 +299,6 @@ const EXPECTED: &str = "
 2 pending chamfer EngineRefused:NonRepresentableIntersection
 1 pending chamferangle EngineRefused:NonRepresentableIntersection
 4 pending circular General:NonRepresentableIntersection
-1 pending draft AmbiguousGeometry
 1 pending draft TangencyLost
 1 pending draft VertexUnresolved
 1 pending fillet EngineRefused:AmbiguousGeometry
@@ -307,27 +306,27 @@ const EXPECTED: &str = "
 2 pending intersect General:NonRepresentableIntersection
 2 pending linear General:NonRepresentableIntersection
 1 pending move BoundaryCrosses
-1 pending shell BoundaryCrosses
+3 pending shell BoundaryCrosses
+1 pending shell Inverted
 47 pending subtract General:NonRepresentableIntersection
 32 pending tools General:NonRepresentableIntersection
 4 pending unite General:NonRepresentableIntersection
 12 refused as expected
 21 refused by both
 1 shell BooleanRefused
-2 shell BoundaryCrosses
-3 shell FacesNoLongerMeet
-7 shell Inverted
+2 shell FacesNoLongerMeet
+2 shell Inverted
 2 shell SurfaceCollapses
 2 shell UnequalTangentOffsets
 2 subtract FullValidationRejected:LoopSelfIntersection
 7 subtract General:AmbiguousGeometry
 1 subtract General:LoweringRejected:InvalidBoundary
 5 subtract General:NonManifoldResult
-121 subtract General:NonRepresentableIntersection
+123 subtract General:NonRepresentableIntersection
 11 tools General:NonRepresentableIntersection
 1 unite FullValidationRejected:LoopSelfIntersection
 1 unite General:AmbiguousGeometry
 2 unite General:NonManifoldResult
 24 unite General:NonRepresentableIntersection
-64 unselected
+63 unselected
 ";

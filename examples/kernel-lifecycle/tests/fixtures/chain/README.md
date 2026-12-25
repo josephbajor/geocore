@@ -21,8 +21,7 @@ Recipes of several modelling steps, run at the facade by `tests/chain/mod.rs`
   carry the prefix `refuse`. When one is fixed the test fails: move the recipe
   to `recipes.txt` and pin again.
 
-- `slow.txt`: shells that take minutes, and a refusal that takes 0.7 s. No test
-  runs them.
+- `slow.txt`: a refusal that takes 0.8 s in release. No test runs it.
 
 The generated recipes are thinned (`chain_campaign.py --thin 8`): recipes named
 by hand or with a `pending` step stay; of the others, taken cheapest first

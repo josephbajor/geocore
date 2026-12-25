@@ -191,6 +191,13 @@ pub enum ShellRefusal {
         /// The face.
         face: FaceId,
     },
+    /// The search for walls that can be made apart and joined, or for what is
+    /// left where a feature is gone, reached its work limit first: whether
+    /// the result exists is open.
+    SearchExhausted {
+        /// A moved face the search was about.
+        face: FaceId,
+    },
     /// Moved faces meet in a curve that is not resolved or, for a closed
     /// edge, not closed.
     NonRepresentableMeeting {
@@ -305,6 +312,7 @@ fn refusal(located: &Located<'_>, error: OffsetError) -> ShellRefusal {
         E::SurfaceCollapses { face } => on_face(face, |face| R::SurfaceCollapses { face }),
         E::ApexInFace { face } => on_face(face, |face| R::ApexInFace { face }),
         E::BoundaryCrosses { face } => on_face(face, |face| R::BoundaryCrosses { face }),
+        E::SearchExhausted { face } => on_face(face, |face| R::SearchExhausted { face }),
         E::EdgeCollapses { edge } => R::EdgeCollapses { at: at(edge) },
         E::EdgeReverses { edge } => R::EdgeReverses { at: at(edge) },
         E::UnequalTangentOffsets { edge } => R::UnequalTangentOffsets { at: at(edge) },

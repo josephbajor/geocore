@@ -18,14 +18,15 @@
 //! where the faces that stay do. So every face of the result must lie on
 //! the carrier of a face of the source, changed or not, and face its way (a
 //! boss pushed out over a step would leave its foot hanging in the air), and
-//! every changed carrier must still bound the result. Faces that are no
+//! of every feature among the changed faces a carrier must still bound the
+//! result (one moved off the solid altogether is refused). Faces that are no
 //! feature of their own (the end of a boss, a hole's floor alone) do not
 //! heal, and the first refusal stands.
 
 use kgeom::vec::Vec3;
 
 use super::carrier::decide;
-use super::heal::delete_tracked;
+use super::heal::{delete_tracked, regions};
 use super::vanish::layer;
 use super::{ResurfaceError, face_changes, in_place, model_scale};
 use crate::boolean::{BoolOp, boolean};
@@ -33,6 +34,10 @@ use crate::brep::{Brep, BrepSurface, FaceIx};
 use crate::measure::volume;
 use crate::numeric::Side;
 use crate::transform::Transform;
+
+/// What the search for the solid without the changed faces may spend (see
+/// [`super::heal::WORK`]).
+const WORK: usize = 2_000;
 
 /// Whether a face on `a`, facing along its natural normal times `s`, is one
 /// on `b` facing along `t`; undecided counts as no.
@@ -45,30 +50,45 @@ fn alike((a, s): (&BrepSurface, f64), (b, t): (&BrepSurface, f64), scale: f64) -
 }
 
 /// The substitution made on the feature the changed faces bound; `None`
-/// when they bound none or the result is not what was asked for.
+/// when they bound none or the result is not what was asked for. Refused only
+/// where the search for the solid without them reached its limit.
 pub(super) fn recut(
     brep: &Brep,
     new: &[Option<BrepSurface>],
     motion: Option<&Transform>,
-) -> Option<Brep> {
+) -> Result<Option<Brep>, ResurfaceError> {
     let faces: Vec<FaceIx> = (0..new.len())
         .filter(|&f| new[f].is_some())
         .map(FaceIx)
         .collect();
-    let (plain, _) = delete_tracked(brep, &faces).ok()?;
+    match delete_tracked(brep, &faces, WORK) {
+        Ok((plain, _)) => Ok(on_healed(brep, &plain, new, &faces, motion)),
+        Err(limit @ ResurfaceError::SearchExhausted { .. }) => Err(limit),
+        Err(_) => Ok(None),
+    }
+}
+
+/// [`recut`], given the solid `plain` without the changed `faces`.
+fn on_healed(
+    brep: &Brep,
+    plain: &Brep,
+    new: &[Option<BrepSurface>],
+    faces: &[FaceIx],
+    motion: Option<&Transform>,
+) -> Option<Brep> {
     let size = |b: &Brep| volume(b).ok();
-    let (before, without) = (size(brep)?, size(&plain)?);
+    let (before, without) = (size(brep)?, size(plain)?);
     let removed = without > before;
     let tool = match removed {
-        true => boolean(&plain, brep, BoolOp::Subtract).ok()?,
-        false => boolean(brep, &plain, BoolOp::Subtract).ok()?,
+        true => boolean(plain, brep, BoolOp::Subtract).ok()?,
+        false => boolean(brep, plain, BoolOp::Subtract).ok()?,
     };
     // Something both added and taken away is no single feature.
     if ((without - before).abs() - size(&tool)?).abs() > 1e-9 * before.max(without) {
         return None;
     }
     let changes = face_changes(brep, new, motion);
-    let scale = model_scale(brep).max(model_scale(&plain));
+    let scale = model_scale(brep).max(model_scale(plain));
     let turned = if removed { -1.0 } else { 1.0 };
     let moved = face_changes(&tool, &vec![None; tool.faces.len()], None);
     let moved: Vec<Option<BrepSurface>> = moved
@@ -91,14 +111,17 @@ pub(super) fn recut(
     } else {
         BoolOp::Unite
     };
-    let out = boolean(&plain, &tool, op).ok()?;
+    let out = boolean(plain, &tool, op).ok()?;
     let made = face_changes(&out, &vec![None; out.faces.len()], None);
     let on = |at: usize, want: usize| {
         let (made, want) = (&made[at], &changes[want]);
         alike((&made.old, made.sign), (&want.new, want.sign), scale)
     };
     let asked = (0..made.len()).all(|f| (0..changes.len()).any(|g| on(f, g)));
-    let kept = faces.iter().all(|g| (0..made.len()).any(|f| on(f, g.0)));
+    // A side may end up outside altogether, but not a whole feature.
+    let kept = regions(brep, faces)
+        .iter()
+        .all(|feature| feature.iter().any(|g| (0..made.len()).any(|f| on(f, g.0))));
     if !asked || !kept {
         return None;
     }

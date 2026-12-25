@@ -12,9 +12,11 @@
 //!   sphere onto its centre, a torus tube onto its centre circle: the
 //!   offset's certified non-positive radius). Edges that run along the
 //!   spine are the sides of the face; every other edge shrank to a point.
-//! * **A face turned inside out**: every edge of the face, or every edge
-//!   but two, is certified to have zero length or reversed ends. The
-//!   region its neighbours leave for it is empty.
+//! * **A face turned inside out**: every edge of the face is certified to
+//!   have zero length or reversed ends, or every edge but two, and neither
+//!   of those lies inside the other (a chord and an arc may still bound a
+//!   region between them; two straight sides do not). The region its
+//!   neighbours leave for it is empty.
 //! * **A band turned inside out**: a face between two rings about one axis
 //!   whose rings have met or passed each other.
 //! * **Two faces that met back to back**: neighbours on parallel layers of
@@ -36,8 +38,12 @@
 //! The gap a vanished region leaves is zipped along its two sides (see
 //! [`super::weave`]): faces facing each other across it become neighbours
 //! along the meeting curve of their new carriers. New edges must run the
-//! way of the edges they replace, and are solved, certified and gated like
-//! every other. Whatever has no such outcome is refused with the first
+//! way of the edges they replace, and turn the way both did where they
+//! agree (a wall and a top meet in a ridge once the chamfer between them is
+//! gone); they are solved, certified and gated like every other. So does an
+//! edge that stays: faces that fold the other way along it have passed
+//! through tangency, and the order in which they bound the solid is no
+//! longer the source's. Whatever has no such outcome is refused with the first
 //! refusal the source topology met: the vanishing face or edge.
 
 use kgeom::curve::{Curve, Line};
@@ -49,9 +55,11 @@ use super::vertex::{self, Extent, Solving};
 use super::weave::{Shortened, Weave};
 use super::{
     FaceChange, Hint, ResurfaceError, edge_curve, edge_params, meet, orient, outward_new,
-    ring_carrier,
+    ring_carrier, sense_sign,
 };
-use crate::brep::{Brep, BrepCurve, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx};
+use crate::brep::{
+    Brep, BrepCurve, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, EdgeUse, FaceIx, VertexIx,
+};
 use crate::numeric::{ANGLE_DISTINCT, Side};
 
 /// Solved geometry of a weave, one entry per slot (dead slots keep stale
@@ -297,6 +305,9 @@ impl Settling<'_> {
             }
             let pair = [(faces[0], changes[0]), (faces[1], changes[1])];
             let curve = edge_curve(edge, &weave.brep, record, pair, self.hint, self.scale);
+            let middle = curve_eval(&old, edge_params(&old, record)[1]).0;
+            let at = self.hint.carried(middle, changes);
+            let curve = curve.and_then(|c| self.turned(weave, edge, pair, c, at));
             return decided(curve.map(|c| Meeting::Curve(Box::new(c))));
         }
         let (old_point, old_tangent) = curve_eval(&old, edge_params(&old, record)[1]);
@@ -372,7 +383,46 @@ impl Settling<'_> {
                 _ => Err(ResurfaceError::EdgeReverses { edge }),
             };
         }
-        orient(edge, curve, old_tangent, at).map(|c| Meeting::Curve(Box::new(c)))
+        let curve = orient(edge, curve, old_tangent, at)?;
+        let curve = self.turned(weave, edge, faces, curve, at)?;
+        Ok(Meeting::Curve(Box::new(curve)))
+    }
+
+    /// `curve`, unless its faces make a hollow along it where the solid had a
+    /// ridge or the reverse. Between the two they were tangent, and what was
+    /// on one side of the edge is on the other: whichever face ends there
+    /// now, it is not the one that did.
+    fn turned(
+        &self,
+        weave: &Weave,
+        edge: EdgeIx,
+        faces: [(FaceIx, &FaceChange); 2],
+        curve: BrepCurve,
+        at: Vec3,
+    ) -> Result<BrepCurve, ResurfaceError> {
+        let Some(before) = weave.turns[edge.0] else {
+            return Ok(curve);
+        };
+        let (near, along) = curve_eval(&curve, project(&curve, at));
+        // The first face uses the edge forward, and lies to its left.
+        let normals = [
+            outward_new(faces[0].1, near)?,
+            outward_new(faces[1].1, near)?,
+        ];
+        let [one, two] = normals;
+        let rise = one.cross(along.normalized().unwrap_or_default()).dot(two);
+        if rise.abs() >= ANGLE_DISTINCT && -rise * before < 0.0 {
+            // A plane given the other way round folds every edge of its face.
+            for ((face, change), now) in faces.into_iter().zip(normals) {
+                if let (true, BrepSurface::Plane(old)) = (change.changed, &change.old)
+                    && self.hint.vector(old.frame().z()).dot(now) * change.sign < 0.0
+                {
+                    return Err(ResurfaceError::FaceInverted { face });
+                }
+            }
+            return Err(ResurfaceError::TangencyGained { edge });
+        }
+        Ok(curve)
     }
 
     /// Whether a face between two rings about one axis has lost its width:
@@ -558,15 +608,24 @@ impl Settling<'_> {
             let [boundary] = &face.loops[..] else {
                 continue;
             };
-            let (mut sides, mut lost, mut open) = (0, Vec::new(), false);
+            let (mut sides, mut lost, mut open) = (Vec::new(), Vec::new(), false);
             for u in &boundary.uses {
                 match attempt.extents[u.edge.0] {
                     Some(Extent::Zero | Extent::Reversed) => lost.push(u.edge),
-                    Some(Extent::Span(_)) => sides += 1,
+                    Some(Extent::Span(span)) => sides.push((*u, span)),
                     None => open = true,
                 }
             }
-            if open || lost.is_empty() || !matches!(sides, 0 | 2) {
+            let empty = match sides[..] {
+                [] => true,
+                [one, two] => {
+                    let face = &self.changes[index];
+                    !self.encloses(attempt, face, one, two)
+                        && !self.encloses(attempt, face, two, one)
+                }
+                _ => false,
+            };
+            if open || lost.is_empty() || !empty {
                 continue;
             }
             gone[index] = true;
@@ -575,6 +634,38 @@ impl Settling<'_> {
         shrunk.sort();
         shrunk.dedup();
         (gone, shrunk)
+    }
+
+    /// Whether the middle of the side `two` lies clearly on the inner side of
+    /// the side `one` of a face. Two straight sides bound nothing, but a
+    /// chord and an arc do, though every other edge of the face is gone.
+    fn encloses(
+        &self,
+        attempt: &Attempt,
+        face: &FaceChange,
+        one: (EdgeUse, EdgeSpan),
+        two: (EdgeUse, EdgeSpan),
+    ) -> bool {
+        let curve = |(u, _): (EdgeUse, EdgeSpan)| attempt.curves[u.edge.0];
+        let ((Some(a), Some(b)), EdgeSpan::Bounded { range, .. }) =
+            ((curve(one), curve(two)), two.1)
+        else {
+            return false;
+        };
+        let middle = curve_eval(&b, 0.5 * (range.0 + range.1)).0;
+        let (foot, along) = curve_eval(&a, project(&a, middle));
+        let apart = middle - foot;
+        match decide(apart.norm(), self.scale) {
+            Side::On => return false,
+            // Not proved empty.
+            Side::Ambiguous => return true,
+            Side::Pos | Side::Neg => {}
+        }
+        // Without a normal the carrier has shrunk onto its spine.
+        let (Ok(normal), Some(along)) = (outward_new(face, foot), along.normalized()) else {
+            return false;
+        };
+        apart.dot(normal.cross(along * sense_sign(one.0.sense))) > 0.0
     }
 
     /// The finished attempt, once nothing stands in its way.

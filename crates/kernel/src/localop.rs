@@ -342,6 +342,12 @@ pub enum LocalOpRefusal {
         /// A deleted face of the gap.
         face: FaceId,
     },
+    /// The search for a way to close the gap a deleted face leaves reached its
+    /// work limit first: whether there is one is open.
+    SearchExhausted {
+        /// A deleted face of the gap.
+        face: FaceId,
+    },
     /// A face's loops reversed, or the volume is no longer positive.
     Inverted,
     /// A guarded comparison landed in the guard band.
@@ -610,6 +616,7 @@ fn refusal(located: &Located<'_>, error: ResurfaceError) -> LocalOpRefusal {
         E::NothingLeft => R::NothingLeft,
         E::GapNotClosed { face } => on_face(face, |face| R::GapNotClosed { face }),
         E::GapAmbiguous { face } => on_face(face, |face| R::GapAmbiguous { face }),
+        E::SearchExhausted { face } => on_face(face, |face| R::SearchExhausted { face }),
         E::EdgeCollapses { edge } => R::EdgeCollapses { at: at(edge) },
         E::EdgeReverses { edge } => R::EdgeReverses { at: at(edge) },
         E::TangencyLost { edge } => R::TangencyLost { at: at(edge) },

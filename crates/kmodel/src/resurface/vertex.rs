@@ -15,6 +15,7 @@ use kgeom::surface::Plane;
 use kgeom::vec::Vec3;
 
 use super::carrier::{advance, ambiguous, curve_distance, curve_eval, decide, distance, project};
+use super::image::{self, Sweep};
 use super::roots::continuation;
 use super::weave::Weave;
 use super::{FaceChange, Hint, ResurfaceError, not_resolved};
@@ -209,7 +210,11 @@ fn solve(
     }
     let point = match best {
         Some(c) if c.weight >= ANGLE_DISTINCT => {
-            continuation(&new_curve(c.edge)?, &c.surface, start, c.way, m.scale)?
+            let curve = new_curve(c.edge)?;
+            let was = &m.weave.brep.curves[c.edge.0];
+            let sides = m.users[c.edge.0].map(|f| &m.changes[f.0]);
+            let from = image::carried(sides, m.hint, (was, &curve), old).filter(|_| !touched);
+            continuation(&curve, &c.surface, from.unwrap_or(start), c.way, m.scale)?
                 .ok_or_else(|| unresolved.clone())?
         }
         _ if faces.len() == 2 => {
@@ -338,21 +343,47 @@ pub(super) fn span(
                 };
             }
             let t0 = reduced(t0, period);
-            let sweep = reduced(t1 - t0, period);
+            let sweep_of = reduced(t1 - t0, period);
+            if !m.weave.fresh[index]
+                && let Some(sweep) = image::sweep(
+                    m.users[index].map(|f| &m.changes[f.0]),
+                    m.hint,
+                    (old_curve, range),
+                    (curve, [t0, t1]),
+                )
+            {
+                return match sweep {
+                    Sweep::Forward => Ok(Some(Extent::Span(EdgeSpan::Bounded {
+                        range: (t0, t0 + sweep_of),
+                        vertices: [start, end],
+                    }))),
+                    Sweep::Passed => Ok(Some(Extent::Reversed)),
+                    Sweep::Overlaps => Err(ResurfaceError::EdgeReverses {
+                        edge: EdgeIx(index),
+                    }),
+                    Sweep::Undecided => Err(ambiguous("way round of a moved arc", p0)),
+                };
+            }
             // The old midpoint must stay inside the new arc: an arc whose
             // ends overtook each other would contain its complement.
             let middle = m.hint.carried(
                 curve_eval(old_curve, 0.5 * (range.0 + range.1)).0,
                 m.users[index].iter().map(|f| &m.changes[f.0]),
             );
-            let inside = reduced(project(curve, middle) - t0, period);
-            for rest in [(t0 + inside, t0 + sweep), (t0, t0 + inside)] {
+            let foot = project(curve, middle);
+            let far = curve_eval(curve, foot + 0.5 * period).0;
+            let foot_at = curve_eval(curve, foot).0;
+            let near = foot_at.dist(middle) < 0.25 * foot_at.dist(far);
+            let inside = reduced(foot - t0, period);
+            for rest in [(t0 + inside, t0 + sweep_of), (t0, t0 + inside)] {
                 match sign(advance(curve, rest.0, rest.1), middle)? {
                     Side::Pos => {}
+                    // From too far off, no side of the arc is the right one.
+                    _ if !near => return Err(ambiguous("way round of a moved arc", p0)),
                     _ => return Ok(Some(Extent::Reversed)),
                 }
             }
-            (t0, t0 + sweep)
+            (t0, t0 + sweep_of)
         }
     };
     Ok(Some(Extent::Span(EdgeSpan::Bounded {
