@@ -14,7 +14,7 @@
 use kcore::operation::OperationScope;
 use kgraph::EvalBudgetProfile;
 use kmodel::brep::{Brep, FaceIx};
-use kmodel::embed::{EmbedError, Entity, GapKind, ViolationKind, check_embedding};
+use kmodel::embed::{EmbedError, Entity, ViolationKind, check_embedding};
 
 use crate::error::Result;
 use crate::operation::{CheckEntity, OperationOutcome, OperationSettings};
@@ -129,11 +129,8 @@ impl BodyEmbeddingViolation {
 #[non_exhaustive]
 pub enum BodyEmbeddingGapKind {
     /// Inside the tolerance guard band, or carriers whose meeting is not
-    /// decided.
+    /// decided or not read; the gap's reason tells which.
     Undecided,
-    /// The body has an edge on a general intersection curve, which the
-    /// check does not read: nothing is known about it.
-    IntersectionEdge,
 }
 
 /// Where the check could not decide.
@@ -298,10 +295,7 @@ impl Part<'_> {
                 }
                 Err(EmbedError::Indeterminate(i)) => {
                     BodyEmbeddingOutcome::Undecided(BodyEmbeddingGap {
-                        kind: match i.kind {
-                            GapKind::IntersectionEdge => BodyEmbeddingGapKind::IntersectionEdge,
-                            _ => BodyEmbeddingGapKind::Undecided,
-                        },
+                        kind: BodyEmbeddingGapKind::Undecided,
                         reason: i.what,
                         entities: named(i.entities).into(),
                         near: i.near,
@@ -680,6 +674,39 @@ mod tests {
             let [x, y, z] = within(&frame, found.witness());
             assert!((x - 2.0).abs() < 1e-6 && (y - 1.0).abs() < 1e-6, "{x} {y}");
             assert!((-1e-6..=5.0 + 1e-6).contains(&z), "{z}");
+        }
+    }
+
+    /// A shaft of height 4 with a bore of radius 0.5 across its middle: the
+    /// top comes down to the bore's rim, on an intersection curve, at 2.5.
+    #[test]
+    fn a_cross_drilled_shaft_is_embedded_until_its_top_reaches_the_hole() {
+        for frame in frames() {
+            let mut bench = crate::lower::tests::Bench::new();
+            let (body, _) = bench.commit(&crate::lower::tests::bored_shaft(frame).0);
+            let (session, id) = (&mut bench.session, &bench.part);
+            assert!(ask(session, id, &body).is_embedded());
+            let top = facing(session, id, &body, frame.z());
+            let lower = |session: &mut Session, by: f64| {
+                let request = OffsetFacesRequest::new(body.clone(), vec![(top.clone(), -by)]);
+                let mut edit = session.edit_part(id.clone()).unwrap();
+                edit.offset_faces(request).unwrap().into_result().unwrap()
+            };
+            let whole = measure(session, id, &body).0;
+            let made = lower(session, 1.5 - 1e-5);
+            let made = made.created().expect("offset").bodies()[0].clone();
+            assert!(ask(session, id, &made).is_embedded());
+            let volume = whole - PI * (1.5 - 1e-5);
+            close(measure(session, id, &made).0, volume, "cut down");
+            // Below that the replacement of the carrier itself is refused.
+            let refused = lower(session, 1.7);
+            assert!(
+                matches!(
+                    refused.refusal(),
+                    Some(ShellRefusal::BoundaryCrosses { .. })
+                ),
+                "{refused:?}"
+            );
         }
     }
 

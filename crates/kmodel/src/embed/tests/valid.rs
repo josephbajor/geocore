@@ -347,17 +347,15 @@ fn ball_corners_in_any_frame_are_certified() {
     all_certified(&solids);
 }
 
-/// Bends of more than half a turn: no plane separates such a bend from the
-/// straight, or from the bend out of its plane, that it runs into.
-#[test]
-fn bends_beyond_half_a_turn_are_certified() {
+/// Paths that turn by more than half a turn.
+pub(super) fn bends() -> Vec<(&'static str, Vec<PathPiece>)> {
     let line = |length: f64| PathPiece::Line { length };
     let arc = |radius: f64, angle: f64, x: f64, y: f64| PathPiece::Arc {
         radius,
         angle,
         toward: Vec2::new(x, y),
     };
-    let paths = [
+    vec![
         (
             "hook",
             vec![line(4.0), arc(2.0, 1.5 * PI, 1.0, 0.0), line(0.8)],
@@ -374,7 +372,14 @@ fn bends_beyond_half_a_turn_are_certified() {
             "knot",
             vec![arc(2.0, 1.2 * PI, 1.0, 0.0), arc(2.0, 1.2 * PI, 0.0, 1.0)],
         ),
-    ];
+    ]
+}
+
+/// Bends of more than half a turn: no plane separates such a bend from the
+/// straight, or from the bend out of its plane, that it runs into.
+#[test]
+fn bends_beyond_half_a_turn_are_certified() {
+    let paths = bends();
     // Every path with one section, every section once: the producer itself
     // certifies the solid as built, so the tilted copy is what is left.
     let [_, tilt] = placements();

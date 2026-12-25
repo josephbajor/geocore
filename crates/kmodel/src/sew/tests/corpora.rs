@@ -101,7 +101,7 @@ fn solids_with_intersection_edges_survive() {
     let check = |k: usize, i: usize, s: &crate::ssi::solids::Solid| {
         let sewn = round_trip(&s.brep, (100 * k + i + 1) as u64)
             .unwrap_or_else(|e| panic!("{} [{k}]: {e}", s.name));
-        assert_eq!(sewn.embedding, Embedding::NotRead, "{}", s.name);
+        assert_eq!(sewn.embedding, Embedding::Certified, "{}", s.name);
     };
     let placements = crate::ssi::solids::placements();
     std::thread::scope(|scope| {

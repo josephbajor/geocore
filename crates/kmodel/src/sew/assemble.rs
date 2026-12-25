@@ -569,7 +569,7 @@ fn certify(brep: &Brep, tolerances: Tolerances, faces: &[FaceIx]) -> Result<Embe
         })?;
     match check_embedding(brep, tolerances) {
         Ok(()) => Ok(Embedding::Certified),
-        Err(EmbedError::Indeterminate(i)) if i.kind == GapKind::IntersectionEdge => {
+        Err(EmbedError::Indeterminate(i)) if i.kind == GapKind::SplineCarrier => {
             Ok(Embedding::NotRead)
         }
         Err(error) => Err(SewError::Embedding {

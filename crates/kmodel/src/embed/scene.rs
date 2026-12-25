@@ -4,74 +4,44 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use kgeom::aabb::Aabb3;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
-use super::{EmbedError, Entity, GapKind, Indeterminate, Unsure};
+use super::track::{Edge, Track};
+use super::{EmbedError, Entity, GapKind, Indeterminate, Unsure, walk};
 use crate::boolean::BooleanError;
 use crate::boolean::locate::{Loc, point_in_face};
-use crate::boolean::model::{Model, box_union, curve_box};
+use crate::boolean::model::{Model as FaceModel, box_union};
 use crate::boolean::{events, supports};
 use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, CurveIx,
     EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
-use crate::geom::{Curve, Fr, Surface, TAU};
+use crate::geom::{Curve, Fr, Surface};
 use crate::geom_meet::Extent;
-use crate::numeric::{Mag, mag, same_point};
+use crate::numeric::{EPS_OFF, Mag, same_point};
+use crate::ssi::fiber::Quad;
+use crate::ssi::model::Model;
 
 /// An axis-aligned box `(lo, hi)`.
 pub(super) type Bx = (Vec3, Vec3);
 
-/// An edge with its geometry and topology.
-pub(super) struct Edge {
-    pub curve: Curve,
-    pub t0: f64,
-    pub t1: f64,
-    pub ring: bool,
-    /// End vertices (none for a ring).
-    pub verts: Option<[usize; 2]>,
-    /// Exact box.
-    pub bx: Bx,
-    /// The two faces using it.
-    pub faces: [usize; 2],
-}
-
-impl Edge {
-    /// Three-way membership of a point in the closed edge.
-    pub fn near(&self, p: Vec3) -> Mag {
-        mag(self.curve.dist_span(p, self.t0, self.t1, self.ring))
-    }
-
-    /// Distance from a point to the closed edge, rounded down.
-    pub fn near_dist(&self, p: Vec3) -> f64 {
-        self.curve.dist_span(p, self.t0, self.t1, self.ring).lo()
-    }
-
-    pub fn mid(&self) -> Vec3 {
-        self.curve.eval(0.5 * (self.t0 + self.t1))
-    }
-
-    /// Curve points at both ends of the parameter range.
-    pub fn ends(&self) -> [Vec3; 2] {
-        [self.t0, self.t1].map(|t| self.curve.eval(t))
-    }
-
-    pub fn has_vertex(&self, v: usize) -> bool {
-        self.verts.is_some_and(|w| w.contains(&v))
-    }
-
-    /// Box in the local coordinates of a frame.
-    pub fn box_in(&self, f: &Fr) -> Bx {
-        curve_box(&self.curve.in_frame(f), self.t0, self.t1, self.ring)
-    }
-}
+/// The model axes.
+const WORLD: Fr = Fr {
+    o: Vec3::new(0.0, 0.0, 0.0),
+    x: Vec3::new(1.0, 0.0, 0.0),
+    y: Vec3::new(0.0, 1.0, 0.0),
+    z: Vec3::new(0.0, 0.0, 1.0),
+};
 
 /// A face with its geometry and topology.
 pub(super) struct Face {
     pub surf: Surface,
+    /// The carrier in the form jets of a curve take.
+    pub quad: Quad,
     /// Outward normal agrees with the natural normal.
     pub forward: bool,
     /// Edges of every loop.
@@ -87,6 +57,9 @@ pub(super) struct Face {
     /// Shell index (over all solids) and solid.
     pub shell: usize,
     pub solid: usize,
+    /// Points are located by walks on the carrier ([`super::walk`]): the
+    /// engine's model does not read an edge or knows no chart for them.
+    pub walked: bool,
 }
 
 impl Face {
@@ -115,7 +88,7 @@ pub(super) struct Scene<'a> {
     pub shells: Vec<Shell>,
     /// Shell indices of every solid, outer first.
     pub solids: Vec<Vec<usize>>,
-    models: Vec<OnceCell<Result<Model, Unsure>>>,
+    models: Vec<OnceCell<Result<FaceModel, Unsure>>>,
 }
 
 pub(super) fn face_entity(f: usize) -> Entity {
@@ -247,7 +220,7 @@ pub(super) fn solid_alone(brep: &Brep, solid: usize) -> Brep {
 }
 
 /// The locating model of one face (the face is number 0 in it).
-fn face_model(brep: &Brep, f: usize) -> Result<Model, Unsure> {
+fn face_model(brep: &Brep, f: usize) -> Result<FaceModel, Unsure> {
     let alone = excerpt(brep, &[f]);
     let mut m = supports::build(&[&alone]).map_err(|e| refused(&e))?;
     events::run(&mut m).map_err(|e| refused(&e))?;
@@ -265,15 +238,6 @@ impl<'a> Scene<'a> {
                 near: None,
             })
         };
-        let general = |e: &BrepEdge| matches!(brep.curves[e.curve.0], BrepCurve::Intersection(_));
-        if let Some(e) = brep.edges.iter().position(general) {
-            return Err(EmbedError::Indeterminate(Indeterminate {
-                kind: GapKind::IntersectionEdge,
-                what: "edge on a general intersection curve",
-                entities: [edge_entity(e); 2],
-                near: None,
-            }));
-        }
         let face = |f: &BrepFace| matches!(brep.surfaces[f.surface.0], BrepSurface::Spline(_));
         let edge = |e: &BrepEdge| matches!(brep.curves[e.curve.0], BrepCurve::Spline(_));
         let face = brep
@@ -298,25 +262,33 @@ impl<'a> Scene<'a> {
         }
         let mut edges = Vec::with_capacity(brep.edges.len());
         for (i, e) in brep.edges.iter().enumerate() {
-            let curve = Curve::of(&brep.curves[e.curve.0])
-                .ok_or_else(|| bad("curve outside the supported classes", edge_entity(i)))?;
+            let outside = || bad("curve outside the supported classes", edge_entity(i));
+            let carrier = &brep.curves[e.curve.0];
             let (t0, t1, ring, verts) = match e.span {
-                EdgeSpan::Ring => (0.0, TAU, true, None),
+                EdgeSpan::Ring => (0.0, carrier.period().ok_or_else(outside)?, true, None),
                 EdgeSpan::Bounded { range, vertices } => {
                     (range.0, range.1, false, Some(vertices.map(|v| v.0)))
                 }
+            };
+            let curve = match carrier {
+                BrepCurve::Intersection(c) => Model::new(c, (t0, t1), ring)
+                    .map(|m| Track::Section(Rc::new(m)))
+                    .ok_or_else(|| {
+                        bad("intersection curve without an enclosure", edge_entity(i))
+                    })?,
+                plain => Track::Plain(Curve::of(plain).ok_or_else(outside)?),
             };
             let faces = match users[i][..] {
                 [a, b] => [a, b],
                 _ => return Err(bad("edge without two faces", edge_entity(i))),
             };
             edges.push(Edge {
+                bx: curve.box_in((t0, t1), ring, &WORLD),
                 curve,
                 t0,
                 t1,
                 ring,
                 verts,
-                bx: curve_box(&curve, t0, t1, ring),
                 faces,
             });
         }
@@ -324,8 +296,9 @@ impl<'a> Scene<'a> {
         for (f, face) in brep.faces.iter().enumerate() {
             let surf = Surface::of(&brep.surfaces[face.surface.0])
                 .ok_or_else(|| bad("surface outside the supported classes", face_entity(f)))?;
+            let quad = Quad::of(&brep.surfaces[face.surface.0]);
             faces.push(
-                face_tables(surf, face, &edges)
+                face_tables((surf, quad), face, &edges)
                     .ok_or_else(|| bad("face without extent", face_entity(f)))?,
             );
         }
@@ -372,7 +345,7 @@ impl<'a> Scene<'a> {
     }
 
     /// The locating model of a face.
-    pub fn model(&self, f: usize) -> Result<&Model, Unsure> {
+    pub fn model(&self, f: usize) -> Result<&FaceModel, Unsure> {
         self.models[f]
             .get_or_init(|| face_model(self.brep, f))
             .as_ref()
@@ -382,8 +355,11 @@ impl<'a> Scene<'a> {
     /// Certified location of a point on or near a face's surface.
     pub fn locate(&self, f: usize, p: Vec3) -> Result<Loc, Unsure> {
         let b = self.faces[f].bx;
-        if clip((p, p), b, crate::numeric::EPS_OFF).is_none() {
+        if clip((p, p), b, EPS_OFF).is_none() {
             return Ok(Loc::Outside);
+        }
+        if self.faces[f].walked {
+            return walk::locate(self, f, p);
         }
         point_in_face(self.model(f)?, 0, p, None).map_err(|e| refused(&e))
     }
@@ -436,6 +412,16 @@ impl<'a> Scene<'a> {
     }
 }
 
+/// Whether a curve on a torus is a parallel or a meridian, the only ones its
+/// charts represent.
+fn on_grid(curve: &Curve, fr: &Fr, big: f64, small: f64) -> bool {
+    let Curve::Circle(c, r) = curve else {
+        return false;
+    };
+    let across = c.z.cross(fr.z).norm();
+    across <= 1e-6 || (across >= 1.0 - 1e-6 && (r - small).abs() <= EPS_OFF && *r < big)
+}
+
 /// Elements of the shorter sorted list found in the other.
 fn common(a: &[usize], b: &[usize]) -> Vec<usize> {
     let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
@@ -445,7 +431,7 @@ fn common(a: &[usize], b: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-fn face_tables(surf: Surface, face: &BrepFace, edges: &[Edge]) -> Option<Face> {
+fn face_tables((surf, quad): (Surface, Quad), face: &BrepFace, edges: &[Edge]) -> Option<Face> {
     let loops: Vec<Vec<usize>> = face
         .loops
         .iter()
@@ -470,8 +456,15 @@ fn face_tables(surf: Surface, face: &BrepFace, edges: &[Edge]) -> Option<Face> {
         bx = Some(bx.map_or(b, |x| box_union(x, b)));
         own = Some(own.map_or(o, |x| box_union(x, o)));
     }
+    let charted = |&e: &usize| match (&edges[e].curve, &surf) {
+        (Track::Section(_), _) => false,
+        (Track::Plain(c), Surface::Torus(fr, big, small)) => on_grid(c, fr, *big, *small),
+        _ => true,
+    };
+    let walked = !all.iter().all(charted);
     Some(Face {
         surf,
+        quad,
         forward: face.sense == Sense::Forward,
         loops,
         edges: all,
@@ -480,5 +473,6 @@ fn face_tables(surf: Surface, face: &BrepFace, edges: &[Edge]) -> Option<Face> {
         own: own?,
         shell: 0,
         solid: 0,
+        walked,
     })
 }

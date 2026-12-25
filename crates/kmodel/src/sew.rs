@@ -46,9 +46,8 @@
 //! outer shells enclose positive volume, the cavities lie inside them; and
 //! the form passes [`crate::check::check_brep`],
 //! [`crate::check::check_orientation`] and
-//! [`crate::embed::check_embedding`] — the last unless the form has an edge
-//! on an intersection curve, which that check does not read
-//! ([`Sewn::embedding`] tells).
+//! [`crate::embed::check_embedding`] — the last unless the form has a
+//! carrier class that check does not read ([`Sewn::embedding`] tells).
 //!
 //! # Cost
 //!
@@ -149,8 +148,7 @@ pub struct UseAt {
 pub enum Embedding {
     /// Certified by [`crate::embed::check_embedding`].
     Certified,
-    /// The form has an edge on an intersection curve, a class the check does
-    /// not read.
+    /// The form has a spline carrier, a class the check does not read.
     NotRead,
 }
 

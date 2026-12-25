@@ -14,7 +14,11 @@ use kcore::math::sincos;
 pub(super) struct Lcg(u64);
 
 impl Lcg {
-    fn next(&mut self) -> f64 {
+    pub fn new(seed: u64) -> Lcg {
+        Lcg(seed)
+    }
+
+    pub fn next(&mut self) -> f64 {
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -22,11 +26,11 @@ impl Lcg {
         (self.0 >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    fn within(&mut self, lo: f64, hi: f64) -> f64 {
+    pub fn within(&mut self, lo: f64, hi: f64) -> f64 {
         lo + (hi - lo) * self.next()
     }
 
-    fn unit(&mut self) -> Vec3 {
+    pub fn unit(&mut self) -> Vec3 {
         let z = self.within(-1.0, 1.0);
         let (s, c) = sincos(self.within(0.0, TAU));
         let r = (1.0 - z * z).sqrt();

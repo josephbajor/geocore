@@ -18,9 +18,13 @@ use crate::build::{PathPiece, Profile, ProfileSegment, block, cylinder, extrude_
 use crate::resurface::carrier::{curve_distance, distance};
 use crate::transform::{Transform, transform};
 
+mod angled;
+mod campaign;
 mod corrupt;
 mod producers;
 mod random;
+mod sections;
+mod speed;
 mod thin;
 mod valid;
 

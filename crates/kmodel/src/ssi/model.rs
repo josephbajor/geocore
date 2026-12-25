@@ -605,6 +605,69 @@ impl Model {
         Mag::Off
     }
 
+    /// Whether every point of the arc is certified farther than `bound` from
+    /// `p`.
+    pub(crate) fn clears(&self, p: Point3, bound: f64) -> bool {
+        let mut stack: Vec<(usize, f64, f64)> = Vec::new();
+        stack.extend(self.cells.iter().enumerate().map(|(k, c)| (k, 0.0, c.half)));
+        let mut work = 0;
+        while let Some((k, s, w)) = stack.pop() {
+            let c = &self.cells[k];
+            let noise = c.error[0] + 8.0 * f64::EPSILON * (c.size[0] + p.norm());
+            let d = c.coefficient(0, s).dist(p) - noise;
+            if d - w * c.size[1] > bound {
+                continue;
+            }
+            work += 1;
+            if d <= bound || work > BUDGET {
+                return false;
+            }
+            stack.push((k, s - 0.5 * w, 0.5 * w));
+            stack.push((k, s + 0.5 * w, 0.5 * w));
+        }
+        true
+    }
+
+    /// Certified lower bound, attained to rounding, of `d·P` over the points
+    /// of the arc that `keep` admits; `None` when it admits none. `keep` is
+    /// asked about pieces, as a parameter with a half width and a ball
+    /// around the piece, and may refuse one only when no point of it counts.
+    pub(crate) fn least_where(
+        &self,
+        d: Vec3,
+        keep: &dyn Fn((f64, f64), (Point3, f64)) -> bool,
+    ) -> Option<f64> {
+        let length = d.norm() * (1.0 + 4.0 * f64::EPSILON);
+        let (mut best, mut least) = (f64::INFINITY, f64::INFINITY);
+        let mut work = 0;
+        for c in &self.cells {
+            let mut line = None;
+            let slack = length * (4.0 * c.error[0] + 32.0 * f64::EPSILON * c.size[0]);
+            let blur = c.error[0] + 8.0 * f64::EPSILON * c.size[0];
+            let mut stack = vec![(0.0, c.half)];
+            while let Some((s, w)) = stack.pop() {
+                let (t, x) = (c.mid + s, c.coefficient(0, s));
+                if !keep((t, w), (x, w * c.size[1] + blur)) {
+                    continue;
+                }
+                let line = line.get_or_insert_with(|| Height::of(c, d, Vec3::default()));
+                let a = line.at(s);
+                let low = a[0] - line.noise[0] - w * line.slope(&a, w);
+                if keep((t, 0.0), (x, 0.0)) {
+                    best = best.min(a[0] + line.noise[0]);
+                }
+                work += 1;
+                if low >= best - slack || work > BUDGET || w <= f64::EPSILON * c.half {
+                    least = least.min(low);
+                    continue;
+                }
+                stack.push((s + 0.5 * w, 0.5 * w));
+                stack.push((s - 0.5 * w, 0.5 * w));
+            }
+        }
+        (least < f64::INFINITY).then_some(least)
+    }
+
     /// Parameters at which the arc passes the plane through `c` with unit
     /// normal `n`, with the arc's ends when they come within `guard` of it.
     /// `None` when the arc runs along the plane or touches it within `guard`
@@ -828,6 +891,19 @@ mod tests {
             assert!((m.prep.eval(t).dist(p) - d).abs() < 1e-13);
             assert_eq!(m.meets(p), Mag::Off);
             assert_eq!(m.meets(points[333]), Mag::On);
+            assert!(m.clears(p, 0.999 * d) && !m.clears(p, d + 1e-12), "{name}");
+            let reach = 0.3 * (hi - lo) + d;
+            let near = points.iter().filter(|q| q.dist(p) <= reach);
+            let sampled = near.map(|q| q.dot(n)).fold(f64::INFINITY, f64::min);
+            let least = m
+                .least_where(n, &|_, (x, r)| x.dist(p) - r <= reach)
+                .unwrap();
+            assert!(
+                least <= sampled && sampled - least < 1e-2,
+                "{name} {least} {sampled}"
+            );
+            let none = m.least_where(n, &|_, (x, r)| x.dist(p) - r <= 0.9 * d);
+            assert_eq!(none, None, "{name}");
             let v = m.prep.derivs(t0 + 0.35 * (t1 - t0), 1).d[1];
             let side = v.cross(n).normalized().unwrap();
             assert_eq!(m.meets(points[700] + side * 5e-8), Mag::Ambiguous, "{name}");

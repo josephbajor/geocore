@@ -29,7 +29,9 @@
 //! decides the arc, exactly: it lies in both faces or the arc meets them in
 //! no common piece. No sampling argument is involved.
 //!
-//! 1. [`face`] — loops of each face: pairwise edge meetings, nesting;
+//! 1. [`face`] — loops of each face: pairwise edge meetings, nesting. With
+//!    an edge on an intersection curve, [`arcs`] (subdivision of two edges)
+//!    and [`walk`] (plane sections of the carrier across the loops);
 //! 2. [`meet`] — edges against edges and against foreign faces, with
 //!    [`thread`] (subdivision of the edge) where their crossings cannot be
 //!    isolated;
@@ -41,22 +43,24 @@
 //! Candidate pairs come from bounding-volume hierarchies, so the cost is
 //! near-linear in the number of faces. It is quadratic in the number of
 //! edges of a single face, through the engine's model of that face.
+//! An edge on an intersection curve enters through a certified piecewise
+//! Taylor model of its arc ([`crate::ssi::model`]).
 //!
 //! # What it does not see
 //!
 //! A boundary can be embedded and still not be the one asked for (a blend
-//! that removes a whole neighbouring face). Undecided: two faces that share
-//! an edge or vertex, on carriers whose intersection is not available (a
-//! torus against a cylinder, cone or torus in general position), without a
-//! plane between them. A form with an edge on a general intersection curve
-//! is not examined: [`GapKind::IntersectionEdge`]; nor is one with a spline
-//! carrier: [`GapKind::SplineCarrier`].
+//! that removes a whole neighbouring face). Undecided: two faces that
+//! continue each other tangentially across a shared edge, on carriers whose
+//! intersection is not available (a torus against a cylinder, cone or torus
+//! in general position), without a plane between them; two edges tangent to
+//! each other in a shared vertex, one of them on an intersection curve. A
+//! form with a spline carrier is not examined: [`GapKind::SplineCarrier`].
 //!
 //! # Producers
 //!
 //! Offsets, shells, carrier substitutions, sweeps and blends run the check
 //! on what they are about to return ([`certify`]) and refuse what is not
-//! certified, except [`GapKind::IntersectionEdge`].
+//! certified.
 //!
 //! Predicates follow [`crate::numeric`]: coincidence is certified below
 //! `EPS_ON`, separation above `EPS_OFF`, anything between is
@@ -70,6 +74,7 @@ use crate::brep::{Brep, EdgeIx, FaceIx, VertexIx};
 use crate::check::{BrepCheckError, check_brep};
 
 mod apart;
+mod arcs;
 mod face;
 mod meet;
 mod nest;
@@ -78,6 +83,8 @@ mod scene;
 mod sift;
 mod site;
 mod thread;
+mod track;
+mod walk;
 
 #[cfg(test)]
 mod tests;
@@ -158,9 +165,6 @@ pub struct Violation {
 pub enum GapKind {
     /// Inside the guard band, or carriers whose meeting is not decided.
     Undecided,
-    /// The form has an edge on a general intersection curve, a class the
-    /// check does not read: nothing is known about the form.
-    IntersectionEdge,
     /// The form has a spline carrier, a class the check does not read.
     SplineCarrier,
 }
@@ -313,8 +317,7 @@ pub(crate) enum Unfit {
 }
 
 /// The producers' gate: certify a finished result, which must satisfy
-/// [`check_brep`]. A result the check cannot read
-/// ([`GapKind::IntersectionEdge`]) passes: it is no worse known than before.
+/// [`check_brep`].
 pub(crate) fn certify(brep: &Brep) -> Result<(), Unfit> {
     match check_boundary(brep) {
         Ok(()) => Ok(()),
@@ -323,7 +326,6 @@ pub(crate) fn certify(brep: &Brep) -> Result<(), Unfit> {
             faces: concerned(brep, v.entities),
             at: v.at,
         }),
-        Err(EmbedError::Indeterminate(i)) if i.kind == GapKind::IntersectionEdge => Ok(()),
         Err(EmbedError::Indeterminate(i)) => Err(Unfit::Undecided {
             what: i.what,
             faces: concerned(brep, i.entities),

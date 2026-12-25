@@ -15,7 +15,9 @@
 //!
 //! Where the faces share an edge or vertex no cell around it is ever off
 //! the other face. There a cell is dropped when a plane through the shared
-//! part keeps the two faces apart near the cell (see [`Site::keeps`]).
+//! part keeps the two faces apart near the cell (see [`Site::keeps`]), or
+//! when the carriers meet at an angle along a shared edge and therefore
+//! nowhere else near it (see [`Sift::only_edge`]).
 //!
 //! What is left is split; when nothing is, the faces have no common point.
 //! From the centre of a cell that is left a common point of the carriers is
@@ -24,9 +26,8 @@
 //! Faces a positive distance apart, and faces that cross, are both decided
 //! after finitely many cells: the work grows with the logarithm of the gap
 //! at an isolated nearest point, and with its inverse square root along a
-//! nearest curve. Not decided: faces that meet at an angle in a curved edge,
-//! on carriers without a known intersection, since no plane runs along such
-//! an edge.
+//! nearest curve. Not decided: faces that continue each other tangentially
+//! across a shared edge that no plane runs along.
 //!
 //! Every carrier enters through three facts only: its points, a curvature
 //! bound of its distance function, and the size of its patches. No pair of
@@ -36,9 +37,11 @@ use kgeom::vec::Vec3;
 
 use super::apart::beyond;
 use super::scene::{Bx, Face, Scene, clip};
-use super::site::{Place, Site, Stock, WIDE, heading, lean, near};
+use super::site::{Place, Site, Stock, WIDE, lean, near};
+use super::track::Track;
 use super::{Unsure, ViolationKind};
-use crate::geom::{Curve, Fr, Surface, TAU};
+use crate::boolean::locate::Loc;
+use crate::geom::{Fr, Surface, TAU};
 use crate::numeric::{EPS_OFF, EPS_ON, Mag, Side, iabs, mag, side};
 
 /// Most cells examined for one pair of faces.
@@ -189,6 +192,9 @@ struct Sift<'a> {
     world: Bx,
     /// Planes through shared edges and vertices.
     planes: Vec<Plane>,
+    /// The shared edges, and the points of all shared vertices.
+    edges: Vec<usize>,
+    vertices: Vec<Vec3>,
     /// Rounding of positions.
     noise: f64,
 }
@@ -230,6 +236,8 @@ pub(super) fn decide(
         host,
         world,
         planes,
+        edges: edges.to_vec(),
+        vertices: vertices.to_vec(),
         noise: 64.0 * f64::EPSILON * bounds[0].max(bounds[1]),
     };
     let mut stack = vec![Cell {
@@ -313,7 +321,7 @@ impl Sift<'_> {
         {
             return Ok(Verdict::Clear);
         }
-        if self.parted(cell, jet.p, reach) {
+        if self.parted(cell, jet.p, reach) || self.only_edge(jet.p, reach) {
             return Ok(Verdict::Clear);
         }
         if let Some((at, p)) = self.common(cell.mid, reach) {
@@ -409,12 +417,9 @@ impl Sift<'_> {
                 let n = if k == 0 { plane.n } else { -plane.n };
                 self.pair[k].keeps(&cell.stock[k], c, reach, plane.at, n)
             };
-            let near = || {
-                let away = match plane.edge {
-                    Some(e) => self.scene.edges[e].near_dist(c),
-                    None => (c - plane.at).norm(),
-                };
-                away <= WIDE * reach
+            let near = || match plane.edge {
+                Some(e) => !self.scene.edges[e].clears(c, WIDE * reach),
+                None => (c - plane.at).norm() <= WIDE * reach,
             };
             match plane.held {
                 [_, true] => keeps(0),
@@ -422,6 +427,106 @@ impl Sift<'_> {
                 _ => near() && keeps(0) && keeps(1),
             }
         })
+    }
+
+    /// Whether the interiors of the faces certainly have no common point
+    /// within `reach` of `c`, because the carriers meet there only in a
+    /// shared edge or its continuation.
+    ///
+    /// Let `f` and `g` be the signed distances to the carriers and `d` the
+    /// direction of the edge near `c`. If the gradients of `f` and `g`, unit
+    /// normals, turn so little over a ball that the determinant of any two of
+    /// them with `d` stays positive, the map `x -> (f, g, d·x)` is one to one
+    /// on the ball: at every height along `d` the carriers have at most one
+    /// common point there, and the common points form one curve that never
+    /// turns back. The ball is chosen so large that the edge crosses all
+    /// heights met within `reach` before it leaves the ball; all common
+    /// points are then on the edge. Beyond an end of the edge they are on its
+    /// continuation, a piece of the carriers' intersection that leaves both
+    /// faces or none (see [`super`]): one of its points decides.
+    fn only_edge(&self, c: Vec3, reach: f64) -> bool {
+        let surfs = [0, 1].map(|k| &self.face(k).surf);
+        self.edges.iter().any(|&e| {
+            let edge = &self.scene.edges[e];
+            if clip((c, c), edge.bx, reach).is_none() || edge.clears(c, 2.0 * reach) {
+                return false;
+            }
+            let t = edge.foot(c);
+            let (q, Some(d)) = (edge.eval(t), edge.heading(t)) else {
+                return false;
+            };
+            if (q - c).norm() > 2.5 * reach {
+                return false;
+            }
+            let [m, n] = surfs.map(|s| s.normal_at(q));
+            let angle = m.cross(n).dot(d).abs();
+            if angle < 1e-3 {
+                return false;
+            }
+            // Heights up to `3.5 reach` away from the foot, at a rate of at
+            // least half the determinant.
+            let ball = reach * (2.5 + 2.0 * 3.5 / angle);
+            let [Some(a), Some(b)] = surfs.map(|s| near(s, c, ball)) else {
+                return false;
+            };
+            let turn = |x: f64| x * (ball + 2.5 * reach);
+            let (a, b) = (turn(a.curvature), turn(b.curvature));
+            if a + b + a * b > 0.499 * angle {
+                return false;
+            }
+            let Some(ends) = edge.verts else { return true };
+            let (v, w) = (self.scene.points[ends[0]], self.scene.points[ends[1]]);
+            // No other shared vertex may end the continuation in the ball.
+            let foreign = |p: &Vec3| {
+                (*p - c).norm() <= ball + EPS_OFF && (*p - v).norm() > 0.0 && (*p - w).norm() > 0.0
+            };
+            // The continuation from an end, the way `d` or against it,
+            // followed so far that it cannot have left the ball.
+            let passed = |p: Vec3, way: f64| {
+                let beyond = reach + (c - p).dot(d) * way;
+                let room = (ball - (p - c).norm()) * 0.5 * angle / 1.5;
+                beyond <= 0.0 || self.leaves_beyond(p, d * (way * room))
+            };
+            // The edge may end in the ball: near the foot it runs along `d`.
+            let near_end = |p: Vec3| (p - c).norm() <= ball + EPS_OFF;
+            match (near_end(v), near_end(w)) {
+                (false, false) => true,
+                _ if self.vertices.iter().any(foreign) => false,
+                (true, false) => passed(v, -1.0),
+                (false, true) => passed(w, 1.0),
+                (true, true) => passed(v, -1.0) && passed(w, 1.0),
+            }
+        })
+    }
+
+    /// Whether the intersection of the carriers, continued from the end `p`
+    /// of a shared edge by `step`, is outside one of the faces.
+    fn leaves_beyond(&self, p: Vec3, step: Vec3) -> bool {
+        let surfs = [0, 1].map(|k| &self.face(k).surf);
+        let mut x = p + step;
+        for _ in 0..STEPS {
+            let [f, g] = surfs.map(|s| {
+                let d = s.signed_dist(x);
+                0.5 * (d.lo() + d.hi())
+            });
+            let [m, n] = surfs.map(|s| s.normal_at(x));
+            // The least step to both tangent planes.
+            let k = m.dot(n);
+            let det = 1.0 - k * k;
+            if det < 1e-8 {
+                return false;
+            }
+            x = x - m * ((f - k * g) / det) - n * ((g - k * f) / det);
+        }
+        // On the continuation itself, not on some other common point.
+        let stays = (x - p).dot(step) > 0.5 * step.norm_sq()
+            && (x - p - step).norm() <= 0.5 * step.norm()
+            && surfs.iter().all(|s| mag(iabs(s.signed_dist(x))) == Mag::On);
+        let out = |k: usize| {
+            let index = self.pair[k].index;
+            matches!(self.scene.locate(index, x), Ok(Loc::Outside))
+        };
+        stays && (out(0) || out(1))
     }
 
     fn in_both(&self, p: Vec3) -> bool {
@@ -437,7 +542,7 @@ fn planes(scene: &Scene<'_>, pair: [usize; 2], vertices: &[Vec3], edges: &[usize
     let inward = |f: usize, e: usize| {
         let edge = &scene.edges[e];
         let p = edge.mid();
-        let along = heading(edge, 0.5 * (edge.t0 + edge.t1))?;
+        let along = edge.heading(0.5 * (edge.t0 + edge.t1))?;
         let face = &scene.faces[f];
         let across = face.surf.normal_at(p).cross(along).normalized()?;
         Some(if scene.runs_along(f, e) == face.forward {
@@ -456,13 +561,10 @@ fn planes(scene: &Scene<'_>, pair: [usize; 2], vertices: &[Vec3], edges: &[usize
         let (Some(a), Some(b)) = (inward(pair[0], e), inward(pair[1], e)) else {
             continue;
         };
-        let n = match scene.edges[e].curve {
-            Curve::Line { .. } => (a - b).normalized(),
-            Curve::Circle(fr, _) | Curve::Ellipse(fr, ..) => Some(if fr.z.dot(a) >= 0.0 {
-                fr.z
-            } else {
-                fr.z * -1.0
-            }),
+        let n = match (&scene.edges[e].curve, scene.edges[e].plane()) {
+            (Track::Section(_), _) => continue,
+            (_, None) => (a - b).normalized(),
+            (_, Some(z)) => Some(if z.dot(a) >= 0.0 { z } else { -z }),
         };
         add(Some(e), scene.edges[e].mid(), n);
     }

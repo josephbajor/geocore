@@ -8,12 +8,18 @@
 //! certified decides the pair. A tangential contact at a shared vertex is a
 //! double root for every wall; it is certified there by a contact core
 //! ([`crate::geom_meet::curve_meet_at`]).
+//!
+//! An edge on an intersection curve has no such root isolation here: against
+//! another edge it is decided by [`super::arcs`], against a face by
+//! [`super::thread`].
 
 use kgeom::vec::Vec3;
 
 use super::apart::edge_apart;
-use super::scene::{Edge, Scene, clip, extent};
-use super::{Unsure, ViolationKind, thread};
+use super::scene::{Scene, clip, extent};
+use super::track::Edge;
+use super::track::Track;
+use super::{Unsure, ViolationKind, arcs, thread};
 use crate::boolean::locate::Loc;
 use crate::boolean::model::box_union;
 use crate::geom::{Curve, Fr, Surface};
@@ -21,7 +27,10 @@ use crate::geom_meet::{
     CurveMeet, Rel, curve_in_surface, curve_meet_at, curve_meet_in, same_curve,
 };
 use crate::geom_roots::Cell;
-use crate::numeric::{EPS_OFF, EPS_ON, Mag, Side, iabs, mag, same_point, side};
+use crate::numeric::{
+    EPS_OFF, EPS_ON, GRAZE_COSINE, IVec3, Mag, Side, iabs, mag, same_point, side,
+};
+use crate::ssi::num::Iv;
 
 /// A certified meeting away from shared topology.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,9 +127,9 @@ fn along(o: Vec3, d: Vec3, n: Vec3) -> Option<Fr> {
 }
 
 /// Surfaces containing edge `g` of the surface `on`, in the order tried.
-fn walls(scene: &Scene<'_>, g: &Edge, on: &Surface) -> Vec<Surface> {
+fn walls(scene: &Scene<'_>, g: &Edge, curve: &Curve, on: &Surface) -> Vec<Surface> {
     let mut out = Vec::new();
-    match g.curve {
+    match *curve {
         Curve::Line { o, d } => {
             let n = on.normal_at(g.mid());
             if let Some(f) = along(o, d, n) {
@@ -203,13 +212,16 @@ pub(super) fn edge_edge(
             }
         }
     }
+    let (Track::Plain(ec), Track::Plain(gc)) = (&ex.curve, &gx.curve) else {
+        return Ok(arcs::meeting(scene, ex, gx, &shared)?.and_then(|p| hit(p, None)));
+    };
     if let [v] = shared[..]
-        && lines_part_at(&ex.curve, &gx.curve, scene.points[v])
+        && lines_part_at(ec, gc, scene.points[v])
     {
         return Ok(None);
     }
     let reach = box_union(ex.bx, gx.bx);
-    if same_curve(&ex.curve, &gx.curve, &extent(reach)) == Rel::Yes {
+    if same_curve(ec, gc, &extent(reach)) == Rel::Yes {
         // Spans of one carrier whose free ends lie off each other are
         // disjoint, complementary, or equal; a midpoint tells.
         return match ex.near(gx.mid()) {
@@ -221,13 +233,13 @@ pub(super) fn edge_edge(
     let known: Vec<Vec3> = shared.iter().map(|&v| scene.points[v]).collect();
     let cells = [vec![(None, common)]];
     let mut open = Unsure::at("edges of one surface near each other", ex.mid());
-    for (x, y) in [(ex, gx), (gx, ex)] {
-        for wall in walls(scene, y, on) {
-            if curve_in_surface(&x.curve, &wall, &extent(x.bx)) != Rel::No {
+    for ((x, xc), (y, yc)) in [((ex, ec), (gx, gc)), ((gx, gc), (ex, ec))] {
+        for wall in walls(scene, y, yc, on) {
+            if curve_in_surface(xc, &wall, &extent(x.bx)) != Rel::No {
                 continue;
             }
             let found = crossings(
-                &x.curve,
+                xc,
                 &wall,
                 reach,
                 &cells,
@@ -287,7 +299,12 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
             through: false,
         }));
     }
-    match curve_in_surface(&ex.curve, &face.surf, &extent(ex.bx)) {
+    let curve = match &ex.curve {
+        Track::Plain(c) => c,
+        Track::Section(m) if m.follows(&face.quad) => return edge_on_carrier(scene, e, f),
+        Track::Section(_) => return thread::decide(scene, e, f, world, &shared),
+    };
+    match curve_in_surface(curve, &face.surf, &extent(ex.bx)) {
         Rel::Yes => return edge_on_carrier(scene, e, f),
         Rel::No => {}
         Rel::Ambiguous(_) => return thread::decide(scene, e, f, world, &shared),
@@ -295,7 +312,7 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
     let cells = [vec![(None, world), (Some(frame), own)]];
     let known: Vec<Vec3> = shared.iter().map(|&v| scene.points[v]).collect();
     let found = crossings(
-        &ex.curve,
+        curve,
         &face.surf,
         ex.bx,
         &cells,
@@ -339,11 +356,15 @@ pub(super) fn edge_face(scene: &Scene<'_>, e: usize, f: usize) -> Result<Option<
 
 /// Whether the edge certainly crosses the surface transversally at `p`.
 pub(super) fn crosses(e: &Edge, s: &Surface, p: Vec3) -> bool {
-    let t = e.curve.param(p);
-    let d = e.curve.ideriv(crate::numeric::ipt(t));
-    let n = crate::numeric::IVec3::of(s.normal_at(p));
-    let (along, speed) = (iabs(d.dot(n)), d.norm());
-    along.lo() > crate::numeric::GRAZE_COSINE * speed.hi()
+    let d = e.jets::<2>(Iv::pt(e.foot(p)));
+    let d = d.map(|x| x.c[1].to_interval());
+    let d = IVec3 {
+        x: d[0],
+        y: d[1],
+        z: d[2],
+    };
+    let (along, speed) = (iabs(d.dot(IVec3::of(s.normal_at(p)))), d.norm());
+    along.lo() > GRAZE_COSINE * speed.hi()
 }
 
 /// An edge lying in the face's carrier: it must miss the face's boundary

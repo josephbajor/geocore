@@ -20,6 +20,10 @@
 //! touch themselves or each other in a vertex they share, as long as the
 //! face stays one region (a hole tangent to the foot of a boss).
 //!
+//! Faces the engine's model does not read (an edge on an intersection curve,
+//! a circle across a torus) are laid out by walks on the carrier
+//! ([`super::walk`]).
+//!
 //! The faces around every vertex must form one fan, so that the boundary is
 //! a surface there.
 
@@ -30,12 +34,12 @@ use ktopo::entity::Sense;
 
 use super::meet::edge_edge;
 use super::scene::{Scene, edge_entity, face_entity, refused, vertex_entity};
-use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, violation};
+use super::{EmbedError, Entity, Findings, Unsure, ViolationKind, violation, walk};
 use crate::boolean::arrange::{area_sign, inside_loops, trace_regions};
 use crate::boolean::chart::Kind;
 use crate::boolean::model::{He, NOV, in_box};
 use crate::brep::FaceIx;
-use crate::geom::{Curve, Fr, Surface};
+use crate::geom::{Curve, Surface};
 use crate::numeric::{EPS_OFF, EPS_ON};
 
 /// Every vertex is surrounded by one fan of faces.
@@ -162,18 +166,6 @@ fn candidate_pairs(scene: &Scene<'_>, edges: &[usize]) -> Vec<(usize, usize)> {
     out
 }
 
-/// Whether every circle on a torus is a parallel or a meridian, the only
-/// ones its charts represent.
-fn torus_grid(scene: &Scene<'_>, f: usize, fr: &Fr, big: f64, small: f64) -> bool {
-    scene.faces[f].edges.iter().all(|&e| {
-        let Curve::Circle(c, r) = scene.edges[e].curve else {
-            return false;
-        };
-        let across = c.z.cross(fr.z).norm();
-        across <= 1e-6 || (across >= 1.0 - 1e-6 && (r - small).abs() <= EPS_OFF && r < big)
-    })
-}
-
 /// The answer of [`misplaced_loop`] for a planar face with one loop of lines
 /// and circles through no vertex twice, from the sign of its area alone and
 /// without a locating model. `None` for any other face, and when rounding
@@ -189,14 +181,14 @@ fn lone_loop(scene: &Scene<'_>, f: usize) -> Option<Option<(usize, Vec3)>> {
         return None;
     }
     let normal = if face.forward { fr.z } else { fr.z * -1.0 };
-    let origin = scene.edges[edges[0]].curve.eval(scene.edges[edges[0]].t0);
+    let origin = scene.edges[edges[0]].eval(scene.edges[edges[0]].t0);
     let mut area = 0.0;
     let mut size: f64 = 0.0;
     for (&e, u) in edges.iter().zip(&scene.brep.faces[f].loops[0].uses) {
         let edge = &scene.edges[e];
         let [a, b] = edge.ends().map(|p| p - origin);
         // Twice the area swept from the origin along the edge.
-        let swept = match edge.curve {
+        let swept = match *edge.plain()? {
             Curve::Line { .. } => a.cross(b).dot(normal),
             Curve::Circle(c, r) => {
                 let turn = r * r * (edge.t1 - edge.t0) * c.z.dot(normal);
@@ -223,13 +215,8 @@ fn lone_loop(scene: &Scene<'_>, f: usize) -> Option<Option<(usize, Vec3)>> {
 /// point of it.
 fn misplaced_loop(scene: &Scene<'_>, f: usize) -> Result<Option<(usize, Vec3)>, Unsure> {
     let face = &scene.faces[f];
-    if let Surface::Torus(fr, big, small) = &face.surf
-        && !torus_grid(scene, f, fr, *big, *small)
-    {
-        return Err(Unsure::at(
-            "torus edge that is no parallel or meridian",
-            fr.o,
-        ));
+    if face.walked {
+        return walk::misplaced_loop(scene, f);
     }
     if let Some(found) = lone_loop(scene, f) {
         return Ok(found);
