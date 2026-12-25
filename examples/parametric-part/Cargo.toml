@@ -1,0 +1,17 @@
+[package]
+name = "parametric-part"
+description = "Parametric parts regenerated from feature histories, measured, and written to STEP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kcore = { path = "../../crates/kcore" }
+kernel = { path = "../../crates/kernel" }
+kfeature = { path = "../../crates/kfeature" }
+
+[lints]
+workspace = true

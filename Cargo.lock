@@ -107,3 +107,12 @@ dependencies = [
  "kgraph",
  "ktopo",
 ]
+
+[[package]]
+name = "parametric-part"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+ "kernel",
+ "kfeature",
+]

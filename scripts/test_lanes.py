@@ -34,6 +34,7 @@ WORKSPACE_PACKAGES = (
     ("ksketch", Path("crates/ksketch")),
     ("kfeature", Path("crates/kfeature")),
     ("kernel-lifecycle", Path("examples/kernel-lifecycle")),
+    ("parametric-part", Path("examples/parametric-part")),
 )
 
 PRODUCTION_FIXTURE_NAME = "exemplar.x_t"

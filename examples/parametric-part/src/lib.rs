@@ -1,0 +1,510 @@
+//! Parametric parts from feature histories.
+//!
+//! Each part here is a `kfeature` document: named parameters with units and
+//! an ordered list of features (revolves, extrusions, holes, patterns).
+//! Changing a parameter and regenerating rebuilds the solid from scratch.
+//! The catalogue doubles as an end-to-end check of the kernel: every part
+//! has a closed-form volume as a function of its parameters, survives a
+//! round trip through the document text format, and exports to STEP.
+
+use std::fmt::Write as _;
+
+use kernel::{ExportStepRequest, Point3};
+use kfeature::serialize::{parse_document, write_document};
+use kfeature::{
+    BodyRef, CombineMode, Document, Expr, FeatureKind, FeatureStatus, HoleDepth, PatternLayout,
+    Placement, PlacementBase, PolygonProfile, Profile, RegenResult, RevolveAxis, RevolveExtent,
+};
+
+const PI: f64 = core::f64::consts::PI;
+
+fn e(source: &str) -> Expr {
+    Expr::parse(source).expect("catalogue expression parses")
+}
+
+fn e3(a: &str, b: &str, c: &str) -> [Expr; 3] {
+    [e(a), e(b), e(c)]
+}
+
+fn polygon(points: &[(&str, &str)]) -> Profile {
+    Profile::Polygon(PolygonProfile {
+        outer: points.iter().map(|(x, y)| [e(x), e(y)]).collect(),
+        holes: Vec::new(),
+    })
+}
+
+/// Looks a parameter's value up by name, in SI units.
+pub type Lookup<'a> = &'a dyn Fn(&str) -> f64;
+
+/// A catalogue entry.
+pub struct Part {
+    /// Short name used on the command line.
+    pub name: &'static str,
+    /// One-line description.
+    pub summary: &'static str,
+    /// The document with its default parameters.
+    pub document: fn() -> Document,
+    /// Closed-form volume in cubic metres from the parameter values.
+    pub volume: fn(Lookup<'_>) -> f64,
+}
+
+/// A pipe flange: a flange and hub turned about the bore's axis, with a
+/// circle of bolt holes.
+fn flange() -> Document {
+    let mut doc = Document::new();
+    for (name, value) in [
+        ("flange_d", "120 mm"),
+        ("flange_t", "12 mm"),
+        ("hub_d", "60 mm"),
+        ("height", "40 mm"),
+        ("bore_d", "30 mm"),
+        ("bolt_circle_d", "90 mm"),
+        ("bolt_d", "9 mm"),
+        ("bolts", "6"),
+    ] {
+        doc.add_parameter(name, value).expect("catalogue parameter");
+    }
+    // Profile in the world XZ plane: x is the radius, y the height.
+    let body = doc.add_feature(
+        "body",
+        FeatureKind::Revolve {
+            placement: Placement::on(PlacementBase::Explicit {
+                origin: e3("0", "0", "0"),
+                normal: e3("0", "-1", "0"),
+                x_dir: e3("1", "0", "0"),
+            }),
+            profile: polygon(&[
+                ("bore_d / 2", "0"),
+                ("flange_d / 2", "0"),
+                ("flange_d / 2", "flange_t"),
+                ("hub_d / 2", "flange_t"),
+                ("hub_d / 2", "height"),
+                ("bore_d / 2", "height"),
+            ]),
+            axis: RevolveAxis::Points([[e("0"), e("0")], [e("0"), e("1")]]),
+            extent: RevolveExtent::Full,
+            mode: CombineMode::NewBody,
+        },
+    );
+    let hole = doc.add_feature(
+        "bolt hole",
+        FeatureKind::Hole {
+            target: BodyRef::first(body),
+            placement: Placement::world().with_offset(e3("0", "0", "flange_t")),
+            position: [e("bolt_circle_d / 2"), e("0")],
+            diameter: e("bolt_d"),
+            depth: HoleDepth::ThroughAll,
+        },
+    );
+    doc.add_feature(
+        "bolt circle",
+        FeatureKind::Pattern {
+            seed: hole,
+            target: BodyRef::first(hole),
+            layout: PatternLayout::Circular {
+                axis_origin: e3("0", "0", "0"),
+                axis_direction: e3("0", "0", "1"),
+                angle_step: e("2 * pi / bolts"),
+                count: e("bolts"),
+            },
+        },
+    );
+    doc
+}
+
+fn flange_volume(p: Lookup<'_>) -> f64 {
+    let quarter = |d: f64| 0.25 * PI * d * d;
+    (quarter(p("flange_d")) - quarter(p("bore_d"))) * p("flange_t")
+        + (quarter(p("hub_d")) - quarter(p("bore_d"))) * (p("height") - p("flange_t"))
+        - p("bolts") * quarter(p("bolt_d")) * p("flange_t")
+}
+
+/// An angle bracket: an L profile extruded, with a row of holes through
+/// each leg.
+fn bracket() -> Document {
+    let mut doc = Document::new();
+    for (name, value) in [
+        ("leg_a", "80 mm"),
+        ("leg_b", "60 mm"),
+        ("thickness", "6 mm"),
+        ("width", "50 mm"),
+        ("hole_d", "7 mm"),
+        ("holes", "2"),
+        ("pitch", "width / (holes + 1)"),
+    ] {
+        doc.add_parameter(name, value).expect("catalogue parameter");
+    }
+    let angle = doc.add_feature(
+        "angle",
+        FeatureKind::Extrude {
+            placement: Placement::world(),
+            profile: polygon(&[
+                ("0", "0"),
+                ("leg_a", "0"),
+                ("leg_a", "thickness"),
+                ("thickness", "thickness"),
+                ("thickness", "leg_b"),
+                ("0", "leg_b"),
+            ]),
+            distance: e("width"),
+            mode: CombineMode::NewBody,
+        },
+    );
+    // Through the leg along x: drilled from its upper face, downward.
+    let first = doc.add_feature(
+        "hole a",
+        FeatureKind::Hole {
+            target: BodyRef::first(angle),
+            placement: Placement::on(PlacementBase::Explicit {
+                origin: e3("0", "thickness", "0"),
+                normal: e3("0", "1", "0"),
+                x_dir: e3("1", "0", "0"),
+            }),
+            position: [e("(leg_a + thickness) / 2"), e("-pitch")],
+            diameter: e("hole_d"),
+            depth: HoleDepth::ThroughAll,
+        },
+    );
+    let row_a = doc.add_feature(
+        "row a",
+        FeatureKind::Pattern {
+            seed: first,
+            target: BodyRef::first(first),
+            layout: PatternLayout::Linear {
+                direction: e3("0", "0", "1"),
+                spacing: e("pitch"),
+                count: e("holes"),
+            },
+        },
+    );
+    // Through the leg along y: drilled from its inner face, toward -x.
+    let second = doc.add_feature(
+        "hole b",
+        FeatureKind::Hole {
+            target: BodyRef::first(row_a),
+            placement: Placement::on(PlacementBase::Explicit {
+                origin: e3("thickness", "0", "0"),
+                normal: e3("1", "0", "0"),
+                x_dir: e3("0", "1", "0"),
+            }),
+            position: [e("(leg_b + thickness) / 2"), e("pitch")],
+            diameter: e("hole_d"),
+            depth: HoleDepth::ThroughAll,
+        },
+    );
+    doc.add_feature(
+        "row b",
+        FeatureKind::Pattern {
+            seed: second,
+            target: BodyRef::first(second),
+            layout: PatternLayout::Linear {
+                direction: e3("0", "0", "1"),
+                spacing: e("pitch"),
+                count: e("holes"),
+            },
+        },
+    );
+    doc
+}
+
+fn bracket_volume(p: Lookup<'_>) -> f64 {
+    let (a, b, t) = (p("leg_a"), p("leg_b"), p("thickness"));
+    let hole = 0.25 * PI * p("hole_d") * p("hole_d") * t;
+    (a * t + (b - t) * t) * p("width") - 2.0 * p("holes") * hole
+}
+
+/// A stepped shaft turned from a bar, with a groove and a centre bore, and
+/// a flat milled on its largest step.
+fn shaft() -> Document {
+    let mut doc = Document::new();
+    for (name, value) in [
+        ("d1", "20 mm"),
+        ("l1", "30 mm"),
+        ("d2", "32 mm"),
+        ("l2", "40 mm"),
+        ("d3", "24 mm"),
+        ("l3", "25 mm"),
+        ("groove_w", "3 mm"),
+        ("groove_d", "28 mm"),
+        ("bore_d", "8 mm"),
+        ("flat", "4 mm"),
+        ("flat_l", "15 mm"),
+    ] {
+        doc.add_parameter(name, value).expect("catalogue parameter");
+    }
+    let turned = doc.add_feature(
+        "turned",
+        FeatureKind::Revolve {
+            placement: Placement::on(PlacementBase::Explicit {
+                origin: e3("0", "0", "0"),
+                normal: e3("0", "-1", "0"),
+                x_dir: e3("1", "0", "0"),
+            }),
+            profile: polygon(&[
+                ("bore_d / 2", "0"),
+                ("d1 / 2", "0"),
+                ("d1 / 2", "l1"),
+                ("d2 / 2", "l1"),
+                ("d2 / 2", "l1 + (l2 - groove_w) / 2"),
+                ("groove_d / 2", "l1 + (l2 - groove_w) / 2"),
+                ("groove_d / 2", "l1 + (l2 + groove_w) / 2"),
+                ("d2 / 2", "l1 + (l2 + groove_w) / 2"),
+                ("d2 / 2", "l1 + l2"),
+                ("d3 / 2", "l1 + l2"),
+                ("d3 / 2", "l1 + l2 + l3"),
+                ("bore_d / 2", "l1 + l2 + l3"),
+            ]),
+            axis: RevolveAxis::Points([[e("0"), e("0")], [e("0"), e("1")]]),
+            extent: RevolveExtent::Full,
+            mode: CombineMode::NewBody,
+        },
+    );
+    // The flat: a block standing beside the largest step. It starts at the
+    // step's shoulder and must end before the groove for the closed form
+    // below to hold (`flat_l <= (l2 - groove_w) / 2`).
+    doc.add_feature(
+        "flat",
+        FeatureKind::Extrude {
+            placement: Placement::world().with_offset(e3("0", "0", "l1")),
+            profile: polygon(&[
+                ("d2 / 2 - flat", "-d2"),
+                ("d2", "-d2"),
+                ("d2", "d2"),
+                ("d2 / 2 - flat", "d2"),
+            ]),
+            distance: e("flat_l"),
+            mode: CombineMode::Cut(BodyRef::first(turned)),
+        },
+    );
+    doc
+}
+
+fn shaft_volume(p: Lookup<'_>) -> f64 {
+    let disc = |d: f64| 0.25 * PI * d * d;
+    let bore = disc(p("bore_d"));
+    let turned = (disc(p("d1")) - bore) * p("l1")
+        + (disc(p("d2")) - bore) * p("l2")
+        + (disc(p("d3")) - bore) * p("l3")
+        - (disc(p("d2")) - disc(p("groove_d"))) * p("groove_w");
+    // A circular segment of height `flat` on radius `r`:
+    // r² acos(1 - h/r) - (r - h) sqrt(2rh - h²).
+    let (r, h) = (0.5 * p("d2"), p("flat"));
+    let chord = (2.0 * r * h - h * h).sqrt();
+    let segment = r * r * kcore::math::atan2(chord, r - h) - (r - h) * chord;
+    turned - segment * p("flat_l")
+}
+
+/// Every part of the catalogue.
+pub fn catalogue() -> Vec<Part> {
+    vec![
+        Part {
+            name: "flange",
+            summary: "pipe flange: revolved body, circular pattern of bolt holes",
+            document: flange,
+            volume: flange_volume,
+        },
+        Part {
+            name: "bracket",
+            summary: "angle bracket: extruded L profile, rows of holes through both legs",
+            document: bracket,
+            volume: bracket_volume,
+        },
+        Part {
+            name: "shaft",
+            summary: "stepped shaft: revolved steps, groove and bore, a milled flat",
+            document: shaft,
+            volume: shaft_volume,
+        },
+    ]
+}
+
+/// What regenerating a document produced.
+pub struct Report {
+    /// Whether every feature built.
+    pub clean: bool,
+    /// Human-readable summary.
+    pub text: String,
+    /// Volume, area and centroid of each final body.
+    pub bodies: Vec<(f64, f64, Option<Point3>)>,
+    /// STEP text of the final bodies, when requested and the model is clean.
+    pub step: Option<String>,
+}
+
+/// Regenerate `document` and describe the result; with `export`, also
+/// write the final bodies as STEP.
+pub fn regenerate(document: &Document, export: bool) -> Report {
+    let model: RegenResult = document.regenerate();
+    let mut text = String::new();
+    for record in model.records() {
+        let name = document
+            .feature(record.id)
+            .map_or("?", |feature| feature.name.as_str());
+        let status = match &record.status {
+            FeatureStatus::Ok => "ok".to_owned(),
+            FeatureStatus::Suppressed => "suppressed".to_owned(),
+            FeatureStatus::Failed(failure) => format!("FAILED: {failure}"),
+            FeatureStatus::Skipped { .. } => "skipped (an input failed)".to_owned(),
+        };
+        let _ = writeln!(text, "  {name:<14} {status}");
+    }
+    let mut bodies = Vec::new();
+    for &body in model.final_bodies() {
+        match model.measure(body) {
+            Ok(measure) => {
+                let _ = writeln!(
+                    text,
+                    "  body: volume {:.6e} m^3, area {:.6e} m^2",
+                    measure.volume, measure.surface_area
+                );
+                bodies.push((measure.volume, measure.surface_area, measure.centroid));
+            }
+            Err(error) => {
+                let _ = writeln!(text, "  body: not measurable ({error})");
+            }
+        }
+    }
+    let clean = model.is_clean();
+    let mut step = None;
+    if export && clean {
+        let live = model.live_bodies().to_vec();
+        let (session, part) = model.into_session();
+        let written = session
+            .part(part)
+            .ok()
+            .and_then(|part| part.export_step(ExportStepRequest::new(live)).ok())
+            .and_then(|outcome| outcome.into_result().ok());
+        match written.as_ref().and_then(|outcome| outcome.written()) {
+            Some(file) => step = Some(file.text().to_owned()),
+            None => {
+                let _ = writeln!(text, "  STEP export was refused");
+            }
+        }
+    }
+    Report {
+        clean,
+        text,
+        bodies,
+        step,
+    }
+}
+
+/// Parameter values of `document` in SI units, by name.
+pub fn parameter_values(document: &Document) -> impl Fn(&str) -> f64 {
+    let scope = document.parameters().evaluate().scope;
+    move |name: &str| scope.get(name).unwrap_or(f64::NAN)
+}
+
+/// The document as canonical text, and back.
+pub fn round_trip(document: &Document) -> Option<Document> {
+    parse_document(&write_document(document)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
+
+    /// Parameter changes per part: the defaults, then two edits each.
+    fn edits(name: &str) -> Vec<Vec<(&'static str, &'static str)>> {
+        match name {
+            "flange" => vec![
+                vec![],
+                vec![
+                    ("bolts", "8"),
+                    ("flange_d", "150 mm"),
+                    ("bolt_circle_d", "115 mm"),
+                ],
+                vec![
+                    ("height", "25 mm"),
+                    ("bore_d", "42 mm"),
+                    ("bolt_d", "11 mm"),
+                    ("bolts", "4"),
+                ],
+            ],
+            "bracket" => vec![
+                vec![],
+                vec![("holes", "3"), ("width", "90 mm"), ("thickness", "8 mm")],
+                vec![("leg_a", "45 mm"), ("leg_b", "110 mm"), ("holes", "1")],
+            ],
+            "shaft" => vec![
+                vec![],
+                vec![("d2", "40 mm"), ("groove_d", "34 mm"), ("flat", "6 mm")],
+                vec![
+                    ("l2", "60 mm"),
+                    ("groove_w", "5 mm"),
+                    ("bore_d", "12 mm"),
+                    ("flat_l", "25 mm"),
+                ],
+            ],
+            _ => vec![vec![]],
+        }
+    }
+
+    #[test]
+    fn every_part_regenerates_to_its_closed_form_and_survives_text_and_step() {
+        for part in catalogue() {
+            for edit in edits(part.name) {
+                let mut document = (part.document)();
+                for (name, value) in &edit {
+                    document.set_parameter(name, value).unwrap();
+                }
+                let report = regenerate(&document, true);
+                assert!(report.clean, "{} {edit:?}:\n{}", part.name, report.text);
+                let [(volume, area, _)] = report.bodies[..] else {
+                    panic!("{}: one body expected:\n{}", part.name, report.text);
+                };
+                let expected = (part.volume)(&parameter_values(&document));
+                assert!(
+                    (volume - expected).abs() <= 1e-9 * expected,
+                    "{} {edit:?}: volume {volume} vs {expected}",
+                    part.name
+                );
+
+                // The text form regenerates to the same solid, bit for bit.
+                let reread = round_trip(&document).expect("document text parses");
+                let again = regenerate(&reread, false);
+                assert_eq!(again.bodies, report.bodies, "{}", part.name);
+
+                // The STEP file reads back as one solid with the same
+                // measures.
+                let step = report.step.expect("exported");
+                let mut session = Kernel::new().create_session();
+                let copy = session.create_part();
+                let imported = session
+                    .edit_part(copy.clone())
+                    .unwrap()
+                    .import_step(ImportStepRequest::new(step.as_bytes()))
+                    .unwrap()
+                    .into_result()
+                    .unwrap();
+                let bodies = imported
+                    .imported()
+                    .unwrap_or_else(|| panic!("{}: {:?}", part.name, imported.refusal()))
+                    .bodies()
+                    .to_vec();
+                assert_eq!(bodies.len(), 1, "{}", part.name);
+                let outcome = session
+                    .part(copy)
+                    .unwrap()
+                    .measure_body(MeasureBodyRequest::new(bodies[0].clone()))
+                    .unwrap()
+                    .into_result()
+                    .unwrap();
+                let measure = outcome.measure().expect("measured");
+                assert!((measure.volume() - volume).abs() <= 1e-10 * volume);
+                assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
+            }
+        }
+    }
+
+    #[test]
+    fn a_parameter_that_breaks_a_feature_is_reported_not_built() {
+        let mut document = flange();
+        // A bore wider than the hub turns the profile inside out.
+        document.set_parameter("bore_d", "80 mm").unwrap();
+        let report = regenerate(&document, true);
+        assert!(!report.clean, "{}", report.text);
+        assert!(report.step.is_none());
+        assert!(report.text.contains("FAILED"), "{}", report.text);
+    }
+}
