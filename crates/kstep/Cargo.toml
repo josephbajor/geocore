@@ -1,0 +1,17 @@
+[package]
+name = "kstep"
+description = "Kernel layer 5 interchange: STEP (ISO 10303-21) import and export of analytic solids over the neutral B-rep form"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kcore = { path = "../kcore" }
+kgeom = { path = "../kgeom" }
+kmodel = { path = "../kmodel" }
+ktopo = { path = "../ktopo" }
+
+[lints]
+workspace = true

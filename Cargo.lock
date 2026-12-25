@@ -76,6 +76,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kstep"
+version = "0.1.0"
+dependencies = [
+ "kcore",
+ "kgeom",
+ "kmodel",
+ "ktopo",
+]
+
+[[package]]
 name = "ktopo"
 version = "0.1.0"
 dependencies = [
