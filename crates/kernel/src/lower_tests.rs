@@ -15,15 +15,15 @@ use ktopo::entity::Sense;
 
 use super::{Lowered, commit_neutral};
 use crate::{
-    BodyBoundsRequest, BodyClashOutcome, BodyClashRequest, BodyDistanceOutcome,
+    BlockRequest, BodyBoundsRequest, BodyClashOutcome, BodyClashRequest, BodyDistanceOutcome,
     BodyDistanceRequest, BodyId, BodyPropertiesOutcome, BodyPropertiesRequest,
     BodyTessellationBudgetProfile, BooleanBodiesRequest, BooleanOperation, BooleanOutcome,
     BooleanResult, BooleanStrategy, CheckBodyRequest, CheckLevel, CheckOutcome,
-    ClassifyPointInBodyRequest, CopyBodyRequest, DeleteBodyRequest, ExportStepRequest,
-    ExportXtRequest, Frame, ImportXtRequest, Kernel, MeasureBodyRequest, MeshBodyRequest,
-    MeshOptions, MirrorBodyRequest, OperationSettings, PartId, PlaneSectionRequest, Point3,
-    PointBodyVerdict, ScaleBodyRequest, Session, TessOptions, TessellateBodyRequest, Transform,
-    TransformBodyRequest, Vec3,
+    ClassifyPointInBodyRequest, CopyBodyRequest, CylinderRequest, DeleteBodyRequest,
+    ExportStepRequest, ExportXtRequest, Frame, ImportXtRequest, Kernel, LinearPatternRequest,
+    MeasureBodyRequest, MeshBodyRequest, MeshOptions, MirrorBodyRequest, OperationSettings, PartId,
+    PlaneSectionRequest, Point3, PointBodyVerdict, ScaleBodyRequest, Session, TessOptions,
+    TessellateBodyRequest, Transform, TransformBodyRequest, Vec3,
 };
 use kgeom::curve::{Circle, Line};
 use kgeom::surface::{Cone, Cylinder, Plane};
@@ -730,4 +730,81 @@ fn pairs_of_section_edged_bodies_are_refused_by_type() {
 fn section_edged_bodies_replay_and_roll_back() {
     on_small_stack(|| replay(bored_shaft, places()[1]));
     on_small_stack(|| replay(cut_cone, places()[0]));
+}
+
+/// Time one more create, delete, transform and Boolean in a part that
+/// already holds many small bodies. Run it in a release build:
+/// `cargo test --release -p kernel --lib commit_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: prints a table, asserts nothing about time"]
+fn commit_cost_by_part_size() {
+    const REPEATS: usize = 7;
+    let created = |outcome: BooleanOutcome| match outcome {
+        BooleanOutcome::Success(BooleanResult::Created(made)) => made.bodies()[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    println!("bodies   create   delete transform  boolean  [ms, best of {REPEATS}]");
+    for rows in [1, 4, 16, 64] {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let mut edit = session.edit_part(part).unwrap();
+        let cylinder = |x: f64, y: f64| {
+            let place = Frame::world().with_origin(Point3::new(x, y, 0.0));
+            CylinderRequest::new(place, 0.25, 1.0)
+        };
+        for row in 0..rows {
+            let made = edit.create_cylinder(cylinder(0.0, f64::from(row)));
+            let source = made.unwrap().into_result().unwrap().body();
+            let row = LinearPatternRequest::new(source, Vec3::new(1.0, 0.0, 0.0), 1.0, 100);
+            let made = edit.pattern_body_linear(row).unwrap().into_result();
+            assert_eq!(made.unwrap().bodies().len(), 99);
+        }
+        let block = |edit: &mut crate::PartEdit<'_>, x: f64| {
+            let place = Frame::world().with_origin(Point3::new(x, -9.0, 0.0));
+            let request = BlockRequest::new(place, [2.0, 2.0, 2.0]);
+            let made = edit.create_block(request).unwrap();
+            made.into_result().unwrap().body()
+        };
+        let pair = [block(&mut edit, 0.0), block(&mut edit, 1.0)];
+        let mut best = [f64::INFINITY; 4];
+        let mut timed = |slot: usize, start: std::time::Instant| {
+            best[slot] = best[slot].min(start.elapsed().as_secs_f64() * 1e3);
+        };
+        for _ in 0..REPEATS {
+            let start = std::time::Instant::now();
+            let made = edit.create_cylinder(cylinder(-9.0, 0.0)).unwrap();
+            timed(0, start);
+            let body = made.into_result().unwrap().body();
+
+            let shift = Transform::translation(Vec3::new(0.0, 0.0, 9.0)).unwrap();
+            let request = TransformBodyRequest::new(body.clone(), shift);
+            let start = std::time::Instant::now();
+            let made = edit.transform_body(request).unwrap();
+            timed(2, start);
+            let moved = made.into_result().unwrap().body().unwrap();
+
+            let request = BooleanBodiesRequest::new(
+                BooleanOperation::Unite,
+                pair[0].clone(),
+                pair[1].clone(),
+            )
+            .with_strategy(BooleanStrategy::General);
+            let start = std::time::Instant::now();
+            let made = edit.boolean_bodies(request).unwrap();
+            timed(3, start);
+            let united = created(made.into_result().unwrap());
+
+            for doomed in [body, moved, united] {
+                let start = std::time::Instant::now();
+                let gone = edit.delete_body(DeleteBodyRequest::new(doomed)).unwrap();
+                timed(1, start);
+                gone.into_result().unwrap();
+            }
+        }
+        let [create, delete, transform, boolean] = best;
+        println!(
+            "{:>6} {create:>8.3} {delete:>8.3} {transform:>9.3} {boolean:>8.3}",
+            rows * 100
+        );
+    }
 }

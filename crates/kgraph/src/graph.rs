@@ -18,13 +18,16 @@ use crate::intersection::{
 use crate::skew_cylinder_branch::{
     PersistentSkewCylinderOpenSpanCertificate, VerifiedSkewCylinderOpenSpanCurveDescriptor,
 };
-use kcore::arena::{Arena, ArenaChange, Handle};
+use kcore::arena::{Arena, ArenaChange, ArenaChangeKind, Handle};
 use kcore::error::Result as CoreResult;
 use kcore::interval::Interval;
 use kgeom::curve::Curve;
 use kgeom::curve2d::Curve2d;
 use kgeom::surface::Surface;
 use std::collections::{HashMap, HashSet};
+
+mod reverse;
+use reverse::ReverseDependencyIndex;
 
 const MAX_VERIFIED_OFFSET_NURBS_CHAIN_LENGTH: usize = 2;
 const MAX_VERIFIED_OFFSET_NURBS_DIRECT_NURBS_CHAIN_LENGTH: usize = 4;
@@ -58,23 +61,6 @@ pub enum GeometryRef {
     Surface(SurfaceHandle),
     /// Parameter-space curve.
     Curve2d(Curve2dHandle),
-}
-
-#[derive(Debug, Clone)]
-struct ReverseDependencyEntry {
-    geometry: GeometryRef,
-    dependents: Vec<GeometryRef>,
-}
-
-// Observable dependent order lives only in `dependents`. Hash storage is used
-// strictly for identity lookup/membership and is never iterated to produce a
-// result, so randomized hash seeds cannot affect kernel determinism.
-#[derive(Debug, Clone, Default)]
-struct ReverseDependencyIndex {
-    entries: Vec<Option<ReverseDependencyEntry>>,
-    free_entries: Vec<usize>,
-    lookup: HashMap<GeometryRef, usize>,
-    membership: HashSet<(GeometryRef, GeometryRef)>,
 }
 
 /// Read-only construction counters for the isolated benchmark package.
@@ -143,136 +129,6 @@ impl GraphBuildObservation {
     }
 }
 
-impl ReverseDependencyIndex {
-    fn register(&mut self, geometry: GeometryRef) {
-        assert!(
-            !self.lookup.contains_key(&geometry),
-            "geometry registered exactly once"
-        );
-        let entry = ReverseDependencyEntry {
-            geometry,
-            dependents: Vec::new(),
-        };
-        let index = if let Some(index) = self.free_entries.pop() {
-            assert!(
-                self.entries[index].is_none(),
-                "free reverse-index slot is empty"
-            );
-            self.entries[index] = Some(entry);
-            index
-        } else {
-            let index = self.entries.len();
-            self.entries.push(Some(entry));
-            index
-        };
-        self.lookup.insert(geometry, index);
-    }
-
-    fn unregister(&mut self, geometry: GeometryRef) {
-        if let Some(index) = self.lookup.remove(&geometry) {
-            let removed = self.entries[index].take();
-            debug_assert_eq!(removed.as_ref().map(|entry| entry.geometry), Some(geometry));
-            debug_assert!(
-                removed
-                    .as_ref()
-                    .is_none_or(|entry| entry.dependents.is_empty()),
-                "a geometry key is unregistered only after its dependents are gone"
-            );
-            debug_assert!(
-                !self.membership.iter().any(|(dependency, dependent)| {
-                    *dependency == geometry || *dependent == geometry
-                }),
-                "all reverse edges are detached before key removal"
-            );
-            self.free_entries.push(index);
-        }
-    }
-
-    fn add(&mut self, dependency: GeometryRef, dependent: GeometryRef) {
-        if self.entry(dependency).is_some()
-            && self.membership.insert((dependency, dependent))
-            && let Some(entry) = self.entry_mut(dependency)
-        {
-            entry.dependents.push(dependent);
-        }
-    }
-
-    fn remove_dependent(&mut self, dependency: GeometryRef, dependent: GeometryRef) {
-        if self.membership.remove(&(dependency, dependent))
-            && let Some(entry) = self.entry_mut(dependency)
-        {
-            entry.dependents.retain(|candidate| *candidate != dependent);
-        }
-    }
-
-    fn dependents(&self, geometry: GeometryRef) -> &[GeometryRef] {
-        self.entry(geometry)
-            .map_or(&[], |entry| entry.dependents.as_slice())
-    }
-
-    fn key_count(&self, geometry: GeometryRef) -> usize {
-        usize::from(self.entry(geometry).is_some())
-    }
-
-    fn entry(&self, geometry: GeometryRef) -> Option<&ReverseDependencyEntry> {
-        let index = *self.lookup.get(&geometry)?;
-        self.entries
-            .get(index)?
-            .as_ref()
-            .filter(|entry| entry.geometry == geometry)
-    }
-
-    fn entry_mut(&mut self, geometry: GeometryRef) -> Option<&mut ReverseDependencyEntry> {
-        let index = *self.lookup.get(&geometry)?;
-        self.entries
-            .get_mut(index)?
-            .as_mut()
-            .filter(|entry| entry.geometry == geometry)
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (GeometryRef, &[GeometryRef])> {
-        self.entries.iter().filter_map(|entry| {
-            entry
-                .as_ref()
-                .map(|entry| (entry.geometry, entry.dependents.as_slice()))
-        })
-    }
-
-    fn structure_mismatch(&self) -> Option<GeometryRef> {
-        let mut seen = HashSet::with_capacity(self.lookup.len());
-        let mut seen_free = HashSet::with_capacity(self.free_entries.len());
-        for &index in &self.free_entries {
-            if index >= self.entries.len()
-                || self.entries[index].is_some()
-                || !seen_free.insert(index)
-            {
-                return self.iter().next().map(|(geometry, _)| geometry);
-            }
-        }
-        let mut dependency_edges = 0usize;
-        for (index, entry) in self.entries.iter().enumerate() {
-            let Some(entry) = entry else {
-                continue;
-            };
-            if self.lookup.get(&entry.geometry) != Some(&index)
-                || !seen.insert(entry.geometry)
-                || entry
-                    .dependents
-                    .iter()
-                    .any(|dependent| !self.membership.contains(&(entry.geometry, *dependent)))
-            {
-                return Some(entry.geometry);
-            }
-            dependency_edges += entry.dependents.len();
-        }
-        (seen.len() != self.lookup.len()
-            || dependency_edges != self.membership.len()
-            || seen.len() + seen_free.len() != self.entries.len())
-        .then(|| self.iter().next().map(|(geometry, _)| geometry))
-        .flatten()
-    }
-}
-
 /// Three typed immutable-node arenas and their dependency index.
 #[derive(Default)]
 pub struct GeometryGraph {
@@ -280,7 +136,6 @@ pub struct GeometryGraph {
     surfaces: Arena<SurfaceNode>,
     curves_2d: Arena<Curve2dNode>,
     reverse_dependencies: ReverseDependencyIndex,
-    undo_reverse_dependencies: Vec<ReverseDependencyIndex>,
     #[cfg(feature = "benchmark-internals")]
     benchmark_observation: GraphBuildObservation,
 }
@@ -291,8 +146,7 @@ impl Clone for GeometryGraph {
             curves: self.curves.clone(),
             surfaces: self.surfaces.clone(),
             curves_2d: self.curves_2d.clone(),
-            reverse_dependencies: self.reverse_dependencies.clone(),
-            undo_reverse_dependencies: Vec::new(),
+            reverse_dependencies: self.reverse_dependencies.snapshot(),
             #[cfg(feature = "benchmark-internals")]
             benchmark_observation: self.benchmark_observation,
         }
@@ -348,8 +202,7 @@ impl GeometryGraph {
         self.curves.begin_undo_frame();
         self.surfaces.begin_undo_frame();
         self.curves_2d.begin_undo_frame();
-        self.undo_reverse_dependencies
-            .push(self.reverse_dependencies.clone());
+        self.reverse_dependencies.begin_undo_frame();
     }
 
     /// Inspect deterministic net changes without consuming the undo frame.
@@ -368,9 +221,7 @@ impl GeometryGraph {
             surfaces: self.surfaces.commit_undo_frame()?,
             curves_2d: self.curves_2d.commit_undo_frame()?,
         };
-        self.undo_reverse_dependencies
-            .pop()
-            .expect("geometry commit requires an active undo frame");
+        self.reverse_dependencies.commit_undo_frame();
         Ok(changes)
     }
 
@@ -379,10 +230,7 @@ impl GeometryGraph {
         self.curves_2d.rollback_undo_frame()?;
         self.surfaces.rollback_undo_frame()?;
         self.curves.rollback_undo_frame()?;
-        self.reverse_dependencies = self
-            .undo_reverse_dependencies
-            .pop()
-            .expect("geometry rollback requires an active undo frame");
+        self.reverse_dependencies.rollback_undo_frame();
         Ok(())
     }
 
@@ -741,6 +589,106 @@ impl GeometryGraph {
         (result, observation)
     }
 
+    /// Check what the innermost undo frame changed, for a graph that was
+    /// valid when the frame opened.
+    ///
+    /// Every node created or replaced in the frame, and every node that
+    /// depends on a replaced one, gets the checks of [`Self::validate`];
+    /// every removed node must have left the reverse index. A node outside
+    /// that set has the descriptor, the dependencies and the dependents it
+    /// had at frame entry, so the verdict is that of a complete validation,
+    /// at a cost in proportion to the changes. Without an open frame the
+    /// whole graph is checked.
+    pub fn validate_changes(&self) -> GeometryGraphResult<()> {
+        self.validate_changes_with_primary_node_observer(&mut || {})
+    }
+
+    /// [`Self::validate_changes`] with phase starts for benchmark ratchets.
+    #[cfg(feature = "benchmark-internals")]
+    #[doc(hidden)]
+    pub fn validate_changes_with_observation(
+        &self,
+    ) -> (GeometryGraphResult<()>, GraphValidationObservation) {
+        let mut observation = GraphValidationObservation {
+            validation_starts: 1,
+            primary_node_starts: 0,
+        };
+        let result = self.validate_changes_with_primary_node_observer(&mut || {
+            observation.primary_node_starts += 1;
+        });
+        (result, observation)
+    }
+
+    fn validate_changes_with_primary_node_observer(
+        &self,
+        observe_primary_node_start: &mut impl FnMut(),
+    ) -> GeometryGraphResult<()> {
+        let Ok(changes) = self.pending_undo_frame_changes() else {
+            return self.validate_with_primary_node_observer(observe_primary_node_start);
+        };
+        let mut nodes = Vec::new();
+        let mut seen = HashSet::new();
+        let mut replaced = Vec::new();
+        let changes = (changes.curves.iter())
+            .map(|change| (GeometryRef::Curve(change.handle()), change.kind()))
+            .chain(
+                (changes.surfaces.iter())
+                    .map(|change| (GeometryRef::Surface(change.handle()), change.kind())),
+            )
+            .chain(
+                (changes.curves_2d.iter())
+                    .map(|change| (GeometryRef::Curve2d(change.handle()), change.kind())),
+            );
+        for (geometry, kind) in changes {
+            match kind {
+                ArenaChangeKind::Created => {}
+                ArenaChangeKind::Modified => replaced.push(geometry),
+                ArenaChangeKind::Deleted => {
+                    if self.reverse_dependencies.key_count(geometry) != 0 {
+                        return Err(GeometryGraphError::ReverseDependencyMismatch { geometry });
+                    }
+                    continue;
+                }
+            }
+            if seen.insert(geometry) {
+                nodes.push(geometry);
+            }
+        }
+        while let Some(geometry) = replaced.pop() {
+            for &dependent in self.reverse_dependencies.dependents(geometry) {
+                if seen.insert(dependent) {
+                    nodes.push(dependent);
+                    replaced.push(dependent);
+                }
+            }
+        }
+        for &geometry in &nodes {
+            observe_primary_node_start();
+            self.validate_node(geometry)?;
+        }
+        for &geometry in &nodes {
+            self.validate_dependents(geometry)?;
+        }
+        // Edges a replaced or removed node gave up are gone from the index.
+        for (dependency, dependent) in self.reverse_dependencies.changed_edges() {
+            let depends = self.contains(dependent)
+                && self.direct_dependencies(dependent)?.contains(&dependency);
+            if depends != self.reverse_dependencies.has_edge(dependency, dependent) {
+                return Err(GeometryGraphError::ReverseDependencyMismatch {
+                    geometry: dependency,
+                });
+            }
+        }
+        for geometry in nodes {
+            if let GeometryRef::Curve(handle) = geometry
+                && let Some(descriptor) = self.curve(handle)
+            {
+                validate_curve_references(self, descriptor)?;
+            }
+        }
+        Ok(())
+    }
+
     fn validate_with_primary_node_observer(
         &self,
         observe_primary_node_start: &mut impl FnMut(),
@@ -750,34 +698,7 @@ impl GeometryGraph {
         }
         for geometry in self.geometry() {
             observe_primary_node_start();
-            if self.reverse_dependencies.key_count(geometry) != 1 {
-                return Err(GeometryGraphError::ReverseDependencyMismatch { geometry });
-            }
-            match geometry {
-                GeometryRef::Curve(h) => {
-                    validate_curve(self.curve(h).expect("iteration yields live nodes"))?
-                }
-                GeometryRef::Surface(h) => {
-                    validate_surface(self.surface(h).expect("iteration yields live nodes"))?
-                }
-                GeometryRef::Curve2d(h) => {
-                    validate_curve2d(self.curve2d(h).expect("iteration yields live nodes"))?
-                }
-            }
-            let dependencies = self.direct_dependencies(geometry)?;
-            self.validate_dependencies(&dependencies)?;
-            let _ = self.dependency_closure(geometry)?;
-            for dependency in dependencies {
-                if !self
-                    .reverse_dependencies
-                    .dependents(dependency)
-                    .contains(&geometry)
-                {
-                    return Err(GeometryGraphError::ReverseDependencyMismatch {
-                        geometry: dependency,
-                    });
-                }
-            }
+            self.validate_node(geometry)?;
         }
         for (geometry, _) in self.reverse_dependencies.iter() {
             if !self.contains(geometry) {
@@ -785,14 +706,47 @@ impl GeometryGraph {
             }
         }
         for geometry in self.geometry() {
-            for dependent in self.reverse_dependencies.dependents(geometry) {
-                if !self.direct_dependencies(*dependent)?.contains(&geometry) {
-                    return Err(GeometryGraphError::ReverseDependencyMismatch { geometry });
-                }
-            }
+            self.validate_dependents(geometry)?;
         }
         for (_, descriptor) in self.curves() {
             validate_curve_references(self, descriptor)?;
+        }
+        Ok(())
+    }
+
+    /// Descriptor, dependencies and reverse edges of one node.
+    fn validate_node(&self, geometry: GeometryRef) -> GeometryGraphResult<()> {
+        if self.reverse_dependencies.key_count(geometry) != 1 {
+            return Err(GeometryGraphError::ReverseDependencyMismatch { geometry });
+        }
+        match geometry {
+            GeometryRef::Curve(h) => validate_curve(self.curve(h).ok_or(stale(geometry))?)?,
+            GeometryRef::Surface(h) => validate_surface(self.surface(h).ok_or(stale(geometry))?)?,
+            GeometryRef::Curve2d(h) => validate_curve2d(self.curve2d(h).ok_or(stale(geometry))?)?,
+        }
+        let dependencies = self.direct_dependencies(geometry)?;
+        self.validate_dependencies(&dependencies)?;
+        let _ = self.dependency_closure(geometry)?;
+        for dependency in dependencies {
+            if !self
+                .reverse_dependencies
+                .dependents(dependency)
+                .contains(&geometry)
+            {
+                return Err(GeometryGraphError::ReverseDependencyMismatch {
+                    geometry: dependency,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Every node listed as depending on `geometry` does.
+    fn validate_dependents(&self, geometry: GeometryRef) -> GeometryGraphResult<()> {
+        for dependent in self.reverse_dependencies.dependents(geometry) {
+            if !self.direct_dependencies(*dependent)?.contains(&geometry) {
+                return Err(GeometryGraphError::ReverseDependencyMismatch { geometry });
+            }
         }
         Ok(())
     }
@@ -1839,9 +1793,7 @@ fn validate_curve2d(descriptor: &Curve2dDescriptor) -> GeometryGraphResult<()> {
 mod tests {
     use super::*;
     use kgeom::curve::Line;
-    #[cfg(feature = "benchmark-internals")]
     use kgeom::frame::Frame;
-    #[cfg(feature = "benchmark-internals")]
     use kgeom::surface::Plane;
     use kgeom::vec::Vec3;
 
@@ -1886,6 +1838,85 @@ mod tests {
 
         index.membership.remove(&(basis, first));
         assert_eq!(index.structure_mismatch(), Some(basis));
+    }
+
+    #[test]
+    fn undo_frames_restore_the_reverse_index_and_change_validation_agrees() {
+        // A fixed walk of inserts, replacements and removals over offset
+        // chains, inside nested frames; the reference is a copy of the graph
+        // taken at frame entry and the complete validation.
+        let contents = |graph: &GeometryGraph| {
+            let index = &graph.reverse_dependencies;
+            assert_eq!(index.structure_mismatch(), None);
+            let nodes: Vec<_> = (graph.surfaces())
+                .map(|(handle, node)| (handle, node.clone()))
+                .collect();
+            (
+                nodes,
+                format!("{:?}{:?}", index.entries, index.free_entries),
+            )
+        };
+        let mut graph = GeometryGraph::new();
+        let mut live = Vec::new();
+        for _ in 0..3 {
+            live.push(graph.insert_surface(Plane::new(Frame::world())).unwrap());
+        }
+        let mut state = 11_u32;
+        let mut walk = |graph: &mut GeometryGraph, live: &mut Vec<SurfaceHandle>| {
+            for _ in 0..30 {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let draw = (state >> 16) as usize;
+                let (at, basis) = (draw / 7 % live.len(), live[draw / 91 % live.len()]);
+                let offset = crate::OffsetSurfaceDescriptor::new(basis, 1.0 + draw as f64);
+                match draw % 7 {
+                    0..=2 => live.push(graph.insert_surface(offset).unwrap()),
+                    // Refused when it would close a cycle.
+                    3 | 4 => drop(graph.replace_surface(live[at], offset)),
+                    // Refused while something depends on it.
+                    _ => {
+                        if live.len() > 1 && graph.remove_surface(live[at]).is_ok() {
+                            live.remove(at);
+                        }
+                    }
+                }
+                graph.validate_changes().unwrap();
+                graph.validate().unwrap();
+            }
+        };
+        for _ in 0..12 {
+            let outer = (contents(&graph), live.clone());
+            graph.begin_undo_frame();
+            walk(&mut graph, &mut live);
+            let inner = (contents(&graph), live.clone());
+            graph.begin_undo_frame();
+            walk(&mut graph, &mut live);
+            graph.rollback_undo_frame().unwrap();
+            assert_eq!(contents(&graph), inner.0);
+            live = inner.1;
+            graph.begin_undo_frame();
+            walk(&mut graph, &mut live);
+            graph.commit_undo_frame().unwrap();
+            graph.rollback_undo_frame().unwrap();
+            assert_eq!(contents(&graph), outer.0);
+            live = outer.1;
+            walk(&mut graph, &mut live);
+        }
+    }
+
+    #[test]
+    fn change_validation_finds_a_reverse_edge_lost_in_the_frame() {
+        let mut graph = GeometryGraph::new();
+        let basis = graph.insert_surface(Plane::new(Frame::world())).unwrap();
+        graph.begin_undo_frame();
+        let offset = graph
+            .insert_surface(crate::OffsetSurfaceDescriptor::new(basis, 0.5))
+            .unwrap();
+        graph.validate_changes().unwrap();
+        let basis = GeometryRef::Surface(basis);
+        (graph.reverse_dependencies).remove_dependent(basis, GeometryRef::Surface(offset));
+        let lost = Err(GeometryGraphError::ReverseDependencyMismatch { geometry: basis });
+        assert_eq!(graph.validate_changes(), lost);
+        assert_eq!(graph.validate(), lost);
     }
 
     #[test]

@@ -10,12 +10,14 @@
 //! restores entity contents, handle generations, free-list order, and future
 //! allocations while discarding uncommitted budget usage.
 
+use crate::candidates::OrderedSet;
 use crate::entity::{
     BodyId, CurveId, EdgeId, EntityRef, FaceId, LoopId, PointId, Sense, SurfaceId, VertexId,
 };
 use crate::euler::{FinPcurvePair, Mef, Mekr, Mev, Mvfs};
 use crate::geom::{Curve2dGeom, CurveGeom, SurfaceGeom};
 use crate::graph_work::GraphQueryWork;
+use crate::index::IndexChange;
 use crate::store::{ArenaEntity, MutableEntity, Store};
 use crate::tolerance::EntityTolerance;
 use core::ops::Deref;
@@ -28,6 +30,7 @@ use kgraph::{
     Curve2dHandle, EvalBudgetProfile, EvalLimits, SurfaceHandle,
     TransmittedNurbsIntersectionCertificate, TransmittedPlaneIntersectionCertificate,
 };
+use std::collections::HashSet;
 
 /// Net kind of one committed entity mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,11 +573,12 @@ impl CommitPhaseObservation {
             geometry_graph_validation_starts: self.geometry_graph_validation_starts,
             geometry_graph_validation_primary_node_starts: self
                 .geometry_graph_validation_primary_node_starts,
-            candidate_index_clone_starts: self.index.clone_starts,
-            candidate_index_cloned_body_footprints: self.index.cloned_body_footprints,
-            candidate_index_cloned_body_order_entries: self.index.cloned_body_order_entries,
+            // A commit no longer clones the index or lists every body.
+            candidate_index_clone_starts: 0,
+            candidate_index_cloned_body_footprints: 0,
+            candidate_index_cloned_body_order_entries: 0,
             candidate_index_refresh_body_starts: self.index.refresh_body_starts,
-            candidate_index_body_order_refresh_entries: self.index.body_order_refresh_entries,
+            candidate_index_body_order_refresh_entries: 0,
             affected_root_selection_starts: self.index.affected_selection_starts,
             affected_root_selection_mutation_items: self.index.affected_selection_mutation_items,
             fast_body_check_starts: self.fast_body_check_starts,
@@ -936,16 +940,15 @@ impl<'a> Transaction<'a> {
             });
         }
 
-        let mut targets = Vec::with_capacity(requests.len());
+        let mut targets = HashSet::with_capacity(requests.len());
         let mut prepared = Vec::with_capacity(requests.len());
         let mut consumed: f64 = 0.0;
         for request in requests {
-            if targets.contains(&request.target) {
+            if !targets.insert(request.target) {
                 return Err(Error::InvalidGeometry {
                     reason: "tolerance growth batch contains a duplicate target",
                 });
             }
-            targets.push(request.target);
             Tolerances::default().entity_tolerance(request.requested)?;
             let previous = match request.target {
                 ToleranceGrowthTarget::Face(face) => self.store.get(face)?.tolerance,
@@ -1078,11 +1081,7 @@ impl<'a> Transaction<'a> {
         self.lineage.push(LineageEvent::Deleted {
             entity: EntityRef::Body(body),
         });
-        let point_in_use = self
-            .store
-            .iter::<crate::entity::Vertex>()
-            .any(|(_, vertex)| vertex.point == deleted.point);
-        if !point_in_use {
+        if !self.store.point_in_use(deleted.point)? {
             self.store.remove(deleted.point)?;
             self.lineage.push(LineageEvent::Deleted {
                 entity: EntityRef::Point(deleted.point),
@@ -1171,11 +1170,7 @@ impl<'a> Transaction<'a> {
         self.lineage.push(LineageEvent::Deleted {
             entity: EntityRef::Vertex(deleted.vertex),
         });
-        let point_in_use = self
-            .store
-            .iter::<crate::entity::Vertex>()
-            .any(|(_, vertex)| vertex.point == deleted.point);
-        if !point_in_use {
+        if !self.store.point_in_use(deleted.point)? {
             self.store.remove(deleted.point)?;
             self.lineage.push(LineageEvent::Deleted {
                 entity: EntityRef::Point(deleted.point),
@@ -1337,6 +1332,31 @@ impl<'a> Transaction<'a> {
         Ok(())
     }
 
+    /// Bodies a commit checks, each once: the expected results, the live
+    /// affected ones, and every body when nothing is known to be clean.
+    fn bodies_to_check(
+        &self,
+        roots: &[BodyId],
+        affected: &[BodyId],
+        validate_all: bool,
+    ) -> Vec<BodyId> {
+        let mut bodies = OrderedSet::new();
+        for &root in roots {
+            bodies.insert(root);
+        }
+        for &body in affected {
+            if self.store.contains(body) {
+                bodies.insert(body);
+            }
+        }
+        if validate_all {
+            for (body, _) in self.store.iter::<crate::entity::Body>() {
+                bodies.insert(body);
+            }
+        }
+        bodies.into_vec()
+    }
+
     /// Full-check every selected body and decide whether to commit atomically.
     ///
     /// This additive gate preserves [`Self::commit_checked`] as the Fast
@@ -1390,32 +1410,23 @@ impl<'a> Transaction<'a> {
         let validate_all = self.store.full_validation_required();
         #[cfg(feature = "benchmark-internals")]
         let mut phase_observation = CommitPhaseObservation::default();
-        #[cfg(feature = "benchmark-internals")]
-        let (candidate_index, refreshed_bodies) = if validate_all {
-            (
-                crate::index::StoreIndex::build(self.store),
-                self.store.count::<crate::entity::Body>(),
+        let change = if validate_all {
+            IndexChange::complete(self.store)
+        } else {
+            IndexChange::of_mutations(
+                self.store,
+                self.store.committed_index(),
+                &pending,
+                #[cfg(feature = "benchmark-internals")]
+                &mut phase_observation.index,
             )
-        } else {
-            let (candidate, refreshed, observation) =
-                crate::index::StoreIndex::candidate_with_benchmark_observation(
-                    self.store,
-                    self.store.committed_index(),
-                    &pending,
-                );
-            phase_observation.index = observation;
-            (candidate, refreshed)
         };
-        #[cfg(not(feature = "benchmark-internals"))]
-        let candidate_index = if validate_all {
-            crate::index::StoreIndex::build(self.store)
-        } else {
-            crate::index::StoreIndex::candidate(self.store, self.store.committed_index(), &pending)
-        };
-        candidate_index.debug_assert_full_rebuild_parity(self.store);
+        change.debug_assert_full_rebuild_parity(self.store.committed_index(), self.store);
+        #[cfg(feature = "benchmark-internals")]
+        let refreshed_bodies = change.rebuilt_bodies();
         #[cfg(feature = "benchmark-internals")]
         phase_observation.index.observe_affected_selection(&pending);
-        let affected = candidate_index.affected_bodies(self.store.committed_index(), &pending);
+        let affected = change.affected_bodies(self.store.committed_index(), &pending);
 
         #[cfg(feature = "benchmark-internals")]
         {
@@ -1425,30 +1436,13 @@ impl<'a> Transaction<'a> {
         }
         #[cfg(not(feature = "benchmark-internals"))]
         self.store.validate_geometry()?;
-        if candidate_index.ownership_fault_count() != 0 {
+        if change.ownership_fault_count() != 0 {
             return Err(Error::TopologyCheckFailed {
-                fault_count: candidate_index.ownership_fault_count(),
+                fault_count: change.ownership_fault_count(),
             });
         }
 
-        let mut checked = Vec::new();
-        for &body in bodies {
-            if !checked.contains(&body) {
-                checked.push(body);
-            }
-        }
-        for body in affected.iter().copied() {
-            if !checked.contains(&body) && self.store.contains(body) {
-                checked.push(body);
-            }
-        }
-        if validate_all {
-            for (body, _) in self.store.iter::<crate::entity::Body>() {
-                if !checked.contains(&body) {
-                    checked.push(body);
-                }
-            }
-        }
+        let checked = self.bodies_to_check(bodies, &affected, validate_all);
 
         let mut graph = GraphQueryWork::reserve(scope, child_ordinal).map_err(Error::from)?;
         let mut fast_reports = Vec::with_capacity(checked.len());
@@ -1511,7 +1505,7 @@ impl<'a> Transaction<'a> {
 
         let mutations = self.store.commit_transaction()?;
         debug_assert_eq!(mutations, pending);
-        self.store.install_committed_index(candidate_index);
+        self.store.install_index_change(change);
         #[cfg(feature = "benchmark-internals")]
         self.store
             .set_benchmark_observation(phase_observation.finish(
@@ -1613,33 +1607,26 @@ impl<'a> Transaction<'a> {
         let validate_all = self.store.full_validation_required();
         #[cfg(feature = "benchmark-internals")]
         let mut phase_observation = CommitPhaseObservation::default();
-        #[cfg(feature = "benchmark-internals")]
-        let (candidate_index, refreshed_bodies) = if validate_all {
-            (
-                crate::index::StoreIndex::build(self.store),
-                self.store.count::<crate::entity::Body>(),
+        let change = if validate_all {
+            IndexChange::complete(self.store)
+        } else {
+            IndexChange::of_mutations(
+                self.store,
+                self.store.committed_index(),
+                &pending,
+                #[cfg(feature = "benchmark-internals")]
+                &mut phase_observation.index,
             )
-        } else {
-            let (candidate, refreshed, observation) =
-                crate::index::StoreIndex::candidate_with_benchmark_observation(
-                    self.store,
-                    self.store.committed_index(),
-                    &pending,
-                );
-            phase_observation.index = observation;
-            (candidate, refreshed)
         };
-        #[cfg(not(feature = "benchmark-internals"))]
-        let candidate_index = if validate_all {
-            crate::index::StoreIndex::build(self.store)
-        } else {
-            crate::index::StoreIndex::candidate(self.store, self.store.committed_index(), &pending)
-        };
-        candidate_index.debug_assert_full_rebuild_parity(self.store);
+        change.debug_assert_full_rebuild_parity(self.store.committed_index(), self.store);
+        #[cfg(feature = "benchmark-internals")]
+        let refreshed_bodies = change.rebuilt_bodies();
         #[cfg(feature = "benchmark-internals")]
         phase_observation.index.observe_affected_selection(&pending);
-        let affected = candidate_index.affected_bodies(self.store.committed_index(), &pending);
-        let mut checked = Vec::new();
+        let affected = change.affected_bodies(self.store.committed_index(), &pending);
+        let targets = self.bodies_to_check(bodies, &affected, validate_all);
+        #[cfg(feature = "benchmark-internals")]
+        let mut checked = 0;
         let validation = (|| {
             #[cfg(feature = "benchmark-internals")]
             {
@@ -1649,12 +1636,12 @@ impl<'a> Transaction<'a> {
             }
             #[cfg(not(feature = "benchmark-internals"))]
             self.store.validate_geometry()?;
-            let mut fault_count = candidate_index.ownership_fault_count();
-            for &body in bodies {
-                if checked.contains(&body) {
-                    continue;
+            let mut fault_count = change.ownership_fault_count();
+            for &body in &targets {
+                #[cfg(feature = "benchmark-internals")]
+                {
+                    checked += 1;
                 }
-                checked.push(body);
                 let body_value = self.store.get(body)?;
                 #[cfg(feature = "benchmark-internals")]
                 {
@@ -1665,42 +1652,6 @@ impl<'a> Transaction<'a> {
                 )?
                 .faults
                 .len();
-            }
-            for body in affected.iter().copied() {
-                if checked.contains(&body) || !self.store.contains(body) {
-                    continue;
-                }
-                checked.push(body);
-                let body_value = self.store.get(body)?;
-                #[cfg(feature = "benchmark-internals")]
-                {
-                    phase_observation.fast_body_check_starts += 1;
-                }
-                fault_count += crate::check::check_body_fast_report_with_graph(
-                    self.store, body, body_value, graph,
-                )?
-                .faults
-                .len();
-            }
-            if validate_all {
-                for (body, _) in self.store.iter::<crate::entity::Body>() {
-                    if checked.contains(&body) {
-                        continue;
-                    }
-                    checked.push(body);
-                    #[cfg(feature = "benchmark-internals")]
-                    {
-                        phase_observation.fast_body_check_starts += 1;
-                    }
-                    fault_count += crate::check::check_body_fast_report_with_graph(
-                        self.store,
-                        body,
-                        self.store.get(body)?,
-                        graph,
-                    )?
-                    .faults
-                    .len();
-                }
             }
             if fault_count == 0 {
                 Ok(())
@@ -1717,7 +1668,7 @@ impl<'a> Transaction<'a> {
                     false,
                     &affected,
                     refreshed_bodies,
-                    checked.len(),
+                    checked,
                     pending.len(),
                 ));
             self.finished = true;
@@ -1725,7 +1676,7 @@ impl<'a> Transaction<'a> {
         }
         let mutations = self.store.commit_transaction()?;
         debug_assert_eq!(mutations, pending);
-        self.store.install_committed_index(candidate_index);
+        self.store.install_index_change(change);
         #[cfg(feature = "benchmark-internals")]
         self.store
             .set_benchmark_observation(phase_observation.finish(
@@ -1733,7 +1684,7 @@ impl<'a> Transaction<'a> {
                 true,
                 &affected,
                 refreshed_bodies,
-                checked.len(),
+                checked,
                 pending.len(),
             ));
         self.finished = true;

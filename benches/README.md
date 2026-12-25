@@ -137,14 +137,16 @@ four-row production-clean v2 ladder holds an unchanged `primitive_mix` at 4,
 `commit_checked(&[])` scope with zero edits, affected, refreshed, selected
 checker obligations, or mutations and commits successfully. Each row pins
 equal before/after store and installed-index snapshots plus exact repeat
-equality. Its boundary counters record one full graph-validation start with
-61/228/805/3,204 primary graph-node starts; one candidate-index clone with
-cloned body-footprint and body-order cardinalities equal to 4/16/64/256; zero
-candidate body refresh starts and zero body-order refresh entries; two
-affected-root selection starts examining zero mutation items; and zero Fast
-body-check starts. Only the four phase-tagged output digests change, to
-`0676a31e87fffd44`, `d10f885afb5a01e3`, `637877c5a5b47403`, and
-`19bf2dd8c1154f80`.
+equality. Its boundary counters record one graph-validation start with zero
+primary graph-node starts (a commit validates only the geometry that changed
+and its dependents); zero candidate-index clones, cloned body footprints and
+body-order entries (a commit installs a change against the committed index
+instead of copying it); zero candidate body refresh starts and zero
+body-order refresh entries; two affected-root selection starts examining
+zero mutation items; and zero Fast body-check starts. The `covered_path`
+label keeps its earlier name as the case identity. The four phase-tagged
+output digests are `483ff646092462a8`, `3c2fc212b2d024ac`,
+`84b7ababda4353a8`, and `c5d1a961b156a26b`.
 
 These counters measure invocation boundaries and collection/loop
 cardinalities, not elapsed work, and they do not isolate every graph-validation

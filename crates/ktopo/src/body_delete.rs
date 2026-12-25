@@ -17,9 +17,10 @@ use kcore::error::{Error, Result};
 use kgraph::GeometryRef;
 
 use crate::entity::{
-    BodyId, Curve2dId, CurveId, Edge, EdgeId, Face, FaceId, Fin, FinId, LoopId, PointId, RegionId,
-    ShellId, SurfaceId, Vertex, VertexId,
+    BodyId, Curve2dId, CurveId, EdgeId, FaceId, FinId, LoopId, PointId, RegionId, ShellId,
+    SurfaceId, VertexId,
 };
+use crate::index::Attachments;
 use crate::store::Store;
 
 /// Identities removed by one whole-body deletion.
@@ -207,25 +208,22 @@ struct LiveUses {
 }
 
 impl LiveUses {
-    fn scan(store: &Store) -> Self {
-        let mut live = Self::default();
-        for (_, face) in store.iter::<Face>() {
-            live.count(GeometryRef::Surface(face.surface), 1);
+    /// Uses left of the geometry `closures` are attached to, once their
+    /// topology is gone.
+    fn of(store: &Store, closures: &[Closure]) -> Result<Self> {
+        let mut wanted = Attachments::default();
+        for closure in closures {
+            let geometry = (closure.curves.order.iter().copied().map(GeometryRef::Curve))
+                .chain((closure.pcurves.order.iter().copied()).map(GeometryRef::Curve2d))
+                .chain((closure.surfaces.order.iter().copied()).map(GeometryRef::Surface));
+            wanted.geometry.extend(geometry);
+            wanted.points.extend(&closure.points.order);
         }
-        for (_, edge) in store.iter::<Edge>() {
-            if let Some(curve) = edge.curve {
-                live.count(GeometryRef::Curve(curve), 1);
-            }
-        }
-        for (_, fin) in store.iter::<Fin>() {
-            if let Some(pcurve) = fin.pcurve {
-                live.count(GeometryRef::Curve2d(pcurve.curve()), 1);
-            }
-        }
-        for (_, vertex) in store.iter::<Vertex>() {
-            live.count_point(vertex.point, 1);
-        }
-        live
+        let used = store.attached_among(&wanted)?;
+        Ok(Self {
+            geometry: used.geometry.into_iter().map(|used| (used, 1)).collect(),
+            points: used.points.into_iter().map(|used| (used, 1)).collect(),
+        })
     }
 
     fn count(&mut self, geometry: GeometryRef, by: isize) {
@@ -354,7 +352,7 @@ pub(crate) fn delete_bodies(store: &mut Store, bodies: &[BodyId]) -> Result<Vec<
         closure.remove_topology(store, body)?;
     }
     // What a later body of the batch uses is live until its turn.
-    let mut live = LiveUses::scan(store);
+    let mut live = LiveUses::of(store, &closures)?;
     for closure in &closures {
         closure.count_uses(&mut live, 1);
     }

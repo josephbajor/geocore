@@ -1198,10 +1198,10 @@
         "checked_bodies": 0,
         "mutations": 0,
         "geometry_graph_validation_starts": 1,
-        "geometry_graph_validation_primary_node_starts": 61,
-        "candidate_index_clone_starts": 1,
-        "candidate_index_cloned_body_footprints": 4,
-        "candidate_index_cloned_body_order_entries": 4,
+        "geometry_graph_validation_primary_node_starts": 0,
+        "candidate_index_clone_starts": 0,
+        "candidate_index_cloned_body_footprints": 0,
+        "candidate_index_cloned_body_order_entries": 0,
         "candidate_index_refresh_body_starts": 0,
         "candidate_index_body_order_refresh_entries": 0,
         "affected_root_selection_starts": 2,
@@ -1216,7 +1216,7 @@
         "store_unchanged": true,
         "index_unchanged": true,
         "repeat_deterministic": true,
-        "output_digest": "0676a31e87fffd44"
+        "output_digest": "483ff646092462a8"
       }
     },
     {
@@ -1248,10 +1248,10 @@
         "checked_bodies": 0,
         "mutations": 0,
         "geometry_graph_validation_starts": 1,
-        "geometry_graph_validation_primary_node_starts": 228,
-        "candidate_index_clone_starts": 1,
-        "candidate_index_cloned_body_footprints": 16,
-        "candidate_index_cloned_body_order_entries": 16,
+        "geometry_graph_validation_primary_node_starts": 0,
+        "candidate_index_clone_starts": 0,
+        "candidate_index_cloned_body_footprints": 0,
+        "candidate_index_cloned_body_order_entries": 0,
         "candidate_index_refresh_body_starts": 0,
         "candidate_index_body_order_refresh_entries": 0,
         "affected_root_selection_starts": 2,
@@ -1266,7 +1266,7 @@
         "store_unchanged": true,
         "index_unchanged": true,
         "repeat_deterministic": true,
-        "output_digest": "d10f885afb5a01e3"
+        "output_digest": "3c2fc212b2d024ac"
       }
     },
     {
@@ -1298,10 +1298,10 @@
         "checked_bodies": 0,
         "mutations": 0,
         "geometry_graph_validation_starts": 1,
-        "geometry_graph_validation_primary_node_starts": 805,
-        "candidate_index_clone_starts": 1,
-        "candidate_index_cloned_body_footprints": 64,
-        "candidate_index_cloned_body_order_entries": 64,
+        "geometry_graph_validation_primary_node_starts": 0,
+        "candidate_index_clone_starts": 0,
+        "candidate_index_cloned_body_footprints": 0,
+        "candidate_index_cloned_body_order_entries": 0,
         "candidate_index_refresh_body_starts": 0,
         "candidate_index_body_order_refresh_entries": 0,
         "affected_root_selection_starts": 2,
@@ -1316,7 +1316,7 @@
         "store_unchanged": true,
         "index_unchanged": true,
         "repeat_deterministic": true,
-        "output_digest": "637877c5a5b47403"
+        "output_digest": "84b7ababda4353a8"
       }
     },
     {
@@ -1348,10 +1348,10 @@
         "checked_bodies": 0,
         "mutations": 0,
         "geometry_graph_validation_starts": 1,
-        "geometry_graph_validation_primary_node_starts": 3204,
-        "candidate_index_clone_starts": 1,
-        "candidate_index_cloned_body_footprints": 256,
-        "candidate_index_cloned_body_order_entries": 256,
+        "geometry_graph_validation_primary_node_starts": 0,
+        "candidate_index_clone_starts": 0,
+        "candidate_index_cloned_body_footprints": 0,
+        "candidate_index_cloned_body_order_entries": 0,
         "candidate_index_refresh_body_starts": 0,
         "candidate_index_body_order_refresh_entries": 0,
         "affected_root_selection_starts": 2,
@@ -1366,7 +1366,7 @@
         "store_unchanged": true,
         "index_unchanged": true,
         "repeat_deterministic": true,
-        "output_digest": "19bf2dd8c1154f80"
+        "output_digest": "c5d1a961b156a26b"
       }
     },
     {

@@ -238,26 +238,26 @@ class BenchmarkBaselineTests(unittest.TestCase):
             4: (
                 "94a78b9a2c4ee0b3",
                 "940a2fb17674ba69",
-                61,
-                "0676a31e87fffd44",
+                0,
+                "483ff646092462a8",
             ),
             16: (
                 "5fc1edc7423181f4",
                 "76c1174d73fb5880",
-                228,
-                "d10f885afb5a01e3",
+                0,
+                "3c2fc212b2d024ac",
             ),
             64: (
                 "4bbf07cba16f69f6",
                 "dc200696664d93ad",
-                805,
-                "637877c5a5b47403",
+                0,
+                "84b7ababda4353a8",
             ),
             256: (
                 "55b8ac42b1da1110",
                 "3755ea7b5497afed",
-                3204,
-                "19bf2dd8c1154f80",
+                0,
+                "c5d1a961b156a26b",
             ),
         }
         self.assertTrue(
@@ -297,12 +297,12 @@ class BenchmarkBaselineTests(unittest.TestCase):
                 counters["geometry_graph_validation_primary_node_starts"],
                 graph_nodes,
             )
-            self.assertEqual(counters["candidate_index_clone_starts"], 1)
+            self.assertEqual(counters["candidate_index_clone_starts"], 0)
             self.assertEqual(
-                counters["candidate_index_cloned_body_footprints"], bodies
+                counters["candidate_index_cloned_body_footprints"], 0
             )
             self.assertEqual(
-                counters["candidate_index_cloned_body_order_entries"], bodies
+                counters["candidate_index_cloned_body_order_entries"], 0
             )
             self.assertEqual(counters["candidate_index_refresh_body_starts"], 0)
             self.assertEqual(

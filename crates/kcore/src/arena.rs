@@ -13,14 +13,17 @@
 //!   function of the insertion/removal history — never hash order.
 //!
 //! Copy-on-write undo frames provide rollback/partition savepoints without
-//! cloning an entire session. A frame snapshots allocator metadata and saves
-//! each pre-existing slot only on its first mutation; commit returns a
-//! deterministic net mutation list, while rollback restores entity contents,
-//! handle validity, free-list order, and subsequent allocation behavior.
+//! cloning an entire session. A frame saves each pre-existing slot on its
+//! first mutation and each free-list entry it consumes, so opening,
+//! committing and rolling back cost what changed, not what the arena holds.
+//! Commit returns a deterministic net mutation list, while rollback restores
+//! entity contents, handle validity, free-list order, and subsequent
+//! allocation behavior.
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
+use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
 
@@ -55,6 +58,13 @@ impl<T> fmt::Debug for Handle<T> {
         write!(f, "Handle({}v{})", self.index, self.generation)
     }
 }
+impl<T> Handle<T> {
+    /// Slot this handle names. Live handles ordered by slot are in
+    /// [`Arena::iter`] order.
+    pub fn slot_index(self) -> u32 {
+        self.index
+    }
+}
 
 #[derive(Clone)]
 struct Slot<T> {
@@ -62,12 +72,17 @@ struct Slot<T> {
     value: Option<T>,
 }
 
-#[derive(Clone)]
+/// Entry state of a rollback scope, kept as differences so that opening and
+/// closing a frame costs what changed inside it, not what the arena holds.
 struct UndoFrame<T> {
     slots_len: usize,
-    free: Vec<u32>,
     live: usize,
-    originals: Vec<(u32, Slot<T>)>,
+    /// Leading entries of the free list that are still those of frame entry.
+    free_kept: usize,
+    /// Entry free-list entries popped since, in the order popped.
+    free_popped: Vec<u32>,
+    /// Entry contents of the pre-existing slots changed since.
+    originals: BTreeMap<u32, Slot<T>>,
 }
 
 /// Net kind of one arena mutation committed from an undo frame.
@@ -185,20 +200,14 @@ impl<T> Arena<T> {
 
 impl<T: Clone> Arena<T> {
     fn record_slot(&mut self, index: u32) {
-        if self.undo.is_empty() {
-            return;
-        }
-        let original = self.slots[index as usize].clone();
+        let current = &self.slots[index as usize];
         for frame in &mut self.undo {
-            if index as usize >= frame.slots_len
-                || frame
+            if (index as usize) < frame.slots_len {
+                frame
                     .originals
-                    .iter()
-                    .any(|(recorded, _)| *recorded == index)
-            {
-                continue;
+                    .entry(index)
+                    .or_insert_with(|| current.clone());
             }
-            frame.originals.push((index, original.clone()));
         }
     }
 
@@ -206,6 +215,12 @@ impl<T: Clone> Arena<T> {
     pub fn insert(&mut self, value: T) -> Handle<T> {
         self.live += 1;
         if let Some(index) = self.free.pop() {
+            for frame in &mut self.undo {
+                if self.free.len() < frame.free_kept {
+                    frame.free_kept = self.free.len();
+                    frame.free_popped.push(index);
+                }
+            }
             self.record_slot(index);
             let slot = &mut self.slots[index as usize];
             debug_assert!(slot.value.is_none());
@@ -261,17 +276,16 @@ impl<T: Clone> Arena<T> {
     pub fn begin_undo_frame(&mut self) {
         self.undo.push(UndoFrame {
             slots_len: self.slots.len(),
-            free: self.free.clone(),
             live: self.live,
-            originals: Vec::new(),
+            free_kept: self.free.len(),
+            free_popped: Vec::new(),
+            originals: BTreeMap::new(),
         });
     }
 
     fn undo_frame_changes(&self, frame: &UndoFrame<T>) -> Vec<ArenaChange<T>> {
-        let mut originals: Vec<_> = frame.originals.iter().collect();
-        originals.sort_by_key(|(index, _)| *index);
         let mut changes = Vec::new();
-        for &(index, ref original) in originals {
+        for (&index, original) in &frame.originals {
             let current = &self.slots[index as usize];
             match (original.value.is_some(), current.value.is_some()) {
                 (true, true) if original.generation == current.generation => {
@@ -359,7 +373,8 @@ impl<T: Clone> Arena<T> {
         for (index, slot) in frame.originals {
             self.slots[index as usize] = slot;
         }
-        self.free = frame.free;
+        self.free.truncate(frame.free_kept);
+        self.free.extend(frame.free_popped.into_iter().rev());
         self.live = frame.live;
         Ok(())
     }
@@ -540,6 +555,56 @@ mod tests {
         assert_eq!(arena.get(value), Some(&4));
         arena.rollback_undo_frame().unwrap();
         assert_eq!(arena.get(value), Some(&1));
+    }
+
+    #[test]
+    fn rollback_restores_the_free_list_through_nested_reuse() {
+        // Against a snapshot taken at frame entry, over a fixed walk of
+        // inserts and removals that dips below and refills the free list.
+        let mut arena = Arena::new();
+        let mut live: Vec<_> = (0..12).map(|i| arena.insert(i)).collect();
+        for at in [9, 2, 5, 0] {
+            arena.remove(live.remove(at)).unwrap();
+        }
+        let mut state = 7_u32;
+        let mut walk = |arena: &mut Arena<i32>, live: &mut Vec<Handle<i32>>| {
+            for _ in 0..40 {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let draw = (state >> 16) as usize;
+                if draw % 5 < 2 || live.is_empty() {
+                    live.push(arena.insert(draw as i32));
+                } else if draw % 5 == 2 {
+                    *arena.get_mut(live[draw % live.len()]).unwrap() += 1;
+                } else {
+                    let at = draw % live.len();
+                    arena.remove(live.swap_remove(at)).unwrap();
+                }
+            }
+        };
+        let same = |a: &Arena<i32>, b: &Arena<i32>| {
+            let slots = |x: &Arena<i32>| -> Vec<_> {
+                x.slots.iter().map(|s| (s.generation, s.value)).collect()
+            };
+            slots(a) == slots(b) && a.free == b.free && a.live == b.live
+        };
+        for _ in 0..25 {
+            let outer = (arena.clone(), live.clone());
+            arena.begin_undo_frame();
+            walk(&mut arena, &mut live);
+            let inner = (arena.clone(), live.clone());
+            arena.begin_undo_frame();
+            walk(&mut arena, &mut live);
+            arena.rollback_undo_frame().unwrap();
+            assert!(same(&arena, &inner.0));
+            live = inner.1;
+            arena.begin_undo_frame();
+            walk(&mut arena, &mut live);
+            arena.commit_undo_frame().unwrap();
+            arena.rollback_undo_frame().unwrap();
+            assert!(same(&arena, &outer.0));
+            live = outer.1;
+            walk(&mut arena, &mut live);
+        }
     }
 
     #[test]

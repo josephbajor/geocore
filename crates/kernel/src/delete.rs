@@ -3,8 +3,10 @@
 //! A modeling history consumes bodies: tools are subtracted, intermediates
 //! are replaced by results. Deletion removes one body with its complete
 //! topology and the geometry that only it used, in one checked transaction.
-//! Each transaction costs in proportion to the part, so a caller with many
-//! bodies to drop names them in one [`DeleteBodiesRequest`].
+//! What else uses that geometry is asked of the ownership index, so the cost
+//! follows the deleted bodies and not the part. A caller with many bodies to
+//! drop still names them in one [`DeleteBodiesRequest`]: one transaction, one
+//! check.
 
 use std::collections::HashSet;
 

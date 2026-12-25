@@ -5,7 +5,14 @@
 //! invariants may have changed. Building an index also audits the global
 //! ownership closure: every live non-body topology entity must be reachable
 //! from exactly one live body. Geometry may be shared by any number of bodies.
+//!
+//! A commit does not copy the index. It walks the bodies its mutations touch
+//! into an [`IndexChange`], validates against the committed index seen
+//! through that change, and installs the change once nothing can fail any
+//! more; until then the committed index is untouched, so a rejected
+//! transaction has nothing to restore.
 
+use crate::candidates::OrderedSet;
 use crate::entity::{
     Body, BodyId, Curve2dId, CurveId, Edge, EdgeId, EntityRef, Face, FaceId, Fin, FinId, Loop,
     LoopId, PointId, Region, RegionId, Shell, ShellId, SurfaceId, Vertex, VertexId,
@@ -14,7 +21,7 @@ use crate::store::{Entity, Store};
 use crate::transaction::Mutation;
 use kcore::arena::Handle;
 use kgraph::{GeometryGraph, GeometryRef};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Snapshot of body ownership and shared geometry dependencies for one Store
 /// state. Values preserve deterministic body slot order even though lookup is
@@ -48,19 +55,49 @@ pub(crate) struct StoreIndex {
     points: HashMap<PointId, Vec<BodyId>>,
     pcurves: HashMap<Curve2dId, Vec<BodyId>>,
     footprints: HashMap<BodyId, BodyFootprint>,
-    body_order: Vec<BodyId>,
-    body_ranks: HashMap<BodyId, usize>,
     ownership_fault_count: usize,
+}
+
+/// What a transaction's mutations do to the committed index: the footprints
+/// of the bodies in `replaced` give way to those in `rebuilt`.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexChange {
+    replaced: Replaced,
+    rebuilt: StoreIndex,
+}
+
+/// Bodies whose committed footprints an [`IndexChange`] drops.
+#[derive(Debug, Clone)]
+enum Replaced {
+    /// The committed index is not to be trusted: rebuilt from the store.
+    All,
+    /// These, live or deleted.
+    Bodies(Vec<BodyId>),
+}
+
+/// Owners outside the bodies being walked.
+#[derive(Clone, Copy)]
+struct Others<'a> {
+    committed: Option<(&'a StoreIndex, &'a HashSet<BodyId>)>,
+}
+
+impl Others<'_> {
+    /// Owner of `handle` among the bodies that keep their footprints.
+    fn owner<T>(
+        self,
+        map: fn(&StoreIndex) -> &HashMap<Handle<T>, BodyId>,
+        handle: Handle<T>,
+    ) -> Option<BodyId> {
+        let (committed, replaced) = self.committed?;
+        let owner = map(committed).get(&handle).copied()?;
+        (!replaced.contains(&owner)).then_some(owner)
+    }
 }
 
 #[cfg(feature = "benchmark-internals")]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CandidateIndexObservation {
-    pub(crate) clone_starts: usize,
-    pub(crate) cloned_body_footprints: usize,
-    pub(crate) cloned_body_order_entries: usize,
     pub(crate) refresh_body_starts: usize,
-    pub(crate) body_order_refresh_entries: usize,
     pub(crate) affected_selection_starts: usize,
     pub(crate) affected_selection_mutation_items: usize,
 }
@@ -79,9 +116,8 @@ impl StoreIndex {
     /// still selected and the body checker can report the actual fault.
     pub(crate) fn build(store: &Store) -> Self {
         let mut index = Self::default();
-        index.set_body_order(store);
         for (body_id, body) in store.iter::<Body>() {
-            index.rebuild_body(store, body_id, body);
+            index.rebuild_body(store, body_id, body, Others { committed: None });
         }
 
         index.ownership_fault_count += unclaimed::<Region>(store, &index.regions)
@@ -94,153 +130,68 @@ impl StoreIndex {
         index
     }
 
-    pub(crate) fn ownership_fault_count(&self) -> usize {
-        self.ownership_fault_count
+    /// Put `change` into effect. Costs what the change holds, except that a
+    /// complete rebuild replaces the index.
+    pub(crate) fn install(&mut self, change: IndexChange) {
+        let IndexChange { replaced, rebuilt } = change;
+        let Replaced::Bodies(bodies) = replaced else {
+            *self = rebuilt;
+            return;
+        };
+        for body in bodies {
+            self.remove_body(body);
+        }
+        self.regions.extend(rebuilt.regions);
+        self.shells.extend(rebuilt.shells);
+        self.faces.extend(rebuilt.faces);
+        self.loops.extend(rebuilt.loops);
+        self.fins.extend(rebuilt.fins);
+        self.edges.extend(rebuilt.edges);
+        self.vertices.extend(rebuilt.vertices);
+        merge_dependencies(&mut self.curves, rebuilt.curves);
+        merge_dependencies(&mut self.surfaces, rebuilt.surfaces);
+        merge_dependencies(&mut self.points, rebuilt.points);
+        merge_dependencies(&mut self.pcurves, rebuilt.pcurves);
+        self.footprints.extend(rebuilt.footprints);
+        self.ownership_fault_count = rebuilt.ownership_fault_count;
     }
 
-    /// Bodies affected by the supplied raw mutations, in mutation order with
-    /// old owners/dependents before new ones and duplicates removed.
-    pub(crate) fn affected_bodies(&self, previous: &Self, mutations: &[Mutation]) -> Vec<BodyId> {
-        let mut bodies = Vec::new();
-        for mutation in mutations {
-            match mutation.entity {
-                EntityRef::Body(body) => push_body(&mut bodies, body),
-                EntityRef::Region(region) => {
-                    push_optional(&mut bodies, previous.regions.get(&region).copied());
-                    push_optional(&mut bodies, self.regions.get(&region).copied());
-                }
-                EntityRef::Shell(shell) => {
-                    push_optional(&mut bodies, previous.shells.get(&shell).copied());
-                    push_optional(&mut bodies, self.shells.get(&shell).copied());
-                }
-                EntityRef::Face(face) => {
-                    push_optional(&mut bodies, previous.faces.get(&face).copied());
-                    push_optional(&mut bodies, self.faces.get(&face).copied());
-                }
-                EntityRef::Loop(loop_) => {
-                    push_optional(&mut bodies, previous.loops.get(&loop_).copied());
-                    push_optional(&mut bodies, self.loops.get(&loop_).copied());
-                }
-                EntityRef::Fin(fin) => {
-                    push_optional(&mut bodies, previous.fins.get(&fin).copied());
-                    push_optional(&mut bodies, self.fins.get(&fin).copied());
-                }
-                EntityRef::Edge(edge) => {
-                    push_optional(&mut bodies, previous.edges.get(&edge).copied());
-                    push_optional(&mut bodies, self.edges.get(&edge).copied());
-                }
-                EntityRef::Vertex(vertex) => {
-                    push_optional(&mut bodies, previous.vertices.get(&vertex).copied());
-                    push_optional(&mut bodies, self.vertices.get(&vertex).copied());
-                }
-                EntityRef::Curve(curve) => {
-                    push_dependencies(&mut bodies, previous.curves.get(&curve));
-                    push_dependencies(&mut bodies, self.curves.get(&curve));
-                }
-                EntityRef::Surface(surface) => {
-                    push_dependencies(&mut bodies, previous.surfaces.get(&surface));
-                    push_dependencies(&mut bodies, self.surfaces.get(&surface));
-                }
-                EntityRef::Point(point) => {
-                    push_dependencies(&mut bodies, previous.points.get(&point));
-                    push_dependencies(&mut bodies, self.points.get(&point));
-                }
-                EntityRef::Curve2d(pcurve) => {
-                    push_dependencies(&mut bodies, previous.pcurves.get(&pcurve));
-                    push_dependencies(&mut bodies, self.pcurves.get(&pcurve));
-                }
+    /// Append the owner or the dependents of `entity` to `bodies`.
+    fn select(&self, entity: EntityRef, bodies: &mut OrderedSet<BodyId>) {
+        fn owner<T>(
+            owners: &HashMap<Handle<T>, BodyId>,
+            handle: Handle<T>,
+            bodies: &mut OrderedSet<BodyId>,
+        ) {
+            if let Some(&body) = owners.get(&handle) {
+                bodies.insert(body);
             }
         }
-        bodies
-    }
-
-    /// Incrementally replace only body footprints implicated by the pending
-    /// mutations. The committed index is assumed ownership-clean; callers use
-    /// [`Self::build`] after topology-internal out-of-transaction mutation.
-    #[cfg(not(feature = "benchmark-internals"))]
-    pub(crate) fn candidate(store: &Store, previous: &Self, mutations: &[Mutation]) -> Self {
-        Self::candidate_with_stats(store, previous, mutations).0
-    }
-
-    #[cfg(any(not(feature = "benchmark-internals"), test))]
-    pub(crate) fn candidate_with_stats(
-        store: &Store,
-        previous: &Self,
-        mutations: &[Mutation],
-    ) -> (Self, usize) {
-        #[cfg(feature = "benchmark-internals")]
-        {
-            Self::candidate_impl(store, previous, mutations, None)
-        }
-        #[cfg(not(feature = "benchmark-internals"))]
-        {
-            Self::candidate_impl(store, previous, mutations)
-        }
-    }
-
-    #[cfg(feature = "benchmark-internals")]
-    pub(crate) fn candidate_with_benchmark_observation(
-        store: &Store,
-        previous: &Self,
-        mutations: &[Mutation],
-    ) -> (Self, usize, CandidateIndexObservation) {
-        let mut observation = CandidateIndexObservation::default();
-        let (candidate, refreshed_bodies) =
-            Self::candidate_impl(store, previous, mutations, Some(&mut observation));
-        (candidate, refreshed_bodies, observation)
-    }
-
-    fn candidate_impl(
-        store: &Store,
-        previous: &Self,
-        mutations: &[Mutation],
-        #[cfg(feature = "benchmark-internals")] mut observation: Option<
-            &mut CandidateIndexObservation,
-        >,
-    ) -> (Self, usize) {
-        #[cfg(feature = "benchmark-internals")]
-        if let Some(observation) = observation.as_deref_mut() {
-            observation.observe_affected_selection(mutations);
-            observation.clone_starts += 1;
-            observation.cloned_body_footprints += previous.footprints.len();
-            observation.cloned_body_order_entries += previous.body_order.len();
-        }
-        let affected = previous.affected_bodies(previous, mutations);
-        let mut candidate = previous.clone();
-        candidate.ownership_fault_count = 0;
-        if affected.is_empty() {
-            candidate.audit_mutated_topology(store, mutations, &[]);
-            return (candidate, 0);
-        }
-
-        candidate.set_body_order(store);
-        #[cfg(feature = "benchmark-internals")]
-        if let Some(observation) = observation.as_deref_mut() {
-            observation.body_order_refresh_entries += candidate.body_order.len();
-        }
-
-        let mut removed = Vec::new();
-        for &body in &affected {
-            if let Some(footprint) = candidate.remove_body(body) {
-                removed.push(footprint);
+        fn dependents<T>(
+            dependencies: &HashMap<Handle<T>, Vec<BodyId>>,
+            handle: Handle<T>,
+            bodies: &mut OrderedSet<BodyId>,
+        ) {
+            for &body in dependencies.get(&handle).into_iter().flatten() {
+                bodies.insert(body);
             }
         }
-        let body_order = candidate.body_order.clone();
-        let mut rebuilt_bodies = 0usize;
-        for body_id in body_order {
-            if affected.contains(&body_id)
-                && let Ok(body) = store.get(body_id)
-            {
-                #[cfg(feature = "benchmark-internals")]
-                if let Some(observation) = observation.as_deref_mut() {
-                    observation.refresh_body_starts += 1;
-                }
-                candidate.rebuild_body(store, body_id, body);
-                rebuilt_bodies += 1;
+        match entity {
+            EntityRef::Body(body) => {
+                bodies.insert(body);
             }
+            EntityRef::Region(handle) => owner(&self.regions, handle, bodies),
+            EntityRef::Shell(handle) => owner(&self.shells, handle, bodies),
+            EntityRef::Face(handle) => owner(&self.faces, handle, bodies),
+            EntityRef::Loop(handle) => owner(&self.loops, handle, bodies),
+            EntityRef::Fin(handle) => owner(&self.fins, handle, bodies),
+            EntityRef::Edge(handle) => owner(&self.edges, handle, bodies),
+            EntityRef::Vertex(handle) => owner(&self.vertices, handle, bodies),
+            EntityRef::Curve(handle) => dependents(&self.curves, handle, bodies),
+            EntityRef::Surface(handle) => dependents(&self.surfaces, handle, bodies),
+            EntityRef::Point(handle) => dependents(&self.points, handle, bodies),
+            EntityRef::Curve2d(handle) => dependents(&self.pcurves, handle, bodies),
         }
-        candidate.audit_mutated_topology(store, mutations, &removed);
-        (candidate, rebuilt_bodies)
     }
 
     #[cfg(feature = "benchmark-internals")]
@@ -280,8 +231,8 @@ impl StoreIndex {
         let pcurve_ordinals = ordinals::<Curve2dGeom>(store);
         let mut digest = crate::benchmark::StableHasher::new();
         digest.write_tag(0x51);
-        digest.write_count(self.body_order.len());
-        for &body in &self.body_order {
+        digest.write_count(store.count::<Body>());
+        for (body, _) in store.iter::<Body>() {
             digest.write_ordinal(body_ordinals.get(&body).copied());
             if let Some(footprint) = self.footprints.get(&body) {
                 digest.write_tag(1);
@@ -302,7 +253,7 @@ impl StoreIndex {
         }
         digest.write_count(self.ownership_fault_count);
         crate::benchmark::IndexSnapshot {
-            bodies: self.body_order.len(),
+            bodies: self.footprints.len(),
             ownership_entries: self.regions.len()
                 + self.shells.len()
                 + self.faces.len()
@@ -311,9 +262,8 @@ impl StoreIndex {
                 + self.edges.len()
                 + self.vertices.len(),
             dependency_entries: self
-                .body_order
-                .iter()
-                .filter_map(|body| self.footprints.get(body))
+                .footprints
+                .values()
                 .map(|footprint| {
                     footprint.curves.len()
                         + footprint.surfaces.len()
@@ -326,37 +276,12 @@ impl StoreIndex {
         }
     }
 
-    /// Debug/test oracle: clean incremental candidates must equal a full
-    /// deterministic rebuild; invalid candidates must at least agree that the
-    /// ownership closure is not valid.
-    pub(crate) fn debug_assert_full_rebuild_parity(&self, _store: &Store) {
-        #[cfg(debug_assertions)]
-        {
-            let rebuilt = Self::build(_store);
-            debug_assert_eq!(
-                self.ownership_fault_count == 0,
-                rebuilt.ownership_fault_count == 0,
-                "incremental and full ownership audits disagree"
-            );
-            if self.ownership_fault_count == 0 {
-                debug_assert_eq!(self, &rebuilt);
-            }
-        }
-    }
-
-    fn set_body_order(&mut self, store: &Store) {
-        self.body_order = store.iter::<Body>().map(|(body, _)| body).collect();
-        self.body_ranks.clear();
-        for (rank, &body) in self.body_order.iter().enumerate() {
-            self.body_ranks.insert(body, rank);
-        }
-    }
-
-    fn rebuild_body(&mut self, store: &Store, body_id: BodyId, body: &Body) {
+    fn rebuild_body(&mut self, store: &Store, body_id: BodyId, body: &Body, others: Others<'_>) {
         let mut footprint = BodyFootprint::default();
         for &region_id in &body.regions {
             if !claim(
                 &mut self.regions,
+                others.owner(|index| &index.regions, region_id),
                 region_id,
                 body_id,
                 &mut self.ownership_fault_count,
@@ -368,7 +293,7 @@ impl StoreIndex {
                 continue;
             };
             for &shell_id in &region.shells {
-                self.walk_shell(store, body_id, shell_id, &mut footprint);
+                self.walk_shell(store, body_id, shell_id, others, &mut footprint);
             }
         }
         self.footprints.insert(body_id, footprint);
@@ -390,58 +315,17 @@ impl StoreIndex {
         Some(footprint)
     }
 
-    fn audit_mutated_topology(
-        &mut self,
-        store: &Store,
-        mutations: &[Mutation],
-        removed: &[BodyFootprint],
-    ) {
-        let mut unowned = Vec::new();
-        for footprint in removed {
-            collect_live_unowned(store, &self.regions, &footprint.regions, &mut unowned);
-            collect_live_unowned(store, &self.shells, &footprint.shells, &mut unowned);
-            collect_live_unowned(store, &self.faces, &footprint.faces, &mut unowned);
-            collect_live_unowned(store, &self.loops, &footprint.loops, &mut unowned);
-            collect_live_unowned(store, &self.fins, &footprint.fins, &mut unowned);
-            collect_live_unowned(store, &self.edges, &footprint.edges, &mut unowned);
-            collect_live_unowned(store, &self.vertices, &footprint.vertices, &mut unowned);
-        }
-        for mutation in mutations {
-            if self.live_unowned_topology(store, mutation.entity)
-                && !unowned.contains(&mutation.entity)
-            {
-                unowned.push(mutation.entity);
-            }
-        }
-        self.ownership_fault_count += unowned.len();
-    }
-
-    fn live_unowned_topology(&self, store: &Store, entity: EntityRef) -> bool {
-        match entity {
-            EntityRef::Region(id) => store.contains(id) && !self.regions.contains_key(&id),
-            EntityRef::Shell(id) => store.contains(id) && !self.shells.contains_key(&id),
-            EntityRef::Face(id) => store.contains(id) && !self.faces.contains_key(&id),
-            EntityRef::Loop(id) => store.contains(id) && !self.loops.contains_key(&id),
-            EntityRef::Fin(id) => store.contains(id) && !self.fins.contains_key(&id),
-            EntityRef::Edge(id) => store.contains(id) && !self.edges.contains_key(&id),
-            EntityRef::Vertex(id) => store.contains(id) && !self.vertices.contains_key(&id),
-            EntityRef::Body(_)
-            | EntityRef::Curve(_)
-            | EntityRef::Surface(_)
-            | EntityRef::Point(_)
-            | EntityRef::Curve2d(_) => false,
-        }
-    }
-
     fn walk_shell(
         &mut self,
         store: &Store,
         body: BodyId,
         shell_id: ShellId,
+        others: Others<'_>,
         footprint: &mut BodyFootprint,
     ) {
         if !claim(
             &mut self.shells,
+            others.owner(|index| &index.shells, shell_id),
             shell_id,
             body,
             &mut self.ownership_fault_count,
@@ -453,13 +337,13 @@ impl StoreIndex {
             return;
         };
         for &face_id in &shell.faces {
-            self.walk_face(store, body, face_id, footprint);
+            self.walk_face(store, body, face_id, others, footprint);
         }
         for &edge_id in &shell.edges {
-            self.walk_edge(store, body, edge_id, footprint);
+            self.walk_edge(store, body, edge_id, others, footprint);
         }
         if let Some(vertex_id) = shell.vertex {
-            self.walk_vertex(store, body, vertex_id, footprint);
+            self.walk_vertex(store, body, vertex_id, others, footprint);
         }
     }
 
@@ -468,10 +352,12 @@ impl StoreIndex {
         store: &Store,
         body: BodyId,
         face_id: FaceId,
+        others: Others<'_>,
         footprint: &mut BodyFootprint,
     ) {
         if !claim(
             &mut self.faces,
+            others.owner(|index| &index.faces, face_id),
             face_id,
             body,
             &mut self.ownership_fault_count,
@@ -489,7 +375,7 @@ impl StoreIndex {
             footprint,
         );
         for &loop_id in &face.loops {
-            self.walk_loop(store, body, loop_id, footprint);
+            self.walk_loop(store, body, loop_id, others, footprint);
         }
     }
 
@@ -498,10 +384,12 @@ impl StoreIndex {
         store: &Store,
         body: BodyId,
         loop_id: LoopId,
+        others: Others<'_>,
         footprint: &mut BodyFootprint,
     ) {
         if !claim(
             &mut self.loops,
+            others.owner(|index| &index.loops, loop_id),
             loop_id,
             body,
             &mut self.ownership_fault_count,
@@ -515,6 +403,7 @@ impl StoreIndex {
         for &fin_id in &loop_.fins {
             if !claim(
                 &mut self.fins,
+                others.owner(|index| &index.fins, fin_id),
                 fin_id,
                 body,
                 &mut self.ownership_fault_count,
@@ -531,7 +420,7 @@ impl StoreIndex {
                         footprint,
                     );
                 }
-                self.walk_edge(store, body, fin.edge, footprint);
+                self.walk_edge(store, body, fin.edge, others, footprint);
             }
         }
     }
@@ -541,10 +430,12 @@ impl StoreIndex {
         store: &Store,
         body: BodyId,
         edge_id: EdgeId,
+        others: Others<'_>,
         footprint: &mut BodyFootprint,
     ) {
         if !claim(
             &mut self.edges,
+            others.owner(|index| &index.edges, edge_id),
             edge_id,
             body,
             &mut self.ownership_fault_count,
@@ -564,7 +455,7 @@ impl StoreIndex {
             );
         }
         for vertex_id in edge.vertices.into_iter().flatten() {
-            self.walk_vertex(store, body, vertex_id, footprint);
+            self.walk_vertex(store, body, vertex_id, others, footprint);
         }
     }
 
@@ -573,10 +464,12 @@ impl StoreIndex {
         store: &Store,
         body: BodyId,
         vertex_id: VertexId,
+        others: Others<'_>,
         footprint: &mut BodyFootprint,
     ) {
         if !claim(
             &mut self.vertices,
+            others.owner(|index| &index.vertices, vertex_id),
             vertex_id,
             body,
             &mut self.ownership_fault_count,
@@ -585,13 +478,7 @@ impl StoreIndex {
         }
         footprint.vertices.push(vertex_id);
         if let Ok(vertex) = store.get(vertex_id) {
-            add_dependency(
-                &mut self.points,
-                &mut footprint.points,
-                vertex.point,
-                body,
-                &self.body_ranks,
-            );
+            add_dependency(&mut self.points, &mut footprint.points, vertex.point, body);
         }
     }
 
@@ -614,27 +501,15 @@ impl StoreIndex {
         };
         for geometry in closure {
             match geometry {
-                GeometryRef::Curve(handle) => add_dependency(
-                    &mut self.curves,
-                    &mut footprint.curves,
-                    handle,
-                    body,
-                    &self.body_ranks,
-                ),
-                GeometryRef::Surface(handle) => add_dependency(
-                    &mut self.surfaces,
-                    &mut footprint.surfaces,
-                    handle,
-                    body,
-                    &self.body_ranks,
-                ),
-                GeometryRef::Curve2d(handle) => add_dependency(
-                    &mut self.pcurves,
-                    &mut footprint.pcurves,
-                    handle,
-                    body,
-                    &self.body_ranks,
-                ),
+                GeometryRef::Curve(handle) => {
+                    add_dependency(&mut self.curves, &mut footprint.curves, handle, body)
+                }
+                GeometryRef::Surface(handle) => {
+                    add_dependency(&mut self.surfaces, &mut footprint.surfaces, handle, body)
+                }
+                GeometryRef::Curve2d(handle) => {
+                    add_dependency(&mut self.pcurves, &mut footprint.pcurves, handle, body)
+                }
             }
         }
     }
@@ -642,12 +517,13 @@ impl StoreIndex {
 
 fn claim<T>(
     claims: &mut HashMap<Handle<T>, BodyId>,
+    elsewhere: Option<BodyId>,
     handle: Handle<T>,
     body: BodyId,
     faults: &mut usize,
 ) -> bool {
-    if let Some(owner) = claims.get(&handle) {
-        if *owner != body {
+    if let Some(owner) = claims.get(&handle).copied().or(elsewhere) {
+        if owner != body {
             *faults += 1;
         }
         return false;
@@ -656,24 +532,30 @@ fn claim<T>(
     true
 }
 
+/// Bodies are walked one after another in slot order, so a body that already
+/// depends on `handle` is the last one listed, and its footprint has it.
 fn add_dependency<T>(
     dependencies: &mut HashMap<Handle<T>, Vec<BodyId>>,
     footprint: &mut Vec<Handle<T>>,
     handle: Handle<T>,
     body: BodyId,
-    body_ranks: &HashMap<BodyId, usize>,
 ) {
     let bodies = dependencies.entry(handle).or_default();
-    if !bodies.contains(&body) {
-        let rank = body_ranks.get(&body).copied().unwrap_or(usize::MAX);
-        let position = bodies
-            .iter()
-            .position(|candidate| body_ranks.get(candidate).copied().unwrap_or(usize::MAX) > rank)
-            .unwrap_or(bodies.len());
-        bodies.insert(position, body);
-        // A body's dependencies are removed with its footprint before both
-        // are rebuilt, so the handle is in both or in neither.
+    if bodies.last() != Some(&body) {
+        bodies.push(body);
         footprint.push(handle);
+    }
+}
+
+/// Add dependents to those already listed, keeping body slot order.
+fn merge_dependencies<T>(
+    dependencies: &mut HashMap<Handle<T>, Vec<BodyId>>,
+    added: HashMap<Handle<T>, Vec<BodyId>>,
+) {
+    for (handle, bodies) in added {
+        let listed = dependencies.entry(handle).or_default();
+        listed.extend(bodies);
+        listed.sort_by_key(|body| body.slot_index());
     }
 }
 
@@ -703,20 +585,6 @@ fn remove_dependencies<T>(
     }
 }
 
-fn collect_live_unowned<T: Entity>(
-    store: &Store,
-    owners: &HashMap<Handle<T>, BodyId>,
-    handles: &[Handle<T>],
-    out: &mut Vec<EntityRef>,
-) {
-    for &handle in handles {
-        let entity = <T as crate::store::sealed::Storage>::entity_ref(handle);
-        if store.contains(handle) && !owners.contains_key(&handle) && !out.contains(&entity) {
-            out.push(entity);
-        }
-    }
-}
-
 fn unclaimed<T: Entity>(store: &Store, claims: &HashMap<Handle<T>, BodyId>) -> usize {
     store
         .iter::<T>()
@@ -724,23 +592,231 @@ fn unclaimed<T: Entity>(store: &Store, claims: &HashMap<Handle<T>, BodyId>) -> u
         .count()
 }
 
-fn push_optional(bodies: &mut Vec<BodyId>, body: Option<BodyId>) {
-    if let Some(body) = body {
-        push_body(bodies, body);
+impl IndexChange {
+    /// Rebuild the whole index, auditing every topology entity.
+    pub(crate) fn complete(store: &Store) -> Self {
+        Self {
+            replaced: Replaced::All,
+            rebuilt: StoreIndex::build(store),
+        }
     }
-}
 
-fn push_dependencies(bodies: &mut Vec<BodyId>, dependencies: Option<&Vec<BodyId>>) {
-    if let Some(dependencies) = dependencies {
-        for &body in dependencies {
-            push_body(bodies, body);
+    /// Walk again only the bodies implicated by the pending mutations. The
+    /// committed index is assumed ownership-clean; callers use
+    /// [`Self::complete`] after topology-internal out-of-transaction
+    /// mutation.
+    pub(crate) fn of_mutations(
+        store: &Store,
+        committed: &StoreIndex,
+        mutations: &[Mutation],
+        #[cfg(feature = "benchmark-internals")] observation: &mut CandidateIndexObservation,
+    ) -> Self {
+        #[cfg(feature = "benchmark-internals")]
+        observation.observe_affected_selection(mutations);
+        let mut touched = OrderedSet::new();
+        for mutation in mutations {
+            committed.select(mutation.entity, &mut touched);
+        }
+        let touched = touched.into_vec();
+        let members = touched.iter().copied().collect();
+        let others = Others {
+            committed: Some((committed, &members)),
+        };
+        let mut in_slot_order = touched.clone();
+        in_slot_order.sort_by_key(|body| body.slot_index());
+        let mut rebuilt = StoreIndex::default();
+        for body_id in in_slot_order {
+            if let Ok(body) = store.get(body_id) {
+                #[cfg(feature = "benchmark-internals")]
+                {
+                    observation.refresh_body_starts += 1;
+                }
+                rebuilt.rebuild_body(store, body_id, body, others);
+            }
+        }
+        rebuilt.ownership_fault_count +=
+            unowned_topology(store, &rebuilt, others, &touched, mutations);
+        Self {
+            replaced: Replaced::Bodies(touched),
+            rebuilt,
+        }
+    }
+
+    pub(crate) fn ownership_fault_count(&self) -> usize {
+        self.rebuilt.ownership_fault_count
+    }
+
+    /// Bodies walked again.
+    #[cfg(any(feature = "benchmark-internals", test))]
+    pub(crate) fn rebuilt_bodies(&self) -> usize {
+        self.rebuilt.footprints.len()
+    }
+
+    /// Bodies affected by the supplied raw mutations, in mutation order with
+    /// old owners/dependents before new ones and duplicates removed. An owner
+    /// or dependent that keeps its footprint is an old one, so the rebuilt
+    /// footprints hold every new one.
+    pub(crate) fn affected_bodies(
+        &self,
+        committed: &StoreIndex,
+        mutations: &[Mutation],
+    ) -> Vec<BodyId> {
+        let mut bodies = OrderedSet::new();
+        for mutation in mutations {
+            committed.select(mutation.entity, &mut bodies);
+            self.rebuilt.select(mutation.entity, &mut bodies);
+        }
+        bodies.into_vec()
+    }
+
+    /// Debug/test oracle: the committed index with a clean change installed
+    /// must equal a full deterministic rebuild; an invalid candidate must at
+    /// least agree that the ownership closure is not valid.
+    pub(crate) fn debug_assert_full_rebuild_parity(&self, _committed: &StoreIndex, _store: &Store) {
+        #[cfg(debug_assertions)]
+        {
+            let rebuilt = StoreIndex::build(_store);
+            debug_assert_eq!(
+                self.ownership_fault_count() == 0,
+                rebuilt.ownership_fault_count == 0,
+                "incremental and full ownership audits disagree"
+            );
+            if self.ownership_fault_count() == 0 {
+                let mut installed = _committed.clone();
+                installed.install(self.clone());
+                debug_assert_eq!(installed, rebuilt);
+            }
         }
     }
 }
 
-fn push_body(bodies: &mut Vec<BodyId>, body: BodyId) {
-    if !bodies.contains(&body) {
-        bodies.push(body);
+/// Live topology that lost its owner: among what the touched bodies used to
+/// own and what the mutations name.
+fn unowned_topology(
+    store: &Store,
+    rebuilt: &StoreIndex,
+    others: Others<'_>,
+    touched: &[BodyId],
+    mutations: &[Mutation],
+) -> usize {
+    let footprints: Vec<_> = (others.committed.iter())
+        .flat_map(|(committed, _)| touched.iter().filter_map(|b| committed.footprints.get(b)))
+        .collect();
+    macro_rules! count {
+        ($kind:ident, $field:ident) => {{
+            let named = mutations
+                .iter()
+                .filter_map(|mutation| match mutation.entity {
+                    EntityRef::$kind(handle) => Some(handle),
+                    _ => None,
+                });
+            (footprints.iter())
+                .flat_map(|footprint| footprint.$field.iter().copied())
+                .chain(named)
+                .filter(|&handle| {
+                    store.contains(handle)
+                        && !rebuilt.$field.contains_key(&handle)
+                        && others.owner(|index| &index.$field, handle).is_none()
+                })
+                .collect::<HashSet<_>>()
+                .len()
+        }};
+    }
+    count!(Region, regions)
+        + count!(Shell, shells)
+        + count!(Face, faces)
+        + count!(Loop, loops)
+        + count!(Fin, fins)
+        + count!(Edge, edges)
+        + count!(Vertex, vertices)
+}
+
+/// Geometry and points, as wanted or found attached to live topology.
+#[derive(Debug, Default)]
+pub(crate) struct Attachments {
+    /// Curves, surfaces and pcurves.
+    pub(crate) geometry: HashSet<GeometryRef>,
+    /// Vertex positions.
+    pub(crate) points: HashSet<PointId>,
+}
+
+impl StoreIndex {
+    /// Which of `wanted` live topology is directly attached to, in the
+    /// current state of a transaction with the pending `mutations`. `self`
+    /// is the committed index.
+    ///
+    /// Topology attached at transaction entry belongs to a body listed as
+    /// dependent; anything attached since has been created or modified. So
+    /// the cost is that of the bodies sharing the geometry and of the
+    /// mutations.
+    pub(crate) fn attached_among(
+        &self,
+        store: &Store,
+        mutations: &[Mutation],
+        wanted: &Attachments,
+    ) -> Attachments {
+        let mut bodies = OrderedSet::new();
+        for &geometry in &wanted.geometry {
+            let entity = match geometry {
+                GeometryRef::Curve(handle) => EntityRef::Curve(handle),
+                GeometryRef::Surface(handle) => EntityRef::Surface(handle),
+                GeometryRef::Curve2d(handle) => EntityRef::Curve2d(handle),
+            };
+            self.select(entity, &mut bodies);
+        }
+        for &point in &wanted.points {
+            self.select(EntityRef::Point(point), &mut bodies);
+        }
+        let mut found = Attachments::default();
+        for footprint in (bodies.as_slice().iter()).filter_map(|body| self.footprints.get(body)) {
+            let entities = (footprint.faces.iter().copied().map(EntityRef::Face))
+                .chain(footprint.edges.iter().copied().map(EntityRef::Edge))
+                .chain(footprint.fins.iter().copied().map(EntityRef::Fin))
+                .chain(footprint.vertices.iter().copied().map(EntityRef::Vertex));
+            entities.for_each(|entity| found.note(store, entity, wanted));
+        }
+        for mutation in mutations {
+            found.note(store, mutation.entity, wanted);
+        }
+        found
+    }
+}
+
+impl Attachments {
+    /// [`StoreIndex::attached_among`] without an index to trust: every
+    /// topology entity of the store is looked at.
+    pub(crate) fn scan(store: &Store, wanted: &Attachments) -> Attachments {
+        let mut found = Attachments::default();
+        (store.iter::<Face>()).for_each(|(id, _)| found.note(store, EntityRef::Face(id), wanted));
+        (store.iter::<Edge>()).for_each(|(id, _)| found.note(store, EntityRef::Edge(id), wanted));
+        (store.iter::<Fin>()).for_each(|(id, _)| found.note(store, EntityRef::Fin(id), wanted));
+        (store.iter::<Vertex>())
+            .for_each(|(id, _)| found.note(store, EntityRef::Vertex(id), wanted));
+        found
+    }
+
+    /// Add what `entity` is attached to, if it is live and that is wanted.
+    fn note(&mut self, store: &Store, entity: EntityRef, wanted: &Attachments) {
+        let geometry = match entity {
+            EntityRef::Face(id) => (store.get(id).ok()).map(|f| GeometryRef::Surface(f.surface)),
+            EntityRef::Edge(id) => {
+                (store.get(id).ok()).and_then(|e| e.curve.map(GeometryRef::Curve))
+            }
+            EntityRef::Fin(id) => (store.get(id).ok())
+                .and_then(|f| f.pcurve.map(|pcurve| GeometryRef::Curve2d(pcurve.curve()))),
+            EntityRef::Vertex(id) => {
+                if let Ok(vertex) = store.get(id)
+                    && wanted.points.contains(&vertex.point)
+                {
+                    self.points.insert(vertex.point);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(geometry) = geometry.filter(|geometry| wanted.geometry.contains(geometry)) {
+            self.geometry.insert(geometry);
+        }
     }
 }
 
@@ -772,25 +848,26 @@ mod tests {
         share.commit_checked_body(second).unwrap();
 
         let current = store.committed_index();
-        assert_eq!(current.ownership_fault_count(), 0);
+        assert_eq!(current.ownership_fault_count, 0);
+        let selected = |mutations: &[Mutation]| {
+            let mut bodies = OrderedSet::new();
+            for mutation in mutations {
+                current.select(mutation.entity, &mut bodies);
+            }
+            bodies.into_vec()
+        };
         assert_eq!(
-            current.affected_bodies(
-                current,
-                &[Mutation {
-                    entity: EntityRef::Face(second_face),
-                    kind: MutationKind::Modified,
-                }],
-            ),
+            selected(&[Mutation {
+                entity: EntityRef::Face(second_face),
+                kind: MutationKind::Modified,
+            }],),
             vec![second]
         );
         assert_eq!(
-            current.affected_bodies(
-                current,
-                &[Mutation {
-                    entity: EntityRef::Surface(shared_surface),
-                    kind: MutationKind::Modified,
-                }],
-            ),
+            selected(&[Mutation {
+                entity: EntityRef::Surface(shared_surface),
+                kind: MutationKind::Modified,
+            }],),
             vec![first, second]
         );
         for entity in [
@@ -799,13 +876,10 @@ mod tests {
             EntityRef::Curve2d(pcurve),
         ] {
             assert_eq!(
-                current.affected_bodies(
-                    current,
-                    &[Mutation {
-                        entity,
-                        kind: MutationKind::Modified,
-                    }],
-                ),
+                selected(&[Mutation {
+                    entity,
+                    kind: MutationKind::Modified,
+                }],),
                 vec![first]
             );
         }
@@ -823,17 +897,99 @@ mod tests {
         transaction.assembly().get_mut(vertex).unwrap().tolerance =
             Some(EntityTolerance::operation(1.0e-8, "index-scope-test").unwrap());
         let pending = transaction.store().pending_transaction_mutations().unwrap();
-        let (candidate, rebuilt_bodies) = StoreIndex::candidate_with_stats(
+        let committed = transaction.store().committed_index();
+        let change = IndexChange::of_mutations(
             transaction.store(),
-            transaction.store().committed_index(),
+            committed,
             &pending,
+            #[cfg(feature = "benchmark-internals")]
+            &mut CandidateIndexObservation::default(),
         );
-        assert_eq!(rebuilt_bodies, 1);
-        assert_eq!(
-            candidate.affected_bodies(transaction.store().committed_index(), &pending),
-            vec![target]
-        );
-        candidate.debug_assert_full_rebuild_parity(transaction.store());
+        assert_eq!(change.rebuilt_bodies(), 1);
+        assert_eq!(change.affected_bodies(committed, &pending), vec![target]);
+        change.debug_assert_full_rebuild_parity(committed, transaction.store());
         transaction.commit_checked(&[]).unwrap();
+    }
+
+    /// A fixed walk of creations, geometry sharing, deletions and moves of
+    /// topology between bodies, half of it rolled back. The reference is an
+    /// index built from scratch, a scan of the whole store, and a copy of
+    /// the store taken before the transaction.
+    #[test]
+    fn the_index_and_its_queries_follow_every_commit_and_rollback() {
+        let mut store = Store::new();
+        let mut bodies: Vec<_> = (0..6)
+            .map(|_| block(&mut store, &Frame::world(), [1.0; 3]).unwrap())
+            .collect();
+        let mut state = 5_u32;
+        let mut draw = |below: usize| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (state >> 16) as usize % below
+        };
+        let mut committed = 0;
+        for _ in 0..60 {
+            let entry = (store.clone(), bodies.clone());
+            let mut transaction = store.transaction().unwrap();
+            for _ in 0..=draw(3) {
+                let [a, b] = [bodies[draw(bodies.len())], bodies[draw(bodies.len())]];
+                let faces = |body| transaction.store().faces_of_body(body).unwrap();
+                let (from, to) = (faces(a)[draw(6)], faces(b)[draw(6)]);
+                match draw(4) {
+                    0 => {
+                        let copy = transaction.copy_body_rigid(a, Frame::world());
+                        bodies.push(copy.unwrap());
+                    }
+                    1 if bodies.len() > 2 => {
+                        transaction.delete_body(a).unwrap();
+                        bodies.retain(|&body| body != a);
+                    }
+                    2 => {
+                        let edges = transaction.store().edges_of_body(b).unwrap();
+                        let vertex = transaction.store().vertices_of_body(b).unwrap()[0];
+                        let other = transaction.store().vertices_of_body(a).unwrap()[0];
+                        let point = transaction.store().get(other).unwrap().point;
+                        let mut assembly = transaction.assembly();
+                        assembly.get_mut(vertex).unwrap().point = point;
+                        let curve = assembly.get(edges[0]).unwrap().curve;
+                        assembly.get_mut(edges[1]).unwrap().curve = curve;
+                    }
+                    _ => {
+                        let mut assembly = transaction.assembly();
+                        let surface = assembly.get(from).unwrap().surface;
+                        assembly.get_mut(to).unwrap().surface = surface;
+                    }
+                }
+            }
+            let view = transaction.store();
+            let wanted = Attachments {
+                geometry: view.geometry().geometry().step_by(3).collect(),
+                points: (view.iter::<Point3>().step_by(3))
+                    .map(|(point, _)| point)
+                    .collect(),
+            };
+            let (found, scanned) = (
+                view.attached_among(&wanted).unwrap(),
+                Attachments::scan(view, &wanted),
+            );
+            assert_eq!(found.geometry, scanned.geometry);
+            assert_eq!(found.points, scanned.points);
+
+            // Sharing breaks the Fast check, so some commits are rejected.
+            let kept = if draw(2) == 0 {
+                transaction.commit_checked(&[]).is_ok()
+            } else {
+                transaction.rollback().unwrap();
+                false
+            };
+            if kept {
+                committed += 1;
+            } else {
+                bodies = entry.1;
+                assert_eq!(store.committed_index(), entry.0.committed_index());
+            }
+            assert_eq!(store.committed_index(), &StoreIndex::build(&store));
+            store.geometry().validate().unwrap();
+        }
+        assert!((5..55).contains(&committed), "{committed}");
     }
 }

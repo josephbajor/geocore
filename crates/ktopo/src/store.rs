@@ -18,7 +18,7 @@ use crate::entity::{
     PointId, Region, Shell, SurfaceId, Vertex, VertexId,
 };
 use crate::geom::{Curve2dGeom, CurveGeom, SurfaceGeom};
-use crate::index::StoreIndex;
+use crate::index::{Attachments, IndexChange, StoreIndex};
 use crate::transaction::{Mutation, MutationKind, Transaction};
 use kcore::arena::{Arena, ArenaChangeKind, Handle};
 use kcore::error::{Error, Result};
@@ -306,8 +306,28 @@ impl Store {
         self.full_validation_required
     }
 
-    pub(crate) fn install_committed_index(&mut self, index: StoreIndex) {
-        self.index = index;
+    /// Which of `wanted` live topology is directly attached to, in the
+    /// current state. Inside a transaction this costs what the wanted
+    /// geometry's bodies and the pending mutations hold.
+    pub(crate) fn attached_among(&self, wanted: &Attachments) -> Result<Attachments> {
+        if self.full_validation_required || !self.transaction_active {
+            // Topology that no body owns is in no footprint, and outside a
+            // transaction the index can be out of date.
+            return Ok(Attachments::scan(self, wanted));
+        }
+        let pending = self.pending_transaction_mutations()?;
+        Ok(self.index.attached_among(self, &pending, wanted))
+    }
+
+    /// Whether a live vertex is at `point`.
+    pub(crate) fn point_in_use(&self, point: PointId) -> Result<bool> {
+        let mut wanted = Attachments::default();
+        wanted.points.insert(point);
+        Ok(!self.attached_among(&wanted)?.points.is_empty())
+    }
+
+    pub(crate) fn install_index_change(&mut self, change: IndexChange) {
+        self.index.install(change);
         self.index_dirty = false;
         self.full_validation_required = false;
     }
@@ -362,6 +382,11 @@ impl Store {
         self.regions.rollback_undo_frame()?;
         self.bodies.rollback_undo_frame()?;
         self.transaction_active = false;
+        #[cfg(debug_assertions)]
+        {
+            debug_assert_eq!(self.index, StoreIndex::build(self));
+            debug_assert_eq!(self.geometry.validate(), Ok(()));
+        }
         Ok(())
     }
 
@@ -587,16 +612,21 @@ impl Store {
         }
     }
 
+    /// Validate the geometry the active transaction changed. The rest was
+    /// validated when it was inserted or when it last changed, so the
+    /// verdict is that of the whole graph.
     #[cfg(not(feature = "benchmark-internals"))]
     pub(crate) fn validate_geometry(&self) -> Result<()> {
-        self.geometry.validate().map_err(map_graph_error)
+        let result = self.geometry.validate_changes();
+        debug_assert_eq!(result, self.geometry.validate());
+        result.map_err(map_graph_error)
     }
 
     #[cfg(feature = "benchmark-internals")]
     pub(crate) fn validate_geometry_with_observation(
         &self,
     ) -> (Result<()>, kgraph::GraphValidationObservation) {
-        let (result, observation) = self.geometry.validate_with_observation();
+        let (result, observation) = self.geometry.validate_changes_with_observation();
         (result.map_err(map_graph_error), observation)
     }
 
