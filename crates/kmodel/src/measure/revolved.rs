@@ -173,6 +173,66 @@ impl Meridian {
         };
         Some([area, volume, o.x * volume, o.y * volume, o.z * volume])
     }
+
+    /// `[area, ∫x_i x_j dV…]` (order `xx, yy, zz, xy, yz, zx`) of the whole
+    /// closed solid about the world origin, for chart frame `fr`.
+    fn closed_second_totals(&self, fr: &Fr) -> Option<[f64; 7]> {
+        let [area, volume, ..] = self.closed_totals(fr.o)?;
+        // Central tensor `a·I + (b − a)·z zᵀ` in world axes.
+        let (a, b) = match *self {
+            Meridian::Sphere { radius } => {
+                let c = volume * radius * radius / 5.0;
+                (c, c)
+            }
+            Meridian::Torus { major, minor } => (
+                volume * (0.5 * major * major + 0.375 * minor * minor),
+                volume * 0.25 * minor * minor,
+            ),
+            _ => return None,
+        };
+        let (o, z) = (fr.o.to_array(), fr.z.to_array());
+        let entry = |i: usize, j: usize| {
+            let delta = if i == j { a } else { 0.0 };
+            volume * o[i] * o[j] + delta + (b - a) * z[i] * z[j]
+        };
+        Some([
+            area,
+            entry(0, 0),
+            entry(1, 1),
+            entry(2, 2),
+            entry(0, 1),
+            entry(1, 2),
+            entry(2, 0),
+        ])
+    }
+}
+
+/// A vector of densities `F(cos u, sin u, v)` per unit `du dv`.
+type Density<const K: usize> = fn(&Meridian, &Fr, f64, f64, f64) -> [f64; K];
+
+/// Surface point and natural normal `N` (with `|N| du dv = dA`).
+fn point_normal(m: &Meridian, fr: &Fr, cu: f64, su: f64, v: f64) -> (Vec3, Vec3, f64) {
+    let [rho, h, drho, dh] = m.profile(v);
+    let radial = fr.x * cu + fr.y * su;
+    let normal = (radial * dh - fr.z * drho) * rho;
+    let point = fr.o + radial * rho + fr.z * h;
+    (point, normal, rho.abs() * (dh * dh + drho * drho).sqrt())
+}
+
+/// The seven densities `[|N|, x_i³ N_i / 3, x_i² x_j N_i / 2]` (pairs
+/// `xy, yz, zx`) whose integrals are the second moments of volume.
+fn second_density(m: &Meridian, fr: &Fr, cu: f64, su: f64, v: f64) -> [f64; 7] {
+    let (point, normal, area) = point_normal(m, fr, cu, su, v);
+    let (p, n) = (point.to_array(), normal.to_array());
+    [
+        area,
+        p[0] * p[0] * p[0] * n[0] / 3.0,
+        p[1] * p[1] * p[1] * n[1] / 3.0,
+        p[2] * p[2] * p[2] * n[2] / 3.0,
+        0.5 * p[0] * p[0] * p[1] * n[0],
+        0.5 * p[1] * p[1] * p[2] * n[1],
+        0.5 * p[2] * p[2] * p[0] * n[2],
+    ]
 }
 
 /// The five densities `[|N|, x·N/3, x_i² N_i / 2]` at `(cos u, sin u, v)`.
@@ -192,22 +252,38 @@ fn density(m: &Meridian, fr: &Fr, cu: f64, su: f64, v: f64) -> [f64; 5] {
 }
 
 /// `P(u, v) = ∫_{v₀}^{v} F(u, v') dv'`.
-fn potential_v(m: &Meridian, fr: &Fr, cu: f64, su: f64, v0: f64, v: f64) -> Option<[f64; 5]> {
+#[allow(clippy::too_many_arguments)]
+fn potential_v<const K: usize>(
+    f: Density<K>,
+    m: &Meridian,
+    fr: &Fr,
+    cu: f64,
+    su: f64,
+    v0: f64,
+    v: f64,
+) -> Option<[f64; K]> {
     let panels = if m.angular() {
         ((v - v0).abs() / POTENTIAL_PANEL) as usize + 1
     } else {
         1
     };
-    composite(&mut |w| Some(density(m, fr, cu, su, w)), v0, v, panels)
+    composite(&mut |w| Some(f(m, fr, cu, su, w)), v0, v, panels)
 }
 
 /// `Q(u, v) = ∫_{u₀}^{u} F(u', v) du'`.
-fn potential_u(m: &Meridian, fr: &Fr, u0: f64, u: f64, v: f64) -> Option<[f64; 5]> {
+fn potential_u<const K: usize>(
+    f: Density<K>,
+    m: &Meridian,
+    fr: &Fr,
+    u0: f64,
+    u: f64,
+    v: f64,
+) -> Option<[f64; K]> {
     let panels = ((u - u0).abs() / POTENTIAL_PANEL) as usize + 1;
     composite(
         &mut |w| {
             let (s, c) = sincos(w);
-            Some(density(m, fr, c, s, v))
+            Some(f(m, fr, c, s, v))
         },
         u0,
         u,
@@ -413,16 +489,59 @@ pub(super) fn terms(
     loops: &[Vec<Use>],
     face: usize,
 ) -> Result<FaceTerms, MeasureError> {
-    let refuse = MeasureError::UnsupportedEdge { face };
     let totals = m.closed_totals(fr.o);
+    let t = integrate(m, fr, sign, loops, face, density, totals, [0, 1, 2, 2, 2])?;
+    Ok(FaceTerms {
+        area: t[0],
+        volume: t[1],
+        moment: [t[2], t[3], t[4]],
+    })
+}
+
+/// Contributions `[∫x², ∫y², ∫z², ∫xy, ∫yz, ∫zx]` of one face on a surface
+/// of revolution to the second moments of the enclosed volume.
+pub(super) fn second_terms(
+    m: Meridian,
+    fr: &Fr,
+    sign: f64,
+    loops: &[Vec<Use>],
+    face: usize,
+) -> Result<[f64; 6], MeasureError> {
+    let totals = m.closed_second_totals(fr);
+    let t = integrate(
+        m,
+        fr,
+        sign,
+        loops,
+        face,
+        second_density,
+        totals,
+        [0, 3, 3, 3, 3, 3, 3],
+    )?;
+    Ok([t[1], t[2], t[3], t[4], t[5], t[6]])
+}
+
+/// The boundary integral of densities `f` over one face; component `0` must
+/// be the area density, `scale[k]` is the power of length beyond area of
+/// component `k`, and `totals` the integrals over the whole closed surface.
+#[allow(clippy::too_many_arguments)]
+fn integrate<const K: usize>(
+    m: Meridian,
+    fr: &Fr,
+    sign: f64,
+    loops: &[Vec<Use>],
+    face: usize,
+    f: Density<K>,
+    totals: Option<[f64; K]>,
+    scale: [u32; K],
+) -> Result<[f64; K], MeasureError> {
+    let refuse = MeasureError::UnsupportedEdge { face };
     if loops.is_empty() {
         // Only a whole closed surface has no boundary.
         let t = totals.ok_or(refuse)?;
-        return Ok(FaceTerms {
-            area: t[0],
-            volume: sign * t[1],
-            moment: [sign * t[2], sign * t[3], sign * t[4]],
-        });
+        let mut out = t.map(|value| sign * value);
+        out[0] = t[0];
+        return Ok(out);
     }
     let chart = match m {
         Meridian::Sphere { .. } => sphere_chart(fr, loops).ok_or(refuse)?,
@@ -431,17 +550,17 @@ pub(super) fn terms(
     let fr = &chart;
     let edge = boundary(&m, fr, loops).ok_or(refuse)?;
 
-    // Natural scales of the five terms, for the adaptive resolution.
+    // Natural scales of the terms, for the adaptive resolution.
     let extent = edge.reach;
     let distance = extent + fr.o.norm();
     let area_scale = extent * extent;
-    let tolerance = [
-        RESOLUTION * area_scale,
-        RESOLUTION * area_scale * distance,
-        RESOLUTION * area_scale * distance * distance,
-        RESOLUTION * area_scale * distance * distance,
-        RESOLUTION * area_scale * distance * distance,
-    ];
+    let tolerance = scale.map(|power| {
+        let mut t = RESOLUTION * area_scale;
+        for _ in 0..power {
+            t *= distance;
+        }
+        t
+    });
 
     let around_tube = edge.windings.iter().any(|&(_, v)| v != 0);
     let around_axis = edge.windings.iter().any(|&(u, _)| u != 0);
@@ -450,7 +569,7 @@ pub(super) fn terms(
         return Err(refuse);
     }
 
-    let mut raw = [0.0; 5];
+    let mut raw = [0.0; K];
     if around_tube {
         // Potential in `u`, anchored at the first boundary sample.
         let u0 = edge.uses[0].u[0];
@@ -460,7 +579,7 @@ pub(super) fn terms(
                 &mut |t| {
                     let point = chart_point(&m, fr, &lifted.path, t)?;
                     let u = lifted.lift(&lifted.u, point.u, t);
-                    let q = potential_u(&m, fr, u0, u, point.v)?;
+                    let q = potential_u(f, &m, fr, u0, u, point.v)?;
                     Some(q.map(|value| value * point.dv))
                 },
                 lifted.ts,
@@ -469,7 +588,7 @@ pub(super) fn terms(
                 tolerance,
             )
             .ok_or(refuse)?;
-            for k in 0..5 {
+            for k in 0..K {
                 raw[k] += part[k];
             }
         }
@@ -499,7 +618,7 @@ pub(super) fn terms(
                     } else {
                         point.v
                     };
-                    let p = potential_v(&m, fr, point.cu, point.su, v0, v)?;
+                    let p = potential_v(f, &m, fr, point.cu, point.su, v0, v)?;
                     Some(p.map(|value| -value * point.du))
                 },
                 lifted.ts,
@@ -508,7 +627,7 @@ pub(super) fn terms(
                 tolerance,
             )
             .ok_or(refuse)?;
-            for k in 0..5 {
+            for k in 0..K {
                 raw[k] += part[k];
             }
         }
@@ -526,20 +645,17 @@ pub(super) fn terms(
         }
         shift = -whole;
     }
-    let total = totals.unwrap_or([0.0; 5]);
+    let total = totals.unwrap_or([0.0; K]);
     let area = sign * raw[0] + shift * total[0];
     if !(area > 0.0 && area.is_finite()) {
         return Err(refuse);
     }
-    Ok(FaceTerms {
-        area,
-        volume: raw[1] + sign * shift * total[1],
-        moment: [
-            raw[2] + sign * shift * total[2],
-            raw[3] + sign * shift * total[3],
-            raw[4] + sign * shift * total[4],
-        ],
-    })
+    let mut out = [0.0; K];
+    out[0] = area;
+    for k in 1..K {
+        out[k] = raw[k] + sign * shift * total[k];
+    }
+    Ok(out)
 }
 
 /// Starting panels of the boundary integral over one edge use: an eighth

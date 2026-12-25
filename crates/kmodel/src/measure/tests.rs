@@ -25,24 +25,24 @@ const PI: f64 = core::f64::consts::PI;
 
 /// Hand assembly of one solid.
 #[derive(Default)]
-struct Shape(Brep);
+pub(crate) struct Shape(pub(crate) Brep);
 
 impl Shape {
-    fn surface(&mut self, surface: BrepSurface) -> usize {
+    pub(crate) fn surface(&mut self, surface: BrepSurface) -> usize {
         self.0.surfaces.push(surface);
         self.0.surfaces.len() - 1
     }
 
-    fn plane(&mut self, frame: Frame) -> usize {
+    pub(crate) fn plane(&mut self, frame: Frame) -> usize {
         self.surface(BrepSurface::Plane(Plane::new(frame)))
     }
 
-    fn curve(&mut self, curve: BrepCurve) -> usize {
+    pub(crate) fn curve(&mut self, curve: BrepCurve) -> usize {
         self.0.curves.push(curve);
         self.0.curves.len() - 1
     }
 
-    fn vertex(&mut self, point: Point3) -> usize {
+    pub(crate) fn vertex(&mut self, point: Point3) -> usize {
         self.0.vertices.push(BrepVertex {
             point,
             source: None,
@@ -50,7 +50,7 @@ impl Shape {
         self.0.vertices.len() - 1
     }
 
-    fn edge(&mut self, curve: usize, span: EdgeSpan) -> usize {
+    pub(crate) fn edge(&mut self, curve: usize, span: EdgeSpan) -> usize {
         self.0.edges.push(BrepEdge {
             curve: CurveIx(curve),
             span,
@@ -60,13 +60,13 @@ impl Shape {
     }
 
     /// A complete circle or ellipse.
-    fn ring(&mut self, curve: BrepCurve) -> usize {
+    pub(crate) fn ring(&mut self, curve: BrepCurve) -> usize {
         let curve = self.curve(curve);
         self.edge(curve, EdgeSpan::Ring)
     }
 
     /// A bounded span of `curve` between two vertices.
-    fn span(&mut self, curve: BrepCurve, range: (f64, f64), ends: [usize; 2]) -> usize {
+    pub(crate) fn span(&mut self, curve: BrepCurve, range: (f64, f64), ends: [usize; 2]) -> usize {
         let curve = self.curve(curve);
         self.edge(
             curve,
@@ -77,7 +77,7 @@ impl Shape {
         )
     }
 
-    fn face(&mut self, surface: usize, sense: Sense, loops: &[&[(usize, Sense)]]) {
+    pub(crate) fn face(&mut self, surface: usize, sense: Sense, loops: &[&[(usize, Sense)]]) {
         self.0.faces.push(BrepFace {
             surface: SurfaceIx(surface),
             sense,
@@ -98,7 +98,7 @@ impl Shape {
     }
 
     /// Close the faces into one solid that satisfies the conventions.
-    fn solid(mut self) -> Brep {
+    pub(crate) fn solid(mut self) -> Brep {
         self.0.solids.push(BrepSolid {
             outer: BrepShell {
                 faces: (0..self.0.faces.len()).map(FaceIx).collect(),
@@ -112,7 +112,7 @@ impl Shape {
 
 const WORLD_SPIN: ([f64; 3], [f64; 3]) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
 
-fn frames() -> [Frame; 2] {
+pub(crate) fn frames() -> [Frame; 2] {
     [
         Frame::world(),
         Frame::new(
@@ -125,25 +125,25 @@ fn frames() -> [Frame; 2] {
 }
 
 /// Direction with local components `v` in `base`.
-fn dir(base: &Frame, v: [f64; 3]) -> Vec3 {
+pub(crate) fn dir(base: &Frame, v: [f64; 3]) -> Vec3 {
     base.x() * v[0] + base.y() * v[1] + base.z() * v[2]
 }
 
 /// Frame at local point `o` with local axis `z` and x hint `x`.
-fn sub(base: &Frame, o: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {
+pub(crate) fn sub(base: &Frame, o: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {
     Frame::new(base.point_at(o[0], o[1], o[2]), dir(base, z), dir(base, x)).unwrap()
 }
 
-fn circle(frame: Frame, radius: f64) -> BrepCurve {
+pub(crate) fn circle(frame: Frame, radius: f64) -> BrepCurve {
     BrepCurve::Circle(Circle::new(frame, radius).unwrap())
 }
 
-fn line(from: Point3, toward: Vec3) -> BrepCurve {
+pub(crate) fn line(from: Point3, toward: Vec3) -> BrepCurve {
     BrepCurve::Line(Line::new(from, toward).unwrap())
 }
 
 /// A unit vector and one perpendicular to it, in local components.
-fn axis_pair(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn axis_pair(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
     let n = n.map(|c| c / length);
     let hint = if n[0].abs() < 0.6 {
@@ -237,7 +237,13 @@ fn whole_spheres_tori_and_frusta_match_closed_forms() {
 /// The part of a sphere of radius `r` beyond the plane at signed distance
 /// `d` from its centre along local direction `n`, with the sphere's stored
 /// frame turned by `spin` so that its poles fall in different places.
-fn spherical_cap(base: &Frame, r: f64, n: [f64; 3], d: f64, spin: ([f64; 3], [f64; 3])) -> Brep {
+pub(crate) fn spherical_cap(
+    base: &Frame,
+    r: f64,
+    n: [f64; 3],
+    d: f64,
+    spin: ([f64; 3], [f64; 3]),
+) -> Brep {
     let (n, hint) = axis_pair(n);
     let mut s = Shape::default();
     let ball = s.surface(BrepSurface::Sphere(
@@ -418,7 +424,7 @@ fn sphere_octant_bounded_by_three_great_arcs_matches_closed_forms() {
 
 /// The part of a torus on one side of the plane `z = cut` perpendicular to
 /// its axis.
-fn torus_slice(base: &Frame, major: f64, minor: f64, cut: f64, upper: bool) -> Brep {
+pub(crate) fn torus_slice(base: &Frame, major: f64, minor: f64, cut: f64, upper: bool) -> Brep {
     let mut s = Shape::default();
     let ring = s.surface(BrepSurface::Torus(Torus::new(*base, major, minor).unwrap()));
     let level = sub(base, [0.0, 0.0, cut], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
@@ -482,27 +488,32 @@ fn torus_slices_perpendicular_to_the_axis_match_pappus() {
     }
 }
 
+/// The half `y >= 0` of a torus: its two tube circles lie in the plane
+/// `y = 0`.
+pub(crate) fn half_torus(base: &Frame, major: f64, minor: f64) -> Brep {
+    let mut s = Shape::default();
+    let ring = s.surface(BrepSurface::Torus(Torus::new(*base, major, minor).unwrap()));
+    let near = sub(base, [major, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    let far = sub(base, [-major, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
+    let (disc_near, disc_far) = (s.plane(near), s.plane(far));
+    let (rim_near, rim_far) = (s.ring(circle(near, minor)), s.ring(circle(far, minor)));
+    s.face(
+        ring,
+        Forward,
+        &[&[(rim_near, Forward)], &[(rim_far, Forward)]],
+    );
+    s.face(disc_near, Reversed, &[&[(rim_near, Reversed)]]);
+    s.face(disc_far, Reversed, &[&[(rim_far, Reversed)]]);
+    s.solid()
+}
+
 #[test]
 fn half_torus_cut_through_its_axis_matches_closed_forms() {
     let (major, minor) = (1.6, 0.5);
     for base in frames() {
-        // The half `y >= 0`: its two tube circles lie in the plane `y = 0`.
-        let mut s = Shape::default();
-        let ring = s.surface(BrepSurface::Torus(Torus::new(base, major, minor).unwrap()));
-        let near = sub(&base, [major, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
-        let far = sub(&base, [-major, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]);
-        let (disc_near, disc_far) = (s.plane(near), s.plane(far));
-        let (rim_near, rim_far) = (s.ring(circle(near, minor)), s.ring(circle(far, minor)));
-        s.face(
-            ring,
-            Forward,
-            &[&[(rim_near, Forward)], &[(rim_far, Forward)]],
-        );
-        s.face(disc_near, Reversed, &[&[(rim_near, Reversed)]]);
-        s.face(disc_far, Reversed, &[&[(rim_far, Reversed)]]);
         expect(
             "half torus",
-            &s.solid(),
+            &half_torus(&base, major, minor),
             &base,
             PI * PI * major * minor * minor,
             2.0 * PI * PI * major * minor + 2.0 * PI * minor * minor,
@@ -581,6 +592,24 @@ fn half_frustum_cut_through_its_axis_matches_closed_forms() {
     }
 }
 
+/// A cylinder of radius `r` about `base.z` from its base to the plane
+/// through the axis at height `zc` whose normal is tilted by `degrees`
+/// toward local `+x`: the top rim is an ellipse.
+pub(crate) fn bevelled_cylinder(base: &Frame, r: f64, zc: f64, degrees: f64) -> Brep {
+    let (sin, cos) = sincos(degrees.to_radians());
+    let (normal, along) = ([sin, 0.0, cos], [cos, 0.0, -sin]);
+    let mut s = Shape::default();
+    let wall = s.surface(BrepSurface::Cylinder(Cylinder::new(*base, r).unwrap()));
+    let cut = sub(base, [0.0, 0.0, zc], normal, along);
+    let (bottom, top) = (s.plane(*base), s.plane(cut));
+    let rim = s.ring(circle(*base, r));
+    let section = s.ring(BrepCurve::Ellipse(Ellipse::new(cut, r / cos, r).unwrap()));
+    s.face(bottom, Reversed, &[&[(rim, Reversed)]]);
+    s.face(wall, Forward, &[&[(rim, Forward)], &[(section, Reversed)]]);
+    s.face(top, Forward, &[&[(section, Forward)]]);
+    s.solid()
+}
+
 #[test]
 fn oblique_cuts_of_cylinders_and_cones_match_closed_forms() {
     for base in frames() {
@@ -592,19 +621,10 @@ fn oblique_cuts_of_cylinders_and_cones_match_closed_forms() {
             // Cylinder of radius `r` from its base to the oblique plane
             // through the axis at height `zc`.
             let (r, zc) = (1.1, 3.0);
-            let mut s = Shape::default();
-            let wall = s.surface(BrepSurface::Cylinder(Cylinder::new(base, r).unwrap()));
-            let cut = sub(&base, [0.0, 0.0, zc], normal, along);
-            let (bottom, top) = (s.plane(base), s.plane(cut));
-            let rim = s.ring(circle(base, r));
-            let section = s.ring(BrepCurve::Ellipse(Ellipse::new(cut, r / cos, r).unwrap()));
-            s.face(bottom, Reversed, &[&[(rim, Reversed)]]);
-            s.face(wall, Forward, &[&[(rim, Forward)], &[(section, Reversed)]]);
-            s.face(top, Forward, &[&[(section, Forward)]]);
             // By symmetry about the axis the wall averages to height `zc`.
             expect(
                 &format!("bevelled cylinder {degrees}"),
-                &s.solid(),
+                &bevelled_cylinder(&base, r, zc, degrees),
                 &base,
                 PI * r * r * zc,
                 PI * r * r + 2.0 * PI * r * zc + PI * r * r / cos,

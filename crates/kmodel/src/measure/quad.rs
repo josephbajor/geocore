@@ -26,7 +26,7 @@ const WEIGHTS: [f64; 4] = [
 const MAX_DEPTH: u32 = 24;
 
 /// The 8-point rule on `[a, b]` (either order).
-pub(super) fn gauss8<const K: usize>(
+pub(crate) fn gauss8<const K: usize>(
     f: &mut impl FnMut(f64) -> Option<[f64; K]>,
     a: f64,
     b: f64,
@@ -43,7 +43,7 @@ pub(super) fn gauss8<const K: usize>(
 }
 
 /// The 8-point rule on `panels` equal parts of `[a, b]`.
-pub(super) fn composite<const K: usize>(
+pub(crate) fn composite<const K: usize>(
     f: &mut impl FnMut(f64) -> Option<[f64; K]>,
     a: f64,
     b: f64,
@@ -70,7 +70,7 @@ pub(super) fn composite<const K: usize>(
 /// that difference overestimates the accepted sum's error by about `2^16`.
 /// `None` when the integrand refuses a point or a part is still unresolved
 /// after [`MAX_DEPTH`] halvings.
-pub(super) fn adaptive<const K: usize>(
+pub(crate) fn adaptive<const K: usize>(
     f: &mut impl FnMut(f64) -> Option<[f64; K]>,
     a: f64,
     b: f64,

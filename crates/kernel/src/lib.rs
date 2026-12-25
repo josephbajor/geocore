@@ -276,6 +276,7 @@ mod measure;
 mod operation;
 mod primitive;
 mod properties;
+mod query;
 mod section;
 mod session;
 mod shell;
@@ -334,7 +335,9 @@ pub use iter::{
     BodyIds, CurveIds, EdgeIds, FaceIds, FinIds, LoopIds, PartIds, PcurveIds, RegionIds, ShellIds,
     SurfaceIds, VertexIds,
 };
-pub use measure::{BodyMeasure, BodyMeasureOutcome, BodyMeasureRefusal, MeasureBodyRequest};
+pub use measure::{
+    BodyInertia, BodyMeasure, BodyMeasureOutcome, BodyMeasureRefusal, MeasureBodyRequest,
+};
 pub use operation::{
     BlockRequest, BodyCheckReport, BodyCreated, BoundedCurve, ChangeJournal, CheckBodyRequest,
     CheckEntity, CheckFault, CheckGap, CheckReport, CopyBodyRequest, CurveContactKind,
@@ -348,6 +351,11 @@ pub use primitive::{ConeRequest, CylinderRequest, SphereRequest, TorusRequest};
 pub use properties::{
     BodyProperties, BodyPropertiesOutcome, BodyPropertiesRefusal, BodyPropertiesRequest,
     Point3Enclosure, ScalarEnclosure, SymmetricTensor3Enclosure,
+};
+pub use query::{
+    BodyBounds, BodyBoundsOutcome, BodyBoundsRefusal, BodyBoundsRequest, PlaneSection,
+    PlaneSectionOutcome, PlaneSectionPiece, PlaneSectionRefusal, PlaneSectionRegion,
+    PlaneSectionRequest,
 };
 pub use section::{
     BodySectionBudgetProfile, BodySectionGraph, CertifiedSectionPeriodicFaceEmbedding,

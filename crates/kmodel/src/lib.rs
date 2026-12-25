@@ -21,4 +21,5 @@ pub mod measure;
 pub mod normalize;
 pub mod numeric;
 pub mod offset;
+pub mod query;
 pub mod transform;

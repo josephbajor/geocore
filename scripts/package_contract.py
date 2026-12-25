@@ -99,6 +99,7 @@ KERNEL_PACKAGE_FILES = {
     "src/lower.rs",
     "src/measure.rs",
     "src/shell.rs",
+    "src/query.rs",
     "src/solid.rs",
     "src/step.rs",
     "src/sweep.rs",

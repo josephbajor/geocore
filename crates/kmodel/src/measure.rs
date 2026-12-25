@@ -16,16 +16,24 @@
 //!   Gauss–Legendre quadrature of analytic integrands (see [`revolved`]),
 //!   resolved to about `1e-13` relative rather than exact to rounding.
 //!
-//! Volume uses `V = ⅓∮ x·n dA`; the centroid uses `∫x_i dV = ½∮ x_i² n_i dA`.
+//! Volume uses `V = ⅓∮ x·n dA`; the centroid uses `∫x_i dV = ½∮ x_i² n_i dA`;
+//! the second moments and the inertia tensor use cubic integrands (see
+//! [`inertia`]).
 //!
 //! The input is assumed to satisfy the neutral conventions
 //! ([`crate::check::check_brep`]); edges are taken to lie on their faces.
 
-mod quad;
+pub mod inertia;
+pub(crate) mod planar;
+pub(crate) mod quad;
 mod revolved;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(test)]
+mod tests_inertia;
+
+pub use inertia::{AXIS_SEPARATION, PrincipalInertia, face_second_moments, principal_inertia};
 
 use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx};
 use crate::geom::Fr;
@@ -154,6 +162,15 @@ pub struct MassProperties {
     pub area: f64,
     /// Centroid of the enclosed volume.
     pub centroid: Vec3,
+    /// Second moments `∫ x_i x_j dV` about the world origin.
+    pub second_moments: [[f64; 3]; 3],
+    /// Unit-density inertia tensor about the world origin,
+    /// `I_ij = ∫ (|x|² δ_ij − x_i x_j) dV`.
+    pub inertia_origin: [[f64; 3]; 3],
+    /// Unit-density inertia tensor about the centroid.
+    pub inertia_centroid: [[f64; 3]; 3],
+    /// Principal moments and axes of [`MassProperties::inertia_centroid`].
+    pub principal: PrincipalInertia,
 }
 
 /// Contributions of one face.
@@ -491,7 +508,20 @@ pub fn area(b: &Brep) -> Result<f64, MeasureError> {
     Ok(a)
 }
 
-/// Volume, area, and centroid of `b`.
+/// Second moments `[S_xx, S_yy, S_zz, S_xy, S_yz, S_zx]` of the volume
+/// enclosed by every solid in `b`, about the world origin.
+pub fn second_moments(b: &Brep) -> Result<[f64; 6], MeasureError> {
+    let mut s = [0.0; 6];
+    for f in 0..b.faces.len() {
+        let t = face_second_moments(b, f)?;
+        for (total, term) in s.iter_mut().zip(t) {
+            *total += term;
+        }
+    }
+    Ok(s)
+}
+
+/// Volume, area, centroid, and inertia of `b`.
 #[allow(clippy::needless_range_loop)]
 pub fn mass_properties(b: &Brep) -> Result<MassProperties, MeasureError> {
     let mut v = 0.0;
@@ -508,9 +538,23 @@ pub fn mass_properties(b: &Brep) -> Result<MassProperties, MeasureError> {
     if v.abs() <= f64::MIN_POSITIVE || !v.is_finite() {
         return Err(MeasureError::ZeroVolume);
     }
+    let centroid = Vec3::new(m[0] / v, m[1] / v, m[2] / v);
+    let second = inertia::symmetric(second_moments(b)?);
+    let c = centroid.to_array();
+    let mut central = second;
+    for i in 0..3 {
+        for j in 0..3 {
+            central[i][j] -= v * c[i] * c[j];
+        }
+    }
+    let inertia_centroid = inertia::inertia_of(&central);
     Ok(MassProperties {
         volume: v,
         area: a,
-        centroid: Vec3::new(m[0] / v, m[1] / v, m[2] / v),
+        centroid,
+        second_moments: second,
+        inertia_origin: inertia::inertia_of(&second),
+        inertia_centroid,
+        principal: principal_inertia(&inertia_centroid),
     })
 }
