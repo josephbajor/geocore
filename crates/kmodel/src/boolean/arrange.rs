@@ -10,8 +10,8 @@
 //! sample point with certified clearance from all arrangement edges.
 
 use super::chart::{
-    CCurve, P2, area_term, ccurve, chart_len, crossings, dart, mid_tangent, pchart, ray_hit,
-    unchart,
+    CCurve, Chart, P2, area_term, ccurve, chart_len, crossings, dart, mid_tangent, pick_chart,
+    ray_hit,
 };
 use super::locate::{Loc, Locs};
 use super::model::{He, Model};
@@ -102,8 +102,8 @@ fn sort_ring(m: &Model, mut ds: Vec<(f64, f64, He)>, at: Vec3) -> Result<Vec<He>
     Ok(out)
 }
 
-/// Trace the loops of a set of half-edges on support `s`.
-pub fn trace(m: &Model, s: usize, hes: &BTreeSet<He>) -> Result<Vec<Vec<He>>, BooleanError> {
+/// Trace the loops of a set of half-edges in chart `ch`.
+pub fn trace(m: &Model, ch: &Chart, hes: &BTreeSet<He>) -> Result<Vec<Vec<He>>, BooleanError> {
     let mut loops = Vec::new();
     let mut darts: BTreeMap<usize, Vec<(f64, f64, He)>> = BTreeMap::new();
     let segs: BTreeSet<usize> = hes.iter().map(|h| h.0).collect();
@@ -111,7 +111,7 @@ pub fn trace(m: &Model, s: usize, hes: &BTreeSet<He>) -> Result<Vec<Vec<He>>, Bo
         if m.segs[g].ring {
             continue;
         }
-        let cc = ccurve(m, s, g)?;
+        let cc = ccurve(m, ch, g)?;
         let (a0, k0) = dart(&cc, true);
         let (a1, k1) = dart(&cc, false);
         darts
@@ -175,10 +175,10 @@ pub fn trace(m: &Model, s: usize, hes: &BTreeSet<He>) -> Result<Vec<Vec<He>>, Bo
 }
 
 /// Signed chart area of a loop.
-pub fn loop_area(m: &Model, s: usize, lp: &[He]) -> Result<f64, BooleanError> {
+pub fn loop_area(m: &Model, ch: &Chart, lp: &[He]) -> Result<f64, BooleanError> {
     let mut a = 0.0;
     for &(g, fwd) in lp {
-        a += area_term(&ccurve(m, s, g)?, fwd);
+        a += area_term(&ccurve(m, ch, g)?, fwd);
     }
     Ok(a)
 }
@@ -186,7 +186,7 @@ pub fn loop_area(m: &Model, s: usize, lp: &[He]) -> Result<f64, BooleanError> {
 /// Parity of a chart point against a set of loops.
 pub fn inside_loops(
     m: &Model,
-    s: usize,
+    ch: &Chart,
     loops: &[&[He]],
     q: P2,
     at: Vec3,
@@ -194,19 +194,22 @@ pub fn inside_loops(
     let mut n = 0;
     for lp in loops {
         for &(g, _) in lp.iter() {
-            n += crossings(&ccurve(m, s, g)?, q)
+            n += crossings(&ccurve(m, ch, g)?, q)
                 .map_err(|_| ambiguous("loop containment side", at))?;
         }
     }
     Ok(n % 2 == 1)
 }
 
-/// Trace and group a half-edge set into regions.
-pub fn trace_regions(m: &Model, s: usize, hes: &BTreeSet<He>) -> Result<Traced, BooleanError> {
-    let loops = trace(m, s, hes)?;
+/// Trace and group a half-edge set into regions. On closed supports the
+/// unbounded chart region is a genuine region (the cell holding the sphere
+/// pole; on a torus also the cell across the cut, glued to the region
+/// holding the chart origin) and is always reported, even without loops.
+pub fn trace_regions(m: &Model, ch: &Chart, hes: &BTreeSet<He>) -> Result<Traced, BooleanError> {
+    let loops = trace(m, ch, hes)?;
     let mut areas = Vec::with_capacity(loops.len());
     for lp in &loops {
-        let a = loop_area(m, s, lp)?;
+        let a = loop_area(m, ch, lp)?;
         if a.abs() <= 1e-14 || !a.is_finite() {
             return Err(BooleanError::DegenerateSliver {
                 at: m.seg_mid(lp[0].0).to_array(),
@@ -229,8 +232,8 @@ pub fn trace_regions(m: &Model, s: usize, hes: &BTreeSet<He>) -> Result<Traced, 
                 continue;
             };
             let mid = m.seg_mid(g);
-            let q = pchart(m, s, mid, Some(m.segs[g].carrier));
-            if inside_loops(m, s, &[&loops[o]], q, mid)? && best.is_none_or(|b| areas[o] < b.0) {
+            let q = ch.pt(m, mid, Some(m.segs[g].carrier));
+            if inside_loops(m, ch, &[&loops[o]], q, mid)? && best.is_none_or(|b| areas[o] < b.0) {
                 best = Some((areas[o], ri));
             }
         }
@@ -239,7 +242,29 @@ pub fn trace_regions(m: &Model, s: usize, hes: &BTreeSet<He>) -> Result<Traced, 
             None => unbounded.push(h),
         }
     }
-    if !unbounded.is_empty() {
+    if ch.closed() {
+        if ch.kind.glued() {
+            // The innermost outer loop around the chart origin bounds the
+            // region glued to the unbounded one.
+            let origin = [0.0, 0.0];
+            let at = m.supports[ch.s].surf.frame().o;
+            let mut best: Option<(f64, usize)> = None;
+            for (ri, r) in regions.iter().enumerate() {
+                let Some(o) = r.0 else { continue };
+                if inside_loops(m, ch, &[&loops[o]], origin, at)?
+                    && best.is_none_or(|b| areas[o] < b.0)
+                {
+                    best = Some((areas[o], ri));
+                }
+            }
+            if let Some((_, ri)) = best {
+                let (o, holes) = regions.remove(ri);
+                unbounded.extend(o);
+                unbounded.extend(holes);
+            }
+        }
+        regions.push((None, unbounded));
+    } else if !unbounded.is_empty() {
         regions.push((None, unbounded));
     }
     Ok(Traced { loops, regions })
@@ -276,15 +301,19 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
     for f in 0..m.faces.len() {
         let s = m.faces[f].support;
         let segs = face_segments(m, loc, f);
+        let seg_list: Vec<usize> = segs.iter().copied().collect();
+        let ch = pick_chart(m, s, &seg_list)?;
         let hes: BTreeSet<He> = segs.iter().flat_map(|&g| [(g, true), (g, false)]).collect();
-        let tr = trace_regions(m, s, &hes)?;
+        let tr = trace_regions(m, &ch, &hes)?;
         let curves: Vec<(usize, CCurve)> = segs
             .iter()
-            .map(|&g| ccurve(m, s, g).map(|c| (g, c)))
+            .map(|&g| ccurve(m, &ch, g).map(|c| (g, c)))
             .collect::<Result<_, _>>()?;
         for (outer, holes) in &tr.regions {
-            let Some(o) = outer else { continue };
-            let mut lps: Vec<Vec<He>> = vec![tr.loops[*o].clone()];
+            if outer.is_none() && !ch.closed() {
+                continue;
+            }
+            let mut lps: Vec<Vec<He>> = outer.iter().map(|&o| tr.loops[o].clone()).collect();
             lps.extend(holes.iter().map(|&h| tr.loops[h].clone()));
             let outside = lps
                 .iter()
@@ -293,7 +322,15 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
             if outside {
                 continue;
             }
-            let sample = sample_point(m, s, &lps, &curves)?;
+            if lps.is_empty() && !m.faces[f].bnd.is_empty() {
+                // A loop-free region of a bounded face lies outside it.
+                continue;
+            }
+            let sample = if lps.is_empty() {
+                ch.kind.any_point()
+            } else {
+                sample_point(m, &ch, &lps, outer.is_none(), &curves)?
+            };
             cells.push(Cell {
                 face: f,
                 loops: lps,
@@ -304,26 +341,40 @@ pub fn arrange_faces(m: &Model, loc: &Locs) -> Result<Vec<Cell>, BooleanError> {
     Ok(cells)
 }
 
+/// Whether chart point `q` lies in the region bounded by `lps` (parity,
+/// inverted for regions holding the chart's unbounded part).
+pub fn inside_region(
+    m: &Model,
+    ch: &Chart,
+    lps: &[Vec<He>],
+    flip: bool,
+    q: P2,
+    at: Vec3,
+) -> Result<bool, BooleanError> {
+    let refs: Vec<&[He]> = lps.iter().map(|l| l.as_slice()).collect();
+    Ok(inside_loops(m, ch, &refs, q, at)? != flip)
+}
+
 /// A point inside the region bounded by `lps` with certified clearance from
 /// every arrangement curve.
 pub fn sample_point(
     m: &Model,
-    s: usize,
+    ch: &Chart,
     lps: &[Vec<He>],
+    flip: bool,
     curves: &[(usize, CCurve)],
 ) -> Result<Vec3, BooleanError> {
     let mut cand: Vec<(f64, He)> = Vec::new();
     for &h in lps.iter().flatten() {
-        let cc = ccurve(m, s, h.0)?;
+        let cc = ccurve(m, ch, h.0)?;
         cand.push((chart_len(&cc), h));
     }
     cand.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let refs: Vec<&[He]> = lps.iter().map(|l| l.as_slice()).collect();
     let mut last = m.seg_mid(lps[0][0].0);
     for &(_, (g, fwd)) in cand.iter().take(24) {
-        let cc = ccurve(m, s, g)?;
+        let cc = ccurve(m, ch, g)?;
         let mid = m.seg_mid(g);
-        let m0 = pchart(m, s, mid, Some(m.segs[g].carrier));
+        let m0 = ch.pt(m, mid, Some(m.segs[g].carrier));
         let t = mid_tangent(&cc, fwd);
         let n = [-t[1], t[0]];
         let tmin = 1e-9 * (1.0 + m0[0].abs().max(m0[1].abs()));
@@ -332,16 +383,20 @@ pub fn sample_point(
             if *gg == g && matches!(c, CCurve::Seg { .. }) {
                 continue;
             }
-            if let Some(th) = ray_hit(c, m0, n, tmin) {
+            if let Some(th) = ray_hit(c, m0, n, tmin, *gg == g) {
                 best = best.min(th);
             }
         }
         if !best.is_finite() {
-            continue;
+            if !ch.closed() {
+                continue;
+            }
+            // Towards the unbounded part of a closed chart.
+            best = 2.0 * ch.kind.scale();
         }
-        for frac in [0.5, 0.25] {
+        for frac in [0.5, 0.25, 0.1] {
             let q = [m0[0] + n[0] * best * frac, m0[1] + n[1] * best * frac];
-            let p = unchart(m, s, q);
+            let p = ch.unpt(q);
             last = p;
             let clear = curves.iter().all(|(gg, _)| {
                 let sg = &m.segs[*gg];
@@ -354,8 +409,8 @@ pub fn sample_point(
             if !clear {
                 continue;
             }
-            let qp = pchart(m, s, p, None);
-            if inside_loops(m, s, &refs, qp, p).unwrap_or(false) {
+            let qp = ch.pt(m, p, None);
+            if inside_region(m, ch, lps, flip, qp, p).unwrap_or(false) {
                 return Ok(p);
             }
         }

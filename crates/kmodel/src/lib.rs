@@ -13,6 +13,8 @@ pub mod check;
 pub mod extract;
 mod geom;
 mod geom_meet;
+mod geom_rev;
+mod geom_roots;
 pub mod materialize;
 pub mod measure;
 pub mod normalize;

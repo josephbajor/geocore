@@ -291,3 +291,57 @@ impl Lcg {
         (self.0 >> 11) as f64 / (1u64 << 53) as f64
     }
 }
+
+/// Volume by line quadrature, independent of `measure`: the engine's
+/// certified ray crossings along `n × n` lines parallel to z through the
+/// solid's box (midpoint rule, offsets chosen off any symmetry), each line
+/// contributing its exact inside length. Relative accuracy ~1e-4 for the
+/// fixtures here; lines that graze or touch a boundary are nudged.
+pub fn qvol(b: &Brep, n: usize) -> f64 {
+    use crate::boolean::{events, locate, supports};
+    let mut m = supports::build(&[b]).expect("model");
+    events::run(&mut m).expect("events");
+    let regions: Vec<_> = (0..m.faces.len())
+        .map(|f| locate::face_region(&m, f).expect("region"))
+        .collect();
+    let (lo, hi) = m
+        .faces
+        .iter()
+        .map(|f| f.bbox)
+        .reduce(crate::boolean::model::box_union)
+        .expect("faces");
+    let (dx, dy) = ((hi.x - lo.x) / n as f64, (hi.y - lo.y) / n as f64);
+    let z0 = lo.z - 1.0;
+    let d = v3(0.0, 0.0, 1.0);
+    let mut total = 0.0;
+    for i in 0..n {
+        for j in 0..n {
+            let mut len = None;
+            for k in 0..8 {
+                let jit = 0.137 + 0.071 * k as f64;
+                let p = v3(
+                    lo.x + (i as f64 + 0.5 + 0.01 * jit) * dx,
+                    lo.y + (j as f64 + 0.5 - 0.013 * jit) * dy,
+                    z0,
+                );
+                if let Some(ts) = locate::ray_crossings(&m, &regions, p, d)
+                    && ts.len() % 2 == 0
+                {
+                    len = Some(ts.chunks(2).map(|c| c[1] - c[0]).sum::<f64>());
+                    break;
+                }
+            }
+            total += len.expect("no clean quadrature line") * dx * dy;
+        }
+    }
+    total
+}
+
+/// Measured volume, or the line quadrature when `measure` does not cover
+/// the result's carriers; the bool tells which (true = exact).
+pub fn vol_any(b: &Brep) -> (f64, bool) {
+    match measure::volume(b) {
+        Ok(v) => (v, true),
+        Err(_) => (qvol(b, 200), false),
+    }
+}

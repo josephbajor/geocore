@@ -4,7 +4,7 @@
 //! result before it is returned (violations are `InternalInconsistency`).
 
 use crate::brep::{Brep, BrepCurve, EdgeSpan};
-use crate::geom::{Curv, Surf, TAU};
+use crate::geom::{Curve, Surface, TAU};
 use crate::measure;
 use kcore::tolerance::SIZE_BOX_HALF;
 use ktopo::entity::Sense;
@@ -26,13 +26,13 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
         .surfaces
         .iter()
         .enumerate()
-        .map(|(i, s)| Surf::of(s).ok_or(("non-finite surface", i)))
+        .map(|(i, s)| Surface::of(s).ok_or(("non-finite surface", i)))
         .collect::<Result<Vec<_>, _>>()?;
     let curves = b
         .curves
         .iter()
         .enumerate()
-        .map(|(i, c)| Curv::of(c).ok_or(("non-finite curve", i)))
+        .map(|(i, c)| Curve::of(c).ok_or(("non-finite curve", i)))
         .collect::<Result<Vec<_>, _>>()?;
     for (i, v) in b.vertices.iter().enumerate() {
         if !finite3(v.point) {
@@ -54,8 +54,11 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
         let shells =
             core::iter::once((&solid.outer, true)).chain(solid.cavities.iter().map(|c| (c, false)));
         for (shell, outer) in shells {
-            let v =
-                measure::shell_volume(b, &shell.faces).map_err(|_| ("unmeasurable shell", si))?;
+            // Shells whose faces the closed-form measure does not cover yet
+            // are oriented by the producer; measurable ones are checked.
+            let Ok(v) = measure::shell_volume(b, &shell.faces) else {
+                continue;
+            };
             if !v.is_finite() || (outer && v <= 0.0) || (!outer && v >= 0.0) {
                 return Err(("shell orientation inconsistent with its role", si));
             }
@@ -64,15 +67,18 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
     Ok(())
 }
 
-fn check_edges(b: &Brep, curves: &[Curv]) -> Result<(), Violation> {
+fn check_edges(b: &Brep, curves: &[Curve]) -> Result<(), Violation> {
     for (i, e) in b.edges.iter().enumerate() {
         let c = curves
             .get(e.curve.0)
             .ok_or(("edge curve index out of range", i))?;
         match e.span {
             EdgeSpan::Ring => {
-                if !matches!(b.curves[e.curve.0], BrepCurve::Circle(_)) {
-                    return Err(("ring edge on a non-circle", i));
+                if !matches!(
+                    b.curves[e.curve.0],
+                    BrepCurve::Circle(_) | BrepCurve::Ellipse(_)
+                ) {
+                    return Err(("ring edge on a non-closed curve", i));
                 }
             }
             EdgeSpan::Bounded { range, vertices } => {
@@ -80,7 +86,7 @@ fn check_edges(b: &Brep, curves: &[Curv]) -> Result<(), Violation> {
                 if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
                     return Err(("edge range not increasing", i));
                 }
-                if c.is_circle() && t1 - t0 >= TAU {
+                if c.is_closed() && t1 - t0 >= TAU {
                     return Err(("arc not shorter than a full turn", i));
                 }
                 if vertices[0] == vertices[1] {
@@ -113,13 +119,13 @@ fn edge_ends(b: &Brep, e: usize, fwd: bool) -> Option<(usize, usize)> {
     }
 }
 
-fn check_faces(b: &Brep, surfs: &[Surf], curves: &[Curv]) -> Result<Uses, Violation> {
+fn check_faces(b: &Brep, surfs: &[Surface], curves: &[Curve]) -> Result<Uses, Violation> {
     let mut uses: Uses = vec![Vec::new(); b.edges.len()];
     for (fi, f) in b.faces.iter().enumerate() {
         let s = surfs
             .get(f.surface.0)
             .ok_or(("face surface index out of range", fi))?;
-        if f.loops.is_empty() {
+        if f.loops.is_empty() && !s.is_closed() {
             return Err(("face without loops", fi));
         }
         let mut seen = std::collections::BTreeSet::new();

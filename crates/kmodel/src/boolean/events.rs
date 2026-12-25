@@ -10,7 +10,7 @@
 
 use super::model::{CVert, Model, NOV, Seg, box_union, boxes_overlap, in_box};
 use super::{BooleanError, Operand, ambiguous, internal};
-use crate::geom::{Curv, TAU};
+use crate::geom::{Curve, Surface, TAU, norm_angle};
 use crate::geom_meet::{CurveMeet, PointKind, curve_meet};
 use crate::numeric::{EPS_OFF, Mag, mag, same_point};
 use kgeom::vec::Vec3;
@@ -129,12 +129,6 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
                         on[c].push(v);
                     }
                 }
-                CurveMeet::NonRepresentable(what) => {
-                    return Err(BooleanError::NonRepresentableIntersection {
-                        what,
-                        at: at.to_array(),
-                    });
-                }
                 CurveMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
             }
         }
@@ -170,6 +164,38 @@ pub fn run(m: &mut Model) -> Result<(), BooleanError> {
     map_edges(m)?;
     map_faces(m)?;
     charts(m);
+    face_charts(m)
+}
+
+/// Charts and unbounded-region flags of the operand faces.
+fn face_charts(m: &mut Model) -> Result<(), BooleanError> {
+    for f in 0..m.faces.len() {
+        let segs: Vec<usize> = m.faces[f].bnd_set.keys().copied().collect();
+        let ch = super::chart::pick_chart(m, m.faces[f].support, &segs)?;
+        let flip = if ch.closed() {
+            if m.faces[f].bnd.is_empty() {
+                true
+            } else {
+                let mut total = 0.0;
+                for lp in &m.faces[f].bnd {
+                    total += super::arrange::loop_area(m, &ch, lp)?;
+                }
+                if !total.is_finite() || total == 0.0 {
+                    return Err(ambiguous(
+                        "face region orientation",
+                        m.verts
+                            .first()
+                            .map_or(m.supports[m.faces[f].support].surf.frame().o, |v| v.p),
+                    ));
+                }
+                total < 0.0
+            }
+        } else {
+            false
+        };
+        m.faces[f].chart = Some(ch);
+        m.faces[f].flip = flip;
+    }
     Ok(())
 }
 
@@ -181,7 +207,7 @@ fn order_events(
 ) -> Result<(), BooleanError> {
     let curv = m.carriers[c].curv;
     let mut ev: Vec<(f64, usize)> = vs.iter().map(|&v| (curv.param(m.verts[v].p), v)).collect();
-    if curv.is_circle() && ev.len() == 1 {
+    if curv.is_closed() && ev.len() == 1 {
         // A circle needs two vertices to be split into proper arcs.
         let t = ev[0].0 + 0.5 * TAU;
         let p = curv.eval(t);
@@ -197,7 +223,7 @@ fn order_events(
             return Err(ambiguous("event order on carrier", m.verts[w[0].1].p));
         }
     }
-    if curv.is_circle() && ev.len() >= 2 {
+    if curv.is_closed() && ev.len() >= 2 {
         let (first, last) = (ev[0].0, ev[ev.len() - 1].0);
         if first + TAU - last <= 0.0 {
             return Err(ambiguous("event order on circle", m.verts[ev[0].1].p));
@@ -210,7 +236,7 @@ fn order_events(
 fn split_carriers(m: &mut Model) {
     for c in 0..m.carriers.len() {
         let ev = m.carriers[c].events.clone();
-        let circle = m.carriers[c].curv.is_circle();
+        let circle = m.carriers[c].curv.is_closed();
         let mut segs = Vec::new();
         let mut push = |m: &mut Model, s: Seg| {
             m.segs.push(s);
@@ -300,7 +326,7 @@ fn map_edges(m: &mut Model) -> Result<(), BooleanError> {
             .position(|x| x.1 == b)
             .ok_or(internal("edge end not an event"))?;
         let n = ev.len();
-        let idx: Vec<usize> = if m.carriers[c].curv.is_circle() {
+        let idx: Vec<usize> = if m.carriers[c].curv.is_closed() {
             let k = (ib + n - ia) % n;
             (0..k).map(|j| (ia + j) % n).collect()
         } else if ia < ib {
@@ -317,8 +343,8 @@ fn map_edges(m: &mut Model) -> Result<(), BooleanError> {
             .map(|&i| m.segs[segs[i]].t1 - m.segs[segs[i]].t0)
             .sum();
         let tol = match m.carriers[c].curv {
-            Curv::Line { .. } => 1e-6,
-            Curv::Circle(_, r) => 1e-6 / r.min(1.0),
+            Curve::Line { .. } => 1e-6,
+            ref cv => 1e-6 / cv.radius_scale().min(1.0),
         };
         if (walked - m.edges[e].sweep).abs() > tol {
             return Err(invalid_edge(
@@ -383,34 +409,76 @@ fn map_faces(m: &mut Model) -> Result<(), BooleanError> {
     Ok(())
 }
 
-/// Canonical cylinder chart data: vertices on rulings share the ruling's
-/// angle and vertices on circles share the circle's height, so rulings are
-/// exactly radial and circles exactly concentric in the polar chart.
+/// Canonical chart data of parametric supports. On cylinders and cones,
+/// vertices on rulings share the ruling's angle and vertices on circles the
+/// circle's height (slant parameter on cones), so rulings are exactly radial
+/// and circles exactly concentric in the polar chart. On tori, vertices on
+/// meridians share the meridian's `u` and vertices on parallels the
+/// parallel's `v`.
 fn charts(m: &mut Model) {
     for s in 0..m.supports.len() {
-        let crate::geom::Surf::Cyl(fr, r) = m.supports[s].surf else {
-            continue;
-        };
+        let surf = m.supports[s].surf;
         let mut hmax = f64::NEG_INFINITY;
         let mut vt = BTreeMap::new();
         let mut vh = BTreeMap::new();
+        // Height of a point in the polar chart (slant parameter on cones),
+        // and the polar radius scale.
+        let (zdir, zo, per, scale) = match surf {
+            Surface::Cyl(fr, r) => (fr.z, fr.o, 1.0, r),
+            Surface::Cone(c) => (c.f.z, c.f.o, c.ca, c.r),
+            Surface::Torus(fr, ..) => (fr.z, fr.o, 1.0, 0.0),
+            _ => continue,
+        };
+        let height = |p: kgeom::vec::Vec3| (p - zo).dot(zdir) / per;
         for &c in &m.supports[s].carriers {
             let car = &m.carriers[c];
-            match car.curv {
-                Curv::Line { o, .. } => {
+            match (surf, car.curv) {
+                (Surface::Cyl(fr, _), Curve::Line { o, .. }) => {
                     let th = fr.angle_of(o);
                     for &(_, v) in &car.events {
                         vt.entry(v).or_insert(th);
-                        hmax = hmax.max(fr.local(m.verts[v].p).z);
+                        hmax = hmax.max(height(m.verts[v].p));
                     }
                 }
-                Curv::Circle(cf, _) => {
-                    let h = fr.local(cf.o).z;
+                (Surface::Cone(cn), Curve::Line { d, .. }) => {
+                    let sg = if d.dot(cn.f.z) >= 0.0 { 1.0 } else { -1.0 };
+                    let th = norm_angle(kcore::math::atan2(sg * d.dot(cn.f.y), sg * d.dot(cn.f.x)));
+                    for &(_, v) in &car.events {
+                        vt.entry(v).or_insert(th);
+                        hmax = hmax.max(height(m.verts[v].p));
+                    }
+                }
+                (Surface::Torus(fr, big, _), Curve::Circle(cf, r)) => {
+                    if cf.z.cross(fr.z).norm() < 0.5 {
+                        let v = norm_angle(kcore::math::atan2(fr.local(cf.o).z, r - big));
+                        for &(_, x) in &car.events {
+                            vh.entry(x).or_insert(v);
+                        }
+                    } else {
+                        let u = fr.angle_of(cf.o);
+                        for &(_, x) in &car.events {
+                            vt.entry(x).or_insert(u);
+                        }
+                    }
+                }
+                (Surface::Torus(..), _) => {}
+                (_, Curve::Circle(cf, _)) => {
+                    let h = height(cf.o);
                     hmax = hmax.max(h);
                     for &(_, v) in &car.events {
                         vh.entry(v).or_insert(h);
                     }
                 }
+                (_, Curve::Ellipse(ef, a, b)) => {
+                    // Highest point of the ellipse along the axis.
+                    let (ka, kb) = (a * ef.x.dot(zdir), b * ef.y.dot(zdir));
+                    let reach = (ka * ka + kb * kb).sqrt();
+                    hmax = hmax.max(height(ef.o) + reach / per);
+                    for &(_, v) in &car.events {
+                        hmax = hmax.max(height(m.verts[v].p));
+                    }
+                }
+                _ => {}
             }
         }
         if !hmax.is_finite() {
@@ -420,6 +488,6 @@ fn charts(m: &mut Model) {
         sp.vtheta = vt;
         sp.vh = vh;
         sp.hmax = hmax;
-        sp.r0 = hmax + 2.0 * r;
+        sp.r0 = hmax + 2.0 * scale;
     }
 }

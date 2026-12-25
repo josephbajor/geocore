@@ -398,7 +398,9 @@ pub fn rows() -> Vec<Row> {
                 )
             },
             op: Subtract,
-            expect: Expect::Refuse("non-representable"),
+            // Oblique hole: two elliptical rims; V = 160 − π r² t / cos θ
+            // with cos θ = 1/√1.1 (axis (0.3, 0.1, 1)).
+            expect: Expect::Ok(160.0 - core::f64::consts::TAU * 1.1f64.sqrt(), 7, 1, 1),
         },
         Row {
             name: "cross_drilled_plate_subtract_vertical_hole",

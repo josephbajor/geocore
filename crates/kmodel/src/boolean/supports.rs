@@ -7,16 +7,16 @@
 //! carrier then records the supports that contain it.
 
 use super::model::{
-    Carrier, Model, OpEdge, OpFace, RawVert, Support, box_union, boxes_overlap, curve_box,
+    Carrier, Model, OpEdge, OpFace, RawVert, Support, box_union, boxes_overlap, curve_box, in_box,
 };
 use super::{BooleanError, Operand, ambiguous, internal};
 use crate::brep::{Brep, BrepCurve, EdgeSpan};
-use crate::geom::{Curv, Surf, TAU};
+use crate::geom::{Curve, Surface, TAU};
 use crate::geom_meet::{
-    Extent, Rel, SurfMeet, curve_in_surface, same_curve, same_surface, surface_meet,
+    Extent, Rel, SurfMeet, Tangency, curve_in_surface, same_curve, same_surface, surface_meet,
 };
 use crate::numeric::EPS_OFF;
-use kgeom::curve::{Circle, Line};
+use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
@@ -43,9 +43,13 @@ fn extent(ops: &[&Brep]) -> Extent {
             grow((v.point, v.point));
         }
         for c in &b.curves {
-            if let Some(cv @ Curv::Circle(f, _)) = Curv::of(c) {
-                let _ = f;
+            if let Some(cv) = Curve::of(c).filter(Curve::is_closed) {
                 grow(curve_box(&cv, 0.0, 0.0, true));
+            }
+        }
+        for s in &b.surfaces {
+            if let Some(bx) = Surface::of(s).and_then(|s| s.closed_box()) {
+                grow(bx);
             }
         }
     }
@@ -86,7 +90,7 @@ pub fn build(ops: &[&Brep]) -> Result<Model, BooleanError> {
 
 fn add_support(
     m: &mut Model,
-    s: Surf,
+    s: Surface,
     out: crate::brep::BrepSurface,
 ) -> Result<usize, BooleanError> {
     for (i, sp) in m.supports.iter().enumerate() {
@@ -110,13 +114,14 @@ fn add_support(
 }
 
 /// Cluster a curve into a carrier; returns `(carrier, reversed)`.
-fn add_carrier(m: &mut Model, c: Curv, out: BrepCurve) -> Result<(usize, bool), BooleanError> {
+fn add_carrier(m: &mut Model, c: Curve, out: BrepCurve) -> Result<(usize, bool), BooleanError> {
     for (i, cr) in m.carriers.iter().enumerate() {
         match same_curve(&cr.curv, &c, &m.ext) {
             Rel::Yes => {
                 let rev = match (&cr.curv, &c) {
-                    (Curv::Line { d, .. }, Curv::Line { d: d2, .. }) => d.dot(*d2) < 0.0,
-                    (Curv::Circle(f, _), Curv::Circle(g, _)) => f.z.dot(g.z) < 0.0,
+                    (Curve::Line { d, .. }, Curve::Line { d: d2, .. }) => d.dot(*d2) < 0.0,
+                    (Curve::Circle(f, _), Curve::Circle(g, _))
+                    | (Curve::Ellipse(f, ..), Curve::Ellipse(g, ..)) => f.z.dot(g.z) < 0.0,
                     _ => return Err(internal("carrier class mismatch")),
                 };
                 return Ok((i, rev));
@@ -151,20 +156,27 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             Some(x) => *x,
             None => {
                 let bc = b.curves.get(ci).ok_or(invalid(op, "edge curve index", i))?;
-                let c = Curv::of(bc).ok_or(invalid(op, "non-finite curve", ci))?;
+                let c = Curve::of(bc).ok_or(invalid(op, "non-finite curve", ci))?;
                 let x = add_carrier(m, c, *bc)?;
                 curve_memo.insert(ci, x);
                 x
             }
         };
-        let own = Curv::of(&b.curves[ci]).ok_or(invalid(op, "non-finite curve", ci))?;
-        let (ring, raw_v, sweep, bbox) = match e.span {
-            EdgeSpan::Ring => (true, [usize::MAX; 2], TAU, curve_box(&own, 0.0, TAU, true)),
+        let own = Curve::of(&b.curves[ci]).ok_or(invalid(op, "non-finite curve", ci))?;
+        let (ring, raw_v, sweep, bbox, span) = match e.span {
+            EdgeSpan::Ring => (
+                true,
+                [usize::MAX; 2],
+                TAU,
+                curve_box(&own, 0.0, TAU, true),
+                (0.0, TAU),
+            ),
             EdgeSpan::Bounded { range, vertices } => (
                 false,
                 [vbase + vertices[0].0, vbase + vertices[1].0],
                 range.1 - range.0,
                 curve_box(&own, range.0, range.1, false),
+                range,
             ),
         };
         m.edges.push(OpEdge {
@@ -175,6 +187,7 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             raw_v,
             sweep,
             bbox,
+            own: (own, span.0, span.1),
             sources: e.sources.clone(),
             segs: Vec::new(),
         });
@@ -186,7 +199,7 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             .surfaces
             .get(si)
             .ok_or(invalid(op, "face surface index", fi))?;
-        let s = Surf::of(bs).ok_or(invalid(op, "non-finite surface", si))?;
+        let s = Surface::of(bs).ok_or(invalid(op, "non-finite surface", si))?;
         let sup = match surf_memo.get(&si) {
             Some(x) => *x,
             None => {
@@ -196,7 +209,7 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             }
         };
         let agree = match (&m.supports[sup].surf, &s) {
-            (Surf::Plane(a), Surf::Plane(c)) => a.z.dot(c.z) > 0.0,
+            (Surface::Plane(a), Surface::Plane(c)) => a.z.dot(c.z) > 0.0,
             _ => true,
         };
         let pos = agree == (f.sense == Sense::Forward);
@@ -213,7 +226,14 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             }
             loops.push(l);
         }
-        let bbox = bbox.ok_or(invalid(op, "face without edges", fi))?;
+        // Faces of a sphere or torus may hold interior extremes of the
+        // surface: their box is the surface's.
+        let bbox = match (s.closed_box(), bbox) {
+            (Some(sb), Some(eb)) => box_union(sb, eb),
+            (Some(sb), None) => sb,
+            (None, Some(eb)) => eb,
+            (None, None) => return Err(invalid(op, "face without edges", fi)),
+        };
         m.supports[sup].faces.push(m.faces.len());
         m.faces.push(OpFace {
             op,
@@ -224,22 +244,29 @@ fn ingest(m: &mut Model, op: usize, b: &Brep) -> Result<(), BooleanError> {
             bnd: Vec::new(),
             bnd_set: BTreeMap::new(),
             bbox,
+            chart: None,
+            flip: false,
         });
     }
     Ok(())
 }
 
-fn neutral_curve(c: &Curv) -> Result<(Curv, BrepCurve), BooleanError> {
+fn neutral_curve(c: &Curve) -> Result<(Curve, BrepCurve), BooleanError> {
+    let frame = |f: &crate::geom::Fr| {
+        Frame::new(f.o, f.z, f.x).map_err(|_| internal("degenerate curve frame"))
+    };
     let out = match c {
-        Curv::Line { o, d } => {
+        Curve::Line { o, d } => {
             BrepCurve::Line(Line::new(*o, *d).map_err(|_| internal("degenerate line"))?)
         }
-        Curv::Circle(f, r) => {
-            let fr = Frame::new(f.o, f.z, f.x).map_err(|_| internal("degenerate circle frame"))?;
-            BrepCurve::Circle(Circle::new(fr, *r).map_err(|_| internal("degenerate circle"))?)
-        }
+        Curve::Circle(f, r) => BrepCurve::Circle(
+            Circle::new(frame(f)?, *r).map_err(|_| internal("degenerate circle"))?,
+        ),
+        Curve::Ellipse(f, a, b) => BrepCurve::Ellipse(
+            Ellipse::new(frame(f)?, *a, *b).map_err(|_| internal("degenerate ellipse"))?,
+        ),
     };
-    let cv = Curv::of(&out).ok_or(internal("non-finite intersection curve"))?;
+    let cv = Curve::of(&out).ok_or(internal("non-finite intersection curve"))?;
     Ok((cv, out))
 }
 
@@ -276,7 +303,11 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
             for &f in &m.supports[s].faces {
                 for &g in &m.supports[t].faces {
                     let (ff, gg) = (&m.faces[f], &m.faces[g]);
-                    if ff.op != gg.op && boxes_overlap(ff.bbox, gg.bbox, EPS_OFF) {
+                    if ff.op != gg.op
+                        && boxes_overlap(ff.bbox, gg.bbox, EPS_OFF)
+                        && overlap_in(m, f, g, s)
+                        && overlap_in(m, f, g, t)
+                    {
                         pairs.push((f, g));
                     }
                 }
@@ -288,55 +319,112 @@ fn intersection_carriers(m: &mut Model) -> Result<(), BooleanError> {
             let at = (m.faces[f0].bbox.0.max(m.faces[g0].bbox.0)
                 + m.faces[f0].bbox.1.min(m.faces[g0].bbox.1))
                 * 0.5;
-            match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
-                SurfMeet::None => {}
-                SurfMeet::Curves(cs) => {
-                    for c in cs {
-                        let (cv, out) = neutral_curve(&c)?;
-                        add_carrier(m, cv, out)?;
+            let (curves, tangents) =
+                match surface_meet(&m.supports[s].surf, &m.supports[t].surf, &m.ext) {
+                    SurfMeet::Meet { curves, tangents } => (curves, tangents),
+                    SurfMeet::NonRepresentable(what) => {
+                        return Err(BooleanError::NonRepresentableIntersection {
+                            what,
+                            at: at.to_array(),
+                        });
                     }
-                }
-                SurfMeet::Tangent(Curv::Line { o, d }) => {
-                    // A tangency along an existing edge carrier (a G1 junction
-                    // reused from an earlier result) is decided by that edge.
-                    let line = Curv::Line { o, d };
-                    let mut on_edge = false;
-                    for cr in &m.carriers {
-                        match same_curve(&cr.curv, &line, &m.ext) {
-                            Rel::Yes => on_edge = true,
-                            Rel::No => {}
-                            Rel::Ambiguous(what) => return Err(ambiguous(what, o)),
-                        }
-                    }
-                    if on_edge {
-                        continue;
-                    }
-                    for &(f, g) in &pairs {
-                        let a = line_in_box(o, d, m.faces[f].bbox, EPS_OFF);
-                        let b = line_in_box(o, d, m.faces[g].bbox, EPS_OFF);
-                        if let (Some(a), Some(b)) = (a, b)
-                            && a.1.min(b.1) - a.0.max(b.0) > 3.0 * EPS_OFF
-                        {
-                            let t = 0.5 * (a.0.max(b.0) + a.1.min(b.1));
-                            return Err(BooleanError::TangentContact {
-                                what: "surfaces tangent along a ruling",
-                                at: (o + d * t).to_array(),
-                            });
-                        }
-                    }
-                }
-                SurfMeet::Tangent(_) => return Err(internal("tangent contact class")),
-                SurfMeet::NonRepresentable(what) => {
-                    return Err(BooleanError::NonRepresentableIntersection {
-                        what,
-                        at: at.to_array(),
-                    });
-                }
-                SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
+                    SurfMeet::Ambiguous(what) => return Err(ambiguous(what, at)),
+                };
+            for c in curves {
+                let (cv, out) = neutral_curve(&c)?;
+                add_carrier(m, cv, out)?;
+            }
+            for tg in tangents {
+                tangency(m, &pairs, tg)?;
             }
         }
     }
     Ok(())
+}
+
+/// Exact box of face `f` in the local coordinates of frame `g`: its edges'
+/// boxes (extremes of linear functions over plane, cylinder and cone faces
+/// lie on their boundary), and the whole surface for spheres and tori.
+fn face_box_in(m: &Model, f: usize, g: &crate::geom::Fr) -> (Vec3, Vec3) {
+    let face = &m.faces[f];
+    let mut bx = m.supports[face.support]
+        .surf
+        .closed_in_frame(g)
+        .and_then(|s| s.closed_box());
+    for &(e, _) in face.loops.iter().flatten() {
+        let oe = &m.edges[e];
+        let (c, t0, t1) = oe.own;
+        let eb = curve_box(&c.in_frame(g), t0, t1, oe.ring);
+        bx = Some(bx.map_or(eb, |x| box_union(x, eb)));
+    }
+    bx.unwrap_or(face.bbox)
+}
+
+/// Whether faces `f` and `g` may meet, judged by their boxes in the frame
+/// of support `s` (a frame aligned with a support's axis or plane separates
+/// faces that world-axis boxes cannot).
+fn overlap_in(m: &Model, f: usize, g: usize, s: usize) -> bool {
+    let fr = *m.supports[s].surf.frame();
+    boxes_overlap(face_box_in(m, f, &fr), face_box_in(m, g, &fr), EPS_OFF)
+}
+
+/// A tangential contact of two supports is refused where faces of both
+/// operands reach it, unless it runs along an existing edge carrier (a G1
+/// junction reused from an earlier result, decided by that edge).
+fn tangency(m: &Model, pairs: &[(usize, usize)], tg: Tangency) -> Result<(), BooleanError> {
+    match tg {
+        Tangency::Point(p) => {
+            for &(f, g) in pairs {
+                if in_box(p, m.faces[f].bbox, EPS_OFF) && in_box(p, m.faces[g].bbox, EPS_OFF) {
+                    return Err(BooleanError::TangentContact {
+                        what: "surfaces touch at a point",
+                        at: p.to_array(),
+                    });
+                }
+            }
+            Ok(())
+        }
+        Tangency::Curve(c) => {
+            for cr in &m.carriers {
+                match same_curve(&cr.curv, &c, &m.ext) {
+                    Rel::Yes => return Ok(()),
+                    Rel::No => {}
+                    Rel::Ambiguous(what) => return Err(ambiguous(what, c.eval(0.0))),
+                }
+            }
+            for &(f, g) in pairs {
+                let hit = match c {
+                    Curve::Line { o, d } => {
+                        let a = line_in_box(o, d, m.faces[f].bbox, EPS_OFF);
+                        let b = line_in_box(o, d, m.faces[g].bbox, EPS_OFF);
+                        match (a, b) {
+                            (Some(a), Some(b)) if a.1.min(b.1) - a.0.max(b.0) > 3.0 * EPS_OFF => {
+                                Some(c.eval(0.5 * (a.0.max(b.0) + a.1.min(b.1))))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => {
+                        let cb = curve_box(&c, 0.0, TAU, true);
+                        (boxes_overlap(cb, m.faces[f].bbox, EPS_OFF)
+                            && boxes_overlap(cb, m.faces[g].bbox, EPS_OFF))
+                        .then(|| c.eval(0.0))
+                    }
+                };
+                if let Some(p) = hit {
+                    return Err(BooleanError::TangentContact {
+                        what: if matches!(c, Curve::Line { .. }) {
+                            "surfaces tangent along a ruling"
+                        } else {
+                            "surfaces tangent along a circle"
+                        },
+                        at: p.to_array(),
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn containment(m: &mut Model) -> Result<(), BooleanError> {

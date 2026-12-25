@@ -8,7 +8,7 @@
 //! each assigned to the innermost exterior containing it by a certified
 //! point-in-shell test. The caller re-validates every convention.
 
-use super::locate::{Region, point_in_regions};
+use super::locate::{Region, point_in_regions, shell_is_exterior};
 use super::model::{He, Model, NOV};
 use super::sew::RFace;
 use super::{BooleanError, internal};
@@ -73,7 +73,7 @@ fn chains(m: &Model, faces: &[RFace]) -> Result<Vec<Chain>, BooleanError> {
             });
             continue;
         }
-        let circle = car.curv.is_circle();
+        let circle = car.curv.is_closed();
         let mut keep: BTreeSet<usize> = segs
             .iter()
             .flat_map(|&g| m.segs[g].v)
@@ -227,9 +227,11 @@ pub fn emit(m: &Model, faces: &[RFace]) -> Result<Brep, BooleanError> {
         }
         let agree = match (
             &m.supports[f.support].surf,
-            crate::geom::Surf::of(&m.supports[f.support].out),
+            crate::geom::Surface::of(&m.supports[f.support].out),
         ) {
-            (crate::geom::Surf::Plane(a), Some(crate::geom::Surf::Plane(o))) => a.z.dot(o.z) > 0.0,
+            (crate::geom::Surface::Plane(a), Some(crate::geom::Surface::Plane(o))) => {
+                a.z.dot(o.z) > 0.0
+            }
             _ => true,
         };
         b.faces.push(BrepFace {
@@ -316,20 +318,51 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
         let r = find(&mut parent, f);
         shells.entry(r).or_default().push(f);
     }
-    let mut outers: Vec<(Vec<usize>, f64)> = Vec::new();
+    // The signed volume decides each shell's role when its faces are
+    // measurable; otherwise a certified ray parity from a face sample along
+    // its outward normal does. Exteriors are ordered for nesting by volume,
+    // or by box volume (monotone under nesting) when any is unmeasured.
+    let mut outers: Vec<(Vec<usize>, f64, f64)> = Vec::new();
     let mut cavities: Vec<Vec<usize>> = Vec::new();
+    let mut all_measured = true;
     for fs in shells.into_values() {
         let ix: Vec<FaceIx> = fs.iter().map(|&f| FaceIx(f)).collect();
-        let v = measure::shell_volume(b, &ix).map_err(|_| internal("unmeasurable result shell"))?;
-        if !v.is_finite() || v.abs() < 1e-18 {
-            return Err(internal("result shell with zero volume"));
-        }
-        if v > 0.0 {
-            outers.push((fs, v));
-        } else {
-            cavities.push(fs);
+        let bx = fs
+            .iter()
+            .map(|&f| region_box(m, faces[f].support, &faces[f].region))
+            .reduce(super::model::box_union)
+            .unwrap_or_default();
+        let d = bx.1 - bx.0;
+        let box_volume = d.x.abs() * d.y.abs() * d.z.abs();
+        match measure::shell_volume(b, &ix) {
+            Ok(v) => {
+                if !v.is_finite() || v.abs() < 1e-18 {
+                    return Err(internal("result shell with zero volume"));
+                }
+                if v > 0.0 {
+                    outers.push((fs, v, box_volume));
+                } else {
+                    cavities.push(fs);
+                }
+            }
+            Err(_) => {
+                all_measured = false;
+                let regions = shell_regions(m, faces, &fs)?;
+                let f0 = &faces[fs[0]];
+                let n = m.supports[f0.support].surf.normal_at(f0.sample)
+                    * if f0.pos { 1.0 } else { -1.0 };
+                if shell_is_exterior(m, &regions, 0, f0.sample, n)? {
+                    outers.push((fs, box_volume, box_volume));
+                } else {
+                    cavities.push(fs);
+                }
+            }
         }
     }
+    let outers: Vec<(Vec<usize>, f64)> = outers
+        .into_iter()
+        .map(|(fs, v, bv)| (fs, if all_measured { v } else { bv }))
+        .collect();
     let mut solids: Vec<BrepSolid> = outers
         .iter()
         .map(|(fs, _)| BrepSolid {
@@ -343,14 +376,7 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
         let p = faces[cav[0]].sample;
         let mut best: Option<(f64, usize)> = None;
         for (oi, (fs, v)) in outers.iter().enumerate() {
-            let regions: Vec<Region<'_>> = fs
-                .iter()
-                .map(|&f| Region {
-                    support: faces[f].support,
-                    bnd: &faces[f].region,
-                    bbox: region_box(m, &faces[f].region),
-                })
-                .collect();
+            let regions = shell_regions(m, faces, fs)?;
             if point_in_regions(m, &regions, p)? && best.is_none_or(|bb| *v < bb.0) {
                 best = Some((*v, oi));
             }
@@ -363,8 +389,26 @@ fn solids(m: &Model, faces: &[RFace], b: &Brep) -> Result<Vec<BrepSolid>, Boolea
     Ok(solids)
 }
 
-fn region_box(m: &Model, lps: &[Vec<He>]) -> (kgeom::vec::Vec3, kgeom::vec::Vec3) {
-    let mut bx: Option<(kgeom::vec::Vec3, kgeom::vec::Vec3)> = None;
+fn shell_regions<'a>(
+    m: &Model,
+    faces: &'a [RFace],
+    fs: &[usize],
+) -> Result<Vec<Region<'a>>, BooleanError> {
+    fs.iter()
+        .map(|&f| {
+            Region::new(
+                m,
+                faces[f].support,
+                &faces[f].region,
+                region_box(m, faces[f].support, &faces[f].region),
+            )
+        })
+        .collect()
+}
+
+fn region_box(m: &Model, support: usize, lps: &[Vec<He>]) -> (kgeom::vec::Vec3, kgeom::vec::Vec3) {
+    let mut bx: Option<(kgeom::vec::Vec3, kgeom::vec::Vec3)> =
+        m.supports[support].surf.closed_box();
     for &(g, _) in lps.iter().flatten() {
         let sg = &m.segs[g];
         let c = &m.carriers[sg.carrier].curv;

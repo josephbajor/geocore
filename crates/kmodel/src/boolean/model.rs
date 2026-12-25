@@ -1,7 +1,8 @@
 //! Internal tables shared by the Boolean stages.
 
+use super::chart::Chart;
 use crate::brep::{BrepCurve, BrepSurface};
-use crate::geom::{Curv, Surf};
+use crate::geom::{Curve, Surface};
 use crate::geom_meet::Extent;
 use kgeom::vec::Vec3;
 use ktopo::entity::{EdgeId, FaceId, VertexId};
@@ -17,20 +18,22 @@ pub type He = (usize, bool);
 #[derive(Debug, Clone)]
 pub struct Support {
     /// Canonical geometry (the first member's surface).
-    pub surf: Surf,
+    pub surf: Surface,
     /// Neutral-form copy of the canonical geometry for output.
     pub out: BrepSurface,
     /// Member operand faces.
     pub faces: Vec<usize>,
     /// Carriers contained in this support.
     pub carriers: Vec<usize>,
-    /// Cylinder chart: canonical angle of vertices on rulings.
+    /// Parametric charts: canonical angle of vertices on rulings (cylinder,
+    /// cone) or meridians (torus `u`).
     pub vtheta: BTreeMap<usize, f64>,
-    /// Cylinder chart: canonical height of vertices on circles.
+    /// Parametric charts: canonical height of vertices on circles
+    /// (cylinder height, cone slant parameter, torus parallel `v`).
     pub vh: BTreeMap<usize, f64>,
-    /// Cylinder chart: largest height of any charted entity.
+    /// Polar charts: largest height of any charted entity.
     pub hmax: f64,
-    /// Cylinder chart: polar radius offset (`ρ = r0 − h`).
+    /// Polar charts: radius offset (`ρ = r0 − h`).
     pub r0: f64,
 }
 
@@ -38,7 +41,7 @@ pub struct Support {
 #[derive(Debug, Clone)]
 pub struct Carrier {
     /// Geometry.
-    pub curv: Curv,
+    pub curv: Curve,
     /// Neutral-form copy for output.
     pub out: BrepCurve,
     /// Supports containing the carrier.
@@ -90,6 +93,9 @@ pub struct OpEdge {
     pub sweep: f64,
     /// Exact bounding box.
     pub bbox: (Vec3, Vec3),
+    /// The edge's own curve and parameter range (for boxes in other
+    /// frames).
+    pub own: (Curve, f64, f64),
     /// Lineage.
     pub sources: Vec<EdgeId>,
     /// Elementary segments in carrier order.
@@ -115,6 +121,10 @@ pub struct OpFace {
     pub bnd_set: BTreeMap<usize, bool>,
     /// Bounding box `(lo, hi)`.
     pub bbox: (Vec3, Vec3),
+    /// Chart for locating points against the face (set by stage 2).
+    pub chart: Option<Chart>,
+    /// The face contains the chart's unbounded region (closed supports).
+    pub flip: bool,
 }
 
 /// An operand vertex before clustering.
@@ -194,36 +204,43 @@ pub fn in_box(p: Vec3, b: (Vec3, Vec3), pad: f64) -> bool {
 }
 
 /// Exact bounding box of the span `[t0, t1]` of a curve (the complete
-/// circle when `ring`): endpoints plus every axis extreme inside the span.
-pub fn curve_box(c: &Curv, t0: f64, t1: f64, ring: bool) -> (Vec3, Vec3) {
-    match c {
-        Curv::Line { .. } => {
+/// closed curve when `ring`): endpoints plus every axis extreme inside the
+/// span.
+pub fn curve_box(c: &Curve, t0: f64, t1: f64, ring: bool) -> (Vec3, Vec3) {
+    // Semi-axis vectors of a closed curve.
+    let (o, ax, ay) = match c {
+        Curve::Line { .. } => {
             let (p0, p1) = (c.eval(t0), c.eval(t1));
-            (p0.min(p1), p0.max(p1))
+            return (p0.min(p1), p0.max(p1));
         }
-        Curv::Circle(f, r) => {
-            if ring {
-                let ext = |n: f64| *r * (1.0 - n * n).max(0.0).sqrt();
-                let e = Vec3::new(ext(f.z.x), ext(f.z.y), ext(f.z.z));
-                return (f.o - e, f.o + e);
+        Curve::Circle(f, r) => (f.o, f.x * *r, f.y * *r),
+        Curve::Ellipse(f, a, b) => (f.o, f.x * *a, f.y * *b),
+    };
+    let (x, y) = (ax.to_array(), ay.to_array());
+    if ring {
+        if let Curve::Circle(f, r) = c {
+            let ext = |n: f64| *r * (1.0 - n * n).max(0.0).sqrt();
+            let e = Vec3::new(ext(f.z.x), ext(f.z.y), ext(f.z.z));
+            return (f.o - e, f.o + e);
+        }
+        let e = |k: usize| (x[k] * x[k] + y[k] * y[k]).sqrt();
+        let e = Vec3::new(e(0), e(1), e(2));
+        return (o - e, o + e);
+    }
+    let (p0, p1) = (c.eval(t0), c.eval(t1));
+    let mut b = (p0.min(p1), p0.max(p1));
+    let pi = core::f64::consts::PI;
+    for k in 0..3 {
+        let base = kcore::math::atan2(y[k], x[k]);
+        for n in -4..=4 {
+            let t = base + pi * f64::from(n);
+            if t > t0 && t < t1 {
+                let p = c.eval(t);
+                b = (b.0.min(p), b.1.max(p));
             }
-            let (p0, p1) = (c.eval(t0), c.eval(t1));
-            let mut b = (p0.min(p1), p0.max(p1));
-            let (x, y) = (f.x.to_array(), f.y.to_array());
-            let pi = core::f64::consts::PI;
-            for k in 0..3 {
-                let base = kcore::math::atan2(y[k], x[k]);
-                for n in -4..=4 {
-                    let t = base + pi * f64::from(n);
-                    if t > t0 && t < t1 {
-                        let p = c.eval(t);
-                        b = (b.0.min(p), b.1.max(p));
-                    }
-                }
-            }
-            b
         }
     }
+    b
 }
 
 /// Union of two boxes.

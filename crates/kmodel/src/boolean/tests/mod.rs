@@ -6,4 +6,5 @@ mod fixtures;
 mod matrix;
 mod occt;
 mod oracles;
+mod revolved;
 mod smoke;

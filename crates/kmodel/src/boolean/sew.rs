@@ -9,6 +9,7 @@
 //! and the faces around every vertex form a single fan.
 
 use super::arrange::{Cell, trace_regions};
+use super::chart::pick_chart;
 use super::classify::Selected;
 use super::model::{He, Model};
 use super::{BooleanError, internal};
@@ -93,14 +94,23 @@ pub fn sew(m: &Model, cells: &[Cell], sel: &[Selected]) -> Result<Vec<RFace>, Bo
                     }
                 }
             }
-            let tr = trace_regions(m, sup, &hes)?;
-            if tr.regions.len() != 1 || tr.regions[0].0.is_none() {
+            let segs: Vec<usize> = hes.iter().map(|h| h.0).collect();
+            let ch = pick_chart(m, sup, &segs)?;
+            let mut tr = trace_regions(m, &ch, &hes)?;
+            // On a closed chart the unbounded region is always reported; a
+            // merged face with boundary is the one region holding loops.
+            if !hes.is_empty() {
+                tr.regions
+                    .retain(|(o, holes)| o.is_some() || !holes.is_empty());
+            }
+            if tr.regions.len() != 1 {
                 return Err(internal("merged cells do not form one region"));
             }
-            let (Some(o), holes) = &tr.regions[0] else {
+            let (outer, holes) = &tr.regions[0];
+            if outer.is_none() && !ch.closed() {
                 return Err(internal("merged region without outer loop"));
-            };
-            let mut region = vec![tr.loops[*o].clone()];
+            }
+            let mut region: Vec<Vec<He>> = outer.iter().map(|&o| tr.loops[o].clone()).collect();
             region.extend(holes.iter().map(|&h| tr.loops[h].clone()));
             let loops = if pos {
                 region.clone()

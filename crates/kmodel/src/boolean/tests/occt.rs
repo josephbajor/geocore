@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 
 const CASES: &str = include_str!("../../../tests/fixtures/csg/cases.txt");
 const REFERENCE: &str = include_str!("../../../tests/fixtures/csg/reference.tsv");
+const CASES_REVOLVED: &str = include_str!("../../../tests/fixtures/csg/cases_revolved.txt");
+const REFERENCE_REVOLVED: &str = include_str!("../../../tests/fixtures/csg/reference_revolved.tsv");
 
 pub struct RefRow {
     pub volume: f64,
@@ -23,8 +25,12 @@ pub struct RefRow {
 }
 
 pub fn reference() -> BTreeMap<String, RefRow> {
+    parse_reference(REFERENCE)
+}
+
+fn parse_reference(text: &str) -> BTreeMap<String, RefRow> {
     let mut out = BTreeMap::new();
-    for line in REFERENCE.lines().skip(1) {
+    for line in text.lines().skip(1) {
         let c: Vec<&str> = line.split('\t').collect();
         if c.len() < 7 {
             continue;
@@ -45,13 +51,20 @@ pub fn reference() -> BTreeMap<String, RefRow> {
 pub enum Step {
     Block([f64; 12]),
     Cyl([f64; 11]),
+    Cone([f64; 12]),
+    Sphere([f64; 10]),
+    Torus([f64; 11]),
     Op(BoolOp),
 }
 
 pub fn cases() -> Vec<(String, Vec<Step>)> {
+    parse_cases(CASES)
+}
+
+fn parse_cases(text: &str) -> Vec<(String, Vec<Step>)> {
     let mut out = Vec::new();
     let mut cur: Option<(String, Vec<Step>)> = None;
-    for line in CASES.lines() {
+    for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -72,6 +85,21 @@ pub fn cases() -> Vec<(String, Vec<Step>)> {
                 .unwrap()
                 .1
                 .push(Step::Cyl(nums.try_into().unwrap())),
+            "cone" => cur
+                .as_mut()
+                .unwrap()
+                .1
+                .push(Step::Cone(nums.try_into().unwrap())),
+            "sphere" => cur
+                .as_mut()
+                .unwrap()
+                .1
+                .push(Step::Sphere(nums.try_into().unwrap())),
+            "torus" => cur
+                .as_mut()
+                .unwrap()
+                .1
+                .push(Step::Torus(nums.try_into().unwrap())),
             "unite" => cur.as_mut().unwrap().1.push(Step::Op(BoolOp::Unite)),
             "subtract" => cur.as_mut().unwrap().1.push(Step::Op(BoolOp::Subtract)),
             "intersect" => cur.as_mut().unwrap().1.push(Step::Op(BoolOp::Intersect)),
@@ -100,6 +128,11 @@ pub fn run_case(steps: &[Step]) -> Result<Brep, BooleanError> {
                 stack.push(prism(&f.with_origin(corner), &[rect(0.0, 0.0, dx, dy)], dz));
             }
             Step::Cyl(n) => stack.push(cyl_in(&fr(n), n[9], n[10])),
+            Step::Cone(n) => {
+                stack.push(crate::build::cone(&fr(n), n[9], n[10], n[11]).expect("cone"))
+            }
+            Step::Sphere(n) => stack.push(crate::build::sphere(&fr(n), n[9]).expect("sphere")),
+            Step::Torus(n) => stack.push(crate::build::torus(&fr(n), n[9], n[10]).expect("torus")),
             Step::Op(op) => {
                 let b = stack.pop().unwrap();
                 let a = stack.pop().unwrap();
@@ -122,8 +155,8 @@ pub fn category(e: &BooleanError) -> &'static str {
     }
 }
 
-fn close(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-7 * b.abs() + 1e-9
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol * b.abs() + 1e-9
 }
 
 /// Ratchet: every refused case with its category. Improvements must shrink
@@ -134,38 +167,61 @@ const REFUSED: &[(&str, &str)] = &[
     // Step 4 unites two blocks touching only along an edge: a non-manifold
     // intermediate, refused by contract (later steps would heal it).
     ("grid_blocks_chain_25", "non-manifold"),
-    ("plate_subtract_tilted_hole", "non-representable"),
-    ("plate_unite_tilted_boss", "non-representable"),
     ("shaft_cross_hole", "non-representable"),
 ];
 
-#[test]
-fn occt_differential_ratchet() {
-    let refs = reference();
-    let mut ok = 0;
-    let mut refused: Vec<(String, &'static str)> = Vec::new();
-    let mut wrong: Vec<String> = Vec::new();
+/// Outcome counts of one differential run.
+#[derive(Debug, Default)]
+struct Tally {
+    /// Agreed with exact measure (volume, area).
+    exact: usize,
+    /// Agreed by line-quadrature volume (measure does not cover the
+    /// result's carriers).
+    sampled: usize,
+    refused: Vec<(String, &'static str)>,
+    wrong: Vec<String>,
+}
+
+/// Run a case set against its reference. `tol` is the relative tolerance
+/// for exact measure; quadrature volumes are compared at 1e-3.
+fn differential(
+    cases: Vec<(String, Vec<Step>)>,
+    refs: &BTreeMap<String, RefRow>,
+    tol: f64,
+) -> Tally {
+    assert_eq!(cases.len(), refs.len());
+    let mut t = Tally::default();
     let mut face_mismatch = Vec::new();
-    let mut max_rel = 0.0f64;
-    let all = cases();
-    assert_eq!(all.len(), refs.len());
-    for (name, steps) in &all {
+    for (name, steps) in &cases {
         let r = &refs[name];
         match run_case(steps) {
             Ok(b) => {
-                let v = crate::measure::volume(&b).unwrap_or(f64::NAN);
-                let a = crate::measure::area(&b).unwrap_or(f64::NAN);
-                let valid = validate(&b).is_ok();
-                if close(v, r.volume) && close(a, r.area) && b.solids.len() == r.solids && valid {
-                    ok += 1;
-                    if r.volume > 0.0 {
-                        max_rel = max_rel.max((v - r.volume).abs() / r.volume);
+                let valid = validate(&b).is_ok()
+                    && (b.solids.is_empty()
+                        || crate::check::check_brep(&b, kcore::tolerance::Tolerances::default())
+                            .is_ok());
+                let solids = b.solids.len() == r.solids;
+                let (ok, exact, v, a) = match (crate::measure::volume(&b), crate::measure::area(&b))
+                {
+                    (Ok(v), Ok(a)) => {
+                        (close(v, r.volume, tol) && close(a, r.area, tol), true, v, a)
+                    }
+                    _ => {
+                        let v = qvol(&b, 160);
+                        (close(v, r.volume, 1e-3), false, v, f64::NAN)
+                    }
+                };
+                if ok && solids && valid {
+                    if exact {
+                        t.exact += 1;
+                    } else {
+                        t.sampled += 1;
                     }
                     if b.faces.len() != r.faces {
                         face_mismatch.push(format!("{name}: {} vs {}", b.faces.len(), r.faces));
                     }
                 } else {
-                    wrong.push(format!(
+                    t.wrong.push(format!(
                         "{name}: vol {v} vs {} area {a} vs {} solids {} vs {} valid {valid}",
                         r.volume,
                         r.area,
@@ -174,24 +230,95 @@ fn occt_differential_ratchet() {
                     ));
                 }
             }
-            Err(e) => refused.push((name.clone(), category(&e))),
+            Err(e) => {
+                if std::env::var_os("OCCT_VERBOSE").is_some() {
+                    eprintln!("ERR {name}: {e}");
+                }
+                t.refused.push((name.clone(), category(&e)))
+            }
         }
     }
+    t.refused.sort();
     eprintln!(
-        "occt: ok {ok} refused {} wrong {} total {} max_rel_volume {max_rel:e} face_mismatch {}",
-        refused.len(),
-        wrong.len(),
-        all.len(),
+        "occt: exact {} sampled {} refused {} wrong {} total {} face_mismatch {}",
+        t.exact,
+        t.sampled,
+        t.refused.len(),
+        t.wrong.len(),
+        cases.len(),
         face_mismatch.len()
     );
     for f in &face_mismatch {
         eprintln!("face count differs: {f}");
     }
+    t
+}
+
+#[test]
+fn occt_differential_ratchet() {
+    let t = differential(cases(), &reference(), 1e-7);
     assert!(
-        wrong.is_empty(),
-        "disagreements with OpenCascade: {wrong:#?}"
+        t.wrong.is_empty(),
+        "disagreements with OpenCascade: {:#?}",
+        t.wrong
     );
-    refused.sort();
     let expect: Vec<(String, &str)> = REFUSED.iter().map(|(n, c)| (n.to_string(), *c)).collect();
-    assert_eq!(refused, expect, "refusal ratchet changed");
+    assert_eq!(t.refused, expect, "refusal ratchet changed");
+    assert_eq!(t.exact, 315);
+}
+
+/// Revolved-set refusals with their categories (curated `nonconic` and
+/// `tangent` cases leave the representable domain on purpose).
+const REFUSED_REVOLVED: &[(&str, &str)] = &[
+    ("cone_nonconic_parallel_plane_subtract", "non-representable"),
+    (
+        "cone_nonconic_parallel_plane_subtract_tilted",
+        "non-representable",
+    ),
+    (
+        "sphere_nonconic_offaxis_cylinder_subtract",
+        "non-representable",
+    ),
+    (
+        "sphere_nonconic_offaxis_cylinder_subtract_tilted",
+        "non-representable",
+    ),
+    ("sphere_tangent_plane_unite", "tangent"),
+    ("sphere_tangent_plane_unite_tilted", "tangent"),
+    // A seeded tilted hole whose cylinder crosses a second cylinder.
+    ("tilted_hole_10", "non-representable"),
+    ("torus_nonconic_oblique_block_subtract", "non-representable"),
+    (
+        "torus_nonconic_oblique_block_subtract_tilted",
+        "non-representable",
+    ),
+];
+
+/// Ratchet of the revolved set (cones, spheres, tori, oblique cuts),
+/// compared at 1e-6 as its README prescribes.
+#[test]
+fn occt_revolved_differential_ratchet() {
+    let t = differential(
+        parse_cases(CASES_REVOLVED),
+        &parse_reference(REFERENCE_REVOLVED),
+        1e-6,
+    );
+    for (n, c) in &t.refused {
+        eprintln!("refused {n} {c}");
+    }
+    for w in &t.wrong {
+        eprintln!("WRONG {w}");
+    }
+    assert!(
+        t.wrong.is_empty(),
+        "disagreements with OpenCascade: {:#?}",
+        t.wrong
+    );
+    let expect: Vec<(String, &str)> = REFUSED_REVOLVED
+        .iter()
+        .map(|(n, c)| (n.to_string(), *c))
+        .collect();
+    assert_eq!(t.refused, expect, "revolved refusal ratchet changed");
+    assert_eq!(t.exact, 404);
+    assert_eq!(t.sampled, 0);
 }

@@ -562,3 +562,120 @@ fn profiles_that_cannot_be_revolved_are_refused() {
         Err(BuildError::DegenerateLoop { .. })
     ));
 }
+
+/// Two half turns of one profile, united, are its whole turn: the caps
+/// coincide and vanish, and the swept faces join across them.
+#[test]
+fn two_half_turns_unite_into_the_whole_turn() {
+    use crate::boolean::{BoolOp, BooleanError, boolean};
+    let place = placements()[9];
+    let (mid, half_length, radius) = (2.0, 0.8, 0.6);
+    let (r, bore) = (1.3_f64, 0.5_f64);
+    let reach = (r * r - bore * bore).sqrt();
+    let profiles: [(&str, Profile); 5] = [
+        (
+            "ring",
+            Profile {
+                outer: place.polygon(&[(1.0, 0.0), (2.5, 0.0), (2.5, 1.2), (1.0, 1.2)]),
+                holes: Vec::new(),
+            },
+        ),
+        (
+            "slanted",
+            Profile {
+                outer: place.polygon(&[(1.0, 0.0), (3.0, 0.5), (2.5, 2.0), (1.5, 1.6), (0.8, 0.9)]),
+                holes: Vec::new(),
+            },
+        ),
+        (
+            "ball",
+            Profile {
+                outer: vec![
+                    place.arc(0.0, 0.5 + r, (0.0, 0.5), true),
+                    place.line(0.0, 0.5 - r),
+                ],
+                holes: Vec::new(),
+            },
+        ),
+        (
+            "bored ball",
+            Profile {
+                outer: vec![
+                    place.arc(bore, reach, (0.0, 0.0), true),
+                    place.line(bore, -reach),
+                ],
+                holes: Vec::new(),
+            },
+        ),
+        (
+            "stadium",
+            Profile {
+                outer: vec![
+                    place.line(mid + radius, half_length),
+                    place.arc(mid - radius, half_length, (mid, half_length), true),
+                    place.line(mid - radius, -half_length),
+                    place.arc(mid + radius, -half_length, (mid, -half_length), true),
+                ],
+                holes: Vec::new(),
+            },
+        ),
+    ];
+    for (name, profile) in profiles {
+        let turn = |sweep| revolve_profile(&place.frame, &profile, place.axis(), sweep).unwrap();
+        let whole = turn(RevolveSweep::Full);
+        let (ahead, behind) = (
+            turn(RevolveSweep::Angle(PI)),
+            turn(RevolveSweep::Angle(-PI)),
+        );
+        let united = boolean(&ahead, &behind, BoolOp::Unite);
+        if name == "stadium" {
+            // Pinned refusal, to flip: where the tube meets the cylinder
+            // smoothly, a cap edge of one half ends tangent to the other
+            // half's torus, and the engine cannot yet tell that contact
+            // from a crossing. Volume and area when fixed: the whole turn.
+            assert!(
+                matches!(united, Err(BooleanError::AmbiguousGeometry { .. })),
+                "{name}: {united:?}"
+            );
+            continue;
+        }
+        let united = united.unwrap_or_else(|error| panic!("{name}: {error}"));
+        check_brep(&united, Tolerances::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (expected, actual) = (
+            mass_properties(&whole).unwrap(),
+            mass_properties(&united).unwrap(),
+        );
+        assert!(
+            (actual.volume - expected.volume).abs() < 1e-10 * expected.volume,
+            "{name}: volume {} vs {}",
+            actual.volume,
+            expected.volume
+        );
+        assert!(
+            (actual.area - expected.area).abs() < 1e-10 * expected.area,
+            "{name}: area {} vs {}",
+            actual.area,
+            expected.area
+        );
+        assert_eq!(united.faces.len(), whole.faces.len(), "{name}: faces");
+        assert_eq!(united.solids.len(), 1, "{name}");
+        // Each half is what the whole loses to the other.
+        let rest = boolean(&whole, &behind, BoolOp::Subtract)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let half = mass_properties(&rest).unwrap();
+        assert!(
+            (half.volume - 0.5 * expected.volume).abs() < 1e-10 * expected.volume,
+            "{name}: half {} of {}",
+            half.volume,
+            expected.volume
+        );
+        // The half ball's two flat ends lie in one plane and share the
+        // axis, so the engine reports them as one disc.
+        let flat_ends_join = name == "ball";
+        assert_eq!(
+            rest.faces.len(),
+            ahead.faces.len() - usize::from(flat_ends_join),
+            "{name}: half faces"
+        );
+    }
+}

@@ -35,8 +35,7 @@ Rungs 1 and 3 of the critical path: general operations over the neutral
   partial turn adds two meridian caps. Refuses `CrossesAxis`, `AxisContact`
   (pinch), `ConeApex`, `SpindleTorus`. Evidence: Pappus volume, area and
   centroid to 1e-11 over 12 placements × 6 sweeps × 9 shapes
-  (`build::tests_revolve`). Facade lowering covers plane/cylinder results
-  until `materialize` holds the other carriers.
+  (`build::tests_revolve`).
 - `build::{block, cylinder, extrude_profile}` produce `Brep` directly.
   `Profile { outer, holes }` of `ProfileSegment::{Line, Arc, Circle}`;
   lines → planar sides, arcs → partial cylinder faces (two rulings, two
@@ -236,9 +235,14 @@ is Indeterminate and body properties are refused.
 
 ### Status
 
-Implemented slice: rung 1 engine for Plane/Cylinder × Line/Circle.
-OpenCascade differential: 313/319 succeed, 6 refuse, 0 disagree; max
-relative volume error 8.1e-15; merged face counts match on all 313.
+Implemented: rung 1 engine over Plane/Cylinder/Cone/Sphere/Torus with
+Line/Circle/Ellipse edges. Pairs handled: plane×plane; plane×cylinder
+(circle, rulings, oblique ellipse); parallel cylinders; plane×sphere;
+sphere×sphere; plane×cone (circle, apex rulings, closed ellipse);
+plane×torus normal to or through the axis; coaxial revolution pairs; cones
+sharing an apex; coincident supports of every class. Engine-level
+OpenCascade differential, 0 disagree: v1 set 315/319 agree (1e-7), 4
+refuse; revolved set 404/413 agree (1e-6), 9 refuse.
 
 Facade: `BooleanBodiesRequest::with_strategy(BooleanStrategy::{Certified,
 General, CertifiedThenGeneral})` in `crates/kernel/src/boolean/general.rs`.
@@ -267,24 +271,27 @@ returns no report.
 
 ### Evidence
 
-`crates/kmodel/src/boolean/tests/`: `occt::occt_differential_ratchet`
-(fixtures `crates/kmodel/tests/fixtures/csg/`), `matrix::capability_matrix`
-(44 rows), `matrix::set_algebra_identities`,
-`oracles::csg_membership_oracle`,
-`oracles::random_grid_pairs_match_membership_oracle`,
-`oracles::composition_chain_of_twelve_operations`,
-`oracles::general_frames_preserve_topology_and_volume`,
-`oracles::results_are_bit_identical_across_runs`,
-`oracles::near_degenerate_offsets`,
-`oracles::corrupted_operands_are_typed_errors`,
-`smoke::fixtures_are_valid_with_closed_form_measures`.
+`crates/kmodel/src/boolean/tests/`: `occt::{occt_differential_ratchet,
+occt_revolved_differential_ratchet}` (fixtures
+`crates/kmodel/tests/fixtures/csg/`), `revolved::*` (closed forms in world
+and tilted frames), `matrix::{capability_matrix, set_algebra_identities}`,
+`oracles::*` (membership oracle, random grid pairs, twelve-operation chain,
+general frames, bit-identical reruns, near-degenerate offsets, corrupted
+operands), `smoke::fixtures_are_valid_with_closed_form_measures`.
 
 ### Open items
 
-- Ratcheted refusals: five ellipse/crossing-cylinder cases and
-  `grid_blocks_chain_25` (non-manifold edge-contact intermediate).
-- Ellipse edges (oblique plane/cylinder), crossing cylinders, tangent face
-  contact along rulings, cones/spheres/tori.
+- Ratcheted refusals: crossing cylinders (3) and `grid_blocks_chain_25`
+  (non-manifold); revolved: hyperbolic plane/cone, sphere off a revolution
+  axis, oblique plane/torus, `tilted_hole_10` (non-representable), tangent
+  sphere/plane.
+- Smooth (G1) junctions: a cap edge ending tangent to a coincident support
+  is refused as `AmbiguousGeometry` (pinned in
+  `build::tests_revolve::two_half_turns_unite_into_the_whole_turn`).
+- Not certified: tangents, areas and lengths of generic chart curves
+  (ellipses, circles on sphere charts) are finite-difference and polygon
+  estimates that order departures and orient loops; their crossing parity
+  is interval-certified.
 - Tangent-ruling and non-representable relevance use face bounding boxes
   (may over-refuse); rotation-system tie/distinct thresholds
   (`ANGLE_TIE`, `ANGLE_DISTINCT`) are float comparisons, not intervals.

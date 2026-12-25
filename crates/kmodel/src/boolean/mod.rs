@@ -24,6 +24,8 @@
 
 mod arrange;
 mod chart;
+mod chart_gen;
+mod chart_pick;
 mod classify;
 mod emit;
 mod events;

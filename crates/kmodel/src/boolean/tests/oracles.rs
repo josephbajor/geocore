@@ -22,6 +22,21 @@ enum Prim {
     Box([f64; 3], [f64; 3]),
     /// Base center, unit axis, radius, height.
     Cyl([f64; 3], [f64; 3], f64, f64),
+    /// Center, radius.
+    Sphere([f64; 3], f64),
+    /// Base center, unit axis, base radius, top radius, height.
+    Cone([f64; 3], [f64; 3], f64, f64, f64),
+    /// Center, unit axis, major radius, minor radius.
+    Torus([f64; 3], [f64; 3], f64, f64),
+}
+
+fn axis_frame(o: [f64; 3], a: Vec3) -> Frame {
+    let hint = if a.z.abs() < 0.9 {
+        v3(0.0, 0.0, 1.0)
+    } else {
+        v3(1.0, 0.0, 0.0)
+    };
+    frame(Vec3::from_array(o), a, hint)
 }
 
 impl Prim {
@@ -40,6 +55,24 @@ impl Prim {
                 let rho = (w - a * t).norm();
                 (rho - r).max(-t).max(t - h)
             }
+            Prim::Sphere(c, r) => (p - Vec3::from_array(c)).norm() - r,
+            Prim::Cone(o, a, rb, rt, h) => {
+                let a = Vec3::from_array(a);
+                let w = p - Vec3::from_array(o);
+                let t = w.dot(a);
+                let rho = (w - a * t).norm();
+                // Distance to the lateral cone: (ρ − ρ(t))·cos α.
+                let k = (rt - rb) / h;
+                let ca = 1.0 / (1.0 + k * k).sqrt();
+                ((rho - (rb + k * t)) * ca).max(-t).max(t - h)
+            }
+            Prim::Torus(c, a, big, small) => {
+                let a = Vec3::from_array(a);
+                let w = p - Vec3::from_array(c);
+                let t = w.dot(a);
+                let rho = (w - a * t).norm();
+                ((rho - big).powi(2) + t * t).sqrt() - small
+            }
         }
     }
     fn brep(&self) -> Brep {
@@ -53,6 +86,13 @@ impl Prim {
                     v3(1.0, 0.0, 0.0)
                 };
                 cyl_in(&frame(Vec3::from_array(o), a, hint), r, h)
+            }
+            Prim::Sphere(c, r) => crate::build::sphere(&world_at(Vec3::from_array(c)), r).unwrap(),
+            Prim::Cone(o, a, rb, rt, h) => {
+                crate::build::cone(&axis_frame(o, Vec3::from_array(a)), rb, rt, h).unwrap()
+            }
+            Prim::Torus(c, a, big, small) => {
+                crate::build::torus(&axis_frame(c, Vec3::from_array(a)), big, small).unwrap()
             }
         }
     }
@@ -90,6 +130,19 @@ fn bxp(lo: [f64; 3], hi: [f64; 3]) -> Csg {
 }
 fn cyp(o: [f64; 3], a: [f64; 3], r: f64, h: f64) -> Csg {
     Csg::P(Prim::Cyl(o, a, r, h))
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    Vec3::from_array(a).normalized().unwrap().to_array()
+}
+fn sph(c: [f64; 3], r: f64) -> Csg {
+    Csg::P(Prim::Sphere(c, r))
+}
+fn conep(o: [f64; 3], a: [f64; 3], rb: f64, rt: f64, h: f64) -> Csg {
+    Csg::P(Prim::Cone(o, unit(a), rb, rt, h))
+}
+fn torp(c: [f64; 3], a: [f64; 3], big: f64, small: f64) -> Csg {
+    Csg::P(Prim::Torus(c, unit(a), big, small))
 }
 
 fn csg_programs() -> Vec<(&'static str, Csg)> {
@@ -138,6 +191,46 @@ fn csg_programs() -> Vec<(&'static str, Csg)> {
                     Subtract,
                     bxp([1.0, 1.0, -1.0], [9.0, 7.0, 3.0]),
                     cyp([9.0, 7.0, -2.0], z, 1.0, 6.0),
+                ),
+            ),
+        ),
+        (
+            "dimple_boss_bore",
+            op(
+                Subtract,
+                op(
+                    Unite,
+                    op(Subtract, plate(), sph([3.0, 4.0, 2.0], 1.2)),
+                    conep([7.0, 4.0, 2.0], z, 1.5, 0.7, 2.0),
+                ),
+                cyp([7.0, 4.0, -1.0], z, 0.4, 6.0),
+            ),
+        ),
+        (
+            "oblique_bore_and_lens",
+            op(
+                Unite,
+                op(
+                    Subtract,
+                    plate(),
+                    cyp([4.0, 3.0, -1.0], unit([0.3, 0.1, 1.0]), 1.0, 5.0),
+                ),
+                op(
+                    Intersect,
+                    sph([8.0, 4.0, 2.5], 1.4),
+                    sph([8.8, 4.3, 2.7], 1.2),
+                ),
+            ),
+        ),
+        (
+            "torus_groove_cone_hole",
+            op(
+                Subtract,
+                plate(),
+                op(
+                    Unite,
+                    torp([5.0, 4.0, 1.0], [0.0, 0.0, 1.0], 2.5, 0.6),
+                    conep([5.0, 4.0, -1.0], [0.0, 0.0, 1.0], 1.0, 0.4, 4.0),
                 ),
             ),
         ),

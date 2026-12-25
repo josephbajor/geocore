@@ -142,6 +142,60 @@ pub fn imin(a: Interval, b: Interval) -> Interval {
     ispan(a.lo().min(b.lo()), a.hi().min(b.hi()))
 }
 
+/// Enclosure of `(sin t, cos t)` over every angle of the interval `t`.
+///
+/// Endpoint values come from the deterministic `kcore::math::sincos`
+/// (accurate to one ulp) and are widened outward; an interior extremum of
+/// either function widens its bound to `±1`.
+pub fn isincos(t: Interval) -> (Interval, Interval) {
+    let full = ispan(-1.0, 1.0);
+    let (lo, hi) = (t.lo(), t.hi());
+    if !lo.is_finite() || !hi.is_finite() || hi - lo >= core::f64::consts::TAU {
+        return (full, full);
+    }
+    let (s0, c0) = kcore::math::sincos(lo);
+    let (s1, c1) = kcore::math::sincos(hi);
+    let slack = 4.0 * f64::EPSILON;
+    let half = core::f64::consts::FRAC_PI_2;
+    // Whether `phase + 2kπ` lies in `[lo, hi]` for some integer `k`, decided
+    // conservatively (a near miss counts as inside).
+    let hits = |phase: f64| {
+        let tau = core::f64::consts::TAU;
+        let k = ((lo - phase) / tau).ceil() - 1.0;
+        (0..3).any(|j| {
+            let a = phase + tau * (k + f64::from(j));
+            let tol = slack * (1.0 + a.abs());
+            a >= lo - tol && a <= hi + tol
+        })
+    };
+    let bound = |a: f64, b: f64, max_hit: bool, min_hit: bool| {
+        let lo = if min_hit {
+            -1.0
+        } else {
+            (a.min(b) - slack).max(-1.0)
+        };
+        let hi = if max_hit {
+            1.0
+        } else {
+            (a.max(b) + slack).min(1.0)
+        };
+        ispan(lo, hi)
+    };
+    let s = bound(s0, s1, hits(half), hits(-half));
+    let c = bound(c0, c1, hits(0.0), hits(core::f64::consts::PI));
+    (s, c)
+}
+
+/// Enclosure of `max(a, b)`.
+pub fn imax(a: Interval, b: Interval) -> Interval {
+    ispan(a.lo().max(b.lo()), a.hi().max(b.hi()))
+}
+
+/// Hull of two enclosures.
+pub fn ihull(a: Interval, b: Interval) -> Interval {
+    ispan(a.lo().min(b.lo()), a.hi().max(b.hi()))
+}
+
 /// A vector of interval components.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IVec3 {
@@ -220,6 +274,15 @@ impl IVec3 {
     pub fn norm(self) -> Interval {
         isqrt(self.norm2())
     }
+
+    /// Hull of two boxes.
+    pub fn hull(self, o: IVec3) -> IVec3 {
+        IVec3 {
+            x: ihull(self.x, o.x),
+            y: ihull(self.y, o.y),
+            z: ihull(self.z, o.z),
+        }
+    }
 }
 
 /// Certified distance enclosure between two stored points.
@@ -245,5 +308,24 @@ mod tests {
         assert_eq!(side(ipt(-1e-6)), Side::Neg);
         assert_eq!(side(ipt(f64::NAN)), Side::Ambiguous);
         assert_eq!(mag(ipt(f64::NAN)), Mag::Ambiguous);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn interval_sincos_encloses_samples() {
+        for (a, b) in [
+            (0.1, 0.2),
+            (-1.0, 2.0),
+            (1.5, 1.6),
+            (3.0, 3.3),
+            (-7.0, -6.0),
+            (5.0, 12.0),
+        ] {
+            let (s, c) = isincos(ispan(a, b));
+            for k in 0..=100 {
+                let t = a + (b - a) * f64::from(k) / 100.0;
+                assert!(s.contains(t.sin()) && c.contains(t.cos()), "{a} {b} {t}");
+            }
+        }
     }
 }
