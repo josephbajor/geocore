@@ -30,6 +30,7 @@ mod image;
 pub mod metric;
 pub mod num;
 pub mod query;
+pub mod recover;
 mod revol;
 pub(crate) mod section;
 pub mod trig;
