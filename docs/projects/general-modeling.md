@@ -237,9 +237,9 @@ sphere×sphere, plane×cone, plane×torus normal to or through the axis,
 coaxial revolution pairs, cones sharing an apex, quadrics about one
 inscribed sphere, contact along a circle, coincident supports). Carriers
 meeting in any other curve get edges on certified `ssi` components;
-operands may carry such edges; every result passes `embed::certify` (a
-solid touching itself along a line, a circle or in a point is
-`NonManifoldResult`). Decisions do not depend on placement. Engine-level
+operands may carry such edges; a result `embed::certify` proves to meet
+itself (in a line, circle or point) is `NonManifoldResult`, an undecided
+one passes. Decisions do not depend on placement. Engine-level
 OpenCascade differential, 0 disagree: v1 set 318/319, revolved 413/413,
 sections 98/102, blends 599 agree, 24 refuse. Operation chains (20,930
 steps): 19,047 agree, 16,774 before rung 7.

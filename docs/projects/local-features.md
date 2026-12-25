@@ -237,7 +237,9 @@ the facade's lowering path, like the general Boolean.
 - Gate: offset, shell (the offset solid, before the Boolean), move, draft,
   replace, sweep and blend return only solids certified as embedded;
   otherwise `NotEmbedded` (with witness) or `EmbeddingUndecided`, typed
-  through the facade and the feature layer. Boolean results are not gated.
+  through the facade and the feature layer. A Boolean result is refused
+  (`NonManifoldResult`) only when the check proves that it meets itself;
+  one the check cannot decide is built.
 - Evidence: `embed::tests::valid::*` (both Boolean corpora, the blend
   corpus, generators, sweeps, offsets, as built and tilted: none refused),
   `producers::*`, `corrupt::*`, `random::*` (750 cavity pairs against
@@ -254,5 +256,4 @@ the facade's lowering path, like the general Boolean.
   with a spline face or edge involved, faces folding back at angle zero
   along a shared edge or leaving a shared vertex in one direction; a
   spline face without a normal away from a pole. The spline generators
-  do not call the gate yet (about 0.3-3 s per solid). Boolean cuts that
-  graze an edge are built (the check reports them).
+  do not call the gate yet (about 0.3-3 s per solid).
