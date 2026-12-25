@@ -214,3 +214,106 @@ fn every_extended_constraint_drives_an_extrusion_in_closed_form() {
         }
     }
 }
+
+fn extruded(def: SketchDef) -> Document {
+    let mut doc = Document::new();
+    params(&mut doc, &[("r", 0.004)]);
+    let sketch = doc.add_feature("sketch", FeatureKind::Sketch(Box::new(def)));
+    doc.add_feature(
+        "plate",
+        FeatureKind::Extrude {
+            placement: Placement::world(),
+            profile: Profile::Sketch(SketchProfile {
+                sketch,
+                selection: ProfileSelection::All,
+            }),
+            distance: e("0.005"),
+            mode: CombineMode::NewBody,
+        },
+    );
+    doc
+}
+
+/// A 40 x 20 mm rectangle, fully constrained.
+fn plate() -> (Sketch, [ksketch::PointId; 4]) {
+    let mut s = Sketch::new();
+    let p = [(0.0, 0.0), (0.04, 0.0), (0.04, 0.02), (0.0, 0.02)]
+        .map(|(x, y)| s.add_point(x, y).expect("point"));
+    let l = [0, 1, 2, 3].map(|i| s.add_line(p[i], p[(i + 1) % 4], false).expect("line"));
+    s.fix_point(p[0]).expect("fix");
+    for k in [
+        C::Horizontal { line: l[0] },
+        C::Vertical { line: l[1] },
+        C::Horizontal { line: l[2] },
+        C::Vertical { line: l[3] },
+        C::Length {
+            line: l[0],
+            value: 0.04,
+        },
+        C::Length {
+            line: l[1],
+            value: 0.02,
+        },
+    ] {
+        s.add_constraint(k).expect("constraint");
+    }
+    (s, p)
+}
+
+#[test]
+fn a_filleted_sketch_extrudes_and_round_trips() {
+    let (mut s, p) = plate();
+    let fillet = s.fillet(p[2], 0.004).expect("fillet");
+    let chamfer = s.chamfer(p[0], [0.003, 0.002]).expect("chamfer");
+    assert!(s.arc(fillet.arc).is_ok() && s.line(chamfer.line).is_ok());
+    let mut def = SketchDef::new(Placement::world(), s);
+    def.bindings.push(crate::DimensionBinding {
+        constraint: fillet.radius,
+        value: e("r"),
+    });
+    let mut doc = extruded(def);
+    let mut names = None;
+    for r in [0.004, 0.012, 0.0005] {
+        params(&mut doc, &[("r", r)]);
+        let model = doc.regenerate();
+        assert!(model.is_clean(), "{:?}", model.records());
+        let [body] = model.final_bodies() else {
+            panic!("one body");
+        };
+        let area = 0.04 * 0.02 - (1.0 - PI / 4.0) * r * r - 0.003 * 0.002 / 2.0;
+        assert_measured_volume(&model, *body, 0.005 * area);
+        let found = all_named(&model, *body);
+        assert_eq!(found.len(), 8);
+        assert_eq!(names.get_or_insert_with(|| found.clone()), &found);
+        let text = write_document(&doc);
+        assert_eq!(parse_document(&text).expect("parses"), doc);
+    }
+}
+
+#[test]
+fn free_form_sketch_geometry_is_refused_typed_until_features_take_it() {
+    let (mut s, _) = plate();
+    let [center, vertex] = [(0.02, 0.01), (0.03, 0.01)].map(|(x, y)| {
+        let p = s.add_point(x, y).expect("point");
+        s.fix_point(p).expect("fix");
+        p
+    });
+    let ellipse = s
+        .add_ellipse(center, vertex, 0.005, false)
+        .expect("ellipse");
+    let doc = extruded(SketchDef::new(Placement::world(), s));
+    let id = doc.features()[0].id();
+    let model = doc.regenerate();
+    let failure = super::sketch_failures::sketch_failure(model.status(id));
+    let crate::SketchFailure::Profile { error, .. } = failure else {
+        panic!("{failure:?}");
+    };
+    assert_eq!(
+        *error,
+        ksketch::ProfileError::Unsupported {
+            source: ProfileSource::Ellipse(ellipse)
+        }
+    );
+    // Saving does not drop it silently: the text does not load.
+    assert!(parse_document(&write_document(&doc)).is_err());
+}

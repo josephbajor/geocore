@@ -2,19 +2,22 @@
 //! Jacobian assembly.
 //!
 //! Unknown layout (deterministic): every live point in id order contributes
-//! `x, y`; then every live circle in id order contributes its radius. Arcs
-//! have no radius unknown. Equation groups are ordered: one implicit
-//! `|end - center| = |start - center|` group per arc (arc id order), then one
+//! `x, y`; then every live circle in id order contributes its radius, then
+//! every live ellipse its second semi-axis. Arcs have no radius unknown and
+//! splines no unknowns at all. Equation groups are ordered: one implicit
+//! `|end - center| = |start - center|` group per arc (arc id order), one
+//! implicit group per elliptical arc (both ends on the ellipse), then one
 //! group per constraint (constraint id order).
 
 use crate::constraint::{AnyConstraint, Constraint, ExtendedConstraint, TangencyKind};
 use crate::diagnose::SketchEntity;
-use crate::dual::SLOTS;
-use crate::entity::CurveId;
-use crate::id::{ArcId, CircleId, ConstraintId, PointId};
+use crate::entity::{CurveId, SplineKind};
+use crate::id::{ArcId, CircleId, ConstraintId, EllipseId, EllipticArcId, PointId, SplineId};
 use crate::incidence::Incidence;
-use crate::residual::{Ctx, evaluate};
+use crate::profile::ProfileSource;
+use crate::residual::{Ctx, PSEUDO, evaluate};
 use crate::sketch::Sketch;
+use crate::spline::{Shape, Source};
 
 /// Var index of a point's x coordinate (y is the next index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,67 @@ pub(crate) enum Rad {
 pub(crate) struct C {
     pub(crate) center: P,
     pub(crate) radius: Rad,
+}
+
+/// A resolved ellipse.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct E {
+    pub(crate) center: P,
+    pub(crate) vertex: P,
+    /// Var index of the second semi-axis.
+    pub(crate) minor: usize,
+}
+
+/// A curve at a contact point. The sign is `+1` where the curve starts at
+/// the point (its own direction leaves it), `-1` where it ends there, and
+/// `0` where it passes through.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Side {
+    Line(L, i8),
+    /// A circle or arc carrier, by its center.
+    Circle(P, i8),
+    Ellipse(E, i8),
+    /// A spline (index into [`System::splines`]) at its last point when
+    /// `true`, else at its first.
+    Spline(usize, bool),
+}
+
+impl Side {
+    pub(crate) fn sign(&self) -> i8 {
+        match *self {
+            Side::Line(_, s) | Side::Circle(_, s) | Side::Ellipse(_, s) => s,
+            Side::Spline(..) => 1,
+        }
+    }
+}
+
+/// A spline's points as unknowns.
+#[derive(Debug, Clone)]
+pub(crate) struct SplineVars {
+    kind: SplineKind,
+    points: Vec<P>,
+    handles: [Option<P>; 2],
+}
+
+impl SplineVars {
+    /// The spline at coordinates `x`.
+    pub(crate) fn shape(&self, x: &[f64]) -> Option<Shape> {
+        let at = |p: P| [x.get(p.0), x.get(p.0 + 1)].map(|v| v.copied().unwrap_or(f64::NAN));
+        Shape::new(
+            self.kind,
+            self.points.iter().map(|&p| at(p)).collect(),
+            self.handles.map(|h| h.map(at)),
+        )
+    }
+
+    fn var(&self, source: Source) -> Option<usize> {
+        match source {
+            Source::Point(i) => self.points.get(i).copied(),
+            Source::StartHandle => self.handles[0],
+            Source::EndHandle => self.handles[1],
+        }
+        .map(|p| p.0)
+    }
 }
 
 /// A constraint resolved to var indices.
@@ -92,6 +156,40 @@ pub(crate) enum Eq {
     Angle(L, L, f64),
     Radius(C, f64),
     Diameter(C, f64),
+    ArcSweep {
+        center: P,
+        start: P,
+        end: P,
+        value: f64,
+    },
+    Direction(L, f64),
+    RadiusOffset(C, C, f64),
+    /// Center, point, image, angle.
+    Rotated(P, P, P, f64),
+    EqualOffset(P, P, P, P),
+    MidpointOf(P, P, P),
+    PointOnEllipse(P, E),
+    PointOnEllipticArc {
+        point: P,
+        ellipse: E,
+        start: P,
+        end: P,
+    },
+    EllipticConsistency {
+        ellipse: E,
+        start: P,
+        end: P,
+    },
+    SemiAxis(E, f64),
+    MinorSemiAxis(E, f64),
+    TangentLineEllipse(L, E),
+    PointOnSpline(P, usize),
+    Join {
+        at: P,
+        a: Side,
+        b: Side,
+        curvature: bool,
+    },
     ArcConsistency {
         center: P,
         start: P,
@@ -112,6 +210,12 @@ impl Eq {
             | Eq::Fix(..)
             | Eq::PointOnArc { .. }
             | Eq::PointOnSegment(..)
+            | Eq::Rotated(..)
+            | Eq::EqualOffset(..)
+            | Eq::MidpointOf(..)
+            | Eq::PointOnEllipticArc { .. }
+            | Eq::EllipticConsistency { .. }
+            | Eq::PointOnSpline(..)
             | Eq::ParallelOffset(..) => 2,
             _ => 1,
         }
@@ -121,7 +225,10 @@ impl Eq {
     /// is zero with a zero gradient while the inequality holds strictly.
     pub(crate) fn inequality_row(&self) -> Option<usize> {
         match self {
-            Eq::PointOnArc { .. } | Eq::PointOnSegment(..) => Some(1),
+            Eq::PointOnArc { .. }
+            | Eq::PointOnSegment(..)
+            | Eq::PointOnEllipticArc { .. }
+            | Eq::PointOnSpline(..) => Some(1),
             _ => None,
         }
     }
@@ -132,6 +239,8 @@ impl Eq {
 pub(crate) enum Owner {
     /// The implicit radius consistency of an arc.
     Arc(ArcId),
+    /// Both ends of an elliptical arc on its ellipse.
+    EllipticArc(EllipticArcId),
     /// A user constraint.
     Constraint(ConstraintId),
 }
@@ -141,17 +250,20 @@ pub(crate) enum Owner {
 pub(crate) struct Group {
     pub(crate) owner: Owner,
     pub(crate) eq: Eq,
+    /// Whether the equation carries a value the user edits.
+    pub(crate) valued: bool,
 }
 
 /// One scalar Jacobian row in sparse form.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Row {
     pub(crate) value: f64,
     /// A one-sided hinge row (see [`Eq::inequality_row`]).
     pub(crate) inequality: bool,
-    pub(crate) n: usize,
-    pub(crate) vars: [usize; SLOTS],
-    pub(crate) grad: [f64; SLOTS],
+    /// Unknowns and derivatives, paired; an unknown may repeat (its
+    /// derivatives add up).
+    pub(crate) vars: Vec<usize>,
+    pub(crate) grad: Vec<f64>,
 }
 
 /// The resolved equation system of a sketch.
@@ -164,18 +276,25 @@ pub(crate) struct System {
     /// Circle ids in var order (`2 * points.len() + k` is the radius var of
     /// `circles[k]`).
     pub(crate) circles: Vec<CircleId>,
+    /// Ellipse ids in var order (after the circles).
+    pub(crate) ellipses: Vec<EllipseId>,
+    /// Splines in id order.
+    pub(crate) splines: Vec<SplineVars>,
     /// Equation groups in canonical order.
     pub(crate) groups: Vec<Group>,
     /// Characteristic length scale (see [`crate::solve`]).
     pub(crate) scale: f64,
     /// Every live entity with its unknowns: points, lines, circles, arcs,
-    /// each in id order.
+    /// ellipses, elliptical arcs, splines, each in id order.
     pub(crate) entities: Vec<(SketchEntity, Vec<usize>)>,
 }
 
 struct Layout {
     point_var: Vec<Option<usize>>,
     circle_var: Vec<Option<usize>>,
+    ellipse_var: Vec<Option<usize>>,
+    /// Index into [`System::splines`] per raw spline id.
+    spline_index: Vec<Option<usize>>,
 }
 
 impl Layout {
@@ -198,6 +317,8 @@ impl System {
         let mut layout = Layout {
             point_var: vec![None; sketch.points.next_raw() as usize],
             circle_var: vec![None; sketch.circles.next_raw() as usize],
+            ellipse_var: vec![None; sketch.ellipses.next_raw() as usize],
+            spline_index: vec![None; sketch.splines.next_raw() as usize],
         };
         for (id, p) in sketch.points() {
             *layout.point_var.get_mut(id.raw() as usize)? = Some(x0.len());
@@ -210,6 +331,29 @@ impl System {
             circles.push(id);
             x0.push(c.radius);
         }
+        let mut ellipses = Vec::new();
+        for (id, e) in sketch.ellipses() {
+            *layout.ellipse_var.get_mut(id.raw() as usize)? = Some(x0.len());
+            ellipses.push(id);
+            x0.push(e.minor);
+        }
+        let mut splines = Vec::new();
+        for (id, s) in sketch.splines() {
+            *layout.spline_index.get_mut(id.raw() as usize)? = Some(splines.len());
+            let handle = |h: Option<PointId>| match h {
+                None => Some(None),
+                Some(p) => layout.p(p).map(Some),
+            };
+            splines.push(SplineVars {
+                kind: s.kind,
+                points: s
+                    .points
+                    .iter()
+                    .map(|&p| layout.p(p))
+                    .collect::<Option<_>>()?,
+                handles: [handle(s.start_handle)?, handle(s.end_handle)?],
+            });
+        }
         let mut groups = Vec::new();
         let incidence = Incidence::build(sketch);
         for (id, arc) in sketch.arcs() {
@@ -221,12 +365,26 @@ impl System {
             groups.push(Group {
                 owner: Owner::Arc(id),
                 eq,
+                valued: false,
+            });
+        }
+        for (id, arc) in sketch.elliptic_arcs() {
+            groups.push(Group {
+                owner: Owner::EllipticArc(id),
+                eq: Eq::EllipticConsistency {
+                    ellipse: resolve_ellipse(sketch, &layout, arc.ellipse)?,
+                    start: layout.p(arc.start)?,
+                    end: layout.p(arc.end)?,
+                },
+                valued: false,
             });
         }
         for (id, constraint) in sketch.all_constraints() {
             groups.push(Group {
                 owner: Owner::Constraint(id),
                 eq: resolve(sketch, &layout, &incidence, &constraint)?,
+                valued: constraint.dimension().is_some()
+                    || matches!(constraint, AnyConstraint::Base(Constraint::Fix { .. })),
             });
         }
         let scale = sketch_scale(sketch);
@@ -254,10 +412,40 @@ impl System {
             let vars = [pv(arc.center)?, pv(arc.start)?, pv(arc.end)?].concat();
             entities.push((SketchEntity::Arc(id), vars));
         }
+        let ellipse_vars = |id| -> Option<Vec<usize>> {
+            let e = resolve_ellipse(sketch, &layout, id)?;
+            let (c, v) = (e.center.0, e.vertex.0);
+            Some(vec![c, c + 1, v, v + 1, e.minor])
+        };
+        for (id, _) in sketch.ellipses() {
+            entities.push((SketchEntity::Ellipse(id), ellipse_vars(id)?));
+        }
+        for (id, arc) in sketch.elliptic_arcs() {
+            let mut vars = ellipse_vars(arc.ellipse)?;
+            for v in [pv(arc.start)?, pv(arc.end)?].concat() {
+                if !vars.contains(&v) {
+                    vars.push(v);
+                }
+            }
+            entities.push((SketchEntity::EllipticArc(id), vars));
+        }
+        for ((id, _), s) in sketch.splines().zip(&splines) {
+            let mut vars: Vec<usize> = s
+                .points
+                .iter()
+                .chain(s.handles.iter().flatten())
+                .flat_map(|p| [p.0, p.0 + 1])
+                .collect();
+            vars.sort_unstable();
+            vars.dedup();
+            entities.push((SketchEntity::Spline(id), vars));
+        }
         Some(Self {
             x0,
             points,
             circles,
+            ellipses,
+            splines,
             groups,
             scale,
             entities,
@@ -267,7 +455,7 @@ impl System {
     /// Evaluates one group's rows at `x`, appending to `out`. Returns `false`
     /// when a value or derivative is non-finite or a row exceeds its slots.
     pub(crate) fn eval_group(&self, group: &Group, x: &[f64], out: &mut Vec<Row>) -> bool {
-        let mut ctx = Ctx::new(x);
+        let mut ctx = Ctx::new(x, &self.splines);
         let (values, count) = evaluate(&group.eq, &mut ctx, self.scale);
         if ctx.overflow {
             return false;
@@ -277,13 +465,41 @@ impl System {
             if !value.v.is_finite() || value.g.iter().any(|g| !g.is_finite()) {
                 return false;
             }
-            out.push(Row {
+            let mut row = Row {
                 value: value.v,
                 inequality: hinge == Some(k),
-                n: ctx.n,
-                vars: ctx.vars,
-                grad: value.g,
-            });
+                vars: Vec::with_capacity(ctx.n),
+                grad: Vec::with_capacity(ctx.n),
+            };
+            for (&var, &g) in ctx.vars.iter().zip(&value.g).take(ctx.n) {
+                if var != PSEUDO {
+                    row.vars.push(var);
+                    row.grad.push(g);
+                }
+            }
+            for pull in &ctx.pulls {
+                let mut g = [[0.0; 2]; 4];
+                for (i, &point) in pull.points.iter().enumerate() {
+                    for axis in 0..2 {
+                        if let (Some(slot), Some(v)) = (
+                            g.get_mut(point).and_then(|b| b.get_mut(axis)),
+                            value.g.get(pull.slot + 2 * i + axis),
+                        ) {
+                            *slot = *v;
+                        }
+                    }
+                }
+                for (source, g) in pull.shape.pullback(pull.piece, g) {
+                    if let Some(var) = self.splines.get(pull.spline).and_then(|s| s.var(source)) {
+                        row.vars.extend([var, var + 1]);
+                        row.grad.extend(g);
+                    }
+                }
+            }
+            if row.grad.iter().any(|g| !g.is_finite()) {
+                return false;
+            }
+            out.push(row);
         }
         true
     }
@@ -305,6 +521,9 @@ fn sketch_scale(sketch: &Sketch) -> f64 {
     }
     for (_, c) in sketch.circles() {
         scale = scale.max(2.0 * c.radius);
+    }
+    for (_, e) in sketch.ellipses() {
+        scale = scale.max(2.0 * e.minor);
     }
     for (_, c) in sketch.all_constraints() {
         if let Some(d) = c.length_dimension() {
@@ -409,6 +628,75 @@ fn resolve_curve(sketch: &Sketch, layout: &Layout, curve: CurveId) -> Option<C> 
     }
 }
 
+fn resolve_ellipse(sketch: &Sketch, layout: &Layout, id: EllipseId) -> Option<E> {
+    let e = sketch.ellipse(id).ok()?;
+    Some(E {
+        center: layout.p(e.center)?,
+        vertex: layout.p(e.vertex)?,
+        minor: layout
+            .ellipse_var
+            .get(id.raw() as usize)
+            .copied()
+            .flatten()?,
+    })
+}
+
+/// Resolves a curve at a contact point.
+fn resolve_side(
+    sketch: &Sketch,
+    layout: &Layout,
+    incidence: &Incidence,
+    at: PointId,
+    source: ProfileSource,
+) -> Option<Side> {
+    let sign = |start: PointId, end: PointId| {
+        if incidence.same(start, at) {
+            1
+        } else if incidence.same(end, at) {
+            -1
+        } else {
+            0
+        }
+    };
+    Some(match source {
+        ProfileSource::Line(id) => {
+            let line = sketch.line(id).ok()?;
+            Side::Line(
+                resolve_line(sketch, layout, id)?,
+                sign(line.start, line.end),
+            )
+        }
+        ProfileSource::Circle(id) => Side::Circle(layout.p(sketch.circle(id).ok()?.center)?, 0),
+        ProfileSource::Arc(id) => {
+            let arc = sketch.arc(id).ok()?;
+            Side::Circle(layout.p(arc.center)?, sign(arc.start, arc.end))
+        }
+        ProfileSource::Ellipse(id) => Side::Ellipse(resolve_ellipse(sketch, layout, id)?, 0),
+        ProfileSource::EllipticArc(id) => {
+            let arc = sketch.elliptic_arc(id).ok()?;
+            Side::Ellipse(
+                resolve_ellipse(sketch, layout, arc.ellipse)?,
+                sign(arc.start, arc.end),
+            )
+        }
+        ProfileSource::Spline(id) => {
+            let last = *sketch.spline(id).ok()?.points.last()?;
+            let first = *sketch.spline(id).ok()?.points.first()?;
+            // Adding the constraint required one end to be the contact.
+            let at_end = incidence.same(last, at) && !incidence.same(first, at);
+            Side::Spline(resolve_spline(layout, id)?, at_end)
+        }
+    })
+}
+
+fn resolve_spline(layout: &Layout, id: SplineId) -> Option<usize> {
+    layout
+        .spline_index
+        .get(id.raw() as usize)
+        .copied()
+        .flatten()
+}
+
 fn resolve_extended(
     sketch: &Sketch,
     layout: &Layout,
@@ -422,6 +710,8 @@ fn resolve_extended(
         let arc = sketch.arc(id).ok()?;
         Some((p(arc.center)?, p(arc.start)?, p(arc.end)?))
     };
+    let e = |id| resolve_ellipse(sketch, layout, id);
+    let side = |at, source| resolve_side(sketch, layout, incidence, at, source);
     use ExtendedConstraint as X;
     Some(match *constraint {
         X::PointOnArc { point, arc } => {
@@ -443,6 +733,53 @@ fn resolve_extended(
                 value,
             }
         }
+        X::ArcSweep { arc, value } => {
+            let (center, start, end) = arc_points(arc)?;
+            Eq::ArcSweep {
+                center,
+                start,
+                end,
+                value,
+            }
+        }
+        X::Direction { line, value } => Eq::Direction(l(line)?, value),
+        X::RadiusOffset { a, b, value } => Eq::RadiusOffset(c(a)?, c(b)?, value),
+        X::Rotated {
+            center,
+            point,
+            image,
+            value,
+        } => Eq::Rotated(p(center)?, p(point)?, p(image)?, value),
+        X::EqualOffset { a, b, c: c3, d } => Eq::EqualOffset(p(a)?, p(b)?, p(c3)?, p(d)?),
+        X::MidpointOf { point, a, b } => Eq::MidpointOf(p(point)?, p(a)?, p(b)?),
+        X::PointOnEllipse { point, ellipse } => Eq::PointOnEllipse(p(point)?, e(ellipse)?),
+        X::PointOnEllipticArc { point, arc } => {
+            let arc = sketch.elliptic_arc(arc).ok()?;
+            Eq::PointOnEllipticArc {
+                point: p(point)?,
+                ellipse: e(arc.ellipse)?,
+                start: p(arc.start)?,
+                end: p(arc.end)?,
+            }
+        }
+        X::PointOnSpline { point, spline } => {
+            Eq::PointOnSpline(p(point)?, resolve_spline(layout, spline)?)
+        }
+        X::SemiAxis { ellipse, value } => Eq::SemiAxis(e(ellipse)?, value),
+        X::MinorSemiAxis { ellipse, value } => Eq::MinorSemiAxis(e(ellipse)?, value),
+        X::TangentLineEllipse { line, ellipse } => Eq::TangentLineEllipse(l(line)?, e(ellipse)?),
+        X::TangentAt { point, a, b } => Eq::Join {
+            at: p(point)?,
+            a: side(point, a)?,
+            b: side(point, b)?,
+            curvature: false,
+        },
+        X::CurvatureAt { point, a, b } => Eq::Join {
+            at: p(point)?,
+            a: side(point, a)?,
+            b: side(point, b)?,
+            curvature: true,
+        },
         X::EqualAngle { a, b, c: c3, d } => Eq::EqualAngle(l(a)?, l(b)?, l(c3)?, l(d)?),
         X::SignedDistancePointLine { point, line, value } => {
             Eq::SignedDistance(p(point)?, l(line)?, value)

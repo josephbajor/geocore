@@ -35,6 +35,10 @@ pub(super) fn lower(profile_loop: &ProfileLoop) -> Vec<RegionSegment> {
                 center: point(center),
                 radius,
             },
+            // Refused when the sketch is solved; not a number is refused here.
+            _ => RegionSegment::Line {
+                to: point([f64::NAN; 2]),
+            },
         })
         .collect()
 }

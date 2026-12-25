@@ -42,6 +42,20 @@
 //! | Angle(l1, l2, θ) | `S · sin(e) / sqrt((1 + cos e) / 2)` = `2 S sin(e / 2)`, `e = φ - θ` |
 //! | Radius / Diameter | `r - v` / `2 r - v` |
 //! | implicit arc | `|end - c| - |start - c|` |
+//! | ArcSweep(k, v) | `S (θ - v)`, `θ` as for ArcLength |
+//! | Direction(l, θ) | `S · 2 sin(e / 2)`, `e` = angle of `d` from the x axis `- θ` |
+//! | RadiusOffset(k1, k2, v) | `r2 - r1 - v` |
+//! | Rotated(c, p, q, θ) | `(q - c) - R(θ) (p - c)` (two rows) |
+//! | EqualOffset(p, q, r, s) | `(q - p) - (s - r)` (two rows) |
+//! | MidpointOf(m, p, q) | `m - (p + q) / 2` (two rows) |
+//! | PointOnEllipse(p, e) | `ρ (ρ - 1) / |(u / a, v / b)|`, `(u, v)` = `p` in the frame of the unit circle, `ρ = |(u, v)|` (the signed distance to first order; exact for a circle) |
+//! | PointOnEllipticArc(p, k) | the row above; the hinge of PointOnArc in the unit-circle frame, times `a` |
+//! | implicit elliptical arc | PointOnEllipse of both ends |
+//! | SemiAxis / MinorSemiAxis | `|vertex - c| - v` / `b - v` |
+//! | TangentLineEllipse(l, e) | `|d × (c - a)| / |d| - sqrt((n · A)² + (n · B)²)`, `n` the line's unit normal, `A`, `B` the semi-axis vectors |
+//! | PointOnSpline(p, s) | with `q` the closest curve point: inside the span the signed distance (one row, its hinge row zero); beyond an end `p - q` (two rows) |
+//! | TangentAt(t, k1, k2) | `S · 2 sin(e / 2)`, `e` the angle from the direction in which `k1` leaves `t` to the opposite of `k2`'s, where both end there; else `S sin e` |
+//! | CurvatureAt(t, k1, k2) | `S²` times the difference of the signed curvatures along that common direction |
 //!
 //! `H(v, w) = |v| |w| · 2 sin(e / 2)` with `e` the angle from `v` to `w`,
 //! formed like the angle residual: zero only when `v` and `w` point the same
@@ -67,20 +81,44 @@ use kcore::math::sincos;
 
 use crate::constraint::TangencyKind;
 use crate::dual::{Dual, SLOTS, V2};
-use crate::system::{C, Eq, L, P, Rad};
+use crate::spline::{self, Shape};
+use crate::system::{C, E, Eq, L, P, Rad, Side, SplineVars};
 
 /// Slot allocator mapping global var indices to local dual slots.
+///
+/// A spline's Bézier points enter an expression as local slots too; their
+/// gradients are pulled back to the spline's sketch points afterwards.
 pub(crate) struct Ctx<'a> {
     x: &'a [f64],
+    splines: &'a [SplineVars],
+    /// Evaluated splines: index, shape, piece, and per slot (from the
+    /// first) which Bézier coordinate it stands for.
+    pub(crate) pulls: Vec<Pull>,
     pub(crate) vars: [usize; SLOTS],
     pub(crate) n: usize,
     pub(crate) overflow: bool,
 }
 
+/// Slots standing for Bézier points of one spline piece.
+pub(crate) struct Pull {
+    pub(crate) spline: usize,
+    pub(crate) shape: Shape,
+    pub(crate) piece: usize,
+    /// First slot; Bézier point `points[k]` has slots `slot + 2 k` and the
+    /// next one.
+    pub(crate) slot: usize,
+    pub(crate) points: Vec<usize>,
+}
+
+/// Variable index of a slot that stands for no unknown.
+pub(crate) const PSEUDO: usize = usize::MAX;
+
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(x: &'a [f64]) -> Self {
+    pub(crate) fn new(x: &'a [f64], splines: &'a [SplineVars]) -> Self {
         Self {
             x,
+            splines,
+            pulls: Vec::new(),
             vars: [0; SLOTS],
             n: 0,
             overflow: false,
@@ -136,11 +174,203 @@ impl<'a> Ctx<'a> {
         (center, radius)
     }
 
+    /// Bézier points `points` of a piece as independent slots.
+    fn beziers(&mut self, spline: usize, shape: Shape, piece: usize, points: &[usize]) -> Vec<V2> {
+        let b = shape.bezier(piece);
+        let slot = self.n;
+        let mut out = Vec::with_capacity(points.len());
+        for &k in points {
+            let v = b.get(k).copied().unwrap_or([f64::NAN; 2]);
+            let mut coordinate = |value: f64| {
+                if self.n >= SLOTS {
+                    self.overflow = true;
+                    return Dual::constant(value);
+                }
+                if let Some(entry) = self.vars.get_mut(self.n) {
+                    *entry = PSEUDO;
+                }
+                self.n += 1;
+                Dual::variable(value, self.n - 1)
+            };
+            out.push(V2 {
+                x: coordinate(v[0]),
+                y: coordinate(v[1]),
+            });
+        }
+        self.pulls.push(Pull {
+            spline,
+            shape,
+            piece,
+            slot,
+            points: points.to_vec(),
+        });
+        out
+    }
+
+    fn shape(&self, spline: usize) -> Option<Shape> {
+        self.splines.get(spline)?.shape(self.x)
+    }
+
+    /// Center, first semi-axis vector, its length, and the second length.
+    fn ellipse(&mut self, e: E) -> (V2, V2, Dual, Dual) {
+        let c = self.p(e.center);
+        let a = self.p(e.vertex).sub(c);
+        (c, a, a.norm(), self.var(e.minor))
+    }
+
+    /// `p` in the frame where the ellipse is the unit circle.
+    fn on_unit(&mut self, p: V2, e: E) -> V2 {
+        let (c, a, na, nb) = self.ellipse(e);
+        let w = p.sub(c);
+        V2 {
+            x: w.dot(a) / (na * na),
+            y: a.cross(w) / (na * nb),
+        }
+    }
+
+    /// First-order signed distance of `p` from the ellipse.
+    fn ellipse_distance(&mut self, p: V2, e: E) -> Dual {
+        let q = self.on_unit(p, e);
+        let (_, _, na, nb) = self.ellipse(e);
+        let rho = q.norm();
+        let gradient = V2 {
+            x: q.x / na,
+            y: q.y / nb,
+        };
+        rho * (rho - 1.0) / gradient.norm()
+    }
+
+    /// Direction of a curve at `at` (leaving it where the curve ends there)
+    /// and its signed curvature along that direction.
+    fn direction(&mut self, side: &Side, at: P) -> (V2, Dual) {
+        match *side {
+            Side::Line(l, sign) => {
+                let (_, d) = self.line(l);
+                (d.scale(signum(sign)), Dual::constant(0.0))
+            }
+            Side::Circle(center, sign) => {
+                let c = self.p(center);
+                let u = self.p(at).sub(c);
+                let k = Dual::constant(signum(sign)) / u.norm();
+                (u.turned().scale(signum(sign)), k)
+            }
+            Side::Ellipse(e, sign) => {
+                let p = self.p(at);
+                let q = self.on_unit(p, e);
+                let (_, a, na, nb) = self.ellipse(e);
+                let t = a
+                    .times(-q.y)
+                    .add(a.turned().times(q.x * nb / na))
+                    .scale(signum(sign));
+                let n = t.norm();
+                (t, na * nb * signum(sign) / (n * n * n))
+            }
+            Side::Spline(index, at_end) => {
+                let nan = Dual::constant(f64::NAN);
+                let Some(shape) = self.shape(index) else {
+                    return (V2 { x: nan, y: nan }, nan);
+                };
+                let piece = if at_end { shape.pieces() - 1 } else { 0 };
+                let points = if at_end { [3, 2, 1] } else { [0, 1, 2] };
+                let b = self.beziers(index, shape, piece, &points);
+                let [b0, b1, b2] = b[..] else {
+                    return (V2 { x: nan, y: nan }, nan);
+                };
+                let (d, e) = (b1.sub(b0), b2.sub(b1));
+                let n = d.norm();
+                (d, d.cross(e) * (2.0 / 3.0) / (n * n * n))
+            }
+        }
+    }
+
     /// Signed distance of `p` from the carrier of `l`.
     fn signed_distance(&mut self, p: V2, l: L) -> Dual {
         let (a, d) = self.line(l);
         d.cross(p.sub(a)) / d.norm()
     }
+}
+
+/// Sign of a direction flag, `0` (no preferred direction) counting as `+`.
+fn signum(sign: i8) -> f64 {
+    if sign < 0 { -1.0 } else { 1.0 }
+}
+
+/// How far (as a cosine difference, positive outside) the direction `u` is
+/// from the counter-clockwise span from `a` to `b`.
+fn beyond_span(a: V2, b: V2, u: V2) -> Dual {
+    let unit = |v: V2| {
+        let n = v.norm();
+        V2 {
+            x: v.x / n,
+            y: v.y / n,
+        }
+    };
+    let (ah, bh, uh) = (unit(a), unit(b), unit(u));
+    // Bisector of the counter-clockwise sweep: (b^ - a^) turned a quarter
+    // clockwise. Inside the span iff u^ . m >= a^ . m.
+    let m = V2 {
+        x: bh.y - ah.y,
+        y: ah.x - bh.x,
+    };
+    ah.sub(uh).dot(m) / m.norm()
+}
+
+/// `S · 2 sin(e / 2)` for the angle `e` from `v` to `w`.
+fn direction_error(v: V2, w: V2, s: f64) -> Dual {
+    let norms = v.norm() * w.norm();
+    half_angle(v.cross(w) / norms, v.dot(w) / norms, Dual::constant(1.0)) * s
+}
+
+/// Counter-clockwise angle from `a` to `b` in `(0, 2π]`.
+fn ccw_sweep(a: V2, b: V2) -> Dual {
+    let sweep = a.cross(b).atan2(a.dot(b));
+    if sweep.v <= 0.0 {
+        sweep + 2.0 * core::f64::consts::PI
+    } else {
+        sweep
+    }
+}
+
+fn unit_direction(angle: f64) -> V2 {
+    let (sin, cos) = sincos(angle);
+    V2 {
+        x: Dual::constant(cos),
+        y: Dual::constant(sin),
+    }
+}
+
+fn on_spline(ctx: &mut Ctx<'_>, p: P, index: usize) -> Out {
+    let nan = Dual::constant(f64::NAN);
+    let Some(shape) = ctx.shape(index) else {
+        return one(nan);
+    };
+    let pieces: Vec<_> = (0..shape.pieces()).map(|j| shape.bezier(j)).collect();
+    let q = ctx.p(p);
+    let at = [q.x.v, q.y.v];
+    let Some((piece, s)) = spline::closest(&pieces, at) else {
+        return one(nan);
+    };
+    let Some([c, d, _]) = pieces.get(piece).map(|b| spline::evaluate(b, s)) else {
+        return one(nan);
+    };
+    let last = shape.pieces() - 1;
+    let along = (at[0] - c[0]) * d[0] + (at[1] - c[1]) * d[1];
+    let beyond =
+        (piece == 0 && s <= 0.0 && along < 0.0) || (piece == last && s >= 1.0 && along > 0.0);
+    let b = ctx.beziers(index, shape, piece, &[0, 1, 2, 3]);
+    let zero = Dual::constant(0.0);
+    let mut foot = V2 { x: zero, y: zero };
+    for (w, b) in spline::bernstein(s).into_iter().zip(b) {
+        foot = foot.add(b.scale(w));
+    }
+    let gap = q.sub(foot);
+    if beyond {
+        return two(gap.x, gap.y);
+    }
+    // The foot moves along the tangent and the normal turns along the gap,
+    // so both count as constant to first order.
+    let n = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    two((gap.y * d[0] - gap.x * d[1]) * (1.0 / n), zero)
 }
 
 type Out = ([Dual; 2], usize);
@@ -153,14 +383,15 @@ fn two(v: Dual, w: Dual) -> Out {
     ([v, w], 2)
 }
 
+/// Gives one arm its own frame. Unoptimized builds reserve every arm's
+/// dual-number temporaries at once, which came to 120 KiB.
+#[inline(never)]
+fn apart(rows: impl FnOnce() -> Out) -> Out {
+    rows()
+}
+
 /// Evaluates the residual rows of one equation.
 pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
-    /// Gives one arm its own frame. Unoptimized builds reserve every arm's
-    /// dual-number temporaries at once, which came to 120 KiB.
-    #[inline(never)]
-    fn apart(rows: impl FnOnce() -> Out) -> Out {
-        rows()
-    }
     match *eq {
         Eq::Coincident(p, q) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
@@ -259,27 +490,8 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             let (p, c) = (ctx.p(point), ctx.p(center));
             let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
             let u = p.sub(c);
-            let (ra, rb, ru) = (a.norm(), b.norm(), u.norm());
-            let ah = V2 {
-                x: a.x / ra,
-                y: a.y / ra,
-            };
-            let bh = V2 {
-                x: b.x / rb,
-                y: b.y / rb,
-            };
-            let uh = V2 {
-                x: u.x / ru,
-                y: u.y / ru,
-            };
-            // Bisector of the counter-clockwise sweep: (b^ - a^) turned a
-            // quarter clockwise. Inside the span iff u^ . m >= a^ . m.
-            let m = V2 {
-                x: bh.y - ah.y,
-                y: ah.x - bh.x,
-            };
-            let outside = ah.sub(uh).dot(m) / m.norm() * ra;
-            two(ru - ra, hinge(outside))
+            let ra = a.norm();
+            two(u.norm() - ra, hinge(beyond_span(a, b, u) * ra))
         }),
         Eq::PointOnSegment(p, l) => apart(|| {
             let p = ctx.p(p);
@@ -297,11 +509,7 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
         } => apart(|| {
             let c = ctx.p(center);
             let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
-            let mut sweep = a.cross(b).atan2(a.dot(b));
-            if sweep.v <= 0.0 {
-                sweep = sweep + 2.0 * core::f64::consts::PI;
-            }
-            one(a.norm() * sweep - value)
+            one(a.norm() * ccw_sweep(a, b) - value)
         }),
         Eq::EqualAngle(l1, l2, l3, l4) => apart(|| {
             let (s1, c1) = line_angle(ctx, l1, l2);
@@ -384,11 +592,133 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             let (_, r) = ctx.curve(k);
             one(r * 2.0 - v)
         }),
+        Eq::ArcSweep { .. }
+        | Eq::Direction(..)
+        | Eq::RadiusOffset(..)
+        | Eq::Rotated(..)
+        | Eq::EqualOffset(..)
+        | Eq::MidpointOf(..)
+        | Eq::PointOnEllipse(..)
+        | Eq::PointOnEllipticArc { .. }
+        | Eq::EllipticConsistency { .. }
+        | Eq::SemiAxis(..)
+        | Eq::MinorSemiAxis(..)
+        | Eq::TangentLineEllipse(..)
+        | Eq::PointOnSpline(..)
+        | Eq::Join { .. } => evaluate_more(eq, ctx, s),
         Eq::ArcConsistency { center, start, end } => apart(|| {
             let c = ctx.p(center);
             let (st, en) = (ctx.p(start), ctx.p(end));
             one(en.sub(c).norm() - st.sub(c).norm())
         }),
+    }
+}
+
+/// The kinds on patterns, ellipses, and splines.
+fn evaluate_more(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
+    match *eq {
+        Eq::ArcSweep {
+            center,
+            start,
+            end,
+            value,
+        } => apart(|| {
+            let c = ctx.p(center);
+            let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
+            one((ccw_sweep(a, b) - value) * s)
+        }),
+        Eq::Direction(l, theta) => apart(|| {
+            let (_, d) = ctx.line(l);
+            one(direction_error(unit_direction(theta), d, s))
+        }),
+        Eq::RadiusOffset(k1, k2, v) => apart(|| {
+            let ((_, r1), (_, r2)) = (ctx.curve(k1), ctx.curve(k2));
+            one(r2 - r1 - v)
+        }),
+        Eq::Rotated(center, p, q, theta) => apart(|| {
+            let c = ctx.p(center);
+            let (v, w) = (ctx.p(p).sub(c), ctx.p(q).sub(c));
+            let (sin, cos) = sincos(theta);
+            let r = w.sub(v.scale(cos).add(v.turned().scale(sin)));
+            two(r.x, r.y)
+        }),
+        Eq::EqualOffset(a, b, c, d) => apart(|| {
+            let v = ctx.p(b).sub(ctx.p(a));
+            let r = v.sub(ctx.p(d).sub(ctx.p(c)));
+            two(r.x, r.y)
+        }),
+        Eq::MidpointOf(m, p, q) => apart(|| {
+            let mid = ctx.p(p).add(ctx.p(q)).scale(0.5);
+            let r = ctx.p(m).sub(mid);
+            two(r.x, r.y)
+        }),
+        Eq::PointOnEllipse(p, e) => apart(|| {
+            let p = ctx.p(p);
+            one(ctx.ellipse_distance(p, e))
+        }),
+        Eq::PointOnEllipticArc {
+            point,
+            ellipse,
+            start,
+            end,
+        } => apart(|| {
+            let (p, a, b) = (ctx.p(point), ctx.p(start), ctx.p(end));
+            let on = ctx.ellipse_distance(p, ellipse);
+            let [a, b, u] = [a, b, p].map(|q| ctx.on_unit(q, ellipse));
+            let (_, _, na, _) = ctx.ellipse(ellipse);
+            two(on, hinge(beyond_span(a, b, u) * na))
+        }),
+        Eq::EllipticConsistency {
+            ellipse,
+            start,
+            end,
+        } => apart(|| {
+            let (a, b) = (ctx.p(start), ctx.p(end));
+            two(
+                ctx.ellipse_distance(a, ellipse),
+                ctx.ellipse_distance(b, ellipse),
+            )
+        }),
+        Eq::SemiAxis(e, v) => apart(|| {
+            let (_, _, na, _) = ctx.ellipse(e);
+            one(na - v)
+        }),
+        Eq::MinorSemiAxis(e, v) => apart(|| one(ctx.var(e.minor) - v)),
+        Eq::TangentLineEllipse(l, e) => apart(|| {
+            let (c, a, na, nb) = ctx.ellipse(e);
+            let (_, d) = ctx.line(l);
+            // n . A and n . B for the unit normal n of the line.
+            let nd = d.norm();
+            let half = V2 {
+                x: d.cross(a) / nd,
+                y: d.dot(a) * nb / (nd * na),
+            };
+            one(ctx.signed_distance(c, l).abs() - half.norm())
+        }),
+        Eq::PointOnSpline(p, spline) => apart(|| on_spline(ctx, p, spline)),
+        Eq::Join {
+            at,
+            a,
+            b,
+            curvature,
+        } => apart(|| {
+            let (da, ka) = ctx.direction(&a, at);
+            let (db, kb) = ctx.direction(&b, at);
+            let leaves = a.sign() != 0 && b.sign() != 0;
+            if curvature {
+                // Along a common direction the curvature of `b` changes
+                // sign when `b` is described against it.
+                let opposed = leaves || da.dot(db).v < 0.0;
+                let k = if opposed { ka + kb } else { ka - kb };
+                one(k * (s * s))
+            } else if leaves {
+                one(direction_error(da, db.scale(-1.0), s))
+            } else {
+                one(da.cross(db) / (da.norm() * db.norm()) * s)
+            }
+        }),
+        // Not reached; not a number fails closed.
+        _ => one(Dual::constant(f64::NAN)),
     }
 }
 

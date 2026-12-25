@@ -6,7 +6,11 @@ use core::f64::consts::PI;
 use kcore::math::{atan2, sincos};
 use kcore::predicates::{Orientation, orient2d};
 
+use std::rc::Rc;
+
 use super::ProfileSource;
+use super::free::{Piece, pieces, subtended};
+use crate::spline::SplineCurve;
 
 pub(crate) type Pt = [f64; 2];
 
@@ -31,18 +35,44 @@ pub(crate) fn dist(a: Pt, b: Pt) -> f64 {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Shape {
     Line,
-    Arc { center: Pt, radius: f64, ccw: bool },
-    Circle { center: Pt, radius: f64, ccw: bool },
+    Arc {
+        center: Pt,
+        radius: f64,
+        ccw: bool,
+    },
+    Circle {
+        center: Pt,
+        radius: f64,
+        ccw: bool,
+    },
+    /// Center, first semi-axis vector, second semi-axis length.
+    EllipticArc {
+        center: Pt,
+        axis: Pt,
+        minor: f64,
+        ccw: bool,
+    },
+    Ellipse {
+        center: Pt,
+        axis: Pt,
+        minor: f64,
+        ccw: bool,
+    },
+    /// The curve is [`Seg::curve`], oriented along the segment.
+    Spline,
 }
 
 /// An oriented segment of a loop, with its junction node ids.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct Seg {
     pub(crate) source: ProfileSource,
     pub(crate) start: Pt,
     pub(crate) end: Pt,
     pub(crate) nodes: Option<(usize, usize)>,
     pub(crate) shape: Shape,
+    pub(crate) curve: Option<Rc<SplineCurve>>,
+    /// Traversed against its entity's own direction.
+    pub(crate) reversed: bool,
 }
 
 impl Seg {
@@ -67,6 +97,29 @@ impl Seg {
                 radius,
                 ccw: !ccw,
             },
+            Shape::EllipticArc {
+                center,
+                axis,
+                minor,
+                ccw,
+            } => Shape::EllipticArc {
+                center,
+                axis,
+                minor,
+                ccw: !ccw,
+            },
+            Shape::Ellipse {
+                center,
+                axis,
+                minor,
+                ccw,
+            } => Shape::Ellipse {
+                center,
+                axis,
+                minor,
+                ccw: !ccw,
+            },
+            Shape::Spline => Shape::Spline,
         };
         Self {
             source: self.source,
@@ -74,14 +127,43 @@ impl Seg {
             end: self.start,
             nodes: self.nodes.map(|(a, b)| (b, a)),
             shape,
+            curve: self.curve.map(|c| Rc::new(c.reversed())),
+            reversed: !self.reversed,
         }
+    }
+
+    /// Whether the closed-form line and circle code does not apply.
+    pub(crate) fn is_free(&self) -> bool {
+        matches!(
+            self.shape,
+            Shape::EllipticArc { .. } | Shape::Ellipse { .. } | Shape::Spline
+        )
+    }
+
+    /// Lower and upper corner of a box around the segment.
+    pub(crate) fn bounds(&self) -> [Pt; 2] {
+        let corners: Vec<Pt> = match self.shape {
+            Shape::Line => vec![self.start, self.end],
+            Shape::Arc { center, radius, .. } | Shape::Circle { center, radius, .. } => vec![
+                [center[0] - radius, center[1] - radius],
+                [center[0] + radius, center[1] + radius],
+            ],
+            _ => pieces(self).iter().flat_map(Piece::corners).collect(),
+        };
+        let bound = |k: usize, f: fn(f64, f64) -> f64| {
+            corners.iter().map(|p| p[k]).reduce(f).unwrap_or(f64::NAN)
+        };
+        [
+            [bound(0, f64::min), bound(1, f64::min)],
+            [bound(0, f64::max), bound(1, f64::max)],
+        ]
     }
 
     /// Carrier circle and counter-clockwise angular interval
     /// `(center, radius, interval start point, sweep in (0, 2π])`.
     fn carrier(&self) -> Option<(Pt, f64, Pt, f64)> {
         match self.shape {
-            Shape::Line => None,
+            Shape::Line | Shape::EllipticArc { .. } | Shape::Ellipse { .. } | Shape::Spline => None,
             Shape::Circle { center, radius, .. } => {
                 Some((center, radius, [center[0] + radius, center[1]], 2.0 * PI))
             }
@@ -146,6 +228,7 @@ pub(crate) fn signed_area(segs: &[Seg]) -> f64 {
                 area += 0.5 * cross(seg.start, seg.end);
                 area += if ccw { segment } else { -segment };
             }
+            _ => area += 0.5 * pieces(seg).iter().map(Piece::sweep_area).sum::<f64>(),
         }
     }
     area
@@ -165,7 +248,10 @@ pub(crate) fn winding(segs: &[Seg], q: Pt) -> i64 {
                     total += if ccw { 2.0 * PI } else { -2.0 * PI };
                 }
             }
-            Shape::Line | Shape::Arc { .. } => {
+            _ if seg.is_free() => {
+                total += pieces(seg).iter().map(|p| subtended(p, q)).sum::<f64>();
+            }
+            _ => {
                 let (a, b) = (sub(seg.start, q), sub(seg.end, q));
                 total += atan2(cross(a, b), dot(a, b));
                 if let Shape::Arc {
@@ -192,6 +278,9 @@ pub(crate) fn winding(segs: &[Seg], q: Pt) -> i64 {
 
 /// A point on the segment away from its ends (used for containment).
 pub(crate) fn sample(seg: &Seg) -> Pt {
+    if seg.is_free() {
+        return pieces(seg).first().map_or([f64::NAN; 2], |p| p.point(0.5));
+    }
     match seg.carrier() {
         None => [
             0.5 * (seg.start[0] + seg.end[0]),

@@ -28,14 +28,13 @@
 //! `1e-3 * max column norm^2` (up to `1e8` times that), and on acceptance it shrinks tenfold (to zero
 //! once below its start value). Every attempted step counts as an iteration.
 //!
-//! Components with more than 64 unknowns take the same minimum-norm step in
-//! dual form, `dz = A^T (A A^T + lambda I)^-1 (-F)` with `A = J W^(-1/2)`,
-//! through an envelope `L D L^T` of the row Gram matrix in reverse
-//! Cuthill-McKee order (rows whose pivot falls below `1e-12` of their
-//! squared norm are dropped as dependent at `lambda = 0`; if that step
-//! predicts no progress away from a least-squares stationary point the
-//! iteration damps instead of stopping). The cost is the sum of squared
-//! envelope widths, not `O(n^3)`; [`SolveReport::factorization_ops`]
+//! Components with more than 64 unknowns take the same step from a sparse
+//! `L D L^T` of the saddle matrix `[I A^T; A -lambda]`, `A = J W^(-1/2)`,
+//! in minimum-degree order (rows whose pivot falls below `1e-12` of their
+//! squared norm are dropped as dependent; if that step predicts no progress
+//! away from a least-squares stationary point the iteration damps instead
+//! of stopping). Its cost follows the fill, near-linear for chains and for
+//! many dimensions from one datum; [`SolveReport::factorization_ops`]
 //! counts every multiply-add of either path.
 //!
 //! # Continuation
@@ -52,9 +51,18 @@
 //! is `NotConverged` with the last corrector's cause and the sketch is
 //! unchanged. A small edit is accepted in one substep, which is exactly the
 //! direct solve.
+//!
+//! With [`SolveOptions::preserve_branch`] (the default) a substep must also
+//! keep the discrete choices of the start configuration (see
+//! [`crate::branch`]); a solve that can only end on another branch is
+//! `NotConverged` with [`StallCause::BranchFlip`] and
+//! [`SolveReport::flips`] says what would have flipped. When continuation
+//! fails from a start that violates more than dimensions (a rough sketch),
+//! one direct solve is tried and accepted under the same choices.
 
+use crate::branch::{BranchFlip, Witnesses};
 use crate::diagnose::Diagnostics;
-use crate::lm::{Outcome, solve_system};
+use crate::lm::{Mode, Outcome, solve_system};
 use crate::system::System;
 
 /// Solver limits and tolerances.
@@ -69,6 +77,9 @@ pub struct SolveOptions {
     /// Track the solution branch by homotopy continuation (see the module
     /// docs); `false` runs a single solve from the start configuration.
     pub continuation: bool,
+    /// Refuse solutions on another branch than the start configuration
+    /// (see [`crate::branch`]).
+    pub preserve_branch: bool,
 }
 
 impl Default for SolveOptions {
@@ -78,6 +89,7 @@ impl Default for SolveOptions {
             residual_tolerance: 1e-10,
             diagnose: true,
             continuation: true,
+            preserve_branch: true,
         }
     }
 }
@@ -93,8 +105,12 @@ pub enum StallCause {
     /// A residual or derivative was not finite (e.g. a zero-length line in a
     /// direction-based constraint).
     NonFinite,
-    /// The converged configuration has a non-positive circle radius.
+    /// The converged configuration has a non-positive circle radius or
+    /// ellipse semi-axis.
     NonPositiveRadius,
+    /// Every solution found lies on another branch than the start
+    /// ([`SolveReport::flips`]).
+    BranchFlip,
 }
 
 /// Outcome status of a solve.
@@ -130,6 +146,8 @@ pub struct SolveReport {
     /// Multiply-adds spent in step factorizations and solves (a
     /// timing-independent cost measure).
     pub factorization_ops: u64,
+    /// With [`StallCause::BranchFlip`], what would have flipped.
+    pub flips: Vec<BranchFlip>,
 }
 
 /// Builds the public report from an outcome.
@@ -143,6 +161,7 @@ pub(crate) fn report(out: &Outcome, sys: &System, opts: &SolveOptions) -> SolveR
         diagnostics: None,
         substeps: out.substeps,
         factorization_ops: out.ops,
+        flips: out.flips.clone(),
     }
 }
 
@@ -152,7 +171,14 @@ pub const MAX_SUBSTEP_MOTION: f64 = 0.25;
 
 /// Smallest continuation step in the homotopy parameter before the solve
 /// is reported as not converged.
-pub const MIN_SUBSTEP: f64 = 1.0 / 1024.0;
+pub const MIN_SUBSTEP: f64 = 1.0 / 65536.0;
+
+/// Continuation step under which a solve with shrinking one-sided rows
+/// heads straight for the end.
+const SHORT_SUBSTEP: f64 = 1.0 / 64.0;
+
+/// Length of the last substep of a solve with shrinking one-sided rows.
+const LAST_SUBSTEP: f64 = 1.0 / 1024.0;
 
 /// Largest accepted ratio of the corrector's motion to the predictor's
 /// (both measured from the previous solution, max norm).
@@ -172,6 +198,8 @@ fn track(
     weights: Option<&[f64]>,
     opts: &SolveOptions,
     stage: &Stage<'_>,
+    witnesses: Option<&Witnesses>,
+    hinged: bool,
 ) -> Outcome {
     let active = vec![true; sys.groups.len()];
     let tol = opts.residual_tolerance * sys.scale;
@@ -180,15 +208,16 @@ fn track(
     let (mut t, mut h) = (0.0_f64, 1.0_f64);
     let (mut iterations, mut ops, mut substeps) = (0, 0, 0);
     let mut last_failure = (StallCause::IterationLimit, f64::INFINITY, f64::INFINITY);
-    let one_step = SolveOptions {
-        max_iterations: 1,
-        ..*opts
-    };
+    // Flips seen since the last accepted substep.
+    let mut flips = Vec::new();
     let mut attempts = 0;
     while t < 1.0 {
         attempts += 1;
         if h < MIN_SUBSTEP || attempts > MAX_SUBSTEP_ATTEMPTS {
-            let (cause, max_residual, residual_norm) = last_failure;
+            let (mut cause, max_residual, residual_norm) = last_failure;
+            if !flips.is_empty() {
+                cause = StallCause::BranchFlip;
+            }
             return Outcome {
                 x: x0.to_vec(),
                 status: SolveStatus::NotConverged { cause },
@@ -197,13 +226,21 @@ fn track(
                 residual_norm,
                 ops,
                 substeps,
+                flips,
             };
         }
-        let t1 = if t + h >= 1.0 { 1.0 } else { t + h };
+        // A one-sided row that shrinks to zero stops wherever the last step
+        // overshoots to, so that step is kept small if possible.
+        let goal = if hinged && t < 1.0 - LAST_SUBSTEP && h > SHORT_SUBSTEP {
+            1.0 - LAST_SUBSTEP
+        } else {
+            1.0
+        };
+        let t1 = if t + h >= goal { goal } else { t + h };
         let (start, shift) = stage(t1, &x);
         // Predictor: one damped Gauss-Newton step; corrector: LM from it.
-        let pred = solve_system(sys, &active, &start, weights, &one_step, &shift, false);
-        let corr = solve_system(sys, &active, &pred.x, weights, opts, &shift, false);
+        let pred = solve_system(sys, &active, &start, weights, opts, &shift, Mode::Predict);
+        let corr = solve_system(sys, &active, &pred.x, weights, opts, &shift, Mode::Solve);
         iterations += pred.iterations + corr.iterations;
         ops += pred.ops + corr.ops;
         let dist = |a: &[f64], b: &[f64]| {
@@ -216,10 +253,18 @@ fn track(
         let motion = dist(&corr.x, &x);
         let predicted = dist(&pred.x, &x);
         let correction = dist(&corr.x, &pred.x);
-        let accepted = corr.status == SolveStatus::Solved
+        let mut accepted = corr.status == SolveStatus::Solved
             && motion <= max_motion
             && correction <= CORRECTION_RATIO * predicted + 10.0 * tol;
+        if accepted && let Some(w) = witnesses {
+            let found = w.flips(sys, &x, &corr.x);
+            if !found.is_empty() {
+                accepted = false;
+                flips = found;
+            }
+        }
         if accepted {
+            flips.clear();
             x = corr.x;
             t = t1;
             substeps += 1;
@@ -234,7 +279,7 @@ fn track(
             h *= 0.5;
         }
     }
-    let mut out = solve_system(sys, &active, &x, weights, opts, &[], false);
+    let mut out = solve_system(sys, &active, &x, weights, opts, &[], Mode::Solve);
     out.iterations += iterations;
     out.ops += ops;
     out.substeps = substeps;
@@ -324,12 +369,30 @@ impl crate::Sketch {
             }
             (start, Vec::new())
         };
+        let witnesses = take_witnesses(&sys, opts);
         let out = if opts.continuation {
-            track(&sys, &sys.x0, Some(&weights), opts, &place)
+            track(
+                &sys,
+                &sys.x0,
+                Some(&weights),
+                opts,
+                &place,
+                witnesses.as_ref(),
+                false,
+            )
         } else {
             let (start, _) = place(1.0, &sys.x0);
             let active = vec![true; sys.groups.len()];
-            solve_system(&sys, &active, &start, Some(&weights), opts, &[], false)
+            let out = solve_system(
+                &sys,
+                &active,
+                &start,
+                Some(&weights),
+                opts,
+                &[],
+                Mode::Solve,
+            );
+            checked(&sys, &sys.x0, out, witnesses.as_ref())
         };
         Ok(self.finish(&sys, out, opts))
     }
@@ -367,6 +430,13 @@ impl crate::Sketch {
                 c.radius = r;
             }
         }
+        let base = base + self.circles.len_live();
+        let ellipse_ids: Vec<crate::EllipseId> = self.ellipses().map(|(id, _)| id).collect();
+        for (k, id) in ellipse_ids.into_iter().enumerate() {
+            if let (Some(&b), Some(e)) = (x.get(base + k), self.ellipses.get_mut(id)) {
+                e.minor = b;
+            }
+        }
     }
 }
 
@@ -374,19 +444,22 @@ impl crate::Sketch {
 /// already a solution.
 fn solve_from(sys: &System, x0: &[f64], weights: Option<&[f64]>, opts: &SolveOptions) -> Outcome {
     let active = vec![true; sys.groups.len()];
-    let direct = || solve_system(sys, &active, x0, weights, opts, &[], false);
-    if !opts.continuation {
-        return direct();
-    }
+    let solved = || solve_system(sys, &active, x0, weights, opts, &[], Mode::Solve);
     let tol = opts.residual_tolerance * sys.scale;
-    let Some(f0) = initial_residuals(sys, x0) else {
-        return direct();
-    };
-    if f0.iter().flatten().all(|v| v.abs() <= tol) {
-        let mut out = direct();
+    let f0 = initial_residuals(sys, x0);
+    if let Some(f0) = &f0
+        && f0.iter().flatten().all(|v| v.abs() <= tol)
+    {
+        // Nothing moves, so nothing can flip.
+        let mut out = solved();
         out.substeps = 0;
         return out;
     }
+    let witnesses = take_witnesses(sys, opts);
+    let direct = || checked(sys, x0, solved(), witnesses.as_ref());
+    let Some(f0) = f0.filter(|_| opts.continuation) else {
+        return direct();
+    };
     let shifted = |t: f64, prev: &[f64]| {
         let keep = 1.0 - t;
         let shift = f0
@@ -401,7 +474,51 @@ fn solve_from(sys: &System, x0: &[f64], weights: Option<&[f64]>, opts: &SolveOpt
             .collect();
         (prev.to_vec(), shift)
     };
-    track(sys, x0, weights, opts, &shifted)
+    let hinged = sys.groups.iter().zip(&f0).any(|(g, f)| {
+        let row = g.eq.inequality_row();
+        row.and_then(|k| f.get(k)).is_some_and(|v| *v > tol)
+    });
+    let out = track(sys, x0, weights, opts, &shifted, witnesses.as_ref(), hinged);
+    let rough = witnesses.as_ref().is_some_and(|w| !w.edit);
+    if out.status == SolveStatus::Solved || !rough {
+        return out;
+    }
+    let mut second = direct();
+    second.iterations += out.iterations;
+    second.ops += out.ops;
+    if second.status == SolveStatus::Solved {
+        return second;
+    }
+    Outcome {
+        iterations: second.iterations,
+        ops: second.ops,
+        ..out
+    }
+}
+
+fn take_witnesses(sys: &System, opts: &SolveOptions) -> Option<Witnesses> {
+    let tol = opts.residual_tolerance * sys.scale;
+    opts.preserve_branch
+        .then(|| Witnesses::take(sys, &sys.x0, tol))
+}
+
+/// Turns a solution on another branch into a failure.
+fn checked(sys: &System, x0: &[f64], out: Outcome, witnesses: Option<&Witnesses>) -> Outcome {
+    if out.status != SolveStatus::Solved {
+        return out;
+    }
+    let flips = witnesses.map_or_else(Vec::new, |w| w.flips(sys, x0, &out.x));
+    if flips.is_empty() {
+        return out;
+    }
+    Outcome {
+        x: x0.to_vec(),
+        status: SolveStatus::NotConverged {
+            cause: StallCause::BranchFlip,
+        },
+        flips,
+        ..out
+    }
 }
 
 fn internal_failure(opts: &SolveOptions) -> SolveReport {
@@ -416,5 +533,6 @@ fn internal_failure(opts: &SolveOptions) -> SolveReport {
         diagnostics: None,
         substeps: 0,
         factorization_ops: 0,
+        flips: Vec::new(),
     }
 }

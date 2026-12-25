@@ -63,6 +63,26 @@ sketch_id!(
     "a"
 );
 sketch_id!(
+    /// Identifies a full ellipse.
+    EllipseId,
+    "e"
+);
+sketch_id!(
+    /// Identifies an elliptical arc.
+    EllipticArcId,
+    "ea"
+);
+sketch_id!(
+    /// Identifies a spline.
+    SplineId,
+    "s"
+);
+sketch_id!(
+    /// Identifies a driven (reference) dimension.
+    DrivenId,
+    "d"
+);
+sketch_id!(
     /// Identifies a constraint.
     ConstraintId,
     "k"
@@ -91,6 +111,11 @@ impl<T> Default for Arena<T> {
 }
 
 impl<T> Arena<T> {
+    /// Live values in id order.
+    pub(crate) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.slots.iter_mut().flatten()
+    }
+
     /// Number of ids ever issued (the next id to be issued).
     pub(crate) fn next_raw(&self) -> u32 {
         // Slots only grow through `insert`/`with_tombstones`, which cap the

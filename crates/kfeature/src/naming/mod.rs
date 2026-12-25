@@ -231,6 +231,11 @@ impl fmt::Display for FaceName {
                 ksketch::ProfileSource::Line(id) => write!(f, ":sketch-line{}", id.raw())?,
                 ksketch::ProfileSource::Arc(id) => write!(f, ":sketch-arc{}", id.raw())?,
                 ksketch::ProfileSource::Circle(id) => write!(f, ":sketch-circle{}", id.raw())?,
+                ksketch::ProfileSource::Ellipse(id) => write!(f, ":sketch-ellipse{}", id.raw())?,
+                ksketch::ProfileSource::EllipticArc(id) => {
+                    write!(f, ":sketch-elliptic-arc{}", id.raw())?;
+                }
+                ksketch::ProfileSource::Spline(id) => write!(f, ":sketch-spline{}", id.raw())?,
             },
         }
         for step in &self.path {

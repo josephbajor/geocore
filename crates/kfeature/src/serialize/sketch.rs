@@ -55,6 +55,10 @@ pub(super) fn source(s: ProfileSource) -> Vec<SExpr> {
         ProfileSource::Line(i) => vec![sym("line"), id(i.raw())],
         ProfileSource::Arc(i) => vec![sym("arc"), id(i.raw())],
         ProfileSource::Circle(i) => vec![sym("circle"), id(i.raw())],
+        // Not readable yet: such a selection never regenerates.
+        ProfileSource::Ellipse(i) => vec![sym("ellipse"), id(i.raw())],
+        ProfileSource::EllipticArc(i) => vec![sym("elliptic-arc"), id(i.raw())],
+        ProfileSource::Spline(i) => vec![sym("spline"), id(i.raw())],
     }
 }
 
@@ -163,6 +167,8 @@ fn extended(c: &ExtendedConstraint) -> SExpr {
                 LineSide::Right => "right",
             }),
         ],
+        // No text form yet; reading this back is a typed refusal.
+        _ => vec![sym("unsupported")],
     };
     list(items)
 }
@@ -223,6 +229,14 @@ pub(super) fn write_sketch(def: &SketchDef) -> SExpr {
             s.extended_constraints.iter(),
             |(i, c)| list(vec![sym("k"), id(i.raw()), extended(c)]),
         ));
+    }
+    if !(s.ellipses.is_empty()
+        && s.elliptic_arcs.is_empty()
+        && s.splines.is_empty()
+        && s.driven.is_empty())
+    {
+        // No text form yet; reading this back is a typed refusal.
+        items.push(list(vec![sym("unsupported-entities")]));
     }
     items.extend([
         list(vec![

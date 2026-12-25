@@ -1,4 +1,6 @@
-//! Pairwise contact classification of profile segments.
+//! Pairwise contact classification of profile segments: lines, arcs, and
+//! circles in closed form (pairs with an ellipse or a spline are decided in
+//! [`super::free`]).
 //!
 //! The decision is distance based. For two bounded pieces (line segments or
 //! counter-clockwise arc intervals; a circle is a full interval) the
@@ -105,10 +107,6 @@ fn point_segment_distance(p: Pt, a: Pt, b: Pt) -> f64 {
 impl Piece {
     fn of(seg: &Seg) -> Self {
         match seg.shape {
-            Shape::Line => Self::Line {
-                a: seg.start,
-                b: seg.end,
-            },
             Shape::Circle { center, radius, .. } => {
                 let s = [center[0] + radius, center[1]];
                 Self::Arc {
@@ -137,6 +135,10 @@ impl Piece {
                     sweep: ccw_sweep(center, s, e),
                 }
             }
+            _ => Self::Line {
+                a: seg.start,
+                b: seg.end,
+            },
         }
     }
 
@@ -310,6 +312,9 @@ impl Candidate {
 
 /// Classifies how `a` and `b` meet away from their shared junctions.
 pub(crate) fn classify(a: &Seg, b: &Seg, tol: f64) -> Contact {
+    if a.is_free() || b.is_free() {
+        return super::free::classify(a, b, tol);
+    }
     let (pa, pb) = (Piece::of(a), Piece::of(b));
     let shared = shared_nodes(a, b);
     let mut candidates = Vec::new();

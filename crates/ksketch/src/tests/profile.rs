@@ -46,6 +46,7 @@ fn area(l: &ProfileLoop) -> f64 {
                     -PI * radius * radius
                 };
             }
+            _ => unreachable!("line and arc profiles only"),
         }
     }
     a
@@ -56,7 +57,7 @@ fn ends(s: &ProfileSegment) -> Option<([f64; 2], [f64; 2])> {
         ProfileSegment::Line { start, end, .. } | ProfileSegment::Arc { start, end, .. } => {
             Some((start, end))
         }
-        ProfileSegment::Circle { .. } => None,
+        _ => None,
     }
 }
 
@@ -369,6 +370,7 @@ fn sampled_area(l: &ProfileLoop) -> f64 {
                 ccw,
                 ..
             } => (center, radius, 0.0, if ccw { 2.0 * PI } else { -2.0 * PI }),
+            _ => unreachable!("line and arc profiles only"),
         };
         for i in 0..N {
             let t = a0 + sweep * (i as f64) / (N as f64);
@@ -411,17 +413,12 @@ fn horizontal(s: &mut Sketch, a: PointId, b: PointId) {
 
 /// Kind and source of each segment, per loop, per profile.
 fn structure(profiles: &[Profile]) -> Vec<Vec<Vec<ProfileSource>>> {
-    let src = |g: &ProfileSegment| match *g {
-        ProfileSegment::Line { source, .. } => ProfileSource::Line(source),
-        ProfileSegment::Arc { source, .. } => ProfileSource::Arc(source),
-        ProfileSegment::Circle { source, .. } => ProfileSource::Circle(source),
-    };
     profiles
         .iter()
         .map(|p| {
             std::iter::once(&p.outer)
                 .chain(&p.holes)
-                .map(|l| l.segments.iter().map(src).collect())
+                .map(|l| l.segments.iter().map(ProfileSegment::source).collect())
                 .collect()
         })
         .collect()

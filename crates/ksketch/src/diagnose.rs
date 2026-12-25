@@ -43,21 +43,26 @@
 //! Components with at most `200` unknowns use a modified Gram-Schmidt basis
 //! (relative tolerance [`crate::RANK_TOLERANCE`]; a point or radius is
 //! fixed when the null-space projector's diagonal there is at most
-//! `RANK_TOLERANCE^2`). Larger components use the envelope `L D L^T`
-//! factorization of the row Gram matrix in canonical order (a row is
-//! dependent when its pivot is at most [`SPARSE_RANK_TOLERANCE`]`^2` times
-//! its squared norm) and its selected inverse for the projector blocks
-//! (freedom threshold [`SPARSE_FREEDOM_TOLERANCE`]); the Gram form squares
-//! the condition number, hence the looser tolerances.
+//! `RANK_TOLERANCE^2`). Larger components use the sparse factorization of
+//! the saddle matrix `[I J^T; J 0]`: a row is dependent when its squared
+//! distance from the others is at most [`SPARSE_RANK_TOLERANCE`]`^2` times
+//! its squared norm, the relations are then reduced to the ones the
+//! canonical order would find, and the null-space projector is read off the
+//! inverse (freedom threshold [`SPARSE_FREEDOM_TOLERANCE`]). Squared
+//! distances square the condition number, hence the looser tolerances.
 //!
 //! One-sided hinge rows (point on an arc span or segment) that are inactive
 //! constrain nothing and are skipped.
 
-use crate::id::{ArcId, CircleId, ConstraintId, LineId, PointId};
+use std::collections::BTreeMap;
+
+use crate::id::{
+    ArcId, CircleId, ConstraintId, EllipseId, EllipticArcId, LineId, PointId, SplineId,
+};
+use crate::kkt::{Inverse, Kkt, SparseRow};
 use crate::linalg::{RANK_TOLERANCE, TrackedBasis};
-use crate::lm::{DENSE_LIMIT, components, eval_active, solve_system};
+use crate::lm::{DENSE_LIMIT, GroupRanges, Mode, components, eval_active, solve_system};
 use crate::solve::{SolveOptions, SolveStatus};
-use crate::sparse::{GramFactor, SelectedInverse, SparseRow, adjacency};
 use crate::system::{Owner, Row, System};
 
 /// Relative row-residual tolerance of the large-component rank test.
@@ -106,6 +111,12 @@ pub enum SketchEntity {
     Circle(CircleId),
     /// An arc (center, start, and end coordinates).
     Arc(ArcId),
+    /// An ellipse (center, vertex, and second semi-axis).
+    Ellipse(EllipseId),
+    /// An elliptical arc (its ellipse and both ends).
+    EllipticArc(EllipticArcId),
+    /// A spline (its points and handles).
+    Spline(SplineId),
 }
 
 /// Remaining first-order freedom of one under-constrained entity.
@@ -114,7 +125,8 @@ pub struct EntityFreedom {
     /// The entity.
     pub entity: SketchEntity,
     /// Independent first-order motions of the entity's unknowns (the rank
-    /// of the null-space projector restricted to them).
+    /// of the null-space projector restricted to them). For a spline of more
+    /// than 12 points, the sum over its points (an upper bound).
     pub dof: usize,
     /// For a point: an orthonormal basis (unit `[dx, dy]` vectors) of its
     /// admissible first-order motions, `dof` long; empty for other kinds.
@@ -133,6 +145,8 @@ pub struct Dependency {
     pub with: Vec<ConstraintId>,
     /// Arcs whose implicit equal-radius equation is in the circuit.
     pub arcs: Vec<ArcId>,
+    /// Elliptical arcs whose implicit point-on-ellipse equations are in it.
+    pub elliptic_arcs: Vec<EllipticArcId>,
     /// First-order inconsistency `|delta|` (length units; zero for an
     /// exactly consistent redundancy).
     pub inconsistency: f64,
@@ -158,6 +172,8 @@ pub struct Diagnostics {
     /// Per-circle radius freedom in circle id order: [`PointFreedom::Fixed`]
     /// when the radius unknown is determined to first order.
     pub circles: Vec<(CircleId, PointFreedom)>,
+    /// The same for each ellipse's second semi-axis, in ellipse id order.
+    pub ellipses: Vec<(EllipseId, PointFreedom)>,
     /// Circuit of each conflicting constraint (same order as
     /// [`Self::conflicting`]).
     pub conflict_sets: Vec<Dependency>,
@@ -188,11 +204,8 @@ enum Projector {
     Dense {
         basis: Vec<Vec<f64>>,
     },
-    Sparse {
-        z: SelectedInverse,
-        /// Kept rows touching each local var: `(row, value)`.
-        by_var: Vec<Vec<(usize, f64)>>,
-    },
+    /// Holds `I - J^+ J` (read off the inverse of the saddle matrix).
+    Sparse(Box<Inverse>),
 }
 
 /// Result of one rank analysis.
@@ -219,19 +232,8 @@ impl Analysis {
                 .iter()
                 .map(|q| q.get(*lv).copied().unwrap_or(0.0) * q.get(*lw).copied().unwrap_or(0.0))
                 .sum(),
-            Some((Projector::Sparse { z, by_var }, _)) => {
-                let empty = Vec::new();
-                let (rv, rw) = (
-                    by_var.get(*lv).unwrap_or(&empty),
-                    by_var.get(*lw).unwrap_or(&empty),
-                );
-                let mut acc = 0.0;
-                for &(i, a) in rv {
-                    for &(j, b) in rw {
-                        acc += a * z.get(i, j).unwrap_or(0.0) * b;
-                    }
-                }
-                acc
+            Some((Projector::Sparse(null), _)) => {
+                (if lv == lw { 1.0 } else { 0.0 }) - null.get(*lv, *lw)
             }
             None => 0.0,
         }
@@ -255,22 +257,26 @@ struct CompRows {
     rows: Vec<SparseRow>,
 }
 
-fn comp_rows(all: &[(usize, Row)], groups: &[usize], vars: &[usize]) -> CompRows {
+fn comp_rows(
+    all: &[(usize, Row)],
+    ranges: &GroupRanges,
+    groups: &[usize],
+    vars: &[usize],
+) -> CompRows {
     let mut out = CompRows {
         groups: Vec::new(),
         f: Vec::new(),
         rows: Vec::new(),
     };
-    for (gi, row) in all {
-        if groups.binary_search(gi).is_err() {
-            continue;
-        }
+    let rows = groups
+        .iter()
+        .flat_map(|&gi| all.get(ranges.of(gi)).unwrap_or(&[]));
+    for (gi, row) in rows {
         let pairs: Vec<(usize, f64)> = row
             .vars
             .iter()
-            .zip(row.grad)
-            .take(row.n)
-            .filter_map(|(v, g)| vars.binary_search(v).ok().map(|j| (j, g)))
+            .zip(&row.grad)
+            .filter_map(|(v, g)| vars.binary_search(v).ok().map(|j| (j, *g)))
             .collect();
         if row.inequality && pairs.iter().all(|p| p.1 == 0.0) {
             continue; // inactive hinge
@@ -350,83 +356,124 @@ fn analyse_dense(
 fn analyse_sparse(
     cr: &CompRows,
     n: usize,
-    var_keys: &[Vec<usize>],
+    couplings: &[Vec<usize>],
     rank_tol: f64,
     out: &mut Vec<DependentRow>,
 ) -> (usize, Projector) {
-    // Coupling keys: rows touching one entity are adjacent, so the
-    // projector blocks of every entity lie inside the envelope.
-    let keys: Vec<Vec<usize>> = cr
-        .rows
-        .iter()
-        .map(|r| {
-            let mut k: Vec<usize> = r
-                .cols
-                .iter()
-                .flat_map(|&c| var_keys.get(c).cloned().unwrap_or_default())
-                .collect();
-            k.sort_unstable();
-            k.dedup();
-            k
-        })
-        .collect();
-    let adj = adjacency(&cr.rows, Some(&keys));
-    let order: Vec<usize> = (0..cr.rows.len()).collect();
-    let tol2 = rank_tol * rank_tol;
-    let mut factor = GramFactor::new(&cr.rows, order, &adj, 0.0, tol2);
+    let mut factor = Kkt::new(&cr.rows, n, 0.0, rank_tol * rank_tol, couplings);
     let norms: Vec<f64> = cr.rows.iter().map(|r| r.norm2().sqrt()).collect();
-    let mut rank = 0;
-    let mut ops = 0;
-    for k in 0..cr.rows.len() {
-        if !factor.dropped_at(k) {
-            rank += 1;
+    let mut relations = Vec::new();
+    for (k, row) in cr.rows.iter().enumerate() {
+        if !factor.dropped(k) {
             continue;
         }
-        let Some(row) = cr.rows.get(k) else { continue };
-        let mut rhs = vec![0.0; k];
-        for &j in adj.get(k).map_or(&[][..], Vec::as_slice) {
-            if j < k
-                && !factor.dropped_at(j)
-                && let (Some(slot), Some(other)) = (rhs.get_mut(j), cr.rows.get(j))
-            {
-                *slot = row.dot(other, &mut ops);
+        // K [u; c] = [a_k; 0]: a_k = B^T c + u with B u = 0.
+        let mut x = vec![0.0; n + cr.rows.len()];
+        for (&c, &v) in row.cols.iter().zip(&row.vals) {
+            if let Some(slot) = x.get_mut(c) {
+                *slot = v;
             }
         }
-        let c = factor.solve_prefix(&rhs, k);
-        let coefficients: Vec<(usize, f64)> = c
+        factor.solve(&mut x);
+        let limit = rank_tol * norms.get(k).copied().unwrap_or(0.0);
+        let mut relation: Relation = x
             .iter()
+            .skip(n)
             .enumerate()
-            .filter(|(_, v)| **v != 0.0)
-            .map(|(s, v)| (s, *v))
+            .filter(|(s, c)| c.abs() * norms.get(*s).copied().unwrap_or(0.0) > limit)
+            .map(|(s, c)| (s, -c))
+            .collect();
+        relation.insert(k, 1.0);
+        relations.push(relation);
+    }
+    let rank = cr.rows.len() - relations.len();
+    for (k, relation) in canonical_relations(relations) {
+        let coefficients: Vec<(usize, f64)> = relation
+            .into_iter()
+            .filter(|(s, _)| *s != k)
+            .map(|(s, c)| (s, -c))
             .collect();
         out.extend(dependent_row(cr, k, &coefficients, &norms, rank_tol));
     }
-    let z = factor.selected_inverse();
-    let mut by_var: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-    for (k, row) in cr.rows.iter().enumerate() {
-        if factor.dropped_at(k) {
-            continue;
-        }
-        for (&c, &v) in row.cols.iter().zip(&row.vals) {
-            if let Some(list) = by_var.get_mut(c) {
-                list.push((k, v));
-            }
-        }
-    }
-    (rank, Projector::Sparse { z, by_var })
+    (rank, Projector::Sparse(Box::new(factor.inverse())))
 }
 
-/// Entity coupling keys of every global var.
-fn var_keys(sys: &System) -> Vec<Vec<usize>> {
-    let mut keys = vec![Vec::new(); sys.x0.len()];
-    for (k, (_, vars)) in sys.entities.iter().enumerate() {
-        for &v in vars {
-            if let Some(list) = keys.get_mut(v) {
-                list.push(k);
-            }
+/// A linear relation `sum_s c_s a_s = 0` between rows.
+type Relation = BTreeMap<usize, f64>;
+
+/// Relative size below which an entry of a combined relation is rounding.
+const RELATION_NOISE: f64 = 1e-9;
+
+/// `target -= k * other`, dropping entries that cancel.
+fn subtract(target: &mut Relation, k: f64, other: &Relation) {
+    for (&s, &c) in other {
+        let before = target.get(&s).copied().unwrap_or(0.0);
+        let after = before - k * c;
+        if after.abs() <= RELATION_NOISE * (before.abs() + (k * c).abs()) {
+            target.remove(&s);
+        } else {
+            target.insert(s, after);
         }
     }
-    keys
+}
+
+/// Re-expresses the row relations found in elimination order in canonical
+/// order: the result blames exactly the rows an incremental basis fed in
+/// row order would reject (the last row of each relation, all distinct),
+/// each written through accepted rows only with its own coefficient 1.
+fn canonical_relations(relations: Vec<Relation>) -> Vec<(usize, Relation)> {
+    let last = |r: &Relation| r.last_key_value().map(|(&k, &c)| (k, c));
+    let mut pending: BTreeMap<usize, Vec<Relation>> = BTreeMap::new();
+    for r in relations {
+        if let Some((k, _)) = last(&r) {
+            pending.entry(k).or_default().push(r);
+        }
+    }
+    let mut reduced: Vec<(usize, Relation)> = Vec::new();
+    while let Some((k, mut group)) = pending.pop_last() {
+        let coefficient = |r: &Relation| r.get(&k).copied().unwrap_or(0.0);
+        let mut best = 0;
+        for (i, r) in group.iter().enumerate() {
+            if group
+                .get(best)
+                .is_some_and(|b| coefficient(r).abs() > coefficient(b).abs())
+            {
+                best = i;
+            }
+        }
+        let mut pivot = group.swap_remove(best);
+        let scale = coefficient(&pivot);
+        for c in pivot.values_mut() {
+            *c /= scale;
+        }
+        for mut r in group {
+            let c = coefficient(&r);
+            subtract(&mut r, c, &pivot);
+            r.remove(&k);
+            if let Some((k, _)) = last(&r) {
+                pending.entry(k).or_default().push(r);
+            }
+        }
+        reduced.push((k, pivot));
+    }
+    // Back substitution, smallest blamed row first.
+    reduced.reverse();
+    let mut done: BTreeMap<usize, Relation> = BTreeMap::new();
+    for (k, mut r) in reduced {
+        let blamed: Vec<(usize, f64)> = r
+            .iter()
+            .filter(|(s, _)| done.contains_key(s))
+            .map(|(&s, &c)| (s, c))
+            .collect();
+        for (s, c) in blamed {
+            if let Some(other) = done.get(&s) {
+                subtract(&mut r, c, other);
+                r.remove(&s);
+            }
+        }
+        done.insert(k, r);
+    }
+    done.into_iter().collect()
 }
 
 /// Rank analysis of the active groups at `x`.
@@ -434,21 +481,36 @@ fn var_keys(sys: &System) -> Vec<Vec<usize>> {
 /// [`CONFLICT_RANK_TOLERANCE`].
 fn analyse(sys: &System, active: &[bool], x: &[f64], relaxed: bool) -> Analysis {
     let all = eval_active(sys, active, x).unwrap_or_default();
-    let keys = var_keys(sys);
+    let ranges = GroupRanges::new(&all, sys.groups.len());
     let mut analysis = Analysis {
         rank: 0,
         dependents: Vec::new(),
         local: vec![None; sys.x0.len()],
         projectors: Vec::new(),
     };
-    for (groups, vars) in components(sys, active, &all) {
-        let comp = analysis.projectors.len();
+    let parts = components(sys, active, &all);
+    for (comp, (_, vars)) in parts.iter().enumerate() {
         for (j, &v) in vars.iter().enumerate() {
             if let Some(slot) = analysis.local.get_mut(v) {
                 *slot = Some((comp, j));
             }
         }
-        let cr = comp_rows(&all, &groups, &vars);
+    }
+    let mut couplings: Vec<Vec<Vec<usize>>> = vec![Vec::new(); parts.len()];
+    for (_, vars) in sys.entities.iter().filter(|e| e.1.len() <= BLOCK_LIMIT) {
+        let mut here: Vec<(usize, usize)> = vars
+            .iter()
+            .filter_map(|&v| analysis.local.get(v).copied().flatten())
+            .collect();
+        here.sort_unstable();
+        for part in here.chunk_by(|a, b| a.0 == b.0) {
+            if let Some(list) = part.first().and_then(|p| couplings.get_mut(p.0)) {
+                list.push(part.iter().map(|p| p.1).collect());
+            }
+        }
+    }
+    for ((groups, vars), couplings) in parts.iter().zip(&couplings) {
+        let cr = comp_rows(&all, &ranges, groups, vars);
         let (rank, projector, threshold) = if vars.len() <= DENSE_LIMIT {
             let tol = if relaxed {
                 CONFLICT_RANK_TOLERANCE
@@ -458,17 +520,12 @@ fn analyse(sys: &System, active: &[bool], x: &[f64], relaxed: bool) -> Analysis 
             let (r, p) = analyse_dense(&cr, vars.len(), tol, &mut analysis.dependents);
             (r, p, RANK_TOLERANCE * RANK_TOLERANCE)
         } else {
-            let local_keys: Vec<Vec<usize>> = vars
-                .iter()
-                .map(|&v| keys.get(v).cloned().unwrap_or_default())
-                .collect();
             let tol = if relaxed {
                 CONFLICT_RANK_TOLERANCE
             } else {
                 SPARSE_RANK_TOLERANCE
             };
-            let (r, p) =
-                analyse_sparse(&cr, vars.len(), &local_keys, tol, &mut analysis.dependents);
+            let (r, p) = analyse_sparse(&cr, vars.len(), couplings, tol, &mut analysis.dependents);
             (r, p, SPARSE_FREEDOM_TOLERANCE)
         };
         analysis.rank += rank;
@@ -490,10 +547,12 @@ fn dependency(sys: &System, d: &DependentRow) -> Option<Dependency> {
     };
     let mut with = Vec::new();
     let mut arcs = Vec::new();
+    let mut elliptic_arcs = Vec::new();
     for &g in &d.circuit {
         match sys.groups.get(g).map(|g| g.owner) {
             Some(Owner::Constraint(id)) => with.push(id),
             Some(Owner::Arc(id)) => arcs.push(id),
+            Some(Owner::EllipticArc(id)) => elliptic_arcs.push(id),
             None => {}
         }
     }
@@ -501,6 +560,7 @@ fn dependency(sys: &System, d: &DependentRow) -> Option<Dependency> {
         constraint,
         with,
         arcs,
+        elliptic_arcs,
         inconsistency: d.delta,
     })
 }
@@ -535,7 +595,7 @@ pub(crate) fn diagnose_system(sys: &System, x: &[f64], opts: &SolveOptions) -> D
     let n = sys.groups.len();
     let mut active = vec![true; n];
     let solve = |active: &[bool], from: &[f64]| {
-        let out = solve_system(sys, active, from, None, &inner, &[], true);
+        let out = solve_system(sys, active, from, None, &inner, &[], Mode::Every);
         (out.status == SolveStatus::Solved, out.x)
     };
     let (mut solved, mut running) = solve(&active, x);
@@ -644,6 +704,13 @@ fn finish(
         .enumerate()
         .map(|(k, &id)| (id, freedom(fixed_var(base + k))))
         .collect();
+    let base = base + sys.circles.len();
+    let ellipses = sys
+        .ellipses
+        .iter()
+        .enumerate()
+        .map(|(k, &id)| (id, freedom(fixed_var(base + k))))
+        .collect();
     let entities = sys
         .entities
         .iter()
@@ -667,6 +734,7 @@ fn finish(
         conflicting,
         points,
         circles,
+        ellipses,
         conflict_sets,
         redundancy_sets,
         unsatisfied,
@@ -674,8 +742,24 @@ fn finish(
     }
 }
 
+/// Entities with more unknowns are not analysed as one block (cubic cost):
+/// their freedom is summed over their points.
+const BLOCK_LIMIT: usize = 24;
+
 fn entity_freedom(a: &Analysis, entity: SketchEntity, vars: &[usize]) -> Option<EntityFreedom> {
     let k = vars.len();
+    if k > BLOCK_LIMIT {
+        let dof = vars
+            .chunks(2)
+            .filter_map(|p| entity_freedom(a, entity, p))
+            .map(|f| f.dof)
+            .sum();
+        return (dof > 0).then_some(EntityFreedom {
+            entity,
+            dof,
+            directions: Vec::new(),
+        });
+    }
     // M = I - (J^+ J) restricted to the entity: the null-space projector.
     let mut m = vec![vec![0.0; k]; k];
     for (i, &v) in vars.iter().enumerate() {

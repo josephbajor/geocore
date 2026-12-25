@@ -210,6 +210,30 @@ impl V2 {
         self.x * rhs.y - self.y * rhs.x
     }
 
+    /// Product with a scalar.
+    pub(crate) fn times(self, k: Dual) -> V2 {
+        V2 {
+            x: self.x * k,
+            y: self.y * k,
+        }
+    }
+
+    /// Product with a constant.
+    pub(crate) fn scale(self, k: f64) -> V2 {
+        V2 {
+            x: self.x * k,
+            y: self.y * k,
+        }
+    }
+
+    /// Quarter turn counter-clockwise.
+    pub(crate) fn turned(self) -> V2 {
+        V2 {
+            x: -self.y,
+            y: self.x,
+        }
+    }
+
     pub(crate) fn norm(self) -> Dual {
         self.dot(self).sqrt()
     }

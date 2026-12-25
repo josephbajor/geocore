@@ -255,6 +255,7 @@ fn loop_area(segments: &[ProfileSegment]) -> f64 {
                 let full = core::f64::consts::PI * radius * radius;
                 area += if ccw { full } else { -full };
             }
+            _ => unreachable!("line and arc profiles only"),
         }
     }
     area

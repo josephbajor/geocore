@@ -1,11 +1,12 @@
 //! The Levenberg-Marquardt core shared by solving, continuation, and
 //! diagnosis: component decomposition, damped minimum-norm steps (dense QR
-//! for small components, an envelope Gram factorization for large ones),
+//! for small components, a sparse saddle factorization for large ones),
 //! and residual shifts for homotopy continuation.
 
+use crate::branch::BranchFlip;
+use crate::kkt::{Kkt, SparseRow};
 use crate::linalg::min_norm_lstsq_counted;
 use crate::solve::{SolveOptions, SolveStatus, StallCause};
-use crate::sparse::{GramFactor, SparseRow, adjacency, rcm};
 use crate::system::{Group, Row, System};
 
 /// Components with more unknowns than this use the sparse step.
@@ -34,6 +35,7 @@ pub(crate) struct Outcome {
     pub(crate) ops: u64,
     /// Continuation substeps (1 for a direct solve).
     pub(crate) substeps: usize,
+    pub(crate) flips: Vec<BranchFlip>,
 }
 
 /// Per-row residual offsets: the solved system is `F(x) - shift = 0`.
@@ -62,7 +64,7 @@ fn eval_shifted(
             return None;
         }
         apply_shift(&mut scratch, shift.get(gi));
-        rows.extend(scratch.iter().map(|r| (gi, *r)));
+        rows.extend(scratch.drain(..).map(|r| (gi, r)));
     }
     Some(rows)
 }
@@ -95,6 +97,31 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
+/// Where each group's rows lie in a list of rows ordered by group.
+pub(crate) struct GroupRanges(Vec<usize>);
+
+impl GroupRanges {
+    pub(crate) fn new(rows: &[(usize, Row)], groups: usize) -> Self {
+        let mut starts = vec![0; groups + 1];
+        for (gi, _) in rows {
+            if let Some(slot) = starts.get_mut(gi + 1) {
+                *slot += 1;
+            }
+        }
+        let mut sum = 0;
+        for slot in &mut starts {
+            sum += *slot;
+            *slot = sum;
+        }
+        Self(starts)
+    }
+
+    pub(crate) fn of(&self, group: usize) -> std::ops::Range<usize> {
+        let at = |k: usize| self.0.get(k).copied().unwrap_or(0);
+        at(group)..at(group + 1)
+    }
+}
+
 /// Connected components: lists of (group indices, sorted var indices),
 /// ordered by smallest var index.
 pub(crate) fn components(
@@ -105,7 +132,7 @@ pub(crate) fn components(
     let n = sys.x0.len();
     let mut parent: Vec<usize> = (0..n).collect();
     for (_, row) in rows {
-        let vars = row.vars.get(..row.n).unwrap_or(&[]);
+        let vars = &row.vars;
         if let Some(&first) = vars.first() {
             for &v in vars.iter().skip(1) {
                 let (a, b) = (find(&mut parent, first), find(&mut parent, v));
@@ -119,12 +146,12 @@ pub(crate) fn components(
     let mut group_root: Vec<Option<usize>> = vec![None; sys.groups.len()];
     let mut used = vec![false; n];
     for (gi, row) in rows {
-        if let Some(&v) = row.vars.get(..row.n).and_then(|s| s.first()) {
+        if let Some(&v) = row.vars.first() {
             let root = find(&mut parent, v);
             if let Some(slot) = group_root.get_mut(*gi) {
                 *slot = Some(root);
             }
-            for &var in row.vars.get(..row.n).unwrap_or(&[]) {
+            for &var in &row.vars {
                 if let Some(u) = used.get_mut(var) {
                     *u = true;
                 }
@@ -167,10 +194,20 @@ pub(crate) fn components(
     out
 }
 
+/// How far [`solve_system`] goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// To the end, stopping at the first component that fails.
+    Solve,
+    /// To the end of every component, even after one fails (the returned
+    /// `x` is then the last iterate of each).
+    Every,
+    /// One attempted Gauss-Newton step in every unsatisfied component.
+    Predict,
+}
+
 /// Solves `F(x) - shift = 0` over the active groups from `x0`. Unknowns
-/// outside any unsatisfied component are returned bit-identical. With
-/// `keep_going`, every component is attempted even after one fails (the
-/// returned `x` is then the last iterate of each component).
+/// outside any unsatisfied component are returned bit-identical.
 pub(crate) fn solve_system(
     sys: &System,
     active: &[bool],
@@ -178,7 +215,7 @@ pub(crate) fn solve_system(
     weights: Option<&[f64]>,
     opts: &SolveOptions,
     shift: &Shift,
-    keep_going: bool,
+    mode: Mode,
 ) -> Outcome {
     let tol = opts.residual_tolerance * sys.scale;
     let fail = |cause, x: &[f64], iterations| Outcome {
@@ -189,25 +226,34 @@ pub(crate) fn solve_system(
         residual_norm: f64::INFINITY,
         ops: 0,
         substeps: 1,
+        flips: Vec::new(),
     };
     let Some(rows) = eval_shifted(sys, active, x0, shift) else {
         return fail(StallCause::NonFinite, x0, 0);
     };
     // Rows without unknowns are constant: they either hold or never will.
-    if rows.iter().any(|(_, r)| r.n == 0 && r.value.abs() > tol) {
+    if rows
+        .iter()
+        .any(|(_, r)| r.vars.is_empty() && r.value.abs() > tol)
+    {
         let (max, norm) = residual_stats(&rows);
         let mut out = fail(StallCause::NoDescent, x0, 0);
         (out.max_residual, out.residual_norm) = (max, norm);
         return out;
     }
+    let limit = match mode {
+        Mode::Predict => 1,
+        _ => opts.max_iterations,
+    };
+    let ranges = GroupRanges::new(&rows, sys.groups.len());
     let mut x = x0.to_vec();
     let mut iterations = 0;
     let mut ops = 0;
     let mut status = SolveStatus::Solved;
     for (groups, vars) in components(sys, active, &rows) {
-        let satisfied = rows
+        let satisfied = groups
             .iter()
-            .filter(|(gi, _)| groups.binary_search(gi).is_ok())
+            .flat_map(|&gi| rows.get(ranges.of(gi)).unwrap_or(&[]))
             .all(|(_, r)| r.value.abs() <= tol);
         if satisfied {
             continue;
@@ -220,14 +266,14 @@ pub(crate) fn solve_system(
             tol,
             shift,
         };
-        let (result, used, spent) = comp.run(&mut x, opts.max_iterations);
+        let (result, used, spent) = comp.run(&mut x, limit);
         iterations += used;
         ops += spent;
         if let Err(cause) = result {
             if status == SolveStatus::Solved {
                 status = SolveStatus::NotConverged { cause };
             }
-            if !keep_going {
+            if mode == Mode::Solve {
                 break;
             }
         }
@@ -248,6 +294,7 @@ pub(crate) fn solve_system(
         residual_norm,
         ops,
         substeps: 1,
+        flips: Vec::new(),
     }
 }
 
@@ -312,12 +359,6 @@ impl Linearization {
 /// treats an unsatisfied system as a least-squares stationary point.
 const STATIONARY_GRADIENT: f64 = 1e-9;
 
-/// Sparse structure of a component, fixed across iterations.
-struct Structure {
-    adj: Vec<Vec<usize>>,
-    order: Vec<usize>,
-}
-
 impl Component<'_> {
     fn linearize(&self, x: &[f64]) -> Option<Linearization> {
         let mut raw = Vec::new();
@@ -336,9 +377,8 @@ impl Component<'_> {
             let pairs = row
                 .vars
                 .iter()
-                .zip(row.grad)
-                .take(row.n)
-                .filter_map(|(var, g)| self.vars.binary_search(var).ok().map(|j| (j, g)))
+                .zip(&row.grad)
+                .filter_map(|(var, g)| self.vars.binary_search(var).ok().map(|j| (j, *g)))
                 .collect();
             rows.push(SparseRow::from_pairs(pairs));
         }
@@ -370,41 +410,20 @@ impl Component<'_> {
             .collect()
     }
 
-    fn step(
-        &self,
-        lin: &Linearization,
-        lambda: f64,
-        structure: Option<&Structure>,
-        ops: &mut u64,
-    ) -> Vec<f64> {
+    fn step(&self, lin: &Linearization, lambda: f64, sparse: bool, ops: &mut u64) -> Vec<f64> {
         let n = self.vars.len();
         let scaled = self.scaled_rows(lin);
-        let dz = match structure {
-            Some(st) => {
-                // Dual form: dz = A^T (A A^T + lambda I)^-1 (-F), the
-                // minimum-norm step when lambda = 0 (dependent rows dropped).
-                let mut factor = GramFactor::new(
-                    &scaled,
-                    st.order.clone(),
-                    &st.adj,
-                    lambda,
-                    SPARSE_DROP_TOLERANCE,
-                );
-                let b: Vec<f64> = lin.f.iter().map(|v| -v).collect();
-                let y = factor.solve(&b);
+        let dz = match sparse {
+            true => {
+                let mut factor = Kkt::new(&scaled, n, lambda, SPARSE_DROP_TOLERANCE, &[]);
+                let mut x = vec![0.0; n];
+                x.extend(lin.f.iter().map(|v| -v));
+                factor.solve(&mut x);
                 *ops += factor.ops;
-                let mut dz = vec![0.0; n];
-                for (row, yi) in scaled.iter().zip(&y) {
-                    for (&c, v) in row.cols.iter().zip(&row.vals) {
-                        if let Some(slot) = dz.get_mut(c) {
-                            *slot += v * yi;
-                        }
-                    }
-                    *ops += row.cols.len() as u64;
-                }
-                dz
+                x.truncate(n);
+                x
             }
-            None => {
+            false => {
                 let m = lin.f.len();
                 let mut b: Vec<f64> = lin.f.iter().map(|v| -v).collect();
                 let mut cols = vec![vec![0.0; m]; n];
@@ -441,11 +460,7 @@ impl Component<'_> {
         let Some(mut lin) = self.linearize(x) else {
             return (Err(StallCause::NonFinite), 0, 0);
         };
-        let structure = (self.vars.len() > STEP_DENSE_LIMIT).then(|| {
-            let adj = adjacency(&lin.rows, None);
-            let order = rcm(&adj);
-            Structure { adj, order }
-        });
+        let sparse = self.vars.len() > STEP_DENSE_LIMIT;
         let mut ops = 0;
         let mut cost: f64 = lin.f.iter().map(|v| v * v).sum();
         let mut lambda = 0.0;
@@ -473,37 +488,42 @@ impl Component<'_> {
                 return (Err(StallCause::IterationLimit), used, ops);
             }
             used += 1;
-            let dx = self.step(&lin, lambda, structure.as_ref(), &mut ops);
+            let dx = self.step(&lin, lambda, sparse, &mut ops);
             if lambda == 0.0 && lin.predicted_decrease(&dx) <= STATIONARY_DECREASE * cost {
                 // Gauss-Newton predicts no progress with the residual above
                 // tolerance. The dense step is a least-squares step, so this
                 // is a least-squares minimum of an unsatisfiable system; the
                 // sparse step ignores dropped (dependent) rows, so it only
                 // stops at a stationary point and otherwise damps.
-                if structure.is_none() || lin.stationary(self.vars.len()) {
+                if !sparse || lin.stationary(self.vars.len()) {
                     return (Err(StallCause::NoDescent), used, ops);
                 }
                 lambda = lambda0;
                 continue;
             }
-            let mut trial = x.to_vec();
+            let mut before = Vec::with_capacity(self.vars.len());
             for (&var, d) in self.vars.iter().zip(&dx) {
-                if let Some(slot) = trial.get_mut(var) {
+                if let Some(slot) = x.get_mut(var) {
+                    before.push(*slot);
                     *slot += d;
                 }
             }
-            let accepted = self.linearize(&trial).and_then(|next| {
+            let accepted = self.linearize(x).and_then(|next| {
                 let next_cost: f64 = next.f.iter().map(|v| v * v).sum();
                 (next_cost < cost).then_some((next, next_cost))
             });
             match accepted {
                 Some((next, next_cost)) => {
-                    x.copy_from_slice(&trial);
                     lin = next;
                     cost = next_cost;
                     lambda = if lambda <= lambda0 { 0.0 } else { lambda * 0.1 };
                 }
                 None => {
+                    for (&var, old) in self.vars.iter().zip(before) {
+                        if let Some(slot) = x.get_mut(var) {
+                            *slot = old;
+                        }
+                    }
                     lambda = if lambda == 0.0 {
                         lambda0
                     } else {

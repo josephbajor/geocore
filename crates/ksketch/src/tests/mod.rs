@@ -3,9 +3,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 
+mod audit;
+mod branch;
 mod constraints;
 mod continuation;
+mod curves;
+mod derive;
 mod diagnose;
+mod free_profiles;
 mod freedom;
 mod jacobian;
 mod linalg;

@@ -2,7 +2,7 @@
 //!
 //! # Rules
 //!
-//! * Only non-construction lines, arcs, and circles participate, at their
+//! * Only non-construction curves participate, at their
 //!   current (normally just-solved) coordinates.
 //! * Tolerance: `tol = t * S`, `S` the extent of the participating geometry
 //!   (floored at `1e-6`) and `t` the relative tolerance of
@@ -35,6 +35,12 @@
 //!   over a length above `tol`; otherwise [`ProfileError::NearContact`]
 //!   (touching, or a near-contact that neither provably crosses nor
 //!   provably separates).
+//! * Pairs with an elliptical arc, ellipse, or spline are decided by
+//!   certified subdivision with the same meaning of `tol`: chords with
+//!   rigorous deviation bounds prove separation, tangent cones prove that
+//!   two segments meet only at their shared junction. A cusp at a junction
+//!   is refused ([`ProfileError::NearContact`]). A spline that is not
+//!   provably free of self-contact is [`ProfileError::SelfContact`].
 //! * Orientation uses the exact-formula signed area (shoelace chords plus
 //!   circular-segment terms); a loop with `|area| <= tol * S` is
 //!   [`ProfileError::Degenerate`].
@@ -43,17 +49,23 @@
 //!   (outer loop, counter-clockwise); odd depth is a hole (clockwise) of its
 //!   smallest enclosing loop.
 //! * Order: loops are discovered from the first unvisited edge in the order
-//!   lines, arcs, circles (each by id), traversed from that edge's natural
+//!   lines, arcs, elliptical arcs, splines, circles, ellipses (each by id),
+//!   traversed from that edge's natural
 //!   start, and keep that edge first after orientation. Profiles and holes
 //!   are listed in discovery order.
 
 mod contact;
+mod free;
 mod geom;
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
 
 use crate::constraint::Constraint;
 use crate::error::ProfileError;
-use crate::id::{ArcId, CircleId, LineId, PointId};
+use crate::id::{ArcId, CircleId, EllipseId, EllipticArcId, LineId, PointId, SplineId};
 use crate::sketch::Sketch;
+use crate::spline::SplineCurve;
 use contact::Contact;
 use geom::{Pt, Seg, Shape};
 
@@ -98,10 +110,16 @@ pub enum ProfileSource {
     Arc(ArcId),
     /// A circle.
     Circle(CircleId),
+    /// An ellipse.
+    Ellipse(EllipseId),
+    /// An elliptical arc.
+    EllipticArc(EllipticArcId),
+    /// A spline.
+    Spline(SplineId),
 }
 
 /// One oriented segment of a profile loop. Points are `[x, y]`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ProfileSegment {
     /// A straight segment.
     Line {
@@ -138,6 +156,65 @@ pub enum ProfileSegment {
         /// Originating circle.
         source: CircleId,
     },
+    /// An arc of an ellipse from `start` to `end`.
+    EllipticArc {
+        /// Start point.
+        start: [f64; 2],
+        /// End point.
+        end: [f64; 2],
+        /// Center.
+        center: [f64; 2],
+        /// First semi-axis (vector from the center to the vertex). It may
+        /// be the shorter one.
+        axis: [f64; 2],
+        /// Length of the perpendicular semi-axis.
+        minor: f64,
+        /// Traversal sense: counter-clockwise when `true`.
+        ccw: bool,
+        /// Originating elliptical arc.
+        source: EllipticArcId,
+    },
+    /// A full ellipse (a loop by itself).
+    Ellipse {
+        /// Center.
+        center: [f64; 2],
+        /// First semi-axis (see [`ProfileSegment::EllipticArc`]).
+        axis: [f64; 2],
+        /// Length of the perpendicular semi-axis.
+        minor: f64,
+        /// Traversal sense: counter-clockwise when `true`.
+        ccw: bool,
+        /// Originating ellipse.
+        source: EllipseId,
+    },
+    /// A spline from `start` to `end` (one segment however many pieces).
+    Spline {
+        /// Start point (bit-identical to the first Bézier point).
+        start: [f64; 2],
+        /// End point.
+        end: [f64; 2],
+        /// The curve, oriented from `start` to `end`.
+        curve: SplineCurve,
+        /// Whether that is against the spline's own direction.
+        reversed: bool,
+        /// Originating spline.
+        source: SplineId,
+    },
+}
+
+impl ProfileSegment {
+    /// The sketch entity the segment came from.
+    #[must_use]
+    pub fn source(&self) -> ProfileSource {
+        match self {
+            Self::Line { source, .. } => ProfileSource::Line(*source),
+            Self::Arc { source, .. } => ProfileSource::Arc(*source),
+            Self::Circle { source, .. } => ProfileSource::Circle(*source),
+            Self::EllipticArc { source, .. } => ProfileSource::EllipticArc(*source),
+            Self::Ellipse { source, .. } => ProfileSource::Ellipse(*source),
+            Self::Spline { source, .. } => ProfileSource::Spline(*source),
+        }
+    }
 }
 
 /// A closed loop of consecutive segments (end of each = start of next).
@@ -157,13 +234,14 @@ pub struct Profile {
 }
 
 /// A profile edge between junctions.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Edge {
     source: ProfileSource,
     start: PointId,
     end: PointId,
-    /// `Some((center, radius))` for arcs.
-    arc: Option<(Pt, f64)>,
+    /// Shape in the entity's own direction.
+    shape: Shape,
+    curve: Option<Rc<SplineCurve>>,
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -171,7 +249,12 @@ fn find(parent: &mut [usize], mut i: usize) -> usize {
         if p == i {
             break;
         }
-        i = p;
+        // Path halving keeps long coincidence chains cheap.
+        let grand = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(i) {
+            *slot = grand;
+        }
+        i = grand;
     }
     i
 }
@@ -267,6 +350,23 @@ impl Sketch {
                 pts.push([q[0] + c.radius, q[1] + c.radius]);
             }
         }
+        let carriers: BTreeSet<EllipseId> = self
+            .elliptic_arcs()
+            .filter(|(_, a)| !a.construction)
+            .map(|(_, a)| a.ellipse)
+            .collect();
+        for (id, e) in self.ellipses() {
+            if (!e.construction || carriers.contains(&id))
+                && let (Some(c), Some(v)) = (p(e.center), p(e.vertex))
+            {
+                let r = geom::dist(c, v).max(e.minor);
+                pts.push([c[0] - r, c[1] - r]);
+                pts.push([c[0] + r, c[1] + r]);
+            }
+        }
+        for (_, s) in self.splines().filter(|(_, s)| !s.construction) {
+            pts.extend(s.points.iter().filter_map(|&q| p(q)));
+        }
         let mut extent: f64 = 0.0;
         for axis in 0..2 {
             let lo = pts.iter().map(|q| q[axis]).fold(f64::INFINITY, f64::min);
@@ -290,6 +390,16 @@ impl Extractor<'_> {
             .unwrap_or([f64::NAN, f64::NAN])
     }
 
+    /// Center and first semi-axis vector.
+    fn axis(&self, e: &crate::Ellipse) -> (Pt, Pt) {
+        let c = self.pt(e.center);
+        (c, geom::sub(self.pt(e.vertex), c))
+    }
+
+    fn has_extent(&self, axis: Pt, minor: f64) -> bool {
+        geom::dist(axis, [0.0; 2]) > self.tol && minor > self.tol
+    }
+
     /// Profile edges; with `validate`, degenerate and unsolved entities are
     /// refused.
     fn edges(&self, validate: bool) -> Result<Vec<Edge>, ProfileError> {
@@ -303,7 +413,8 @@ impl Extractor<'_> {
                 source,
                 start: l.start,
                 end: l.end,
-                arc: None,
+                shape: Shape::Line,
+                curve: None,
             });
         }
         for (id, a) in self.sketch.arcs().filter(|(_, a)| !a.construction) {
@@ -321,7 +432,61 @@ impl Extractor<'_> {
                 source,
                 start: a.start,
                 end: a.end,
-                arc: Some((c, r)),
+                shape: Shape::Arc {
+                    center: c,
+                    radius: r,
+                    ccw: true,
+                },
+                curve: None,
+            });
+        }
+        for (id, a) in self.sketch.elliptic_arcs().filter(|(_, a)| !a.construction) {
+            let source = ProfileSource::EllipticArc(id);
+            let Ok(e) = self.sketch.ellipse(a.ellipse) else {
+                continue;
+            };
+            let (center, axis) = self.axis(&e);
+            if validate {
+                if !self.has_extent(axis, e.minor) {
+                    return Err(ProfileError::Degenerate { source });
+                }
+                let far = [a.start, a.end]
+                    .into_iter()
+                    .map(|p| ellipse_distance(self.pt(p), center, axis, e.minor))
+                    .fold(0.0, f64::max);
+                if far.is_nan() || far > self.tol {
+                    return Err(ProfileError::InconsistentEllipticArc { arc: id });
+                }
+            }
+            edges.push(Edge {
+                source,
+                start: a.start,
+                end: a.end,
+                shape: Shape::EllipticArc {
+                    center,
+                    axis,
+                    minor: e.minor,
+                    ccw: true,
+                },
+                curve: None,
+            });
+        }
+        for (id, s) in self.sketch.splines().filter(|(_, s)| !s.construction) {
+            let source = ProfileSource::Spline(id);
+            let (Some(&start), Some(&end)) = (s.points.first(), s.points.last()) else {
+                continue;
+            };
+            let curve = match self.sketch.spline_curve(id) {
+                Ok(curve) => Some(Rc::new(curve)),
+                Err(_) if validate => return Err(ProfileError::Degenerate { source }),
+                Err(_) => None,
+            };
+            edges.push(Edge {
+                source,
+                start,
+                end,
+                shape: Shape::Spline,
+                curve,
             });
         }
         Ok(edges)
@@ -343,12 +508,19 @@ impl Extractor<'_> {
                 union(&mut parent, i, j);
             }
         }
-        for i in 0..ids.len() {
-            for j in (i + 1)..ids.len() {
-                let (Some(&a), Some(&b)) = (ids.get(i), ids.get(j)) else {
-                    continue;
-                };
-                if geom::dist(self.pt(a), self.pt(b)) <= self.tol {
+        // Sorted by x, only points within `tol` in x are compared.
+        let mut by_x: Vec<(Pt, usize)> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (self.pt(id), i))
+            .collect();
+        by_x.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]).then(a.1.cmp(&b.1)));
+        for (k, &(a, i)) in by_x.iter().enumerate() {
+            for &(b, j) in by_x.iter().skip(k + 1) {
+                if b[0] - a[0] > self.tol {
+                    break;
+                }
+                if geom::dist(a, b) <= self.tol {
                     union(&mut parent, i, j);
                 }
             }
@@ -372,7 +544,8 @@ impl Extractor<'_> {
         let rep = |j: usize| ids.get(j).copied().unwrap_or(PointId::from_raw(0));
         let mut incident: Vec<Vec<usize>> = vec![Vec::new(); ids.len()];
         for (e, &(a, b)) in ends.iter().enumerate() {
-            if a == b {
+            let closed = matches!(edges.get(e).map(|x| &x.shape), Some(Shape::Spline));
+            if a == b && !closed {
                 let source = edges.get(e).map(|x| x.source);
                 if let Some(source) = source {
                     return Err(ProfileError::Degenerate { source });
@@ -409,6 +582,30 @@ impl Extractor<'_> {
                     radius: c.radius,
                     ccw: true,
                 },
+                curve: None,
+                reversed: false,
+            }]);
+        }
+        for (id, e) in self.sketch.ellipses().filter(|(_, e)| !e.construction) {
+            let source = ProfileSource::Ellipse(id);
+            let (center, axis) = self.axis(&e);
+            if !self.has_extent(axis, e.minor) {
+                return Err(ProfileError::Degenerate { source });
+            }
+            let start = self.pt(e.vertex);
+            loops.push(vec![Seg {
+                source,
+                start,
+                end: start,
+                nodes: None,
+                shape: Shape::Ellipse {
+                    center,
+                    axis,
+                    minor: e.minor,
+                    ccw: true,
+                },
+                curve: None,
+                reversed: false,
             }]);
         }
         self.check_crossings(&loops)?;
@@ -464,27 +661,39 @@ impl Extractor<'_> {
     fn segment(&self, edge: &Edge, nodes: (usize, usize), rep: &dyn Fn(usize) -> PointId) -> Seg {
         let start = self.pt(rep(nodes.0));
         let end = self.pt(rep(nodes.1));
-        let shape = match edge.arc {
-            None => Shape::Line,
-            Some((center, radius)) => Shape::Arc {
-                center,
-                radius,
-                ccw: true,
-            },
-        };
+        // The curve's ends are the junctions' points.
+        let curve = edge.curve.as_ref().map(|c| {
+            let mut c = SplineCurve::clone(c);
+            if let Some(b) = c.pieces.first_mut() {
+                b[0] = start;
+            }
+            if let Some(b) = c.pieces.last_mut() {
+                b[3] = end;
+            }
+            Rc::new(c)
+        });
         Seg {
             source: edge.source,
             start,
             end,
             nodes: Some(nodes),
-            shape,
+            shape: edge.shape,
+            curve,
+            reversed: false,
         }
     }
 
     fn check_crossings(&self, loops: &[Vec<Seg>]) -> Result<(), ProfileError> {
         let all: Vec<&Seg> = loops.iter().flatten().collect();
-        for (i, a) in all.iter().enumerate() {
-            for b in all.iter().skip(i + 1) {
+        for seg in &all {
+            if let ProfileSource::Spline(spline) = seg.source
+                && !free::is_simple(seg, self.tol)
+            {
+                return Err(ProfileError::SelfContact { spline });
+            }
+        }
+        for (i, j) in close_pairs(&all, self.tol) {
+            if let (Some(a), Some(b)) = (all.get(i), all.get(j)) {
                 let contact = contact::classify(a, b, self.tol);
                 if contact == Contact::Clear {
                     continue;
@@ -522,6 +731,19 @@ impl Extractor<'_> {
             .iter()
             .map(|segs| segs.first().map(geom::sample).unwrap_or([0.0, 0.0]))
             .collect();
+        let boxes: Vec<[Pt; 2]> = oriented
+            .iter()
+            .map(|segs| {
+                let all = segs.iter().map(Seg::bounds);
+                all.reduce(|a, b| {
+                    [
+                        [a[0][0].min(b[0][0]), a[0][1].min(b[0][1])],
+                        [a[1][0].max(b[1][0]), a[1][1].max(b[1][1])],
+                    ]
+                })
+                .unwrap_or([[f64::NAN; 2]; 2])
+            })
+            .collect();
         let n = oriented.len();
         let mut depth = vec![0usize; n];
         let mut parent: Vec<Option<usize>> = vec![None; n];
@@ -530,7 +752,10 @@ impl Extractor<'_> {
                 let (Some(q), Some(segs)) = (samples.get(i), oriented.get(j)) else {
                     continue;
                 };
-                if i == j || geom::winding(segs, *q) == 0 {
+                let outside = boxes
+                    .get(j)
+                    .is_some_and(|b| free::boxes_apart(b, &[*q; 2], 0.0));
+                if i == j || outside || geom::winding(segs, *q) == 0 {
                     continue;
                 }
                 if let Some(d) = depth.get_mut(i) {
@@ -569,6 +794,49 @@ impl Extractor<'_> {
         }
         Ok(profiles)
     }
+}
+
+/// Index pairs `(i, j)`, `i < j`, in lexicographic order, of the segments
+/// whose boxes come within `tol` (sweep along x).
+fn close_pairs(segs: &[&Seg], tol: f64) -> Vec<(usize, usize)> {
+    let mut boxes: Vec<([Pt; 2], usize)> = segs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.bounds(), i))
+        .collect();
+    boxes.sort_by(|a, b| a.0[0][0].total_cmp(&b.0[0][0]).then(a.1.cmp(&b.1)));
+    let reach = boxes
+        .iter()
+        .flat_map(|(b, _)| b.iter().flatten())
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    // Rounding of the box corners themselves.
+    let margin = tol + 64.0 * f64::EPSILON * reach;
+    let mut pairs = Vec::new();
+    let mut open: Vec<([Pt; 2], usize)> = Vec::new();
+    for (b, i) in boxes {
+        open.retain(|(a, _)| b[0][0] - a[1][0] <= margin);
+        for (a, j) in &open {
+            if !free::boxes_apart(a, &b, margin) {
+                pairs.push((i.min(*j), i.max(*j)));
+            }
+        }
+        open.push((b, i));
+    }
+    pairs.sort_unstable();
+    pairs
+}
+
+/// First-order distance of `p` from an ellipse.
+fn ellipse_distance(p: Pt, center: Pt, axis: Pt, minor: f64) -> f64 {
+    let v = geom::sub(p, center);
+    let a = geom::dist(axis, [0.0; 2]);
+    let (x, y) = (
+        geom::dot(v, axis) / (a * a),
+        geom::cross(axis, v) / (a * minor),
+    );
+    let rho = (x * x + y * y).sqrt();
+    let (gx, gy) = (x / a, y / minor);
+    (rho * (rho - 1.0) / (gx * gx + gy * gy).sqrt()).abs()
 }
 
 /// Reverses traversal, keeping the originally-first segment first.
@@ -617,6 +885,47 @@ fn to_public(segs: &[Seg]) -> ProfileLoop {
                 ccw,
                 source,
             }),
+            (
+                Shape::EllipticArc {
+                    center,
+                    axis,
+                    minor,
+                    ccw,
+                },
+                ProfileSource::EllipticArc(source),
+            ) => Some(ProfileSegment::EllipticArc {
+                start: s.start,
+                end: s.end,
+                center,
+                axis,
+                minor,
+                ccw,
+                source,
+            }),
+            (
+                Shape::Ellipse {
+                    center,
+                    axis,
+                    minor,
+                    ccw,
+                },
+                ProfileSource::Ellipse(source),
+            ) => Some(ProfileSegment::Ellipse {
+                center,
+                axis,
+                minor,
+                ccw,
+                source,
+            }),
+            (Shape::Spline, ProfileSource::Spline(source)) => {
+                s.curve.as_ref().map(|curve| ProfileSegment::Spline {
+                    start: s.start,
+                    end: s.end,
+                    curve: SplineCurve::clone(curve),
+                    reversed: s.reversed,
+                    source,
+                })
+            }
             _ => None,
         })
         .collect();

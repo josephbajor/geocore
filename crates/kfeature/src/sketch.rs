@@ -323,6 +323,20 @@ pub(crate) fn solve(
             return Err(failed(SketchFailure::Profile { error, diagnostics }));
         }
     };
+    // Features sweep lines, arcs, and circles.
+    let segments = profiles
+        .iter()
+        .flat_map(|p| std::iter::once(&p.outer).chain(&p.holes))
+        .flat_map(|l| &l.segments);
+    for source in segments.map(segment_source) {
+        if !matches!(
+            source,
+            ProfileSource::Line(_) | ProfileSource::Arc(_) | ProfileSource::Circle(_)
+        ) {
+            let error = ProfileError::Unsupported { source };
+            return Err(failed(SketchFailure::Profile { error, diagnostics }));
+        }
+    }
     Ok(SolvedSketch {
         frame,
         sketch,
@@ -339,6 +353,9 @@ fn is_profile_entity(sketch: &Sketch, entity: SketchEntity, free_points: &[Point
         SketchEntity::Line(id) => sketch.line(id).is_ok_and(|line| !line.construction),
         SketchEntity::Circle(id) => sketch.circle(id).is_ok_and(|circle| !circle.construction),
         SketchEntity::Arc(id) => sketch.arc(id).is_ok_and(|arc| !arc.construction),
+        SketchEntity::Ellipse(id) => sketch.ellipse(id).is_ok_and(|e| !e.construction),
+        SketchEntity::EllipticArc(id) => sketch.elliptic_arc(id).is_ok_and(|a| !a.construction),
+        SketchEntity::Spline(id) => sketch.spline(id).is_ok_and(|s| !s.construction),
     }
 }
 
@@ -400,9 +417,5 @@ pub(crate) fn select(
 
 /// Sketch entity of one profile segment.
 pub(crate) fn segment_source(segment: &ksketch::ProfileSegment) -> ProfileSource {
-    match *segment {
-        ksketch::ProfileSegment::Line { source, .. } => ProfileSource::Line(source),
-        ksketch::ProfileSegment::Arc { source, .. } => ProfileSource::Arc(source),
-        ksketch::ProfileSegment::Circle { source, .. } => ProfileSource::Circle(source),
-    }
+    segment.source()
 }

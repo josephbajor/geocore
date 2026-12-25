@@ -65,6 +65,8 @@ fn sketch_segment(segment: &ProfileSegment) -> SweepSegment {
             mid: [center[0] + radius, center[1]],
             normal: [1.0, 0.0],
         },
+        // Refused when the sketch is solved.
+        _ => line_segment(role, [f64::NAN; 2], [f64::NAN; 2]),
     }
 }
 

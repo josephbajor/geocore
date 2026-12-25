@@ -1,7 +1,8 @@
 //! `ksketch` - 2D parametric sketches and a deterministic geometric constraint solver.
 //!
 //! This crate sits above the modeling kernel. It owns sketch entities (points,
-//! lines, circles, arcs), geometric and dimensional constraints, a
+//! lines, circles, arcs, ellipses, elliptical arcs, splines), geometric and
+//! dimensional constraints, a
 //! deterministic numerical solver with degree-of-freedom diagnostics, and
 //! closed-profile extraction for sweep features.
 //!
@@ -10,7 +11,13 @@
 //! * [`Constraint`] and [`ExtendedConstraint`] - constraint kinds;
 //!   residuals are documented in [`residual`].
 //! * [`Sketch::solve`] / [`Sketch::drag`] - failure-atomic minimum-norm
-//!   Levenberg-Marquardt ([`solve`] documents the convergence contract).
+//!   Levenberg-Marquardt ([`solve`] documents the convergence contract)
+//!   that keeps the solution branch it starts on ([`branch`]).
+//! * [`Sketch::fillet`], [`Sketch::chamfer`], [`Sketch::offset_chain`] -
+//!   derived geometry held by ordinary constraints ([`derive`]);
+//!   [`Sketch::space_on_circle`] and [`Sketch::space_evenly`] - patterns.
+//! * [`Sketch::measure`] and driven dimensions
+//!   ([`Sketch::add_driven_dimension`]) - values that constrain nothing.
 //! * [`Sketch::diagnose`] - DOF, redundant and conflicting constraints
 //!   ([`diagnose`] documents the procedure).
 //! * [`Sketch::profiles`] - closed regions for extrude/revolve
@@ -57,32 +64,44 @@
 //! assert_eq!(profiles[0].outer.segments.len(), 4);
 //! ```
 
+pub mod branch;
 mod constraint;
+pub mod derive;
 pub mod diagnose;
 mod dual;
 mod entity;
 mod error;
 mod id;
 mod incidence;
+mod kkt;
 mod linalg;
 mod lm;
+mod measure;
+mod pattern;
 pub mod profile;
 pub mod residual;
 mod sketch;
 pub mod solve;
-mod sparse;
+mod spline;
 mod system;
 
 #[cfg(test)]
 mod tests;
 
+pub use branch::BranchFlip;
 pub use constraint::{AnyConstraint, Constraint, ExtendedConstraint, LineSide, TangencyKind};
+pub use derive::{Chamfer, Fillet, OffsetChain};
 pub use diagnose::{
     ConstraintStatus, Dependency, Diagnostics, EntityFreedom, PointFreedom, SketchEntity,
 };
-pub use entity::{Arc, Circle, CurveId, Line, Point};
+pub use entity::{
+    Arc, Circle, CurveId, Ellipse, EllipticArc, Line, MAX_SPLINE_POINTS, Point, Spline, SplineKind,
+};
 pub use error::{ProfileError, SketchError, error_code};
-pub use id::{ArcId, CircleId, ConstraintId, ID_LIMIT, LineId, PointId};
+pub use id::{
+    ArcId, CircleId, ConstraintId, DrivenId, EllipseId, EllipticArcId, ID_LIMIT, LineId, PointId,
+    SplineId,
+};
 pub use linalg::{RANK_TOLERANCE, STEP_RANK_TOLERANCE};
 pub use profile::{
     PROFILE_TOLERANCE, Profile, ProfileLoop, ProfileOptions, ProfileSegment, ProfileSource,
@@ -92,3 +111,4 @@ pub use solve::{
     DRAG_WEIGHT, MAX_SUBSTEP_MOTION, MIN_SUBSTEP, SolveOptions, SolveReport, SolveStatus,
     StallCause,
 };
+pub use spline::{BSplineForm, SplineCurve};

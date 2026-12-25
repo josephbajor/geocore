@@ -4,7 +4,9 @@ use core::fmt;
 
 use kcore::error::{ClassifiedError, ErrorClass, ErrorCode};
 
-use crate::id::{ArcId, CircleId, ConstraintId, LineId, PointId};
+use crate::id::{
+    ArcId, CircleId, ConstraintId, DrivenId, EllipseId, EllipticArcId, LineId, PointId, SplineId,
+};
 use crate::profile::ProfileSource;
 
 const fn known_error_code(value: &'static str) -> ErrorCode {
@@ -31,6 +33,17 @@ pub mod error_code {
     pub const POINT_IN_USE: ErrorCode = known_error_code("ksketch.edit.point-in-use");
     /// A [`crate::Constraint`]-only operation named an extended constraint.
     pub const EXTENDED_CONSTRAINT: ErrorCode = known_error_code("ksketch.edit.extended-constraint");
+    /// An ellipse is still used by an elliptical arc.
+    pub const ELLIPSE_IN_USE: ErrorCode = known_error_code("ksketch.edit.ellipse-in-use");
+    /// A spline has too few or too many points, or a handle it cannot take.
+    pub const INVALID_SPLINE: ErrorCode = known_error_code("ksketch.edit.invalid-spline");
+    /// A tangency or curvature constraint names a point that is not an end
+    /// of its spline.
+    pub const NOT_AT_SPLINE_END: ErrorCode = known_error_code("ksketch.edit.not-at-spline-end");
+    /// A derived operation (fillet, chamfer, offset) has no valid result.
+    pub const NO_DERIVED_GEOMETRY: ErrorCode = known_error_code("ksketch.edit.no-derived-geometry");
+    /// A derived operation does not support the given entities.
+    pub const UNSUPPORTED_ENTITY: ErrorCode = known_error_code("ksketch.edit.unsupported-entity");
     /// The per-kind id space is exhausted.
     pub const ID_SPACE_EXHAUSTED: ErrorCode = known_error_code("ksketch.limit.id-space");
     /// A snapshot is not a valid sketch description.
@@ -48,6 +61,11 @@ pub mod error_code {
     /// Two profile segments come within tolerance away from shared
     /// junctions without provably crossing (touching or ambiguous).
     pub const NEAR_CONTACT: ErrorCode = known_error_code("ksketch.profile.near-contact");
+    /// A profile spline crosses or touches itself, or has a cusp.
+    pub const SELF_CONTACT: ErrorCode = known_error_code("ksketch.profile.self-contact");
+    /// A profile's consumer cannot take this kind of segment.
+    pub const UNSUPPORTED_SEGMENT: ErrorCode =
+        known_error_code("ksketch.profile.unsupported-segment");
     /// The profile options' relative tolerance is outside its range.
     pub const INVALID_TOLERANCE: ErrorCode = known_error_code("ksketch.profile.invalid-tolerance");
 
@@ -59,6 +77,11 @@ pub mod error_code {
         NOT_DIMENSIONAL,
         POINT_IN_USE,
         EXTENDED_CONSTRAINT,
+        ELLIPSE_IN_USE,
+        INVALID_SPLINE,
+        NOT_AT_SPLINE_END,
+        NO_DERIVED_GEOMETRY,
+        UNSUPPORTED_ENTITY,
         ID_SPACE_EXHAUSTED,
         INVALID_SNAPSHOT,
         OPEN_CHAIN,
@@ -67,6 +90,8 @@ pub mod error_code {
         DEGENERATE_ENTITY,
         INCONSISTENT_ARC,
         NEAR_CONTACT,
+        SELF_CONTACT,
+        UNSUPPORTED_SEGMENT,
         INVALID_TOLERANCE,
     ];
 }
@@ -101,6 +126,34 @@ pub enum SketchError {
     /// The id names an [`crate::ExtendedConstraint`] but the operation only
     /// handles [`crate::Constraint`]s (use the `any_constraint` variants).
     ExtendedConstraint(ConstraintId),
+    /// No live ellipse has this id.
+    UnknownEllipse(EllipseId),
+    /// No live elliptical arc has this id.
+    UnknownEllipticArc(EllipticArcId),
+    /// No live spline has this id.
+    UnknownSpline(SplineId),
+    /// No live driven dimension has this id.
+    UnknownDriven(DrivenId),
+    /// The ellipse carries an elliptical arc.
+    EllipseInUse(EllipseId),
+    /// The spline has fewer points than its kind needs, more than
+    /// [`crate::MAX_SPLINE_POINTS`], or a tangent handle on a control spline.
+    InvalidSpline,
+    /// A spline cannot be evaluated: neighboring points coincide.
+    DegenerateSpline(SplineId),
+    /// Tangency and curvature on a spline are defined at its ends only, and
+    /// the point is neither (nor coincident with one).
+    NotAtSplineEnd {
+        /// The point.
+        point: PointId,
+        /// The spline.
+        spline: SplineId,
+    },
+    /// The derived geometry (fillet, chamfer, offset) does not fit: it would
+    /// consume a segment, or the carriers do not meet.
+    NoDerivedGeometry,
+    /// The derived operation handles lines and arcs only.
+    UnsupportedEntity(ProfileSource),
     /// The snapshot has unordered, duplicate, or out-of-range ids.
     InvalidSnapshot,
 }
@@ -113,6 +166,18 @@ impl fmt::Display for SketchError {
             Self::UnknownCircle(id) => write!(f, "unknown circle {id}"),
             Self::UnknownArc(id) => write!(f, "unknown arc {id}"),
             Self::UnknownConstraint(id) => write!(f, "unknown constraint {id}"),
+            Self::UnknownEllipse(id) => write!(f, "unknown ellipse {id}"),
+            Self::UnknownEllipticArc(id) => write!(f, "unknown elliptical arc {id}"),
+            Self::UnknownSpline(id) => write!(f, "unknown spline {id}"),
+            Self::UnknownDriven(id) => write!(f, "unknown driven dimension {id}"),
+            Self::EllipseInUse(id) => write!(f, "ellipse {id} carries an arc"),
+            Self::InvalidSpline => f.write_str("invalid spline point count or handle"),
+            Self::DegenerateSpline(id) => write!(f, "spline {id} has coincident neighbors"),
+            Self::NotAtSplineEnd { point, spline } => {
+                write!(f, "point {point} is not an end of spline {spline}")
+            }
+            Self::NoDerivedGeometry => f.write_str("the derived geometry does not fit"),
+            Self::UnsupportedEntity(source) => write!(f, "unsupported entity {source:?}"),
             Self::InvalidValue { value } => write!(f, "invalid value {value}"),
             Self::DegenerateReference => f.write_str("entity repeats a point"),
             Self::NotDimensional(id) => write!(f, "constraint {id} has no dimension"),
@@ -140,7 +205,17 @@ impl ClassifiedError for SketchError {
             | Self::UnknownLine(_)
             | Self::UnknownCircle(_)
             | Self::UnknownArc(_)
-            | Self::UnknownConstraint(_) => error_code::UNKNOWN_ID,
+            | Self::UnknownConstraint(_)
+            | Self::UnknownEllipse(_)
+            | Self::UnknownEllipticArc(_)
+            | Self::UnknownSpline(_)
+            | Self::UnknownDriven(_) => error_code::UNKNOWN_ID,
+            Self::EllipseInUse(_) => error_code::ELLIPSE_IN_USE,
+            Self::InvalidSpline => error_code::INVALID_SPLINE,
+            Self::DegenerateSpline(_) => error_code::DEGENERATE_REFERENCE,
+            Self::NotAtSplineEnd { .. } => error_code::NOT_AT_SPLINE_END,
+            Self::NoDerivedGeometry => error_code::NO_DERIVED_GEOMETRY,
+            Self::UnsupportedEntity(_) => error_code::UNSUPPORTED_ENTITY,
             Self::InvalidValue { .. } => error_code::INVALID_VALUE,
             Self::DegenerateReference => error_code::DEGENERATE_REFERENCE,
             Self::NotDimensional(_) => error_code::NOT_DIMENSIONAL,
@@ -185,6 +260,22 @@ pub enum ProfileError {
         /// The arc.
         arc: ArcId,
     },
+    /// An elliptical arc's end point is off its ellipse beyond tolerance.
+    InconsistentEllipticArc {
+        /// The arc.
+        arc: EllipticArcId,
+    },
+    /// A spline crosses or touches itself, or has a cusp.
+    SelfContact {
+        /// The spline.
+        spline: SplineId,
+    },
+    /// The consumer of the profile cannot take this kind of segment.
+    /// Extraction itself never returns this.
+    Unsupported {
+        /// The entity.
+        source: ProfileSource,
+    },
     /// Two segments come within tolerance of each other away from their
     /// shared junctions without provably crossing: tangential touching, or
     /// a near-contact that neither provably crosses nor provably separates.
@@ -213,8 +304,10 @@ impl ProfileError {
             Self::Crossing { first, second } | Self::NearContact { first, second } => {
                 vec![first, second]
             }
-            Self::Degenerate { source } => vec![source],
+            Self::Degenerate { source } | Self::Unsupported { source } => vec![source],
             Self::InconsistentArc { arc } => vec![ProfileSource::Arc(arc)],
+            Self::InconsistentEllipticArc { arc } => vec![ProfileSource::EllipticArc(arc)],
+            Self::SelfContact { spline } => vec![ProfileSource::Spline(spline)],
             Self::OpenChain { .. } | Self::Branching { .. } | Self::InvalidTolerance { .. } => {
                 Vec::new()
             }
@@ -232,6 +325,11 @@ impl fmt::Display for ProfileError {
             }
             Self::Degenerate { source } => write!(f, "degenerate profile entity {source:?}"),
             Self::InconsistentArc { arc } => write!(f, "arc {arc} is not on its circle"),
+            Self::InconsistentEllipticArc { arc } => {
+                write!(f, "elliptical arc {arc} is not on its ellipse")
+            }
+            Self::SelfContact { spline } => write!(f, "spline {spline} touches itself"),
+            Self::Unsupported { source } => write!(f, "unsupported profile entity {source:?}"),
             Self::NearContact { first, second } => write!(
                 f,
                 "profile segments {first:?} and {second:?} touch within tolerance"
@@ -256,7 +354,11 @@ impl ClassifiedError for ProfileError {
             Self::Branching { .. } => error_code::BRANCHING,
             Self::Crossing { .. } => error_code::CROSSING,
             Self::Degenerate { .. } => error_code::DEGENERATE_ENTITY,
-            Self::InconsistentArc { .. } => error_code::INCONSISTENT_ARC,
+            Self::InconsistentArc { .. } | Self::InconsistentEllipticArc { .. } => {
+                error_code::INCONSISTENT_ARC
+            }
+            Self::SelfContact { .. } => error_code::SELF_CONTACT,
+            Self::Unsupported { .. } => error_code::UNSUPPORTED_SEGMENT,
             Self::NearContact { .. } => error_code::NEAR_CONTACT,
             Self::InvalidTolerance { .. } => error_code::INVALID_TOLERANCE,
         }

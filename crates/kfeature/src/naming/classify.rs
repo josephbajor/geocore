@@ -212,6 +212,8 @@ fn scale_of(frame: &Frame, construction: Construction<'_>) -> f64 {
                         ..
                     } => ([start, end, center], radius),
                     ProfileSegment::Circle { center, radius, .. } => ([center; 3], radius),
+                    // Refused when the sketch is solved.
+                    _ => ([[f64::NAN; 2]; 3], 0.0),
                 };
                 for p in points {
                     scale = scale.max(p[0].abs() + radius).max(p[1].abs() + radius);

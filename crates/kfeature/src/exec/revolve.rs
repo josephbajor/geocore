@@ -270,6 +270,11 @@ fn sketch_region(profile: &ksketch::Profile) -> Turned {
                 ProfileSegment::Circle { center, radius, .. } => {
                     SegmentShape::Circle { center, radius }
                 }
+                // Refused when the sketch is solved.
+                _ => SegmentShape::Line {
+                    start: [f64::NAN; 2],
+                    end: [f64::NAN; 2],
+                },
             },
         })
         .collect();

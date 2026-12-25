@@ -5,7 +5,8 @@
 //! be changed later with [`crate::Sketch::set_dimension`].
 
 use crate::entity::CurveId;
-use crate::id::{ArcId, LineId, PointId};
+use crate::id::{ArcId, EllipseId, EllipticArcId, LineId, PointId, SplineId};
+use crate::profile::ProfileSource;
 
 /// Which tangency a curve/curve tangent constraint enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -313,6 +314,130 @@ pub enum ExtendedConstraint {
         /// Side of the line the curve's center lies on.
         side: LineSide,
     },
+    /// Counter-clockwise sweep of an arc in radians (`0 < value < 2π`).
+    ArcSweep {
+        /// The arc.
+        arc: ArcId,
+        /// Target sweep in radians.
+        value: f64,
+    },
+    /// Direction of a line, counter-clockwise from the x axis, in radians
+    /// (any finite value; taken modulo 2π).
+    Direction {
+        /// The line.
+        line: LineId,
+        /// Target angle in radians.
+        value: f64,
+    },
+    /// `r_b - r_a = value` (any finite value): with a shared center, `b` is
+    /// `a` offset by `value`.
+    RadiusOffset {
+        /// Reference circle or arc.
+        a: CurveId,
+        /// Offset circle or arc.
+        b: CurveId,
+        /// Signed radius difference.
+        value: f64,
+    },
+    /// `image` is `point` turned about `center` by `value` radians
+    /// counter-clockwise (any finite value): one step of a circular pattern
+    /// ([`crate::Sketch::space_on_circle`]).
+    Rotated {
+        /// Center of the turn.
+        center: PointId,
+        /// Turned point.
+        point: PointId,
+        /// Its image.
+        image: PointId,
+        /// Angle in radians.
+        value: f64,
+    },
+    /// `b - a = d - c` as vectors: one step of a linear pattern
+    /// ([`crate::Sketch::space_evenly`]).
+    EqualOffset {
+        /// Start of the first vector.
+        a: PointId,
+        /// End of the first vector.
+        b: PointId,
+        /// Start of the second vector.
+        c: PointId,
+        /// End of the second vector.
+        d: PointId,
+    },
+    /// `point` is halfway between `a` and `b`.
+    MidpointOf {
+        /// The midpoint.
+        point: PointId,
+        /// First point.
+        a: PointId,
+        /// Second point.
+        b: PointId,
+    },
+    /// A point lies on an ellipse.
+    PointOnEllipse {
+        /// The point.
+        point: PointId,
+        /// The ellipse.
+        ellipse: EllipseId,
+    },
+    /// A point lies on an elliptical arc's span (endpoints included).
+    PointOnEllipticArc {
+        /// The point.
+        point: PointId,
+        /// The elliptical arc.
+        arc: EllipticArcId,
+    },
+    /// A point lies on a spline (endpoints included).
+    PointOnSpline {
+        /// The point.
+        point: PointId,
+        /// The spline.
+        spline: SplineId,
+    },
+    /// Length of an ellipse's first semi-axis (`value > 0`).
+    SemiAxis {
+        /// The ellipse.
+        ellipse: EllipseId,
+        /// Target length of `vertex - center`.
+        value: f64,
+    },
+    /// Length of an ellipse's second semi-axis (`value > 0`).
+    MinorSemiAxis {
+        /// The ellipse.
+        ellipse: EllipseId,
+        /// Target length.
+        value: f64,
+    },
+    /// A line's carrier is tangent to an ellipse.
+    TangentLineEllipse {
+        /// The line.
+        line: LineId,
+        /// The ellipse.
+        ellipse: EllipseId,
+    },
+    /// Two curves of any kind are tangent at a point that other constraints
+    /// (shared ends, point-on-curve) keep on both. Where the point is an end
+    /// of both, the second curve continues the first (a smooth join, never a
+    /// cusp). On a spline the point must be one of its ends.
+    TangentAt {
+        /// The contact point.
+        point: PointId,
+        /// First curve.
+        a: ProfileSource,
+        /// Second curve.
+        b: ProfileSource,
+    },
+    /// Two curves have equal curvature at a point where they are tangent
+    /// ([`ExtendedConstraint::TangentAt`]): together, a curvature-continuous
+    /// join.
+    CurvatureAt {
+        /// The contact point.
+        point: PointId,
+        /// First curve.
+        a: ProfileSource,
+        /// Second curve.
+        b: ProfileSource,
+    },
 }
 
 /// Any constraint: a [`Constraint`] or an [`ExtendedConstraint`].
@@ -342,17 +467,28 @@ impl ExtendedConstraint {
         match *self {
             Self::ArcLength { value, .. }
             | Self::SignedDistancePointLine { value, .. }
-            | Self::ParallelOffset { value, .. } => Some(value),
+            | Self::ParallelOffset { value, .. }
+            | Self::ArcSweep { value, .. }
+            | Self::Direction { value, .. }
+            | Self::RadiusOffset { value, .. }
+            | Self::Rotated { value, .. }
+            | Self::SemiAxis { value, .. }
+            | Self::MinorSemiAxis { value, .. } => Some(value),
             _ => None,
         }
     }
 
     fn value_range(&self) -> Option<ValueRange> {
         match self {
-            Self::ArcLength { .. } => Some(ValueRange::Positive),
-            Self::SignedDistancePointLine { .. } | Self::ParallelOffset { .. } => {
-                Some(ValueRange::Finite)
+            Self::ArcLength { .. } | Self::SemiAxis { .. } | Self::MinorSemiAxis { .. } => {
+                Some(ValueRange::Positive)
             }
+            Self::ArcSweep { .. } => Some(ValueRange::Turn),
+            Self::SignedDistancePointLine { .. }
+            | Self::ParallelOffset { .. }
+            | Self::Direction { .. }
+            | Self::RadiusOffset { .. }
+            | Self::Rotated { .. } => Some(ValueRange::Finite),
             _ => None,
         }
     }
@@ -362,7 +498,13 @@ impl ExtendedConstraint {
         match &mut out {
             Self::ArcLength { value, .. }
             | Self::SignedDistancePointLine { value, .. }
-            | Self::ParallelOffset { value, .. } => *value = new,
+            | Self::ParallelOffset { value, .. }
+            | Self::ArcSweep { value, .. }
+            | Self::Direction { value, .. }
+            | Self::RadiusOffset { value, .. }
+            | Self::Rotated { value, .. }
+            | Self::SemiAxis { value, .. }
+            | Self::MinorSemiAxis { value, .. } => *value = new,
             _ => return None,
         }
         Some(out)
@@ -387,8 +529,51 @@ impl ExtendedConstraint {
                 r.lines = vec![line];
                 r.curves = vec![curve];
             }
+            Self::ArcSweep { arc, .. } => r.curves = vec![CurveId::Arc(arc)],
+            Self::Direction { line, .. } => r.lines = vec![line],
+            Self::RadiusOffset { a, b, .. } => r.curves = vec![a, b],
+            Self::Rotated {
+                center,
+                point,
+                image,
+                ..
+            } => r.points = vec![center, point, image],
+            Self::EqualOffset { a, b, c, d } => r.points = vec![a, b, c, d],
+            Self::MidpointOf { point, a, b } => r.points = vec![point, a, b],
+            Self::PointOnEllipse { point, ellipse } => {
+                r.points = vec![point];
+                r.ellipses = vec![ellipse];
+            }
+            Self::PointOnEllipticArc { point, arc } => {
+                r.points = vec![point];
+                r.elliptic_arcs = vec![arc];
+            }
+            Self::PointOnSpline { point, spline } => {
+                r.points = vec![point];
+                r.splines = vec![spline];
+            }
+            Self::SemiAxis { ellipse, .. } | Self::MinorSemiAxis { ellipse, .. } => {
+                r.ellipses = vec![ellipse];
+            }
+            Self::TangentLineEllipse { line, ellipse } => {
+                r.lines = vec![line];
+                r.ellipses = vec![ellipse];
+            }
+            Self::TangentAt { point, a, b } | Self::CurvatureAt { point, a, b } => {
+                r.points = vec![point];
+                r.add(a);
+                r.add(b);
+            }
         }
         r
+    }
+
+    /// Whether the dimension is a length (else an angle).
+    fn is_length(&self) -> bool {
+        !matches!(
+            self,
+            Self::ArcSweep { .. } | Self::Direction { .. } | Self::Rotated { .. }
+        )
     }
 }
 
@@ -419,7 +604,7 @@ impl AnyConstraint {
     pub(crate) fn length_dimension(&self) -> Option<f64> {
         match self {
             Self::Base(c) => c.length_dimension(),
-            Self::Extended(c) => c.dimension().map(f64::abs),
+            Self::Extended(c) => c.dimension().filter(|_| c.is_length()).map(f64::abs),
         }
     }
 
@@ -447,6 +632,8 @@ pub(crate) enum ValueRange {
     NonNegative,
     /// Finite and `> 0`.
     Positive,
+    /// Strictly between 0 and 2π.
+    Turn,
 }
 
 impl ValueRange {
@@ -456,6 +643,7 @@ impl ValueRange {
                 Self::Finite => true,
                 Self::NonNegative => value >= 0.0,
                 Self::Positive => value > 0.0,
+                Self::Turn => value > 0.0 && value < 2.0 * core::f64::consts::PI,
             }
     }
 }
@@ -579,4 +767,20 @@ pub(crate) struct References {
     pub(crate) points: Vec<PointId>,
     pub(crate) lines: Vec<LineId>,
     pub(crate) curves: Vec<CurveId>,
+    pub(crate) ellipses: Vec<EllipseId>,
+    pub(crate) elliptic_arcs: Vec<EllipticArcId>,
+    pub(crate) splines: Vec<SplineId>,
+}
+
+impl References {
+    fn add(&mut self, source: ProfileSource) {
+        match source {
+            ProfileSource::Line(id) => self.lines.push(id),
+            ProfileSource::Arc(id) => self.curves.push(CurveId::Arc(id)),
+            ProfileSource::Circle(id) => self.curves.push(CurveId::Circle(id)),
+            ProfileSource::Ellipse(id) => self.ellipses.push(id),
+            ProfileSource::EllipticArc(id) => self.elliptic_arcs.push(id),
+            ProfileSource::Spline(id) => self.splines.push(id),
+        }
+    }
 }

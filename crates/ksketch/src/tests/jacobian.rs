@@ -264,6 +264,11 @@ fn jacobian_matches_central_differences_for_every_constraint_kind() {
         .collect();
     assert_eq!(hinges.len(), 4);
     assert!(hinges[0] > 0.1 && hinges[1] == 0.0 && hinges[2] > 0.1 && hinges[3] == 0.0);
+    check_rows(&sys);
+}
+
+/// Every row's derivatives against central differences of its value.
+pub(crate) fn check_rows(sys: &System) {
     let h = 1e-6;
     for group in &sys.groups {
         let mut rows = Vec::new();
@@ -271,7 +276,7 @@ fn jacobian_matches_central_differences_for_every_constraint_kind() {
         assert_eq!(rows.len(), group.eq.rows());
         for (r, row) in rows.iter().enumerate() {
             let mut analytic = vec![0.0; sys.x0.len()];
-            for k in 0..row.n {
+            for k in 0..row.vars.len() {
                 analytic[row.vars[k]] += row.grad[k];
             }
             for (var, &expected) in analytic.iter().enumerate() {
@@ -283,7 +288,8 @@ fn jacobian_matches_central_differences_for_every_constraint_kind() {
                     out[r].value
                 };
                 let fd = (eval(h) - eval(-h)) / (2.0 * h);
-                let scale = 1.0 + expected.abs();
+                // The difference quotient's rounding grows with the value.
+                let scale = 1.0 + expected.abs() + 1e-3 * row.value.abs();
                 assert!(
                     (fd - expected).abs() <= 1e-6 * scale,
                     "{group:?} row {r} var {var}: analytic {expected} fd {fd}"
