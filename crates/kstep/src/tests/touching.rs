@@ -150,7 +150,7 @@ fn bodies_with_touching_rims_read_back() {
         assert_eq!(counts(&back), counts(&b), "{name}");
         agree(&name, measures(&b), table(WRITTEN, &name, &text));
         // The same faces with nothing shared.
-        let sewn = sew::sew(&sew::explode(&b).expect("faces"), 1e-8)
+        let sewn = sew::sew(&sew::explode(&b).expect("faces"), &b.splines, 1e-8)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         agree(&name, measures(&sewn.brep), measures(&b));
     }

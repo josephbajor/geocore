@@ -6,7 +6,7 @@ use kgeom::vec::{Point3, Vec3};
 
 use super::UseAt;
 use super::cluster::{root, union};
-use super::curve::{boxes, foot, inside};
+use super::curve::{Curves, inside};
 use super::input::Table;
 use super::pair::Piece;
 use crate::brep::BrepCurve;
@@ -78,6 +78,7 @@ impl fmt::Display for GapReport {
 
 struct Free<'a> {
     at: UseAt,
+    on: Curves<'a>,
     points: [Point3; 3],
     /// Exact curve and range, when there is one.
     curve: Option<(&'a BrepCurve, (f64, f64))>,
@@ -91,7 +92,7 @@ impl Free<'_> {
     fn distance(&self, p: Point3) -> f64 {
         let ends = self.points[0].dist(p).min(self.points[2].dist(p));
         match self.curve {
-            Some((curve, range)) => match foot(curve, p) {
+            Some((curve, range)) => match self.on.foot(curve, p) {
                 Some((t, d)) if inside(curve, t, range) => d.min(ends),
                 _ => ends,
             },
@@ -120,11 +121,12 @@ pub(super) fn report(table: &Table<'_>, pieces: &[Piece], free: &[usize]) -> Gap
             let p = &pieces[i];
             let points = [0.0, 0.5, 1.0].map(|s| table.along(p, s));
             let curve = table.exact(p).map(|c| (c, p.range));
-            let own = curve.map_or_else(Vec::new, |(c, r)| boxes(c, r));
+            let own = curve.map_or_else(Vec::new, |(c, r)| table.curves.boxes(c, r));
             let every = own.iter().flat_map(|b| [b.0, b.1]).chain(points);
             let (lo, hi) = every.fold((points[0], points[0]), |(lo, hi), p| (lo.min(p), hi.max(p)));
             Free {
                 at: table.uses[p.of].at,
+                on: table.curves,
                 points,
                 curve,
                 lo,

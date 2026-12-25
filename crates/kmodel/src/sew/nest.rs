@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use kgeom::vec::Point3;
 
-use super::curve::boxes;
+use super::curve::Curves;
 use crate::boolean::cull::{Bx, Tree};
 use crate::brep::{
-    Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, CurveIx, EdgeIx, EdgeSpan, EdgeUse,
-    FaceIx, SurfaceIx, VertexIx,
+    Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, CurveIx, EdgeIx,
+    EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::geom::Surface;
 use crate::query::{Inquiry, PointClass};
@@ -99,15 +99,28 @@ fn range(brep: &Brep, edge: usize) -> (f64, f64) {
 
 /// A box around a body: its edges, and the whole of its closed carriers.
 fn body_box(brep: &Brep, body: &[FaceIx]) -> Bx {
-    let edges =
-        edges(brep, body).flat_map(|e| boxes(&brep.curves[brep.edges[e].curve.0], range(brep, e)));
+    let edges = edges(brep, body).flat_map(|e| {
+        Curves(&brep.splines).boxes(&brep.curves[brep.edges[e].curve.0], range(brep, e))
+    });
     let closed = body
         .iter()
-        .filter_map(|f| Surface::of(&brep.surfaces[brep.faces[f.0].surface.0])?.closed_box());
+        .filter_map(|f| closed_box(brep, &brep.surfaces[brep.faces[f.0].surface.0]));
     edges
         .chain(closed)
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
         .unwrap_or_default()
+}
+
+/// A box around a surface without boundary.
+fn closed_box(brep: &Brep, surface: &BrepSurface) -> Option<Bx> {
+    let BrepSurface::Spline(handle) = surface else {
+        return Surface::of(surface)?.closed_box();
+    };
+    let spline = brep.splines.surface(*handle).filter(|s| s.is_closed())?;
+    let points = spline.nurbs().points().iter();
+    points
+        .map(|p| (*p, *p))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// Points spread over the edges of a body, or one on a closed face.
@@ -117,6 +130,12 @@ fn points(brep: &Brep, body: &[FaceIx]) -> Vec<Point3> {
         return body
             .iter()
             .filter_map(|f| {
+                let surface = &brep.surfaces[brep.faces[f.0].surface.0];
+                if let BrepSurface::Spline(handle) = surface {
+                    let s = brep.splines.surface(*handle)?;
+                    let at = |share: f64| s.domain().map(|(lo, hi)| lo + share * (hi - lo));
+                    return Some([0.37, 0.71].map(|share| s.eval(at(share))));
+                }
                 let s = Surface::of(&brep.surfaces[brep.faces[f.0].surface.0])?;
                 let frame = *s.frame();
                 Some([1.0, -1.0].map(|k| s.project(frame.o + (frame.x + frame.z * 0.3) * k)))
@@ -129,14 +148,18 @@ fn points(brep: &Brep, body: &[FaceIx]) -> Vec<Point3> {
         .step_by(step)
         .map(|&e| {
             let (lo, hi) = range(brep, e);
-            brep.curves[brep.edges[e].curve.0].eval(0.5 * (lo + hi))
+            let curve = &brep.curves[brep.edges[e].curve.0];
+            Curves(&brep.splines).eval(curve, 0.5 * (lo + hi))
         })
         .collect()
 }
 
 /// One body as a form of its own.
 fn excerpt(brep: &Brep, body: &[FaceIx]) -> Brep {
-    let mut out = Brep::default();
+    let mut out = Brep {
+        splines: brep.splines.clone(),
+        ..Brep::default()
+    };
     let mut edge_at: BTreeMap<usize, usize> = BTreeMap::new();
     let mut vertex_at: BTreeMap<usize, usize> = BTreeMap::new();
     for f in body {

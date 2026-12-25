@@ -24,6 +24,9 @@
 //! * otherwise the face is a disc (with holes) in the parameter rectangle and
 //!   needs no seam.
 //!
+//! Spline surfaces that close have a parameterization of their own
+//! ([`super::patch`]) and the same cases.
+//!
 //! The carrier is re-framed per face (rotated about its axis; a sphere's
 //! axis is chosen among candidates for the fewest boundary edges that are
 //! not parameter lines (parallels or meridians: their parameter curves are
@@ -45,6 +48,7 @@ use kmodel::brep::{BrepCurve, BrepSurface};
 use ktopo::entity::Sense;
 
 use super::cut::{self, Chart};
+use super::patch::{self, Grid};
 use super::plan::{PBound, PUse, Plan, SNAP, SurfaceRef, wrap};
 use crate::error::StepWriteError;
 
@@ -57,10 +61,27 @@ const ON_ISO: f64 = 1e-12;
 
 /// Carrier class for the parameter map.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Kind {
+pub(super) enum Kind<'k> {
     Axial,
-    Sphere { radius: f64 },
-    Torus { major: f64 },
+    Sphere {
+        radius: f64,
+    },
+    Torus {
+        major: f64,
+    },
+    /// A spline surface closed in the direction taken as `u`.
+    Spline(&'k Grid),
+}
+
+impl Kind<'_> {
+    /// Whether `v` is periodic too.
+    pub fn periodic(self) -> bool {
+        match self {
+            Kind::Axial => false,
+            Kind::Spline(grid) => grid.both(),
+            Kind::Sphere { .. } | Kind::Torus { .. } => true,
+        }
+    }
 }
 
 pub(super) fn wrapped_diff(a: f64, b: f64) -> f64 {
@@ -68,11 +89,12 @@ pub(super) fn wrapped_diff(a: f64, b: f64) -> f64 {
     if d.is_nan() { f64::INFINITY } else { d }
 }
 
-pub(super) fn uv(kind: Kind, frame: &Frame, p: Point3) -> (f64, f64) {
+pub(super) fn uv(kind: Kind<'_>, frame: &Frame, p: Point3) -> (f64, f64) {
     let l = frame.to_local(p);
     let rho = (l.x * l.x + l.y * l.y).sqrt();
     let u = math::atan2(l.y, l.x);
     let v = match kind {
+        Kind::Spline(grid) => return grid.uv(p),
         Kind::Axial => l.z,
         Kind::Sphere { .. } => math::atan2(l.z, rho),
         Kind::Torus { major } => math::atan2(l.z, rho - major),
@@ -87,22 +109,24 @@ fn turned(frame: &Frame, u0: f64) -> Option<Frame> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Sample {
+pub(super) struct Sample {
     /// Unwrapped `u`.
-    u: f64,
-    /// `v` (unwrapped on a torus).
-    v: f64,
-    edge: usize,
-    t: f64,
+    pub u: f64,
+    /// `v` (unwrapped where periodic).
+    pub v: f64,
+    pub edge: usize,
+    pub t: f64,
+    /// Reached from the sample before along a side that is one point.
+    pub jump: bool,
 }
 
 pub(super) struct Trace {
-    samples: Vec<Sample>,
+    pub samples: Vec<Sample>,
     /// Effective windings (face sense applied).
-    ku: i64,
-    kv: i64,
+    pub ku: i64,
+    pub kv: i64,
     /// Effective signed `(u, v)` area (meaningful when `ku = kv = 0`).
-    area: f64,
+    pub area: f64,
     /// Smallest `ρ / R` on a sphere (pole clearance).
     clearance: f64,
 }
@@ -110,7 +134,13 @@ pub(super) struct Trace {
 /// Sample a loop adaptively so neighbouring samples differ by less than
 /// `0.3` in each periodic parameter; `None` when geometry is not finite or
 /// the loop passes through a sphere pole.
-fn trace(plan: &Plan<'_>, uses: &[PUse], kind: Kind, frame: &Frame, sign: f64) -> Option<Trace> {
+fn trace(
+    plan: &Plan<'_>,
+    uses: &[PUse],
+    kind: Kind<'_>,
+    frame: &Frame,
+    sign: f64,
+) -> Option<Trace> {
     let mut samples: Vec<Sample> = Vec::new();
     let mut clearance = f64::INFINITY;
     let torus = matches!(kind, Kind::Torus { .. });
@@ -174,27 +204,35 @@ fn trace(plan: &Plan<'_>, uses: &[PUse], kind: Kind, frame: &Frame, sign: f64) -
                 v: v_un,
                 edge: u.edge,
                 t,
+                jump: false,
             });
         }
     }
     if clearance < 1e-4 {
         return None;
     }
-    let (first, last) = (samples.first()?, samples.last()?);
-    let ku = ((last.u - first.u) / TAU).round() as i64;
-    let kv = ((last.v - first.v) / TAU).round() as i64;
-    let mut area = 0.0;
-    for w in samples.windows(2) {
-        area += w[0].u * w[1].v - w[1].u * w[0].v;
+    Trace::of(samples, sign, clearance)
+}
+
+impl Trace {
+    /// Windings and area of a closed walk.
+    pub fn of(samples: Vec<Sample>, sign: f64, clearance: f64) -> Option<Trace> {
+        let (first, last) = (samples.first()?, samples.last()?);
+        let ku = ((last.u - first.u) / TAU).round() as i64;
+        let kv = ((last.v - first.v) / TAU).round() as i64;
+        let mut area = 0.0;
+        for w in samples.windows(2) {
+            area += w[0].u * w[1].v - w[1].u * w[0].v;
+        }
+        area += last.u * first.v - first.u * last.v;
+        Some(Trace {
+            samples,
+            ku: ku * sign as i64,
+            kv: kv * sign as i64,
+            area: 0.5 * area * sign,
+            clearance,
+        })
     }
-    area += last.u * first.v - first.u * last.v;
-    Some(Trace {
-        samples,
-        ku: ku * sign as i64,
-        kv: kv * sign as i64,
-        area: 0.5 * area * sign,
-        clearance,
-    })
 }
 
 /// An iso-line of the parameterization.
@@ -220,7 +258,7 @@ pub(super) struct Crossing {
 pub(super) fn crossings(
     plan: &Plan<'_>,
     traces: &[Trace],
-    kind: Kind,
+    kind: Kind<'_>,
     frame: &Frame,
     iso: Iso,
 ) -> Vec<Crossing> {
@@ -239,7 +277,7 @@ pub(super) fn crossings(
     for (lp, tr) in traces.iter().enumerate() {
         for w in tr.samples.windows(2) {
             let (s0, s1) = (w[0], w[1]);
-            if s0.edge != s1.edge {
+            if s0.edge != s1.edge || s1.jump {
                 continue;
             }
             let (a, b) = match iso {
@@ -309,7 +347,7 @@ pub(super) fn crossings(
 
 /// The next crossing after `from` moving along the iso-line in direction
 /// `dir` (cyclically when `periodic`).
-fn next_along(cr: &[Crossing], from: usize, dir: f64, periodic: bool) -> Option<usize> {
+pub(super) fn next_along(cr: &[Crossing], from: usize, dir: f64, periodic: bool) -> Option<usize> {
     let a = cr[from];
     let mut best: Option<(usize, f64)> = None;
     for (i, c) in cr.iter().enumerate() {
@@ -326,7 +364,7 @@ fn next_along(cr: &[Crossing], from: usize, dir: f64, periodic: bool) -> Option<
 }
 
 /// A crossing on loop `a` whose next crossing along `dir` is on loop `b`.
-fn pick_band(
+pub(super) fn pick_band(
     cr: &[Crossing],
     a: usize,
     b: usize,
@@ -342,13 +380,18 @@ fn pick_band(
 }
 
 /// A crossing on loop `a` with nothing beyond it along `dir`.
-fn pick_pole(cr: &[Crossing], a: usize, dir: f64) -> Option<usize> {
+pub(super) fn pick_pole(cr: &[Crossing], a: usize, dir: f64) -> Option<usize> {
     (0..cr.len()).find(|&i| cr[i].lp == a && next_along(cr, i, dir, false).is_none())
 }
 
 /// Candidate seam angles: vertex angles of the loops of interest first, then
 /// a fixed fan.
-fn u_candidates(plan: &Plan<'_>, loops: &[&[PUse]], kind: Kind, frame: &Frame) -> Vec<f64> {
+pub(super) fn u_candidates(
+    plan: &Plan<'_>,
+    loops: &[&[PUse]],
+    kind: Kind<'_>,
+    frame: &Frame,
+) -> Vec<f64> {
     let mut out = Vec::new();
     for l in loops {
         for &u in *l {
@@ -361,7 +404,7 @@ fn u_candidates(plan: &Plan<'_>, loops: &[&[PUse]], kind: Kind, frame: &Frame) -
     out
 }
 
-fn fail(face: usize, reason: &'static str) -> StepWriteError {
+pub(super) fn fail(face: usize, reason: &'static str) -> StepWriteError {
     StepWriteError::PeriodicFace { face, reason }
 }
 
@@ -385,7 +428,7 @@ fn starting_at(plan: &Plan<'_>, uses: &[PUse], h: usize) -> Option<Vec<PUse>> {
 /// Replace loops `a` and `b` of face `fx` by one loop through `seam`
 /// (from `ha` on `a` to `hb` on `b`), or close loop `a` through a seam to a
 /// pole when `b` is `None`.
-fn join(
+pub(super) fn join(
     plan: &mut Plan<'_>,
     fx: usize,
     a: usize,
@@ -436,6 +479,7 @@ pub(super) fn plan_face(plan: &mut Plan<'_>, fx: usize) -> Result<(), StepWriteE
         }),
         BrepSurface::Sphere(s) => sphere_face(plan, fx, sign, &s),
         BrepSurface::Torus(t) => torus_face(plan, fx, sign, &t),
+        BrepSurface::Spline(handle) => patch::plan_face(plan, fx, sign, handle),
         _ => Ok(()),
     }
 }
@@ -443,7 +487,7 @@ pub(super) fn plan_face(plan: &mut Plan<'_>, fx: usize) -> Result<(), StepWriteE
 fn traces_of(
     plan: &Plan<'_>,
     loops: &[Vec<PUse>],
-    kind: Kind,
+    kind: Kind<'_>,
     frame: &Frame,
     sign: f64,
 ) -> Option<Vec<Trace>> {
@@ -455,7 +499,7 @@ fn traces_of(
 
 /// The `+1` and `−1` winding loops of a band, if the windings are exactly
 /// one such pair.
-fn band_pair(windings: &[i64]) -> Option<(usize, usize)> {
+pub(super) fn band_pair(windings: &[i64]) -> Option<(usize, usize)> {
     let wrapping: Vec<usize> = (0..windings.len()).filter(|&i| windings[i] != 0).collect();
     match wrapping[..] {
         [i, j] if windings[i] == 1 && windings[j] == -1 => Some((i, j)),
@@ -522,7 +566,7 @@ fn axial_face(
 }
 
 /// Extent of a face's boundary along `v` (positive).
-fn extent(traces: &[Trace]) -> f64 {
+pub(super) fn extent(traces: &[Trace]) -> f64 {
     let v = || traces.iter().flat_map(|t| &t.samples).map(|s| s.v);
     let span = v().fold(f64::NEG_INFINITY, f64::max) - v().fold(f64::INFINITY, f64::min);
     if span > 0.0 { span } else { 1.0 }
@@ -530,7 +574,7 @@ fn extent(traces: &[Trace]) -> f64 {
 
 /// Seam topology of a sphere face for one axis choice.
 #[derive(Debug, Clone, Copy)]
-enum SphereCase {
+pub(super) enum SphereCase {
     /// No seam.
     Disc,
     /// Seam between the `+1` loop and the `−1` loop.
@@ -541,7 +585,7 @@ enum SphereCase {
     BothPoles,
 }
 
-fn sphere_case(traces: &[Trace]) -> Option<SphereCase> {
+pub(super) fn sphere_case(traces: &[Trace]) -> Option<SphereCase> {
     let windings: Vec<i64> = traces.iter().map(|t| t.ku).collect();
     let disc_left = traces.iter().any(|t| t.ku == 0 && t.area > 0.0);
     let wrapping: Vec<usize> = (0..windings.len()).filter(|&i| windings[i] != 0).collect();

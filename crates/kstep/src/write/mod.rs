@@ -1,4 +1,4 @@
-//! STEP (AP214, `AUTOMOTIVE_DESIGN`) export of analytic solids.
+//! STEP (AP214, `AUTOMOTIVE_DESIGN`) export of solids.
 //!
 //! # Schema
 //!
@@ -35,6 +35,11 @@
 //! * `CONICAL_SURFACE` is written from `kgeom::surface::Cone` directly
 //!   (`radius` at the placement origin, `semi_angle` = half angle, radians);
 //!   `ELLIPSE` from `kgeom::curve::Ellipse` (`semi_axis_1` major along x).
+//! * Spline carriers are written as they are: `B_SPLINE_CURVE_WITH_KNOTS`,
+//!   `B_SPLINE_SURFACE_WITH_KNOTS`, or their rational complex forms. A face
+//!   on a closed spline surface gets seams, on a copy of the surface whose
+//!   parameter origin is the seam ([`patch`]); an edge on part of a closed
+//!   spline curve, or one that starts elsewhere, gets a copy of its stretch.
 //! * An edge on an intersection curve, for which STEP has no exact form, has
 //!   its own `B_SPLINE_CURVE_WITH_KNOTS` ([`spline`]).
 //! * One `EDGE_CURVE` per edge, one `VERTEX_POINT` per vertex, one surface
@@ -45,6 +50,7 @@
 
 mod cut;
 mod document;
+mod patch;
 mod plan;
 mod seam;
 mod spline;
@@ -55,10 +61,11 @@ use kcore::math;
 use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{Brep, BrepCurve, BrepShell, BrepSolid, BrepSurface, EdgeSpan};
+use kmodel::freeform::SplineCurve;
 use kmodel::ssi::approx::QuinticSpline;
 use ktopo::entity::Sense;
 
-use crate::curves::section_area_vector;
+use crate::curves::{section_area_vector, spline_area_vector};
 use crate::error::StepWriteError;
 
 pub use document::write_step_document;
@@ -261,6 +268,13 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
         what: "carrier geometry",
     };
     for (index, c) in brep.curves.iter().enumerate() {
+        if let BrepCurve::Spline(handle) = c {
+            // A spline is finite by construction.
+            if brep.splines.curve(*handle).is_none() {
+                return Err(oob("spline curves", handle.index));
+            }
+            continue;
+        }
         if let BrepCurve::Intersection(c) = c {
             if !c.is_finite() {
                 return Err(non_finite());
@@ -276,6 +290,12 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
         }
     }
     for (index, s) in brep.surfaces.iter().enumerate() {
+        if let BrepSurface::Spline(handle) = s {
+            if brep.splines.surface(*handle).is_none() {
+                return Err(oob("spline surfaces", handle.0));
+            }
+            continue;
+        }
         let (frame, sizes) = surface_data(s).ok_or(StepWriteError::UnsupportedCarrier {
             table: "surfaces",
             index,
@@ -307,7 +327,7 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
                     }
                 }
             }
-            EdgeSpan::Ring if matches!(curve, BrepCurve::Line(_)) => {
+            EdgeSpan::Ring if curve.period().is_none() => {
                 return Err(StepWriteError::RingOnLine { edge: ix });
             }
             EdgeSpan::Ring => {}
@@ -318,8 +338,12 @@ fn validate(brep: &Brep) -> Result<(), StepWriteError> {
             .surfaces
             .get(f.surface.0)
             .ok_or(oob("surfaces", f.surface.0))?;
-        if f.loops.is_empty() && !matches!(surface, BrepSurface::Sphere(_) | BrepSurface::Torus(_))
-        {
+        let closed = match surface {
+            BrepSurface::Sphere(_) | BrepSurface::Torus(_) => true,
+            BrepSurface::Spline(s) => brep.splines.surface(*s).is_some_and(|s| s.is_closed()),
+            _ => false,
+        };
+        if f.loops.is_empty() && !closed {
             return Err(StepWriteError::EmptyFace { face: ix });
         }
         for l in &f.loops {
@@ -363,6 +387,8 @@ struct Writer<'a> {
     plan: Plan<'a>,
     /// The B-splines standing for edges on intersection curves, by edge.
     splines: BTreeMap<usize, QuinticSpline>,
+    /// Stretches of closed splines standing for the edges on them, by edge.
+    stretches: BTreeMap<usize, SplineCurve>,
     text: Text,
     surfaces: Vec<Option<u64>>,
     curves: BTreeMap<CurveRef, u64>,
@@ -479,6 +505,7 @@ impl<'a> Writer<'a> {
         plan.pin_remaining_rings();
         Ok(Writer {
             splines: spline::splines(&plan)?,
+            stretches: spline::stretches(&plan)?,
             text,
             surfaces: vec![None; brep.surfaces.len()],
             curves: BTreeMap::new(),
@@ -519,6 +546,13 @@ impl<'a> Writer<'a> {
                 self.text
                     .add(format!("TOROIDAL_SURFACE('',#{a},{big},{small})"))
             }
+            BrepSurface::Spline(handle) => match self.plan.splines.surface(*handle) {
+                Some(s) => {
+                    let s = s.clone();
+                    self.text.spline_surface(&s)
+                }
+                None => self.text.add("PLANE('',$)".into()),
+            },
             // Refused by `validate`.
             _ => self.text.add("PLANE('',$)".into()),
         }
@@ -560,6 +594,13 @@ impl<'a> Writer<'a> {
                 let r2 = self.text.length(e.minor_radius());
                 self.text.add(format!("ELLIPSE('',#{a},{r1},{r2})"))
             }
+            BrepCurve::Spline(handle) => match self.plan.splines.curve(handle) {
+                Some(s) => {
+                    let s = s.clone();
+                    self.text.spline_curve(&s)
+                }
+                None => self.text.add("LINE('',$,$)".into()),
+            },
             // Refused by `validate`, or written per edge as a B-spline.
             _ => self.text.add("LINE('',$,$)".into()),
         };
@@ -585,9 +626,10 @@ impl<'a> Writer<'a> {
         // Every ring is pinned before emission.
         let [s, t] = e.ends.unwrap_or([0, 0]);
         let (start, end) = (self.vertex(s), self.vertex(t));
-        let c = match self.splines.remove(&ix) {
-            Some(spline) => self.spline(&spline),
-            None => self.curve(e.curve),
+        let c = match (self.splines.remove(&ix), self.stretches.remove(&ix)) {
+            (Some(spline), _) => self.spline(&spline),
+            (None, Some(stretch)) => self.text.spline_curve(&stretch),
+            (None, None) => self.curve(e.curve),
         };
         let id = self
             .text
@@ -703,6 +745,10 @@ fn loop_area_vector(plan: &Plan<'_>, uses: &[PUse]) -> Vec3 {
                 conic_area_vector(e.frame(), e.major_radius(), e.minor_radius(), ta, tb)
             }
             BrepCurve::Intersection(c) => section_area_vector(c, ta, tb),
+            BrepCurve::Spline(handle) => match plan.splines.curve(*handle) {
+                Some(c) => spline_area_vector(c, ta, tb),
+                None => Vec3::new(0.0, 0.0, 0.0),
+            },
             _ => Vec3::new(0.0, 0.0, 0.0),
         };
     }

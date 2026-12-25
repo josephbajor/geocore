@@ -25,8 +25,8 @@ const ALONG: f64 = 1e-6;
 
 /// The parameterization of the face being cut.
 #[derive(Clone, Copy)]
-pub(super) struct Chart {
-    pub kind: Kind,
+pub(super) struct Chart<'k> {
+    pub kind: Kind<'k>,
     pub frame: Frame,
     /// Face sense.
     pub sign: f64,
@@ -46,7 +46,7 @@ fn direction(iso: Iso) -> f64 {
     }
 }
 
-impl Chart {
+impl Chart<'_> {
     /// Angle in the parameter plane, mirrored on a reversed face so that the
     /// interior is always on the left, of a use leaving its start
     /// (`forward`) or, looking back, arriving at its end.
@@ -56,9 +56,10 @@ impl Chart {
         let at = |t: f64| uv(self.kind, &self.frame, plan.eval(u.edge, t));
         let (u0, v0) = at(from);
         let (u1, v1) = at(from + 1e-6 * (to - from));
-        let dv = match self.kind {
-            Kind::Axial => (v1 - v0) / self.scale,
-            _ => wrapped_diff(v1, v0),
+        let dv = if self.kind.periodic() {
+            wrapped_diff(v1, v0)
+        } else {
+            (v1 - v0) / self.scale
         };
         self.sign * kcore::math::atan2(dv, wrapped_diff(u1, u0))
     }
@@ -143,7 +144,7 @@ fn seam_use(edge: usize, forward: bool) -> PUse {
 fn insert(
     plan: &mut Plan<'_>,
     fx: usize,
-    chart: &Chart,
+    chart: &Chart<'_>,
     iso: Iso,
     [a, b]: [usize; 2],
     join_only: bool,
@@ -200,13 +201,13 @@ fn insert(
 pub(super) fn band(
     plan: &mut Plan<'_>,
     fx: usize,
-    chart: &Chart,
+    chart: &Chart<'_>,
     traces: &[Trace],
     iso: Iso,
     ends: [usize; 2],
     make: &MakeSeam<'_>,
 ) -> Option<()> {
-    let periodic = !matches!(chart.kind, Kind::Axial);
+    let periodic = chart.kind.periodic();
     let found = crossings(plan, traces, chart.kind, &chart.frame, iso);
     let nodes = nodes(plan, fx, found, periodic);
     let last = nodes.len().checked_sub(1)?;
@@ -230,7 +231,7 @@ pub(super) fn band(
 pub(super) fn whole_torus(
     plan: &mut Plan<'_>,
     fx: usize,
-    chart: &Chart,
+    chart: &Chart<'_>,
     traces: &[Trace],
     u0: f64,
     crossing: kgeom::vec::Point3,

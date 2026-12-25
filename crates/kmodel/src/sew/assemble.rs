@@ -1,6 +1,6 @@
 //! From matched edges to checked solids: vertices, sides, bodies, nesting.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use kcore::tolerance::Tolerances;
 use kgeom::vec::{Point3, Vec3};
@@ -8,7 +8,7 @@ use ktopo::entity::Sense;
 
 use super::carrier::settle;
 use super::cluster::{root, union};
-use super::curve::{foot_near, period, tangent};
+use super::curve::{Curves, period};
 use super::input::Table;
 use super::nest;
 use super::pair::Matched;
@@ -162,6 +162,7 @@ fn tables(table: &Table<'_>, matched: &Matched) -> Result<(Brep, Vec<Sense>), Se
             .collect(),
         ..Brep::default()
     };
+    let mut curve_at: BTreeMap<usize, BrepCurve> = BTreeMap::new();
     for (e, edge) in matched.edges.iter().enumerate() {
         let d = &edge.derived;
         let span = match corners.of_edge[e] {
@@ -171,11 +172,12 @@ fn tables(table: &Table<'_>, matched: &Matched) -> Result<(Brep, Vec<Sense>), Se
                     at: table.uses[matched.pieces[edge.pieces[0]].of].at,
                     reason: "an end was not located on the edge's curve",
                 };
-                let start = settle(&d.curve, points[a], d.range.0).ok_or_else(lost)?;
+                let start =
+                    settle(table.curves, &d.curve, points[a], d.range.0).ok_or_else(lost)?;
                 let end = if a == b {
                     start + period(&d.curve)
                 } else {
-                    settle(&d.curve, points[b], d.range.1).ok_or_else(lost)?
+                    settle(table.curves, &d.curve, points[b], d.range.1).ok_or_else(lost)?
                 };
                 EdgeSpan::Bounded {
                     range: (start, end),
@@ -183,8 +185,17 @@ fn tables(table: &Table<'_>, matched: &Matched) -> Result<(Brep, Vec<Sense>), Se
                 }
             }
         };
+        // Only the splines used go along.
+        let mut carrier = d.curve;
+        if let BrepCurve::Spline(handle) = d.curve
+            && let Some(spline) = table.splines.curve(handle)
+        {
+            carrier = *curve_at
+                .entry(handle.index)
+                .or_insert_with(|| brep.splines.add_curve(spline.clone()));
+        }
         brep.edges.push(BrepEdge {
-            curve: curve_index(&mut brep.curves, &d.curve),
+            curve: curve_index(&mut brep.curves, &carrier),
             span,
             sources: Vec::new(),
         });
@@ -194,7 +205,13 @@ fn tables(table: &Table<'_>, matched: &Matched) -> Result<(Brep, Vec<Sense>), Se
         let slot = &mut surface_at[table.surface[f]];
         if *slot == usize::MAX {
             *slot = brep.surfaces.len();
-            brep.surfaces.push(face.surface);
+            let mut surface = face.surface;
+            if let BrepSurface::Spline(handle) = surface
+                && let Some(spline) = table.splines.surface(handle)
+            {
+                surface = brep.splines.add_surface(spline.clone());
+            }
+            brep.surfaces.push(surface);
         }
         brep.faces.push(BrepFace {
             surface: SurfaceIx(*slot),
@@ -323,7 +340,7 @@ fn vertices(
                 .iter()
                 .map(|&(e, t)| (&matched.edges[e].derived.curve, t))
                 .collect();
-            meeting(p, curves)
+            meeting(table.curves, p, curves)
         })
         .collect();
     // The pieces of a use follow each other.
@@ -357,7 +374,7 @@ fn vertices(
 /// tangents, weighted against moving at all: in a direction no curve fixes
 /// (along a single curve) the point stays, in the others the weight only
 /// slows convergence.
-fn meeting(mut p: Point3, mut curves: Vec<(&BrepCurve, f64)>) -> Point3 {
+fn meeting(on: Curves<'_>, mut p: Point3, mut curves: Vec<(&BrepCurve, f64)>) -> Point3 {
     const HOLD: f64 = 1e-4;
     const STEPS: usize = 60;
     let scale = p.to_array().iter().fold(1e-3, |m: f64, c| m.max(c.abs()));
@@ -366,12 +383,12 @@ fn meeting(mut p: Point3, mut curves: Vec<(&BrepCurve, f64)>) -> Point3 {
         let mut m = [HOLD, 0.0, 0.0, HOLD, 0.0, HOLD];
         let mut rhs = Vec3::new(0.0, 0.0, 0.0);
         for (curve, t) in &mut curves {
-            let Some(at) = foot_near(curve, p, *t) else {
+            let Some(at) = on.foot_near(curve, p, *t) else {
                 continue;
             };
             *t = at;
-            let d = tangent(curve, at);
-            let r = curve.eval(at) - p;
+            let d = on.tangent(curve, at);
+            let r = on.eval(curve, at) - p;
             rhs += r - d * r.dot(d);
             let terms = [
                 1.0 - d.x * d.x,
@@ -491,6 +508,9 @@ fn face_map(table: &Table<'_>, matched: &Matched, origin: &[FaceIx], n: usize) -
     }
     // Whether the boundary of a joined face lies on another one's surface.
     let continues = |f: usize, g: usize| {
+        if table.surface[f] == table.surface[g] {
+            return true;
+        }
         let [own, other] = [f, g].map(|f| &table.faces[f].surface);
         one_class(own, other)
             && Surface::of(other).is_some_and(|other| {

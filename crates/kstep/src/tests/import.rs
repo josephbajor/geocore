@@ -17,6 +17,7 @@
 use kcore::tolerance::Tolerances;
 use kmodel::brep::{Brep, BrepSurface};
 use kmodel::check::check_brep;
+use kmodel::freeform::FreeformError;
 use kmodel::measure::{face_terms, mass_properties};
 use kmodel::sew::SewError;
 
@@ -234,7 +235,11 @@ const LOOSE: [(&str, f64, &str); 2] = [
 
 /// Neutral face count where it differs from OCCT's: faces split only at
 /// their seams are one face of the neutral form.
-const MERGED: [(&str, usize); 2] = [("split_cylinder", 4), ("torus_sliced", 2)];
+const MERGED: [(&str, usize); 3] = [
+    ("split_cylinder", 4),
+    ("torus_sliced", 2),
+    ("split_sphere_zone", 3),
+];
 
 pub(super) fn file(name: &str) -> &'static str {
     FILES
@@ -348,11 +353,7 @@ fn import_fixtures_match_opencascade() {
 
 /// Files OCCT does not read as a valid solid, or whose curves are outside
 /// the subset, with the typed refusal.
-const REFUSED: [(&str, &str); 2] = [
-    // OCCT's closed-face splitter approximates the sphere's cutting meridians
-    // by degree-4 B-splines. Both faces lie on the one sphere, so no
-    // intersection defines the curve.
-    ("split_sphere_zone", "one surface"),
+const REFUSED: [(&str, &str); 1] = [
     // Five faces of a box in a surface model: its rim is free.
     ("open_box_shell", "open"),
 ];
@@ -393,9 +394,6 @@ fn refusals_are_typed_and_pinned() {
             .find(|x| x.0 == row.name)
             .unwrap_or_else(|| panic!("{}: unexpected refusal {e}", row.name));
         let ok = match *why {
-            "one surface" => {
-                matches!(&e, StepReadError::Unsupported { entity, .. } if entity == "B_SPLINE_CURVE_WITH_KNOTS")
-            }
             "open" => {
                 matches!(&e, StepReadError::Sewing { model, error, .. }
                     if model.id == 15 && matches!(&**error, SewError::Free(r)
@@ -543,12 +541,14 @@ fn straight_degree_one_b_splines_are_lines() {
     };
     let (three, _) = read_all(&with("(-3.E-02,0.,1.E-02)"));
     tables_match(&reference, &three, 1e-15).expect("same solid");
-    // Bent or doubling back, it is an approximate curve; the seam it lies on
-    // is between two halves of one cylinder.
+    // Bent or doubling back, it is a spline with a corner, and no
+    // intersection defines it: the seam it lies on is between two halves of
+    // one cylinder.
     for mid in ["(-3.E-02,1.E-04,1.E-02)", "(-3.E-02,0.,5.E-02)"] {
         let e = read_step(&with(mid), &ReadOptions::default());
         assert!(
-            matches!(&e, Err(StepReadError::Unsupported { entity, .. }) if entity == "B_SPLINE_CURVE_WITH_KNOTS"),
+            matches!(&e, Err(StepReadError::Spline { entity, error: FreeformError::Crease { .. }, .. })
+                if entity == "B_SPLINE_CURVE_WITH_KNOTS"),
             "{e:?}"
         );
     }

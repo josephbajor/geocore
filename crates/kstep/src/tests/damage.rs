@@ -26,8 +26,11 @@ fn line(e: &StepReadError) -> Option<usize> {
         | E::VertexOffCurve { edge: at, .. }
         | E::CurveOffSurface { edge: at, .. }
         | E::EdgeCurve { edge: at, .. }
+        | E::Spline { at, .. }
+        | E::SplineEdge { edge: at, .. }
         | E::InconsistentEdge { edge: at, .. }
         | E::InconsistentOrientation { face: at, .. }
+        | E::NotOriented { solid: at, .. }
         | E::DisconnectedShell { solid: at, .. }
         | E::Units { at, .. }
         | E::Placement { at, .. }

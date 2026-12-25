@@ -5,10 +5,11 @@ Spline curves and surfaces as carriers of the neutral form
 Serves critical-path rung 8 in `ORCHESTRATION.md`.
 
 Status: stages 1 (neutral form, primitives, generators, check, measure,
-normalize, transform), 2 (facade and features) and 6 (store) landed: a
+normalize, transform), 2 (facade and features), 4 (STEP, with sewing of
+spline faces; `docs/projects/step-interchange.md`) and 6 (store) landed: a
 sketch with an ellipse or a spline becomes a committed solid that can be
-measured, moved, mirrored and exchanged as X_T. Every other consumer
-refuses spline carriers by type. The open stages are listed below.
+measured, moved, mirrored and exchanged as X_T and STEP. Every other
+consumer refuses spline carriers by type. The open stages are listed below.
 
 ## Contract
 
@@ -95,7 +96,6 @@ refuses spline carriers by type. The open stages are listed below.
 | Stage | Work | Files |
 |---|---|---|
 | 3 | Meshes on traced parameter loops | `crates/kmodel/src/tess/**` |
-| 4 | STEP import and export of B-spline carriers | `crates/kstep/src/{read,write}/**` |
 | 5 | Queries and embedding through `invert` and `roots` | `crates/kmodel/src/{query,embed}/**` |
 | 7 | Booleans: spline × analytic from `section`, then spline × spline (four unknowns, certified continuation tubes, complete seeding) | `crates/kmodel/src/boolean/**`, new files in `freeform/` |
 | 8 | Offset, carrier substitution and blends on spline carriers | `crates/kmodel/src/{offset,resurface,blend}/**` |

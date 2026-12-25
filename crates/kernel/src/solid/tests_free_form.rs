@@ -529,13 +529,7 @@ declines!(
     view.mesh_body(MeshBodyRequest::new(o.body.clone(), MeshOptions::new(0.01))),
     crate::MeshRefusal::FaceUnresolved { .. }
 );
-declines!(
-    step_export_is_refused,
-    view,
-    o,
-    view.export_step(ExportStepRequest::new(vec![o.body.clone()])),
-    crate::StepExportRefusal::WriterRejected { .. }
-);
+
 declines!(
     bounds_are_refused,
     view,
@@ -572,6 +566,32 @@ fn the_embedding_check_is_undecided() {
     let request = BodyEmbeddingRequest::new(o.body.clone());
     let found = told(view.check_body_embedding(request));
     assert!(found.starts_with("Undecided"), "{found}");
+}
+
+/// The file is read back as the volume OpenCascade finds in it
+/// (`scripts/oracle/occt/step_spline_reference.py`: one valid solid,
+/// integrated on small pieces), which is that of the ellipse, `2.4 π`.
+#[test]
+fn step_export_reads_back() {
+    let mut o = oval();
+    let view = o.session.part(o.part.clone()).unwrap();
+    let outcome = view
+        .export_step(ExportStepRequest::new(vec![o.body.clone()]))
+        .unwrap()
+        .into_result()
+        .unwrap();
+    let text = outcome.written().expect("written").text().to_owned();
+    let other = o.session.create_part();
+    let outcome = o
+        .session
+        .edit_part(other.clone())
+        .unwrap()
+        .import_step(crate::ImportStepRequest::new(text.as_bytes()))
+        .unwrap()
+        .into_result()
+        .unwrap();
+    let body = outcome.imported().expect("imported").bodies()[0].clone();
+    near(volume(&o.session, &other, &body), 7.539822368615417);
 }
 
 /// Certified properties and distances need a body Full can prove valid.

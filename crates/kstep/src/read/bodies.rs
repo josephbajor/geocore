@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
 use kmodel::brep::Brep;
+use kmodel::check::{BrepCheckError, check_orientation};
+use kmodel::measure::face_terms;
 use kmodel::normalize::{NormalizeError, Normalized, normalize_traced};
 use kmodel::sew::SewError;
 
@@ -130,7 +132,7 @@ fn build<'m, 'a>(
     let mut builder = SolidBuilder::new(m, units.length, units.angle, tolerance);
     builder.reads_left = budget.reads;
     builder.points_left = budget.points;
-    let result = read(&mut builder);
+    let result = read(&mut builder).and_then(|()| builder.settle());
     budget.reads = builder.reads_left;
     budget.points = builder.points_left;
     match result {
@@ -174,7 +176,7 @@ fn stated(
                 builder.face_ids.get(origin).copied().unwrap_or(solid)
             };
             let ids: Vec<u64> = (0..normalized.brep.faces.len()).map(id).collect();
-            oriented(m, &normalized.brep, &ids)?;
+            oriented(m, at, &normalized.brep, &ids, tolerance)?;
             return Ok(body(normalized.brep, ids));
         }
         Err(error) => error,
@@ -189,14 +191,14 @@ fn stated(
     ) {
         return Err(error);
     }
-    let sheets = [Sheet {
+    let mut sheets = [Sheet {
         builder,
         motion: Rigid::IDENTITY,
     }];
     let Sewing {
         bodies: mut parts,
         note,
-    } = sewn(m, &sheets, at, rep, tolerance)?;
+    } = sewn(m, &mut sheets, at, rep, tolerance)?;
     notes.push(note);
     match (parts.pop(), parts.len()) {
         (Some(part), 0) => Ok(part),
@@ -236,11 +238,7 @@ fn connected(
             bounds: reversed,
         });
     }
-    let tolerances = Tolerances::with_linear(tolerance).map_err(|_| StepReadError::Units {
-        at,
-        reason: "tolerance is not finite",
-    })?;
-    let normalized = normalize_traced(&builder.brep, tolerances)
+    let normalized = normalize_traced(&builder.brep, tolerances(at, tolerance)?)
         .map_err(|error| StepReadError::Normalize { solid: at, error })?;
     for s in &normalized.brep.solids {
         for shell in core::iter::once(&s.outer).chain(&s.cavities) {
@@ -256,8 +254,33 @@ fn connected(
     Ok(normalized)
 }
 
+fn tolerances(at: At, linear: f64) -> Result<Tolerances, StepReadError> {
+    Tolerances::with_linear(linear).map_err(|_| StepReadError::Units {
+        at,
+        reason: "tolerance is not finite",
+    })
+}
+
 /// Refuse faces whose flags contradict their geometry.
-fn oriented(m: &Model<'_>, brep: &Brep, ids: &[u64]) -> Result<(), StepReadError> {
+fn oriented(
+    m: &Model<'_>,
+    solid: At,
+    brep: &Brep,
+    ids: &[u64],
+    tolerance: f64,
+) -> Result<(), StepReadError> {
+    if brep.has_splines() {
+        let tolerances = tolerances(solid, tolerance)?;
+        return check_orientation(brep, tolerances).map_err(|error| match error {
+            BrepCheckError::FaceAreaNotPositive(f) if f.0 < ids.len() => {
+                StepReadError::InconsistentOrientation {
+                    face: m.at(ids[f.0]),
+                    area: face_terms(brep, f.0).map_or(f64::NAN, |t| t.area),
+                }
+            }
+            error => StepReadError::NotOriented { solid, error },
+        });
+    }
     for (f, id) in brep.faces.iter().zip(ids) {
         let Some(area) = orient::face_area(brep, f) else {
             continue;
@@ -356,9 +379,9 @@ impl<'m, 'a> Pool<'m, 'a> {
         self.sheets.append(&mut other.sheets);
     }
 
-    fn sew(&self, m: &Model<'_>) -> Result<Sewing, StepReadError> {
+    fn sew(&mut self, m: &Model<'_>) -> Result<Sewing, StepReadError> {
         let at = m.at(self.first);
-        sewn(m, &self.sheets, at, self.rep, self.tolerance)
+        sewn(m, &mut self.sheets, at, self.rep, self.tolerance)
     }
 }
 
@@ -626,7 +649,7 @@ fn pool<'m, 'a>(
 /// Sew `sheets` into bodies.
 fn sewn(
     m: &Model<'_>,
-    sheets: &[Sheet<'_, '_>],
+    sheets: &mut [Sheet<'_, '_>],
     at: At,
     rep: Option<u64>,
     tolerance: f64,
@@ -656,8 +679,9 @@ fn sewn(
         brep,
         faces: faces.into_iter().map(|f| ids[f]).collect(),
     };
-    Ok(Sewing {
-        bodies: parts.into_iter().map(body).collect(),
-        note,
-    })
+    let bodies: Vec<Body> = parts.into_iter().map(body).collect();
+    for b in bodies.iter().filter(|b| b.brep.has_splines()) {
+        oriented(m, at, &b.brep, &b.faces, tolerance)?;
+    }
+    Ok(Sewing { bodies, note })
 }

@@ -2,8 +2,9 @@
 //! placements, `LINE`/`CIRCLE`/`ELLIPSE` and the curves of [`super::section`]
 //! (through `SURFACE_CURVE`, `SEAM_CURVE`, `INTERSECTION_CURVE`, and
 //! `TRIMMED_CURVE` wrappers), `PLANE`,
-//! `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, and
-//! `TOROIDAL_SURFACE`. Lengths are scaled to metres and plane angles to
+//! `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`,
+//! `TOROIDAL_SURFACE`, and through [`super::spline`] and [`super::swept`]
+//! B-spline and swept surfaces. Lengths are scaled to metres and plane angles to
 //! radians on the way in.
 //!
 //! Parameter conventions (ISO 10303-42 → `kgeom`): `CONICAL_SURFACE(position,
@@ -23,9 +24,12 @@ use kgeom::frame::Frame;
 use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{BrepCurve, BrepSurface};
+use kmodel::freeform::SplineSurface;
 
 use super::model::{Model, Rec};
 use super::section::{self, SectionCurve};
+use super::spline;
+use super::swept::{self, Swept};
 use crate::error::{At, StepReadError};
 
 /// Bound on wrapper chains (`SURFACE_CURVE` → `TRIMMED_CURVE` → ...).
@@ -35,7 +39,7 @@ pub(super) fn invalid(at: At, reason: &'static str) -> StepReadError {
     StepReadError::InvalidGeometry { at, reason }
 }
 
-fn unexpected(rec: &Rec<'_>, expected: &'static str) -> StepReadError {
+pub(super) fn unexpected(rec: &Rec<'_>, expected: &'static str) -> StepReadError {
     StepReadError::UnexpectedEntity {
         at: rec.at,
         entity: rec.name().to_owned(),
@@ -309,7 +313,17 @@ pub(crate) fn curve(
     }
 }
 
-/// Resolve a face geometry reference to a supported elementary surface.
+/// The geometry of a face as the file gives it.
+pub(crate) enum FileSurface {
+    /// An analytic carrier.
+    Exact(BrepSurface),
+    /// A B-spline surface in canonical form.
+    Spline(Box<SplineSurface>),
+    /// A swept surface, whose class and extent depend on its faces.
+    Swept(Box<Swept>),
+}
+
+/// Resolve a face geometry reference.
 /// `angle` is the file's plane-angle unit in radians (`None`: not
 /// interpretable).
 pub(crate) fn surface(
@@ -318,8 +332,47 @@ pub(crate) fn surface(
     scale: f64,
     angle: Option<f64>,
     from: At,
-) -> Result<BrepSurface, StepReadError> {
+) -> Result<FileSurface, StepReadError> {
+    if let Some(surface) = spline::complex_surface(m, id, scale, from)? {
+        return Ok(surface);
+    }
     let rec = m.simple(id, from)?;
+    if spline::SURFACES.contains(&rec.name()) {
+        return spline::surface(m, &rec, scale);
+    }
+    if swept::NAMES.contains(&rec.name()) {
+        return swept::read(m, &rec, scale).map(|s| FileSurface::Swept(Box::new(s)));
+    }
+    elementary(m, &rec, scale, angle).map(FileSurface::Exact)
+}
+
+/// `AXIS1_PLACEMENT`: a point and a unit direction (`+z` when omitted).
+pub(super) fn axis(
+    m: &Model<'_>,
+    id: u64,
+    scale: f64,
+    from: At,
+) -> Result<(Point3, Vec3), StepReadError> {
+    let rec = m.simple(id, from)?;
+    if rec.name() != "AXIS1_PLACEMENT" {
+        return Err(unexpected(&rec, "AXIS1_PLACEMENT"));
+    }
+    rec.arity(3)?;
+    let origin = point(m, rec.reference(1)?, scale, rec.at)?;
+    let z = match rec.opt_reference(2)? {
+        Some(d) => direction(m, d, rec.at)?,
+        None => Vec3::new(0.0, 0.0, 1.0),
+    };
+    let z = z.normalized();
+    Ok((origin, z.ok_or(invalid(rec.at, "axis has no direction"))?))
+}
+
+fn elementary(
+    m: &Model<'_>,
+    rec: &Rec<'_>,
+    scale: f64,
+    angle: Option<f64>,
+) -> Result<BrepSurface, StepReadError> {
     let length = |i: usize| -> Result<f64, StepReadError> {
         let r = rec.real(i)? * scale;
         if r.is_finite() && r > 0.0 {
@@ -353,7 +406,7 @@ pub(crate) fn surface(
             let (major, minor) = (length(2)?, length(3)?);
             if major <= minor {
                 // A spindle or horn torus: outside the neutral carrier class.
-                return Err(unsupported(&rec));
+                return Err(unsupported(rec));
             }
             Torus::new(frame, major, minor)
                 .map(BrepSurface::Torus)
@@ -376,7 +429,7 @@ pub(crate) fn surface(
                 .map(BrepSurface::Cylinder)
                 .map_err(|_| invalid(rec.at, "cylinder radius is not positive"))
         }
-        _ => Err(unsupported(&rec)),
+        _ => Err(unsupported(rec)),
     }
 }
 

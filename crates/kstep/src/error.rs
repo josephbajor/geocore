@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use kmodel::check::BrepCheckError;
+use kmodel::freeform::FreeformError;
 use kmodel::normalize::NormalizeError;
 use kmodel::sew::SewError;
 use kmodel::ssi::SsiError;
@@ -137,7 +139,7 @@ pub enum StepReadError {
         edge: At,
         /// The face instance name.
         face: u64,
-        /// Largest sampled distance in metres.
+        /// A distance in metres found between them.
         distance: f64,
     },
     /// An edge whose curve is given approximately (a B-spline, a polyline, a
@@ -150,6 +152,27 @@ pub enum StepReadError {
         entity: String,
         /// Why.
         error: RecoverError,
+    },
+    /// A spline curve or surface is outside the canonical class of the form
+    /// (degree, pieces, positive weights, one tangent everywhere, regular),
+    /// or a swept surface has no carrier.
+    Spline {
+        /// The curve or surface.
+        at: At,
+        /// Its entity name.
+        entity: String,
+        /// Why.
+        error: FreeformError,
+    },
+    /// An edge with a spline on it (its curve or a face's surface) was not
+    /// proven to lie on that face.
+    SplineEdge {
+        /// The edge.
+        edge: At,
+        /// The face instance name.
+        face: u64,
+        /// Why.
+        error: FreeformError,
     },
     /// An edge's topology disagrees with its geometry.
     InconsistentEdge {
@@ -165,6 +188,14 @@ pub enum StepReadError {
         face: At,
         /// Signed area in square metres.
         area: f64,
+    },
+    /// A solid with spline carriers does not bound a solid the right way
+    /// round, or that could not be decided.
+    NotOriented {
+        /// The solid.
+        solid: At,
+        /// Why (indices refer to the solid as read).
+        error: BrepCheckError,
     },
     /// The faces of one shell are not connected through shared edges: the
     /// shell bounds several pieces, or lists a closed face more than once.
@@ -270,10 +301,15 @@ impl fmt::Display for StepReadError {
                 entity,
                 error,
             } => write!(f, "{edge}: {entity}: {error}"),
+            Self::Spline { at, entity, error } => write!(f, "{at} {entity}: {error}"),
+            Self::SplineEdge { edge, face, error } => {
+                write!(f, "{edge}: not certified on face #{face}: {error}")
+            }
             Self::InconsistentEdge { edge, reason } => write!(f, "{edge}: {reason}"),
             Self::InconsistentOrientation { face, area } => {
                 write!(f, "{face}: face boundary encloses signed area {area:e} m^2")
             }
+            Self::NotOriented { solid, error } => write!(f, "{solid}: {error}"),
             Self::DisconnectedShell { solid, pieces } => {
                 write!(f, "{solid}: a shell is in {pieces} separate pieces")
             }
@@ -314,7 +350,7 @@ pub enum StepWriteError {
         /// The index.
         index: usize,
     },
-    /// A ring edge whose carrier is not a circle.
+    /// A ring edge whose carrier does not close.
     RingOnLine {
         /// The edge index.
         edge: usize,
@@ -345,6 +381,13 @@ pub enum StepWriteError {
         curve: usize,
         /// Why.
         error: SsiError,
+    },
+    /// The stretch of a closed spline that an edge covers is not a carrier.
+    SplineStretch {
+        /// Index of the edge as written (edges of the B-rep come first).
+        edge: usize,
+        /// Why.
+        error: FreeformError,
     },
     /// The product structure of a document is unusable.
     Document(DocumentError),
@@ -378,7 +421,9 @@ impl fmt::Display for StepWriteError {
             Self::UnsupportedCarrier { table, index } => {
                 write!(f, "unsupported carrier class at {table}[{index}]")
             }
-            Self::RingOnLine { edge } => write!(f, "ring edge {edge} is not on a circle"),
+            Self::RingOnLine { edge } => {
+                write!(f, "ring edge {edge} is on a curve that does not close")
+            }
             Self::EmptyLoop { face } => write!(f, "face {face} has an empty loop"),
             Self::EmptyFace { face } => write!(f, "face {face} has no loop"),
             Self::PeriodicFace { face, reason } => {
@@ -387,6 +432,7 @@ impl fmt::Display for StepWriteError {
             Self::CurveApproximation { curve, error } => {
                 write!(f, "curves[{curve}] as a B-spline: {error}")
             }
+            Self::SplineStretch { edge, error } => write!(f, "edge {edge}: {error}"),
             Self::Document(error) => write!(f, "{error}"),
             Self::SolidCount {
                 product,

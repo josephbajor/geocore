@@ -16,7 +16,7 @@
 use kcore::math;
 use kgeom::frame::Frame;
 use kgeom::vec::Point3;
-use kmodel::brep::BrepSurface;
+use kmodel::brep::{BrepCurve, BrepSurface, SplineTable};
 use kmodel::sew::{SewEdge, SewFace, SewUse};
 use ktopo::entity::Sense;
 
@@ -64,11 +64,13 @@ impl Chart {
     }
 }
 
-fn point(edge: &SewEdge, k: u32) -> Option<Point3> {
+fn point(splines: &SplineTable, edge: &SewEdge, k: u32) -> Option<Point3> {
     let s = f64::from(k) / f64::from(SAMPLES);
     match edge {
-        SewEdge::Arc { curve, range, .. } => Some(curve.eval(range.0 + (range.1 - range.0) * s)),
-        SewEdge::Ring { curve } => Some(curve.eval(curve.period()? * s)),
+        SewEdge::Arc { curve, range, .. } => {
+            eval(splines, curve, range.0 + (range.1 - range.0) * s)
+        }
+        SewEdge::Ring { curve } => eval(splines, curve, curve.period()? * s),
         SewEdge::Approximate { curve, .. } => {
             let at = s * curve.pieces() as f64;
             let piece = (at as usize).min(curve.pieces() - 1);
@@ -77,8 +79,15 @@ fn point(edge: &SewEdge, k: u32) -> Option<Point3> {
     }
 }
 
+fn eval(splines: &SplineTable, curve: &BrepCurve, t: f64) -> Option<Point3> {
+    match curve {
+        BrepCurve::Spline(handle) => Some(splines.curve(*handle)?.eval(t)),
+        curve => Some(curve.eval(t)),
+    }
+}
+
 /// Whether two uses of the loop run along one curve in opposite directions.
-fn has_seam(uses: &[SewUse], tolerance: f64) -> bool {
+fn has_seam(splines: &SplineTable, uses: &[SewUse], tolerance: f64) -> bool {
     let mut spans: Vec<[Point3; 3]> = Vec::with_capacity(uses.len());
     for u in uses {
         let ends = match u.sense {
@@ -86,7 +95,7 @@ fn has_seam(uses: &[SewUse], tolerance: f64) -> bool {
             Sense::Reversed => [SAMPLES, 0],
         };
         let [Some(a), Some(mid), Some(b)] =
-            [ends[0], SAMPLES / 2, ends[1]].map(|k| point(&u.edge, k))
+            [ends[0], SAMPLES / 2, ends[1]].map(|k| point(splines, &u.edge, k))
         else {
             return false;
         };
@@ -105,14 +114,14 @@ fn has_seam(uses: &[SewUse], tolerance: f64) -> bool {
 
 /// Signed area of a sphere or torus face with a seam; `None` when it has
 /// none or the area does not tell.
-pub(super) fn seamed_area(face: &SewFace, tolerance: f64) -> Option<f64> {
+pub(super) fn seamed_area(face: &SewFace, splines: &SplineTable, tolerance: f64) -> Option<f64> {
     let chart = Chart::of(&face.surface, tolerance)?;
-    if !face.loops.iter().any(|l| has_seam(l, tolerance)) {
+    if !face.loops.iter().any(|l| has_seam(splines, l, tolerance)) {
         return None;
     }
     let mut total = 0.0;
     for l in &face.loops {
-        total -= along(&chart, l)?;
+        total -= along(&chart, splines, l)?;
     }
     let sigma = match face.sense {
         Sense::Forward => 1.0,
@@ -124,7 +133,7 @@ pub(super) fn seamed_area(face: &SewFace, tolerance: f64) -> Option<f64> {
 }
 
 /// `∮ G(v) du` over a loop bounding a disc of the parameter plane.
-fn along(chart: &Chart, uses: &[SewUse]) -> Option<f64> {
+fn along(chart: &Chart, splines: &SplineTable, uses: &[SewUse]) -> Option<f64> {
     let lift = |x: f64, to: f64| x + TAU * ((to - x) / TAU).round();
     let mut sum = 0.0;
     let mut last: Option<(f64, f64)> = None;
@@ -136,7 +145,7 @@ fn along(chart: &Chart, uses: &[SewUse]) -> Option<f64> {
                 Sense::Forward => k,
                 Sense::Reversed => SAMPLES - k,
             };
-            let (at, v) = chart.at(point(&u.edge, k)?);
+            let (at, v) = chart.at(point(splines, &u.edge, k)?);
             let Some(at) = at else {
                 poles[usize::from(v > 0.0)] = true;
                 continue;
@@ -174,7 +183,6 @@ mod tests {
     use kgeom::curve::Circle;
     use kgeom::surface::{Sphere, Torus};
     use kgeom::vec::Vec3;
-    use kmodel::brep::BrepCurve;
 
     const V: fn(f64, f64, f64) -> Vec3 = Vec3::new;
 
@@ -197,6 +205,7 @@ mod tests {
     /// closed forms of their areas.
     #[test]
     fn seamed_faces_have_their_closed_form_areas() {
+        let none = SplineTable::default();
         let (x, y, z) = (V(1.0, 0.0, 0.0), V(0.0, 1.0, 0.0), V(0.0, 0.0, 1.0));
         let o = V(0.0, 0.0, 0.0);
         // The cap of a unit sphere above z = 1/2: area 2π(1 − 1/2).
@@ -219,14 +228,14 @@ mod tests {
                 loops: vec![uses],
             }
         };
-        let a = seamed_area(&cap(false), 1e-8).unwrap();
+        let a = seamed_area(&cap(false), &none, 1e-8).unwrap();
         assert!((a - PI).abs() < 1e-2, "{a}");
-        assert_eq!(seamed_area(&cap(true), 1e-8), Some(-a));
+        assert_eq!(seamed_area(&cap(true), &none, 1e-8), Some(-a));
         let turned = SewFace {
             sense: Sense::Reversed,
             ..cap(true)
         };
-        assert_eq!(seamed_area(&turned, 1e-8), Some(a));
+        assert_eq!(seamed_area(&turned, &none, 1e-8), Some(a));
         // A quarter of a torus: area (2πr)(2πR)/4.
         let (big, small) = (3.0, 1.0);
         let start = circle(x * big, -y, x, small);
@@ -242,11 +251,11 @@ mod tests {
                 arc(start, (0.0, TAU), Sense::Reversed),
             ]],
         };
-        let a = seamed_area(&bend, 1e-8).unwrap();
+        let a = seamed_area(&bend, &none, 1e-8).unwrap();
         assert!((a - PI * PI * big * small).abs() < 0.1, "{a}");
         // Without a seam the loops do not tell.
         let mut open = bend;
         open.loops[0].truncate(2);
-        assert_eq!(seamed_area(&open, 1e-8), None);
+        assert_eq!(seamed_area(&open, &none, 1e-8), None);
     }
 }

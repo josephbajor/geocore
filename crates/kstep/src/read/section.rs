@@ -57,12 +57,13 @@ pub(crate) enum SectionCurve {
 }
 
 /// The data a whole curve was made from.
+#[derive(Clone)]
 pub(crate) struct Poles {
     /// 0 for a polyline.
-    degree: usize,
-    knots: Vec<f64>,
-    points: Vec<Point3>,
-    weights: Option<Vec<f64>>,
+    pub degree: usize,
+    pub knots: Vec<f64>,
+    pub points: Vec<Point3>,
+    pub weights: Option<Vec<f64>>,
 }
 
 impl Poles {
@@ -105,11 +106,19 @@ impl SectionCurve {
 
     /// The curve, or its stretch between `ends` (in either order).
     pub fn between(&self, ends: [Point3; 2]) -> Result<Approximant, RecoverError> {
+        match self {
+            SectionCurve::Whole(whole, _) => Ok(whole.clone()),
+            _ => self.stretch(ends)?.curve(),
+        }
+    }
+
+    /// The data of [`Self::between`].
+    pub fn stretch(&self, ends: [Point3; 2]) -> Result<Poles, RecoverError> {
         // Homogeneous quadratics in `q`, given by their blossom: the control
         // points between `q₀` and `q₁` are its values at (q₀, q₀), (q₀, q₁)
         // and (q₁, q₁).
         let (frame, [q0, q1]) = match self {
-            SectionCurve::Whole(whole, _) => return Ok(whole.clone()),
+            SectionCurve::Whole(_, poles) => return Ok(poles.clone()),
             SectionCurve::Hyperbola(f, _, b) => {
                 // q = tanh(t/2).
                 let q = ends.map(|p| {
@@ -133,8 +142,12 @@ impl SectionCurve {
         let (lo, hi) = (q0.min(q1), q0.max(q1));
         let control = [blossom(lo, lo), blossom(lo, hi), blossom(hi, hi)];
         let poles = control.map(|[x, y, w]| frame.point_at(x / w, y / w, 0.0));
-        let weights = control.map(|c| c[2]);
-        Approximant::spline(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &poles, Some(&weights))
+        Ok(Poles {
+            degree: 2,
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            points: poles.to_vec(),
+            weights: Some(control.map(|c| c[2]).to_vec()),
+        })
     }
 }
 
@@ -184,7 +197,7 @@ pub(crate) fn curve(m: &Model<'_>, rec: &Rec<'_>, scale: f64) -> Result<FileCurv
                 return Ok(FileCurve::exact(BrepCurve::Line(line)));
             }
             let knots = if explicit {
-                knots(rec, 6, degree, poles.len())?
+                knots(rec, [6, 7], degree, poles.len())?
             } else {
                 implied_knots(rec, name, degree, poles.len())?
             };
@@ -215,7 +228,7 @@ pub(crate) fn complex_spline(
     let knots = match part("B_SPLINE_CURVE_WITH_KNOTS") {
         Some(rec) => {
             rec.arity(3)?;
-            knots(&rec, 0, degree, poles.len())?
+            knots(&rec, [0, 1], degree, poles.len())?
         }
         None => {
             let form = NAMES[1..4].iter().find(|n| inst.part(n).is_some());
@@ -257,7 +270,7 @@ fn spline(
     Ok(SectionCurve::Whole(checked(at, curve)?, poles))
 }
 
-fn degree(rec: &Rec<'_>, i: usize) -> Result<usize, StepReadError> {
+pub(super) fn degree(rec: &Rec<'_>, i: usize) -> Result<usize, StepReadError> {
     match rec.get(i)? {
         Param::Int(d) => usize::try_from(*d)
             .ok()
@@ -284,11 +297,16 @@ fn points(
         .collect()
 }
 
-/// The expanded knot vector from multiplicities (parameter `i`) and
-/// distinct knots (`i + 1`).
-fn knots(rec: &Rec<'_>, i: usize, degree: usize, poles: usize) -> Result<Vec<f64>, StepReadError> {
+/// The expanded knot vector from the parameters holding multiplicities and
+/// distinct knots.
+pub(super) fn knots(
+    rec: &Rec<'_>,
+    [i, j]: [usize; 2],
+    degree: usize,
+    poles: usize,
+) -> Result<Vec<f64>, StepReadError> {
     let bad = |why| Err(invalid(rec.at, why));
-    let (multiplicities, distinct) = (rec.reals(i)?, rec.reals(i + 1)?);
+    let (multiplicities, distinct) = (rec.reals(i)?, rec.reals(j)?);
     if multiplicities.len() != distinct.len() {
         return bad("knot and multiplicity counts disagree");
     }
@@ -312,7 +330,7 @@ fn knots(rec: &Rec<'_>, i: usize, degree: usize, poles: usize) -> Result<Vec<f64
 }
 
 /// The knots ISO 10303-42 prescribes for the forms that omit them.
-fn implied_knots(
+pub(super) fn implied_knots(
     rec: &Rec<'_>,
     name: &str,
     degree: usize,
@@ -324,11 +342,11 @@ fn implied_knots(
     let count = poles + degree + 1;
     let at = |k: usize| k as f64;
     Ok(match name {
-        "UNIFORM_CURVE" => (0..count).map(at).collect(),
-        "QUASI_UNIFORM_CURVE" => (0..count)
+        "UNIFORM_CURVE" | "UNIFORM_SURFACE" => (0..count).map(at).collect(),
+        "QUASI_UNIFORM_CURVE" | "QUASI_UNIFORM_SURFACE" => (0..count)
             .map(|k| at(k.clamp(degree, poles) - degree))
             .collect(),
-        "BEZIER_CURVE" => {
+        "BEZIER_CURVE" | "BEZIER_SURFACE" => {
             if !(poles - 1).is_multiple_of(degree) {
                 return Err(invalid(rec.at, "control points do not fill Bezier pieces"));
             }

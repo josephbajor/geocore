@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use kmodel::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, CurveIx,
-    EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
+    EdgeIx, EdgeSpan, EdgeUse, FaceIx, SplineTable, SurfaceIx, VertexIx,
 };
 use kmodel::sew::{SewEdge, SewError, SewFace, SewUse, Sewn, Side, sew, sides};
 
@@ -33,21 +33,32 @@ pub(super) struct Soup {
 /// Sew the faces of `sheets` within `tolerance`.
 pub(super) fn sewn(
     m: &Model<'_>,
-    sheets: &[Sheet<'_, '_>],
+    sheets: &mut [Sheet<'_, '_>],
     model: At,
     tolerance: f64,
 ) -> Result<Soup, StepReadError> {
     let mut soup = Vec::new();
     let mut ids = Vec::new();
-    for s in sheets {
-        soup.extend(faces(&s.builder, &s.motion)?);
+    let mut splines = SplineTable::default();
+    let on_spline = |s: &Sheet<'_, '_>| {
+        let mut surfaces = s.builder.brep.surfaces.iter();
+        surfaces.any(|s| matches!(s, BrepSurface::Spline(_)))
+    };
+    // No intersection defines the edges of a spline surface, so approximate
+    // edges next to one are given as the splines they are. Between analytic
+    // faces sewing replaces those by the exact curve all the same.
+    if sheets.iter().any(on_spline) {
+        sheets.iter_mut().for_each(|s| s.builder.keep_all());
+    }
+    for s in sheets.iter() {
+        soup.extend(faces(&s.builder, &s.motion, &mut splines)?);
         ids.extend(&s.builder.face_ids);
     }
     // What the seams tell goes before what the other faces say.
     let mut reversed = 0;
     let mut told = vec![false; soup.len()];
     for (face, told) in soup.iter_mut().zip(&mut told) {
-        if let Some(area) = region::seamed_area(face, tolerance) {
+        if let Some(area) = region::seamed_area(face, &splines, tolerance) {
             *told = true;
             if area < 0.0 {
                 reverse(&mut face.loops);
@@ -60,11 +71,11 @@ pub(super) fn sewn(
         error: Box::new(error),
         faces: ids.iter().map(|id| m.at(*id)).collect(),
     };
-    let suspects = against(&soup, &told, tolerance).map_err(refused)?;
+    let suspects = against(&soup, &splines, &told, tolerance).map_err(refused)?;
     for &f in &suspects {
         reverse(&mut soup[f].loops);
     }
-    let sewn = sew(&soup, tolerance).map_err(refused)?;
+    let sewn = sew(&soup, &splines, tolerance).map_err(refused)?;
     Ok(Soup {
         sewn,
         ids,
@@ -80,7 +91,12 @@ pub(super) fn sewn(
 /// hold left-handed (see [`super::repair`]). Where all other faces of a body
 /// agree about its sides, the face that does not is read that way; in a body
 /// of such faces only, the smaller part is.
-fn against(soup: &[SewFace], told: &[bool], tolerance: f64) -> Result<Vec<usize>, SewError> {
+fn against(
+    soup: &[SewFace],
+    splines: &SplineTable,
+    told: &[bool],
+    tolerance: f64,
+) -> Result<Vec<usize>, SewError> {
     let closed = |(f, told): (&SewFace, &bool)| {
         matches!(f.surface, BrepSurface::Sphere(_) | BrepSurface::Torus(_))
             && !f.loops.is_empty()
@@ -90,7 +106,7 @@ fn against(soup: &[SewFace], told: &[bool], tolerance: f64) -> Result<Vec<usize>
     if !closed.contains(&true) {
         return Ok(Vec::new());
     }
-    let sides = sides(soup, tolerance)?;
+    let sides = sides(soup, splines, tolerance)?;
     // Per body: faces by kind (open, closed carrier) and side.
     let mut count = vec![[[0usize; 2]; 2]; sides.len()];
     for (closed, s) in closed.iter().zip(&sides) {
@@ -118,8 +134,13 @@ fn reverse(loops: &mut [Vec<SewUse>]) {
     }
 }
 
-/// The faces of a raw form as values of their own, moved.
-fn faces(builder: &SolidBuilder<'_, '_>, motion: &Rigid) -> Result<Vec<SewFace>, StepReadError> {
+/// The faces of a raw form as values of their own, moved; their splines go to
+/// `splines`.
+fn faces(
+    builder: &SolidBuilder<'_, '_>,
+    motion: &Rigid,
+    splines: &mut SplineTable,
+) -> Result<Vec<SewFace>, StepReadError> {
     let moved;
     let raw = if *motion == Rigid::IDENTITY {
         &builder.brep
@@ -132,6 +153,25 @@ fn faces(builder: &SolidBuilder<'_, '_>, motion: &Rigid) -> Result<Vec<SewFace>,
         &moved
     };
     let waiting = builder.waiting();
+    let surfaces: Vec<BrepSurface> = raw
+        .surfaces
+        .iter()
+        .map(|s| match s {
+            BrepSurface::Spline(handle) => {
+                let held = raw.splines.surface(*handle);
+                held.map_or(*s, |held| splines.add_surface(Arc::clone(held)))
+            }
+            s => *s,
+        })
+        .collect();
+    let mut curves = raw.curves.clone();
+    for curve in &mut curves {
+        if let BrepCurve::Spline(handle) = *curve
+            && let Some(held) = raw.splines.curve(handle)
+        {
+            *curve = splines.add_curve(Arc::clone(held));
+        }
+    }
     let mut approximants = BTreeMap::new();
     let mut out = Vec::with_capacity(raw.faces.len());
     for f in &raw.faces {
@@ -179,7 +219,7 @@ fn faces(builder: &SolidBuilder<'_, '_>, motion: &Rigid) -> Result<Vec<SewFace>,
                 };
                 uses.push(SewUse {
                     edge: SewEdge::Arc {
-                        curve: Box::new(raw.curves[edge.curve.0]),
+                        curve: Box::new(curves[edge.curve.0]),
                         range: (lo, hi),
                         ends: turn(ends),
                     },
@@ -195,7 +235,7 @@ fn faces(builder: &SolidBuilder<'_, '_>, motion: &Rigid) -> Result<Vec<SewFace>,
             reverse(&mut loops);
         }
         out.push(SewFace {
-            surface: raw.surfaces[f.surface.0],
+            surface: surfaces[f.surface.0],
             sense: f.sense,
             loops,
         });
@@ -232,7 +272,13 @@ impl Tables {
         for f in &shell.faces {
             let face = &brep.faces[f.0];
             let surface = *self.surfaces.entry(face.surface.0).or_insert_with(|| {
-                self.out.surfaces.push(brep.surfaces[face.surface.0]);
+                let mut surface = brep.surfaces[face.surface.0];
+                if let BrepSurface::Spline(handle) = surface
+                    && let Some(shared) = brep.splines.surface(handle)
+                {
+                    surface = self.out.splines.add_surface(Arc::clone(shared));
+                }
+                self.out.surfaces.push(surface);
                 SurfaceIx(self.out.surfaces.len() - 1)
             });
             let mut loops = Vec::with_capacity(face.loops.len());
@@ -263,7 +309,12 @@ impl Tables {
         }
         let edge = &brep.edges[ix];
         let curve = *self.curves.entry(edge.curve.0).or_insert_with(|| {
-            let curve: BrepCurve = brep.curves[edge.curve.0];
+            let mut curve: BrepCurve = brep.curves[edge.curve.0];
+            if let BrepCurve::Spline(handle) = curve
+                && let Some(shared) = brep.splines.curve(handle)
+            {
+                curve = self.out.splines.add_curve(Arc::clone(shared));
+            }
             self.out.curves.push(curve);
             CurveIx(self.out.curves.len() - 1)
         });

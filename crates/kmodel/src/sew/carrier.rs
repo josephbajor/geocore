@@ -5,12 +5,15 @@ use std::rc::Rc;
 
 use kgeom::vec::Point3;
 
-use super::curve::{deviation, foot, foot_near, inside, tangent, wrap};
+use super::curve::{Curves, inside, wrap};
 use super::input::{Table, full_turn};
 use super::pair::Piece;
 use super::{SewEdge, SewError, UseAt};
 use crate::brep::{BrepCurve, BrepSurface};
 use crate::check::edge_on_surface;
+use crate::freeform::arc::Arc;
+use crate::freeform::form::Form;
+use crate::freeform::trace::trace;
 use crate::ssi::fiber::Quad;
 use crate::ssi::query::{nearest, refine};
 use crate::ssi::recover::{Ends, RecoverError, Recovered, recover};
@@ -115,7 +118,7 @@ impl<'a> Carriers<'a> {
                 }
                 crossing = true;
                 let curve = carrier(component);
-                let off = |c, p: &Piece| deviation(c, p.range, &curve);
+                let off = |c, p: &Piece| self.table.curves.deviation(c, p.range, &curve, tolerance);
                 let (Some(a), Some(b)) = (off(cp, p), off(cq, q)) else {
                     continue;
                 };
@@ -139,18 +142,46 @@ impl<'a> Carriers<'a> {
                 distance: self.measured(section, [p, q]),
             });
         }
-        // The surfaces do not fix the curve: keep the one given first.
-        for (surface, i) in surfaces.into_iter().zip(pair) {
-            let range = p.ends.map(|_| p.range);
-            if !edge_on_surface(cp, range, surface, tolerance) {
-                return Err(SewError::OffSurface {
-                    at: self.table.uses[p.of].at,
-                    face: self.table.face_of(&pieces[i]),
-                });
-            }
+        // The surfaces do not fix the curve: keep the first of the given
+        // ones that is on both.
+        let missed = |c: &BrepCurve, piece: &Piece| {
+            let on = |s: &&BrepSurface| self.on_surface(c, piece, s);
+            surfaces.iter().position(|s| !on(s))
+        };
+        let Some(first) = missed(cp, p) else {
+            let curves = self.table.curves;
+            let off = curves.deviation(cq, q.range, cp, tolerance);
+            return self.placed(pieces, pair, *cp, off.unwrap_or(tolerance));
+        };
+        if missed(cq, q).is_none() {
+            let curves = self.table.curves;
+            let off = curves.deviation(cp, p.range, cq, tolerance);
+            return self.placed(pieces, pair, *cq, off.unwrap_or(tolerance));
         }
-        let off = deviation(cq, q.range, cp).unwrap_or(tolerance);
-        self.placed(pieces, pair, *cp, off)
+        Err(SewError::OffSurface {
+            at: self.table.uses[p.of].at,
+            face: self.table.face_of(&pieces[pair[first]]),
+        })
+    }
+
+    /// Whether a piece is certified to lie within the tolerance of a surface.
+    fn on_surface(&self, curve: &BrepCurve, piece: &Piece, surface: &BrepSurface) -> bool {
+        let (splines, tolerance) = (self.table.splines, self.table.tolerance);
+        let aim = 1e-2 * tolerance;
+        let analytic = |s: &BrepSurface| !matches!(s, BrepSurface::Spline(_));
+        if !matches!(curve, BrepCurve::Spline(_)) && analytic(surface) {
+            let range = piece.ends.map(|_| piece.range);
+            return edge_on_surface(curve, range, surface, tolerance);
+        }
+        let distance = Arc::of(curve, splines).and_then(|arc| match surface {
+            BrepSurface::Spline(handle) => {
+                let surface = splines.surface(*handle)?;
+                let path = trace(surface, &arc, piece.range, tolerance, aim).ok()?;
+                Some(path.deviation)
+            }
+            surface => Form::of(surface)?.deviation(&arc, piece.range, aim),
+        });
+        distance.is_some_and(|d| d <= tolerance)
     }
 
     fn placed(
@@ -183,6 +214,7 @@ impl<'a> Carriers<'a> {
     /// Locate an exact piece on a carrier that it is certified to follow.
     fn place(&self, curve: &BrepCurve, piece: &Piece) -> Option<Place> {
         let own = self.table.exact(piece)?;
+        let curves = self.table.curves;
         let (lo, hi) = piece.range;
         let mid = 0.5 * (lo + hi);
         let (start, end) = if own == curve {
@@ -192,21 +224,21 @@ impl<'a> Carriers<'a> {
             // middle, each step starting where the last one ended.
             const STEPS: u32 = 24;
             let prep = k.prepare();
-            let from = nearest(&prep, own.eval(mid))?.0;
+            let from = nearest(&prep, curves.eval(own, mid))?.0;
             let follow = |to: f64| {
                 let (mut t, mut last) = (from, from);
                 for i in 1..=STEPS {
                     let s = mid + (to - mid) * f64::from(i) / f64::from(STEPS);
-                    (t, last) = (refine(&prep, own.eval(s), 2.0 * t - last), t);
+                    (t, last) = (refine(&prep, curves.eval(own, s), 2.0 * t - last), t);
                 }
                 t
             };
             (follow(lo), follow(hi))
         } else {
-            let at = foot(curve, own.eval(mid))?.0;
-            let along = tangent(own, mid).dot(tangent(curve, at)) > 0.0;
+            let at = curves.foot(curve, curves.eval(own, mid))?.0;
+            let along = curves.tangent(own, mid).dot(curves.tangent(curve, at)) > 0.0;
             let to = |s: f64, after: bool| {
-                let t = foot(curve, own.eval(s))?.0;
+                let t = curves.foot(curve, curves.eval(own, s))?.0;
                 Some(match curve.period() {
                     None => t,
                     Some(p) if after => wrap(t, at, p),
@@ -231,6 +263,7 @@ impl<'a> Carriers<'a> {
     pub fn recover(&mut self, pieces: &[Piece], pair: [usize; 2]) -> Result<Derived, SewError> {
         let uses = self.uses(pieces, pair);
         let fail = |error| SewError::EdgeCurve { uses, error };
+        let curves = self.table.curves;
         let tolerance = self.table.tolerance;
         let faces = pair.map(|i| self.table.face_of(&pieces[i]));
         let [a, b] = self.surfaces(pieces, pair);
@@ -253,7 +286,8 @@ impl<'a> Carriers<'a> {
         let apart = |distance| fail(RecoverError::OffIntersection { distance });
         let (curve, range) = match found {
             [Some(x), Some(y)] if x.carrier != y.carrier => {
-                let far = foot(&x.carrier, y.carrier.eval(0.5 * (y.range.0 + y.range.1)));
+                let middle = curves.eval(&y.carrier, 0.5 * (y.range.0 + y.range.1));
+                let far = curves.foot(&x.carrier, middle);
                 return Err(apart(far.map_or(f64::INFINITY, |f| f.1)));
             }
             [Some(x), _] | [_, Some(x)] => (x.carrier, x.range),
@@ -278,9 +312,11 @@ impl<'a> Carriers<'a> {
                         .table
                         .exact(piece)
                         .ok_or_else(|| apart(f64::INFINITY))?;
-                    let d = deviation(own, piece.range, &curve).unwrap_or(f64::INFINITY);
+                    let d = curves.deviation(own, piece.range, &curve, tolerance);
+                    let d = d.unwrap_or(f64::INFINITY);
                     if d > tolerance {
-                        let d = foot(&curve, own.eval(0.5 * (piece.range.0 + piece.range.1)));
+                        let middle = 0.5 * (piece.range.0 + piece.range.1);
+                        let d = curves.foot(&curve, curves.eval(own, middle));
                         return Err(apart(d.map_or(f64::INFINITY, |f| f.1)));
                     }
                     off = off.max(d);
@@ -318,7 +354,12 @@ impl<'a> Carriers<'a> {
             let curve = carrier(c);
             points
                 .iter()
-                .map(|p| foot(&curve, *p).map_or(f64::INFINITY, |f| f.1))
+                .map(|p| {
+                    self.table
+                        .curves
+                        .foot(&curve, *p)
+                        .map_or(f64::INFINITY, |f| f.1)
+                })
                 .fold(0.0, f64::max)
         };
         section
@@ -358,6 +399,6 @@ fn angle(surfaces: [&BrepSurface; 2], p: Point3) -> f64 {
 }
 
 /// Parameter of an edge's end on its carrier, near a known value.
-pub(super) fn settle(curve: &BrepCurve, p: Point3, near: f64) -> Option<f64> {
-    foot_near(curve, p, near)
+pub(super) fn settle(curves: Curves<'_>, curve: &BrepCurve, p: Point3, near: f64) -> Option<f64> {
+    curves.foot_near(curve, p, near)
 }

@@ -105,7 +105,7 @@ fn malformed_inputs_yield_specific_errors() {
         "#43 = ( BOUNDED_SURFACE() B_SPLINE_SURFACE(1,1,((#45,#45),(#45,#45)),.UNSPECIFIED.,.F.,.F.,.F.) GEOMETRIC_REPRESENTATION_ITEM() );",
     ));
     assert!(
-        matches!(&e, Err(StepReadError::Unsupported { entity, .. }) if entity.starts_with("BOUNDED_SURFACE+B_SPLINE_SURFACE")),
+        matches!(&e, Err(StepReadError::InvalidGeometry { at, reason }) if at.id == 43 && reason.contains("without knots")),
         "{e:?}"
     );
 
@@ -697,7 +697,7 @@ fn control_points_are_read_within_a_budget() {
     assert_eq!(
         read_step(text, &with(need - 1)),
         Err(StepReadError::LimitExceeded {
-            what: "control points of approximate edge curves",
+            what: "control points of B-splines and polylines",
             limit: need - 1
         })
     );

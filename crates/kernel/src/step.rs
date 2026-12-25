@@ -4,21 +4,53 @@
 //! file; import parses a file, verifies each solid against the file's own
 //! tolerance, lowers it into topology, and commits all solids atomically.
 //! The supported subset is the neutral form's: solids bounded by planes,
-//! cylinders, cones, spheres and tori along lines, circles and ellipses.
-//! Model coordinates are metres.
+//! cylinders, cones, spheres, tori and B-spline surfaces along lines,
+//! circles, ellipses, B-spline curves and intersection curves. Faces that
+//! share no edges are sewn. Model coordinates are metres.
+//!
+//! [`PartEdit::import_step`] puts every placed solid of a file into one part.
+//! [`Session::import_step_document`](crate::Session::import_step_document)
+//! keeps the file's structure: one part per product, and the products'
+//! placements, names and colours as a [`StepAssembly`], which
+//! [`Session::export_step_document`](crate::Session::export_step_document)
+//! writes again.
 
 use kcore::operation::OperationScope;
+use kcore::tolerance::Tolerances;
 use kgraph::EvalLimits;
+use kmodel::brep::Brep;
+use kmodel::check::BrepCheckError;
+use kmodel::embed::EmbedError;
+use kmodel::freeform::FreeformError;
+use kmodel::normalize::NormalizeError;
+use kmodel::sew::SewError;
 use kmodel::ssi::{SsiError, recover::RecoverError};
-use kstep::{LengthUnit, ReadOptions, StepNote, StepReadError, WriteOptions};
+use kstep::{LengthUnit, ReadOptions, StepNote, StepReadError, StepWriteError, WriteOptions};
 
-use crate::BodyId;
 use crate::error::Result;
 use crate::lower::Lowered;
 use crate::operation::{
     BodyCheckReport, ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
 };
 use crate::session::{Part, PartEdit};
+use crate::{BodyId, FaceId};
+
+mod assembly;
+mod document;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_document;
+#[cfg(test)]
+mod tests_spline;
+
+pub use assembly::{
+    StepAssembly, StepAssemblyFault, StepBody, StepColour, StepComponent, StepInstance, StepProduct,
+};
+pub use document::{
+    ExportStepDocumentRequest, ImportStepDocumentRequest, ImportStepDocumentResult,
+    StepDocumentImportOutcome,
+};
 
 /// Length unit declared by an exported STEP file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,11 +151,22 @@ impl ExportStepResult {
 pub enum StepExportRefusal {
     /// The request names no body.
     NoBodies,
-    /// A body is not a solid bounded by planes, cylinders, cones, spheres and
-    /// tori with line, circle and ellipse edges.
+    /// A body is not a solid of the supported subset.
     OutsideDomain {
         /// Offending body.
         body: BodyId,
+    },
+    /// The products of a [`StepAssembly`] do not form a tree of instances.
+    InvalidAssembly {
+        /// What is wrong.
+        fault: StepAssemblyFault,
+    },
+    /// A face given a colour is not a face of the body it is listed with.
+    ForeignFace {
+        /// The body.
+        body: BodyId,
+        /// The face.
+        face: FaceId,
     },
     /// The writer rejected the assembled boundary description.
     WriterRejected {
@@ -142,7 +185,26 @@ pub enum StepExportOutcome {
     Refused(StepExportRefusal),
 }
 
+fn write_options(unit: StepLengthUnit) -> WriteOptions {
+    WriteOptions {
+        length_unit: match unit {
+            StepLengthUnit::Metre => LengthUnit::Metre,
+            StepLengthUnit::Millimetre => LengthUnit::Millimetre,
+        },
+        ..WriteOptions::default()
+    }
+}
+
 impl StepExportOutcome {
+    fn of(written: core::result::Result<String, StepWriteError>) -> Self {
+        match written {
+            Ok(text) => Self::Written(ExportStepResult { text }),
+            Err(error) => Self::Refused(StepExportRefusal::WriterRejected {
+                detail: error.to_string(),
+            }),
+        }
+    }
+
     /// Written file, absent after a refusal.
     pub const fn written(&self) -> Option<&ExportStepResult> {
         match self {
@@ -212,14 +274,124 @@ impl StepIgnoredEntity {
     }
 }
 
+/// Something the reader did to the model, or left out, that a client may want
+/// to show. Entities of the file are named by their instance number (`#42`
+/// is 42).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum StepImportNote {
+    /// Faces without common edges were sewn into solids.
+    Sewn {
+        /// The surface model or solid they come from.
+        entity: u64,
+        /// Number of faces.
+        faces: usize,
+        /// Number of solids they form.
+        solids: usize,
+        /// Faces turned over to agree with the others.
+        flipped: usize,
+        /// Bound in metres on the distance of the file's edge curves from
+        /// the edges of the solids.
+        deviation: f64,
+    },
+    /// Loose faces beside the solids of the file do not close and were left
+    /// out.
+    NotSewn {
+        /// The surface model they come from.
+        entity: u64,
+        /// Reader diagnostic naming the first gap.
+        detail: String,
+    },
+    /// A solid outside any representation context was read in metres.
+    AssumedMetres {
+        /// The solid.
+        entity: u64,
+    },
+    /// Face bounds that contradicted the sharing of edges were reversed.
+    ReversedBounds {
+        /// The solid.
+        entity: u64,
+        /// Number of bounds.
+        bounds: usize,
+    },
+    /// A colour in the file belongs to no imported solid or face, or is not
+    /// stated as red, green and blue.
+    IgnoredColour {
+        /// The styled item.
+        entity: u64,
+    },
+    /// The faces of a committed body could not be told apart by the file's,
+    /// so its face colours were left out.
+    UnplacedFaceColours {
+        /// The body.
+        body: BodyId,
+        /// Number of coloured faces.
+        faces: usize,
+    },
+}
+
+/// What the reader says about a file, in the facade's terms.
+#[derive(Debug, Default)]
+struct Notes {
+    schema: Vec<String>,
+    ignored: Vec<StepIgnoredEntity>,
+    notes: Vec<StepImportNote>,
+}
+
+impl Notes {
+    fn of(read: Vec<StepNote>) -> Self {
+        let mut out = Self::default();
+        for note in read {
+            let note = match note {
+                StepNote::Schema(names) => {
+                    out.schema = names;
+                    continue;
+                }
+                StepNote::IgnoredEntities { entity, count } => {
+                    let name = entity;
+                    out.ignored.push(StepIgnoredEntity { name, count });
+                    continue;
+                }
+                StepNote::Sewn {
+                    model,
+                    faces,
+                    solids,
+                    flipped,
+                    deviation,
+                    ..
+                } => StepImportNote::Sewn {
+                    entity: model,
+                    faces,
+                    solids,
+                    flipped,
+                    deviation,
+                },
+                StepNote::NotSewn { model, error } => StepImportNote::NotSewn {
+                    entity: model,
+                    detail: error.to_string(),
+                },
+                StepNote::AssumedUnits { solid } => StepImportNote::AssumedMetres { entity: solid },
+                StepNote::ReversedBounds { solid, bounds } => StepImportNote::ReversedBounds {
+                    entity: solid,
+                    bounds,
+                },
+                StepNote::IgnoredColour { item } => StepImportNote::IgnoredColour { entity: item },
+                // Every placement is a body or an instance of the result.
+                _ => continue,
+            };
+            out.notes.push(note);
+        }
+        out
+    }
+}
+
 /// Atomically committed STEP solids with their validation evidence.
 #[derive(Debug)]
 pub struct ImportStepResult {
     bodies: Vec<BodyId>,
     journal: ChangeJournal,
     reports: Vec<BodyCheckReport>,
-    schema: Vec<String>,
-    ignored: Vec<StepIgnoredEntity>,
+    file: Box<Notes>,
 }
 
 impl ImportStepResult {
@@ -242,13 +414,18 @@ impl ImportStepResult {
 
     /// Schema identifiers the file declares.
     pub fn schema(&self) -> &[String] {
-        &self.schema
+        &self.file.schema
     }
 
     /// Entity classes in the file that no solid needed (product structure,
     /// presentation, parameter-space data).
     pub fn ignored(&self) -> &[StepIgnoredEntity] {
-        &self.ignored
+        &self.file.ignored
+    }
+
+    /// What the reader repaired, assumed or left out, in file order.
+    pub fn notes(&self) -> &[StepImportNote] {
+        &self.file.notes
     }
 }
 
@@ -261,10 +438,10 @@ pub enum StepImportRefusal {
         /// Reader diagnostic naming the instance and line.
         detail: String,
     },
-    /// A solid uses an entity class outside planes, cylinders, cones,
-    /// spheres, tori, lines, circles, ellipses and curves along the
-    /// intersection of an edge's two surfaces, has an edge whose surfaces'
-    /// intersection could not be decided, or reaches a cone's apex.
+    /// The file may be right, but the kernel does not hold its solids: an
+    /// entity class outside the supported subset, a spline of too high a
+    /// degree or with a crease, an edge whose place on its surfaces could not
+    /// be decided, a cone's apex, or faces that do not close.
     OutsideDomain {
         /// Reader diagnostic naming the instance and line.
         detail: String,
@@ -309,39 +486,15 @@ impl StepImportRefusal {
         let detail = error.to_string();
         match error {
             StepReadError::NoSolids => Self::NoSolids,
-            // A sound model the neutral form does not hold, not a broken one.
-            StepReadError::Unsupported { .. }
-            | StepReadError::Normalize {
-                error:
-                    kmodel::normalize::NormalizeError::ConeApex { .. }
-                    | kmodel::normalize::NormalizeError::CarrierClass { .. },
-                ..
-            }
-            // The intersection of the edge's two surfaces is not available
-            // or could not be decided; the file may well be right.
-            | StepReadError::EdgeCurve {
-                error:
-                    RecoverError::Undecided(_)
-                    | RecoverError::Section(
-                        SsiError::NotSupported { .. }
-                        | SsiError::Coincident
-                        | SsiError::Ambiguous { .. }
-                        | SsiError::Limit(_),
-                    ),
-                ..
-            } => Self::OutsideDomain { detail },
-            // Faces that do not close are a surface, not a broken solid.
-            StepReadError::Sewing { error, .. }
-                if matches!(**error, kmodel::sew::SewError::Free(_)) =>
-            {
-                Self::OutsideDomain { detail }
-            }
+            error if outside(error) => Self::OutsideDomain { detail },
             StepReadError::Sewing { .. }
             | StepReadError::InvalidGeometry { .. }
             | StepReadError::VertexOffCurve { .. }
             | StepReadError::CurveOffSurface { .. }
-            // The curve does not follow the surfaces, or misses its ends.
             | StepReadError::EdgeCurve { .. }
+            | StepReadError::Spline { .. }
+            | StepReadError::SplineEdge { .. }
+            | StepReadError::NotOriented { .. }
             | StepReadError::InconsistentEdge { .. }
             | StepReadError::InconsistentOrientation { .. }
             | StepReadError::DisconnectedShell { .. }
@@ -354,6 +507,52 @@ impl StepImportRefusal {
             }
             _ => Self::MalformedFile { detail },
         }
+    }
+}
+
+/// Whether the reader refused a model that may well be right: a class the
+/// neutral form does not hold, or a question left undecided.
+fn outside(error: &StepReadError) -> bool {
+    let curve = |e: &RecoverError| {
+        matches!(
+            e,
+            RecoverError::Undecided(_)
+                | RecoverError::Section(
+                    SsiError::NotSupported { .. }
+                        | SsiError::Coincident
+                        | SsiError::Ambiguous { .. }
+                        | SsiError::Limit(_),
+                )
+        )
+    };
+    let check = |e: &BrepCheckError| matches!(e, BrepCheckError::FaceNotMeasurable(_));
+    let normal = |e: &NormalizeError| {
+        matches!(
+            e,
+            NormalizeError::ConeApex { .. } | NormalizeError::CarrierClass { .. }
+        )
+    };
+    match error {
+        StepReadError::Unsupported { .. } => true,
+        StepReadError::Normalize { error, .. } => normal(error),
+        StepReadError::EdgeCurve { error, .. } => curve(error),
+        // Only curves certified away from their surfaces are wrong.
+        StepReadError::SplineEdge { error, .. } => !matches!(
+            error,
+            FreeformError::Apart { .. } | FreeformError::Invalid(_)
+        ),
+        // Splines the canonical form does not take, sound or not.
+        StepReadError::Spline { .. } => true,
+        StepReadError::NotOriented { error, .. } => check(error),
+        StepReadError::Sewing { error, .. } => match &**error {
+            // Faces that do not close are a surface, not a broken solid.
+            SewError::Free(_) | SewError::Nesting { .. } => true,
+            SewError::Form { error, .. } => check(error),
+            SewError::Embedding { error, .. } => matches!(**error, EmbedError::Indeterminate(_)),
+            SewError::EdgeCurve { error, .. } => curve(error),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -410,7 +609,7 @@ impl Part<'_> {
             if bodies.is_empty() {
                 return Ok(StepExportOutcome::Refused(StepExportRefusal::NoBodies));
             }
-            let mut all = kmodel::brep::Brep::default();
+            let mut all = Brep::default();
             for body in bodies {
                 match kmodel::extract::extract_solid(&self.state.store, body.raw()) {
                     Ok(brep) => all.append(&brep),
@@ -422,19 +621,10 @@ impl Part<'_> {
                 }
             }
             let options = WriteOptions {
-                length_unit: match unit {
-                    StepLengthUnit::Metre => LengthUnit::Metre,
-                    StepLengthUnit::Millimetre => LengthUnit::Millimetre,
-                },
                 product_name,
-                ..WriteOptions::default()
+                ..write_options(unit)
             };
-            Ok(match kstep::write_step(&all, &options) {
-                Ok(text) => StepExportOutcome::Written(ExportStepResult { text }),
-                Err(error) => StepExportOutcome::Refused(StepExportRefusal::WriterRejected {
-                    detail: error.to_string(),
-                }),
-            })
+            Ok(StepExportOutcome::of(kstep::write_step(&all, &options)))
         })();
         Ok(scope.finish_typed(result))
     }
@@ -462,629 +652,73 @@ impl PartEdit<'_> {
             .with_family_budget_defaults(defaults);
         EvalLimits::from_budget_plan(&context.effective_budget())?;
         let mut scope = OperationScope::new(&context);
-        let part = self.id.clone();
         let result = (|| -> Result<StepImportOutcome> {
             let refused = |refusal| Ok(StepImportOutcome::Refused(refusal));
             let import = match kstep::read_step_bytes(bytes, &ReadOptions::default()) {
                 Ok(import) => import,
                 Err(error) => return refused(StepImportRefusal::from_reader(&error)),
             };
-            let solids: Vec<&kmodel::brep::Brep> =
-                import.solids.iter().map(|solid| &solid.brep).collect();
-            let lowered = crate::lower::commit_lowered(self, &solids, tolerances, &mut scope)?;
-            let adapt = |checks: &[ktopo::transaction::FullBodyCheck]| {
-                checks
-                    .iter()
-                    .map(|check| adapt_transaction_check(&part, check))
-                    .collect::<Vec<_>>()
+            let solids: Vec<&Brep> = import.solids.iter().map(|solid| &solid.brep).collect();
+            let committed = match commit(self, &solids, 0, tolerances, &mut scope)? {
+                Ok(committed) => committed,
+                Err(refusal) => return refused(refusal),
             };
-            let (raw_bodies, journal, reports) = match lowered {
-                Lowered::Committed {
-                    bodies,
-                    journal,
-                    checks,
-                } => (bodies, journal, adapt(&checks)),
-                Lowered::LoweringRejected(solid) => {
-                    return refused(StepImportRefusal::LoweringRejected { solid });
-                }
-                Lowered::FastFaults(fault_count) => {
-                    return refused(StepImportRefusal::CandidateTopologyInvalid { fault_count });
-                }
-                Lowered::FullFaults(checks) => {
-                    return refused(StepImportRefusal::FullValidationRejected {
-                        reports: adapt(&checks),
-                    });
-                }
-            };
-            let mut schema = Vec::new();
-            let mut ignored = Vec::new();
-            for note in import.notes {
-                match note {
-                    StepNote::Schema(names) => schema = names,
-                    StepNote::IgnoredEntities { entity, count } => {
-                        ignored.push(StepIgnoredEntity {
-                            name: entity,
-                            count,
-                        });
-                    }
-                    _ => {}
-                }
-            }
             Ok(StepImportOutcome::Imported(ImportStepResult {
-                bodies: raw_bodies
-                    .into_iter()
-                    .map(|body| BodyId::new(part.clone(), body))
-                    .collect(),
-                journal: ChangeJournal::from_raw(part.clone(), journal),
-                reports,
-                schema,
-                ignored,
+                bodies: committed.bodies,
+                journal: committed.journal,
+                reports: committed.reports,
+                file: Box::new(Notes::of(import.notes)),
             }))
         })();
         Ok(scope.finish_typed(result))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        BlockRequest, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanResult,
-        BooleanStrategy, CylinderRequest, Frame, Kernel, MeasureBodyRequest, PartId, Point3,
-        Session, Vec3,
-    };
+/// Solids committed to one part.
+struct Committed {
+    bodies: Vec<BodyId>,
+    journal: ChangeJournal,
+    reports: Vec<BodyCheckReport>,
+}
 
-    fn measures(session: &Session, part: &PartId, bodies: &[BodyId]) -> Vec<(f64, f64, Point3)> {
-        let part = session.part(part.clone()).unwrap();
-        bodies
+/// Commit `solids`, the first of which is the `first`-th of the file, to the
+/// part atomically.
+fn commit(
+    edit: &mut PartEdit<'_>,
+    solids: &[&Brep],
+    first: usize,
+    tolerances: Tolerances,
+    scope: &mut OperationScope<'_, '_>,
+) -> Result<core::result::Result<Committed, StepImportRefusal>> {
+    let part = edit.id.clone();
+    let adapt = |checks: &[ktopo::transaction::FullBodyCheck]| {
+        checks
             .iter()
-            .map(|body| {
-                let outcome = part
-                    .measure_body(MeasureBodyRequest::new(body.clone()))
-                    .unwrap()
-                    .into_result()
-                    .unwrap();
-                let measure = outcome.measure().expect("measured");
-                (
-                    measure.volume(),
-                    measure.surface_area(),
-                    measure.centroid().unwrap(),
-                )
-            })
-            .collect()
-    }
-
-    fn import(session: &mut Session, part: &PartId, bytes: &[u8]) -> StepImportOutcome {
-        session
-            .edit_part(part.clone())
-            .unwrap()
-            .import_step(ImportStepRequest::new(bytes))
-            .unwrap()
-            .into_result()
-            .unwrap()
-    }
-
-    fn close(actual: f64, expected: f64) -> bool {
-        (actual - expected).abs() <= 1e-9 * expected.abs()
-    }
-
-    /// A block, a cylinder, and a tube in one part.
-    fn sample_part(session: &mut Session) -> (PartId, Vec<BodyId>) {
-        let part = session.create_part();
-        let frame = |x: f64| {
-            Frame::new(
-                Point3::new(x, 0.02, -0.01),
-                Vec3::new(0.0, 0.0, 1.0),
-                Vec3::new(1.0, 0.0, 0.0),
-            )
-            .unwrap()
-        };
-        let mut edit = session.edit_part(part.clone()).unwrap();
-        let block = edit
-            .create_block(BlockRequest::new(frame(0.0), [0.04, 0.03, 0.02]))
-            .unwrap()
-            .into_result()
-            .unwrap()
-            .body();
-        let cylinder = edit
-            .create_cylinder(CylinderRequest::new(frame(0.1), 0.015, 0.05))
-            .unwrap()
-            .into_result()
-            .unwrap()
-            .body();
-        let shaft = edit
-            .create_cylinder(CylinderRequest::new(frame(0.2), 0.02, 0.04))
-            .unwrap()
-            .into_result()
-            .unwrap()
-            .body();
-        let bore = edit
-            .create_cylinder(CylinderRequest::new(frame(0.2), 0.01, 0.04))
-            .unwrap()
-            .into_result()
-            .unwrap()
-            .body();
-        let outcome = edit
-            .boolean_bodies(
-                BooleanBodiesRequest::new(BooleanOperation::Subtract, shaft, bore)
-                    .with_strategy(BooleanStrategy::General),
-            )
-            .unwrap()
-            .into_result()
-            .unwrap();
-        let BooleanOutcome::Success(BooleanResult::Created(created)) = outcome else {
-            panic!("tube was not created: {outcome:?}");
-        };
-        let tube = created.bodies()[0].clone();
-        (part, vec![block, cylinder, tube])
-    }
-
-    #[test]
-    fn exported_bodies_reimport_with_the_same_measures_in_both_units() {
-        let mut session = Kernel::new().create_session();
-        let (source, bodies) = sample_part(&mut session);
-        let expected = measures(&session, &source, &bodies);
-        let mut texts = Vec::new();
-        for unit in [StepLengthUnit::Metre, StepLengthUnit::Millimetre] {
-            let outcome = session
-                .part(source.clone())
-                .unwrap()
-                .export_step(
-                    ExportStepRequest::new(bodies.clone())
-                        .with_unit(unit)
-                        .with_product_name("sample"),
-                )
-                .unwrap()
-                .into_result()
-                .unwrap();
-            let text = outcome.written().expect("written").text().to_owned();
-            assert!(text.starts_with("ISO-10303-21;"));
-            assert!(text.contains("'sample'"));
-
-            let target = session.create_part();
-            let outcome = import(&mut session, &target, text.as_bytes());
-            let imported = outcome.imported().unwrap_or_else(|| {
-                panic!("import refused: {:?}", outcome.refusal());
-            });
-            assert_eq!(imported.bodies().len(), bodies.len());
-            assert_eq!(imported.reports().len(), bodies.len());
-            assert!(
-                imported
-                    .schema()
-                    .iter()
-                    .any(|name| name.contains("AUTOMOTIVE_DESIGN"))
-            );
-            let actual = measures(&session, &target, imported.bodies());
-            for ((volume, area, centroid), (v, a, c)) in actual.iter().zip(&expected) {
-                assert!(close(*volume, *v), "{volume} vs {v}");
-                assert!(close(*area, *a), "{area} vs {a}");
-                assert!((*centroid - *c).norm() <= 1e-10, "{centroid:?} vs {c:?}");
-            }
-            texts.push(text);
+            .map(|check| adapt_transaction_check(&part, check))
+            .collect::<Vec<_>>()
+    };
+    let lowered = crate::lower::commit_lowered(edit, solids, tolerances, scope)?;
+    Ok(match lowered {
+        Lowered::Committed {
+            bodies,
+            journal,
+            checks,
+        } => Ok(Committed {
+            bodies: bodies
+                .into_iter()
+                .map(|body| BodyId::new(part.clone(), body))
+                .collect(),
+            journal: ChangeJournal::from_raw(part.clone(), journal),
+            reports: adapt(&checks),
+        }),
+        Lowered::LoweringRejected(solid) => Err(StepImportRefusal::LoweringRejected {
+            solid: first + solid,
+        }),
+        Lowered::FastFaults(fault_count) => {
+            Err(StepImportRefusal::CandidateTopologyInvalid { fault_count })
         }
-        // The two files differ only by their declared unit and scale.
-        assert_ne!(texts[0], texts[1]);
-        // Export is deterministic.
-        let again = session
-            .part(source)
-            .unwrap()
-            .export_step(ExportStepRequest::new(bodies).with_product_name("sample"))
-            .unwrap()
-            .into_result()
-            .unwrap();
-        assert_eq!(again.written().unwrap().text(), texts[0]);
-    }
-
-    /// A block with every edge rounded, a plate with rounded corners, a tray
-    /// (a box shelled through its top), a box with a closed cavity, a swept
-    /// pipe elbow and its mirror image: closed-form volumes, and equal
-    /// measures after export and re-import.
-    #[test]
-    fn bodies_of_every_modeling_class_export_and_reimport() {
-        use crate::{
-            BlendEdgesRequest, EdgeBlendShape, EdgeId, FaceId, MirrorBodyRequest, PlanarRegion,
-            Point2, ShellBodyRequest, SweepPathSegment, SweepRegionRequest,
-        };
-        const PI: f64 = core::f64::consts::PI;
-        let frame = Frame::new(
-            Point3::new(0.3, -1.2, 2.5),
-            Vec3::new(0.36, 0.48, 0.8),
-            Vec3::new(0.8, -0.6, 0.0),
-        )
-        .unwrap();
-        let mut session = Kernel::new().create_session();
-        let part = session.create_part();
-        let (x, y, z) = (4.0, 3.0, 2.0);
-        let block = |session: &mut Session, frame: Frame| {
-            let mut edit = session.edit_part(part.clone()).unwrap();
-            let request = BlockRequest::new(frame, [x, y, z]);
-            let made = edit.create_block(request).unwrap().into_result().unwrap();
-            made.body()
-        };
-        let edges = |session: &Session, body: &BodyId, upright: bool| -> Vec<EdgeId> {
-            let part = session.part(part.clone()).unwrap();
-            let height = |vertex| {
-                let point = part.vertex(vertex).unwrap().position().unwrap();
-                frame.to_local(point).z
-            };
-            let view = part.body(body.clone()).unwrap();
-            let all = view.edges().unwrap();
-            all.into_iter()
-                .filter(|edge| {
-                    let ends = part.edge(edge.clone()).unwrap().vertices();
-                    let ends: Vec<f64> = ends.into_iter().flatten().map(height).collect();
-                    !upright || (ends[0] - ends[1]).abs() > 1.0
-                })
-                .collect()
-        };
-        let fillet = |session: &mut Session, body: BodyId, edges, radius| {
-            let request = BlendEdgesRequest::new(body, edges, EdgeBlendShape::Fillet { radius });
-            let mut edit = session.edit_part(part.clone()).unwrap();
-            let outcome = edit.blend_edges(request).unwrap().into_result().unwrap();
-            outcome.body().unwrap_or_else(|| panic!("{outcome:?}"))
-        };
-        let mut bodies = Vec::new();
-
-        // The rounded block is a box grown by a ball.
-        let r = 0.4;
-        let body = block(&mut session, Frame::world());
-        let all = edges(&session, &body, false);
-        assert_eq!(all.len(), 12);
-        let (a, b, c) = (x - 2.0 * r, y - 2.0 * r, z - 2.0 * r);
-        let volume = a * b * c
-            + 2.0 * r * (a * b + b * c + c * a)
-            + PI * r * r * (a + b + c)
-            + 4.0 * PI * r * r * r / 3.0;
-        bodies.push((fillet(&mut session, body, all, r), volume));
-
-        let body = block(&mut session, frame);
-        let upright = edges(&session, &body, true);
-        assert_eq!(upright.len(), 4);
-        let volume = (x * y - (4.0 - PI) * r * r) * z;
-        bodies.push((fillet(&mut session, body, upright, r), volume));
-
-        let wall = 0.25;
-        for open_top in [true, false] {
-            let body = block(&mut session, frame);
-            let open: Vec<FaceId> = {
-                let view = session.part(part.clone()).unwrap();
-                let solid = view.body(body.clone()).unwrap();
-                let faces = solid.faces().unwrap();
-                let top = |face: &FaceId| {
-                    let surface = view.face(face.clone()).unwrap().surface();
-                    let Some(crate::AnalyticSurface::Plane { frame: plane }) =
-                        view.surface(surface).unwrap().analytic()
-                    else {
-                        return false;
-                    };
-                    // Any point of the top face's plane is at height z / 2.
-                    plane.z().cross(frame.z()).norm() < 1e-9
-                        && frame.to_local(plane.origin()).z > 0.0
-                };
-                faces.into_iter().filter(|f| open_top && top(f)).collect()
-            };
-            assert_eq!(open.len(), usize::from(open_top));
-            let depth = if open_top { z - wall } else { z - 2.0 * wall };
-            let volume = x * y * z - (x - 2.0 * wall) * (y - 2.0 * wall) * depth;
-            let mut edit = session.edit_part(part.clone()).unwrap();
-            let outcome = edit
-                .shell_body(ShellBodyRequest::new(body, open, wall))
-                .unwrap()
-                .into_result()
-                .unwrap();
-            let crate::ShellOutcome::Created(created) = outcome else {
-                panic!("{outcome:?}");
-            };
-            bodies.push((created.bodies()[0].clone(), volume));
-        }
-
-        let (outer, inner) = (0.4, 0.25);
-        let centre = Point2::new(0.0, 0.0);
-        let pipe = PlanarRegion::circle(centre, outer).with_circle_hole(centre, inner);
-        let path = vec![
-            SweepPathSegment::Line { length: 1.0 },
-            SweepPathSegment::Arc {
-                radius: 1.0,
-                angle: 0.5 * PI,
-                toward: Point2::new(0.0, 1.0),
-            },
-            SweepPathSegment::Line { length: 0.6 },
-        ];
-        let volume = PI * (outer * outer - inner * inner) * (1.6 + 0.5 * PI);
-        let mut edit = session.edit_part(part.clone()).unwrap();
-        let outcome = edit
-            .sweep_region(SweepRegionRequest::new(frame, pipe, path))
-            .unwrap()
-            .into_result()
-            .unwrap();
-        let elbow = outcome.body().unwrap_or_else(|| panic!("{outcome:?}"));
-        bodies.push((elbow.clone(), volume));
-        let plane = Vec3::new(1.0, 0.2, -0.5);
-        let outcome = edit
-            .mirror_body(MirrorBodyRequest::new(
-                elbow,
-                Point3::new(5.0, 0.0, 0.0),
-                plane,
-            ))
-            .unwrap()
-            .into_result()
-            .unwrap();
-        let mirrored = outcome.body().unwrap_or_else(|| panic!("{outcome:?}"));
-        bodies.push((mirrored, volume));
-
-        for (index, (body, volume)) in bodies.into_iter().enumerate() {
-            let written = session
-                .part(part.clone())
-                .unwrap()
-                .export_step(ExportStepRequest::new(vec![body.clone()]))
-                .unwrap()
-                .into_result()
-                .unwrap();
-            let text = written
-                .written()
-                .unwrap_or_else(|| panic!("{index}: {:?}", written.refusal()))
-                .text();
-            let target = session.create_part();
-            let outcome = import(&mut session, &target, text.as_bytes());
-            let imported = outcome
-                .imported()
-                .unwrap_or_else(|| panic!("{index}: {:?}", outcome.refusal()));
-            let before = measures(&session, &part, &[body])[0];
-            let after = measures(&session, &target, imported.bodies());
-            assert_eq!(after.len(), 1, "{index}");
-            assert!(close(before.0, volume), "{index}: {} vs {volume}", before.0);
-            assert!(close(after[0].0, volume), "{index}: {}", after[0].0);
-            assert!(close(after[0].1, before.1), "{index}: area");
-            assert!((after[0].2 - before.2).norm() <= 1e-10, "{index}: centroid");
-        }
-    }
-
-    #[test]
-    fn opencascade_files_import_with_their_reference_measures() {
-        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../kstep/tests/fixtures/occt");
-        let mut session = Kernel::new().create_session();
-        let mut read = 0;
-        for manifest in ["manifest.tsv", "curved_manifest.tsv"] {
-            let manifest = std::fs::read_to_string(format!("{directory}/{manifest}")).unwrap();
-            let mut rows = manifest.lines();
-            let header: Vec<&str> = rows.next().unwrap().split('\t').collect();
-            let column = |name: &str| header.iter().position(|field| *field == name).unwrap();
-            let (name, solids, volume, area) = (
-                column("fixture"),
-                column("solids"),
-                column("volume_m3"),
-                column("area_m2"),
-            );
-            for row in rows.filter(|row| !row.trim().is_empty()) {
-                let fields: Vec<&str> = row.split('\t').collect();
-                let fixture = fields[name];
-                let bytes = std::fs::read(format!("{directory}/{fixture}.step")).unwrap();
-                let part = session.create_part();
-                let outcome = import(&mut session, &part, &bytes);
-                if fixture == "cone_full" {
-                    // A cone face that reaches its apex is outside the
-                    // neutral form.
-                    assert!(
-                        matches!(
-                            outcome.refusal(),
-                            Some(StepImportRefusal::OutsideDomain { .. })
-                        ),
-                        "{fixture}: {:?}",
-                        outcome.refusal()
-                    );
-                    continue;
-                }
-                let imported = outcome.imported().unwrap_or_else(|| {
-                    panic!("{fixture}: import refused: {:?}", outcome.refusal());
-                });
-                assert_eq!(
-                    imported.bodies().len(),
-                    fields[solids].parse::<usize>().unwrap(),
-                    "{fixture}"
-                );
-                // The reference for the oblique cylinder carries
-                // OpenCascade's own integration error on its elliptic face
-                // (2.5e-6 against the closed form).
-                let tolerance = if fixture == "cylinder_oblique" {
-                    3e-6
-                } else {
-                    1e-9
-                };
-                let near = |actual: f64, expected: f64| {
-                    (actual - expected).abs() <= tolerance * expected.abs()
-                };
-                let measured = measures(&session, &part, imported.bodies());
-                let total_volume: f64 = measured.iter().map(|(v, _, _)| v).sum();
-                let total_area: f64 = measured.iter().map(|(_, a, _)| a).sum();
-                assert!(
-                    near(total_volume, fields[volume].parse().unwrap()),
-                    "{fixture}: volume {total_volume} vs {}",
-                    fields[volume]
-                );
-                assert!(
-                    near(total_area, fields[area].parse().unwrap()),
-                    "{fixture}: area {total_area} vs {}",
-                    fields[area]
-                );
-
-                // Written back and read again, the solids measure the same.
-                let written = session
-                    .part(part.clone())
-                    .unwrap()
-                    .export_step(ExportStepRequest::new(imported.bodies().to_vec()))
-                    .unwrap()
-                    .into_result()
-                    .unwrap();
-                let text = written
-                    .written()
-                    .unwrap_or_else(|| panic!("{fixture}: export refused: {:?}", written.refusal()))
-                    .text()
-                    .to_owned();
-                let again = session.create_part();
-                let outcome = import(&mut session, &again, text.as_bytes());
-                let reimported = outcome.imported().unwrap_or_else(|| {
-                    panic!("{fixture}: re-import refused: {:?}", outcome.refusal());
-                });
-                let remeasured = measures(&session, &again, reimported.bodies());
-                let volume_again: f64 = remeasured.iter().map(|(v, _, _)| v).sum();
-                let area_again: f64 = remeasured.iter().map(|(_, a, _)| a).sum();
-                assert!(
-                    (volume_again - total_volume).abs() <= 1e-11 * total_volume
-                        && (area_again - total_area).abs() <= 1e-11 * total_area,
-                    "{fixture}: round trip {volume_again} / {area_again} vs {total_volume} / {total_area}"
-                );
-                read += 1;
-            }
-        }
-        assert_eq!(read, 13 + 14);
-    }
-
-    /// OpenCascade files of the wider classes (its own fillets, thick solids,
-    /// cavities, several solids, mirrored copies, schemas, units, reversed
-    /// flags) import with their reference measures and export again; the
-    /// two outside the subset are refused by class.
-    #[test]
-    fn opencascade_breadth_files_import_or_refuse_by_class() {
-        let directory = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../kstep/tests/fixtures/import"
-        );
-        let manifest = std::fs::read_to_string(format!("{directory}/manifest.tsv")).unwrap();
-        let mut rows = manifest.lines();
-        let header: Vec<&str> = rows.next().unwrap().split('\t').collect();
-        let column = |name: &str| header.iter().position(|field| *field == name).unwrap();
-        let (name, solids) = (column("fixture"), column("solids"));
-        let (volume, area) = (column("volume_m3"), column("area_m2"));
-        let mut session = Kernel::new().create_session();
-        let (mut read, mut refused) = (0, 0);
-        for row in rows.filter(|row| !row.trim().is_empty()) {
-            let fields: Vec<&str> = row.split('\t').collect();
-            let fixture = fields[name];
-            let bytes = std::fs::read(format!("{directory}/{fixture}.step")).unwrap();
-            let part = session.create_part();
-            let outcome = import(&mut session, &part, &bytes);
-            let expected = match fixture {
-                "split_sphere_zone" | "open_box_shell" => {
-                    matches!(
-                        outcome.refusal(),
-                        Some(StepImportRefusal::OutsideDomain { .. })
-                    )
-                }
-                _ => outcome.imported().is_some(),
-            };
-            assert!(expected, "{fixture}: {:?}", outcome.refusal());
-            let Some(imported) = outcome.imported() else {
-                assert_eq!(session.part(part).unwrap().bodies().count(), 0);
-                refused += 1;
-                continue;
-            };
-            let total = |session: &Session, part: &PartId, bodies: &[BodyId]| {
-                let all = measures(session, part, bodies);
-                all.iter().fold((0.0, 0.0), |t, m| (t.0 + m.0, t.1 + m.1))
-            };
-            // `cylinder_rims` with each seam written as two edges: OpenCascade
-            // leaves it open, here it is sewn to the same body.
-            let fields: Vec<&str> = if fixture == "rims_split_seams" {
-                let same = |row: &&str| row.starts_with("cylinder_rims\t");
-                manifest.lines().find(same).unwrap().split('\t').collect()
-            } else {
-                fields
-            };
-            let count: usize = fields[solids].parse().unwrap();
-            assert_eq!(imported.bodies().len(), count, "{fixture}");
-            let got = total(&session, &part, imported.bodies());
-            // OpenCascade's own integration of sphere octants (see kstep).
-            let tolerance = if fixture == "thick_box_arc" {
-                3e-9
-            } else {
-                1e-9
-            };
-            for (actual, field) in [(got.0, volume), (got.1, area)] {
-                let expected: f64 = fields[field].parse().unwrap();
-                assert!(
-                    (actual - expected).abs() <= tolerance * expected,
-                    "{fixture}: {actual} vs {expected}"
-                );
-            }
-            let written = session
-                .part(part.clone())
-                .unwrap()
-                .export_step(ExportStepRequest::new(imported.bodies().to_vec()))
-                .unwrap()
-                .into_result()
-                .unwrap();
-            let text = written
-                .written()
-                .unwrap_or_else(|| panic!("{fixture}: {:?}", written.refusal()))
-                .text();
-            let again = session.create_part();
-            let outcome = import(&mut session, &again, text.as_bytes());
-            let back = outcome
-                .imported()
-                .unwrap_or_else(|| panic!("{fixture}: {:?}", outcome.refusal()));
-            let back = total(&session, &again, back.bodies());
-            assert!(
-                (back.0 - got.0).abs() <= 1e-10 * got.0 && (back.1 - got.1).abs() <= 1e-10 * got.1,
-                "{fixture}: round trip"
-            );
-            read += 1;
-        }
-        assert_eq!((read, refused), (31, 2));
-    }
-
-    #[test]
-    fn refusals_are_typed_and_leave_the_part_unchanged() {
-        let mut session = Kernel::new().create_session();
-        let (part, bodies) = sample_part(&mut session);
-        let before = session.part(part.clone()).unwrap().bodies().count();
-
-        let empty = session
-            .part(part.clone())
-            .unwrap()
-            .export_step(ExportStepRequest::new(Vec::new()))
-            .unwrap()
-            .into_result()
-            .unwrap();
-        assert_eq!(empty.refusal(), Some(&StepExportRefusal::NoBodies));
-
-        let text = session
-            .part(part.clone())
-            .unwrap()
-            .export_step(ExportStepRequest::new(bodies))
-            .unwrap()
-            .into_result()
-            .unwrap()
-            .written()
-            .unwrap()
-            .text()
-            .to_owned();
-        let truncated = &text.as_bytes()[..text.len() / 2];
-        // An entity the reader names but does not model.
-        let outside = text.replacen("CYLINDRICAL_SURFACE(", "DEGENERATE_TOROIDAL_SURFACE(", 1);
-        let header_only = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\n\
-                           FILE_NAME('','',(''),(''),'','','');\n\
-                           FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\nENDSEC;\n\
-                           END-ISO-10303-21;\n";
-        type Expectation = fn(&StepImportRefusal) -> bool;
-        let cases: [(&[u8], Expectation); 4] = [
-            (b"not a step file", |refusal| {
-                matches!(refusal, StepImportRefusal::MalformedFile { .. })
-            }),
-            (truncated, |refusal| {
-                matches!(refusal, StepImportRefusal::MalformedFile { .. })
-            }),
-            (outside.as_bytes(), |refusal| {
-                matches!(refusal, StepImportRefusal::OutsideDomain { .. })
-            }),
-            (header_only.as_bytes(), |refusal| {
-                matches!(refusal, StepImportRefusal::NoSolids)
-            }),
-        ];
-        for (bytes, expected) in cases {
-            let outcome = import(&mut session, &part, bytes);
-            let refusal = outcome.refusal().expect("refused");
-            assert!(expected(refusal), "{refusal:?}");
-        }
-        assert_eq!(session.part(part).unwrap().bodies().count(), before);
-    }
+        Lowered::FullFaults(checks) => Err(StepImportRefusal::FullValidationRejected {
+            reports: adapt(&checks),
+        }),
+    })
 }

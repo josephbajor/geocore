@@ -1,4 +1,4 @@
-//! STEP import of analytic solids.
+//! STEP import of solids.
 //!
 //! [`read_step`] parses the exchange structure, finds every
 //! `MANIFOLD_SOLID_BREP` and `BREP_WITH_VOIDS` (whether or not product
@@ -35,9 +35,12 @@ pub(crate) mod placement;
 mod region;
 mod repair;
 mod section;
+mod settle;
 mod shells;
 mod soup;
+mod spline;
 mod styles;
+mod swept;
 mod topo;
 mod tree;
 mod units;
@@ -71,10 +74,10 @@ pub struct ReadOptions {
     /// costs bounded work and memory, so this caps the reader's work after
     /// parsing even when many solids share one large shell.
     pub max_topology_reads: usize,
-    /// Bound on the control points of edge curves given approximately
-    /// (B-splines, polylines), counted once per edge that uses them, over the
-    /// whole file. Finding the exact curve of such an edge costs work linear
-    /// in them.
+    /// Bound on the control points of edge curves given as B-splines or
+    /// polylines, counted once per edge that uses them, and of B-spline
+    /// surfaces, over the whole file. Finding the carrier of such an edge
+    /// costs work linear in them.
     pub max_curve_points: usize,
 }
 

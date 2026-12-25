@@ -417,8 +417,11 @@ pub use solid::{
     RegionSegment, RevolveExtent, RevolveRegionRequest, SolidOutcome, SolidRefusal,
 };
 pub use step::{
-    ExportStepRequest, ExportStepResult, ImportStepRequest, ImportStepResult, StepExportOutcome,
-    StepExportRefusal, StepIgnoredEntity, StepImportOutcome, StepImportRefusal, StepLengthUnit,
+    ExportStepDocumentRequest, ExportStepRequest, ExportStepResult, ImportStepDocumentRequest,
+    ImportStepDocumentResult, ImportStepRequest, ImportStepResult, StepAssembly, StepAssemblyFault,
+    StepBody, StepColour, StepComponent, StepDocumentImportOutcome, StepExportOutcome,
+    StepExportRefusal, StepIgnoredEntity, StepImportNote, StepImportOutcome, StepImportRefusal,
+    StepInstance, StepLengthUnit, StepProduct,
 };
 pub use sweep::{
     SweepOutcome, SweepPathFaultKind, SweepPathSegment, SweepRefusal, SweepRegionRequest,

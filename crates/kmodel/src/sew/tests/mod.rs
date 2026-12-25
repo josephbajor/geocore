@@ -10,7 +10,7 @@ use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
 use super::*;
-use crate::brep::Brep;
+use crate::brep::{Brep, SplineTable};
 use crate::check::check_brep;
 use crate::measure::mass_properties;
 use crate::transform::{Transform, transform};
@@ -19,10 +19,16 @@ mod corpora;
 mod mangle;
 mod refusals;
 mod speed;
+mod splines;
 
 use mangle::{Damage, Rng, mangle};
 
 const TOL: f64 = 1e-8;
+
+/// [`super::sew`] for faces without splines.
+fn sew(faces: &[SewFace], tolerance: f64) -> Result<Sewn, SewError> {
+    super::sew(faces, &SplineTable::default(), tolerance)
+}
 
 fn v3(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
@@ -70,7 +76,7 @@ fn same_solid(original: &Brep, sewn: &Brep) -> Result<(), String> {
 fn round_trip(original: &Brep, seed: u64) -> Result<Sewn, String> {
     let mut rng = Rng::new(seed);
     let damaged = mangle(original, &mut rng, &Damage::within(TOL));
-    let sewn = sew(&damaged.faces, TOL).map_err(|e| e.to_string())?;
+    let sewn = super::sew(&damaged.faces, &damaged.splines, TOL).map_err(|e| e.to_string())?;
     same_solid(original, &sewn.brep)?;
     if sewn.flipped != damaged.flipped {
         return Err(format!(

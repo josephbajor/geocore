@@ -5,14 +5,20 @@
 //! curve's parameter, twice continuously differentiable, and proven to stay
 //! within [`RELATIVE`] times the edge's size (at most [`ABSOLUTE`] metres) of
 //! it. [`crate::read_step`] recovers the exact curve from it.
+//!
+//! Spline carriers are written exactly, here too.
 
 use std::collections::BTreeMap;
 
+use kgeom::nurbs::KnotVector;
+use kgeom::surface::Dir;
+use kgeom::vec::Point3;
 use kmodel::brep::BrepCurve;
+use kmodel::freeform::{SplineCurve, SplineSurface};
 use kmodel::ssi::approx::{QuinticSpline, quintic_spline};
 
 use super::plan::{CurveRef, Plan};
-use super::{Writer, format_real, refs};
+use super::{Text, Writer, bool_enum, format_real, patch, refs};
 use crate::error::StepWriteError;
 
 /// Accuracy of a written spline relative to the size of its edge.
@@ -40,6 +46,99 @@ pub(super) fn splines(plan: &Plan<'_>) -> Result<BTreeMap<usize, QuinticSpline>,
         out.insert(e, spline);
     }
     Ok(out)
+}
+
+/// Copies of closed splines for the edges that are not the whole curve from
+/// its own origin, by plan edge.
+pub(super) fn stretches(plan: &Plan<'_>) -> Result<BTreeMap<usize, SplineCurve>, StepWriteError> {
+    let mut out = BTreeMap::new();
+    for (e, edge) in plan.edges.iter().enumerate() {
+        let BrepCurve::Spline(handle) = plan.curve(edge.curve) else {
+            continue;
+        };
+        let Some(curve) = plan.splines.curve(*handle) else {
+            continue;
+        };
+        let made = patch::stretch(curve, edge.range)
+            .map_err(|error| StepWriteError::SplineStretch { edge: e, error })?;
+        if let Some(made) = made {
+            out.insert(e, made);
+        }
+    }
+    Ok(out)
+}
+
+/// Multiplicities and distinct knots in STEP syntax.
+fn knots(k: &KnotVector) -> (String, String) {
+    let mut distinct: Vec<(f64, usize)> = Vec::new();
+    for &x in k.as_slice() {
+        match distinct.last_mut() {
+            Some((last, count)) if *last == x => *count += 1,
+            _ => distinct.push((x, 1)),
+        }
+    }
+    let join = |parts: Vec<String>| parts.join(",");
+    (
+        join(distinct.iter().map(|d| d.1.to_string()).collect()),
+        join(distinct.iter().map(|d| format_real(d.0)).collect()),
+    )
+}
+
+fn reals(x: &[f64]) -> String {
+    let parts: Vec<String> = x.iter().map(|x| format_real(*x)).collect();
+    parts.join(",")
+}
+
+impl Text {
+    fn points(&mut self, points: &[Point3]) -> String {
+        let ids: Vec<u64> = points.iter().map(|&p| self.point(p)).collect();
+        refs(&ids)
+    }
+
+    /// A spline curve, exactly.
+    pub(super) fn spline_curve(&mut self, curve: &SplineCurve) -> u64 {
+        let c = curve.nurbs();
+        let points = self.points(c.points());
+        let (counts, distinct) = knots(c.knots());
+        let degree = c.degree();
+        let closed = bool_enum(c.points().first() == c.points().last());
+        self.add(match c.weights() {
+            None => format!(
+                "B_SPLINE_CURVE_WITH_KNOTS('',{degree},({points}),.UNSPECIFIED.,{closed},.F.,({counts}),({distinct}),.UNSPECIFIED.)"
+            ),
+            Some(w) => format!(
+                "( BOUNDED_CURVE() B_SPLINE_CURVE({degree},({points}),.UNSPECIFIED.,{closed},.F.) B_SPLINE_CURVE_WITH_KNOTS(({counts}),({distinct}),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE(({})) REPRESENTATION_ITEM('') )",
+                reals(w)
+            ),
+        })
+    }
+
+    /// A spline surface, exactly.
+    pub(super) fn spline_surface(&mut self, surface: &SplineSurface) -> u64 {
+        let s = surface.nurbs();
+        let (_, across) = s.net_size();
+        let rows: Vec<String> = s
+            .points()
+            .chunks(across)
+            .map(|row| format!("({})", self.points(row)))
+            .collect();
+        let rows = rows.join(",");
+        let [(cu, ku), (cv, kv)] = [Dir::U, Dir::V].map(|d| knots(s.knots(d)));
+        let (du, dv) = (s.degree_u(), s.degree_v());
+        let [u, v] = [0, 1].map(|k| bool_enum(surface.period(k).is_some()));
+        self.add(match s.weights() {
+            None => format!(
+                "B_SPLINE_SURFACE_WITH_KNOTS('',{du},{dv},({rows}),.UNSPECIFIED.,{u},{v},.F.,({cu}),({cv}),({ku}),({kv}),.UNSPECIFIED.)"
+            ),
+            Some(w) => {
+                let w: Vec<String> = w.chunks(across).map(|r| format!("({})", reals(r))).collect();
+                format!(
+                    "( BOUNDED_SURFACE() B_SPLINE_SURFACE({du},{dv},({rows}),.UNSPECIFIED.,{u},{v},.F.) B_SPLINE_SURFACE_WITH_KNOTS(({cu}),({cv}),({ku}),({kv}),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(({})) REPRESENTATION_ITEM('') SURFACE() )",
+                    w.join(",")
+                )
+            }
+        })
+    }
 }
 
 impl Writer<'_> {

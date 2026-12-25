@@ -1,0 +1,100 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Open CASCADE Model'),'2;1');
+FILE_NAME('Open CASCADE Shape Model','2026-01-01T00:00:00',('Author'),(
+    'Open CASCADE'),'Open CASCADE STEP processor 8.0','Open CASCADE 8.0'
+  ,'Unknown');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));
+ENDSEC;
+DATA;
+#1 = APPLICATION_PROTOCOL_DEFINITION('international standard',
+  'automotive_design',2000,#2);
+#2 = APPLICATION_CONTEXT(
+  'core data for automotive mechanical design processes');
+#3 = SHAPE_DEFINITION_REPRESENTATION(#4,#10);
+#4 = PRODUCT_DEFINITION_SHAPE('','',#5);
+#5 = PRODUCT_DEFINITION('design','',#6,#9);
+#6 = PRODUCT_DEFINITION_FORMATION('','',#7);
+#7 = PRODUCT('Open CASCADE STEP translator 8.0 4',
+  'Open CASCADE STEP translator 8.0 4','',(#8));
+#8 = PRODUCT_CONTEXT('',#2,'mechanical');
+#9 = PRODUCT_DEFINITION_CONTEXT('part definition',#2,'design');
+#10 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#11,#15),#75);
+#11 = AXIS2_PLACEMENT_3D('',#12,#13,#14);
+#12 = CARTESIAN_POINT('',(0.,0.,0.));
+#13 = DIRECTION('',(0.,0.,1.));
+#14 = DIRECTION('',(1.,0.,-0.));
+#15 = MANIFOLD_SOLID_BREP('',#16);
+#16 = CLOSED_SHELL('',(#17,#34,#66));
+#17 = ADVANCED_FACE('',(#18),#29,.F.);
+#18 = FACE_BOUND('',#19,.T.);
+#19 = EDGE_LOOP('',(#20));
+#20 = ORIENTED_EDGE('',*,*,#21,.F.);
+#21 = EDGE_CURVE('',#22,#22,#24,.T.);
+#22 = VERTEX_POINT('',#23);
+#23 = CARTESIAN_POINT('',(15.,0.,0.));
+#24 = CIRCLE('',#25,15.);
+#25 = AXIS2_PLACEMENT_3D('',#26,#27,#28);
+#26 = CARTESIAN_POINT('',(0.,0.,0.));
+#27 = DIRECTION('',(-0.,1.,0.));
+#28 = DIRECTION('',(1.,0.,0.));
+#29 = PLANE('',#30);
+#30 = AXIS2_PLACEMENT_3D('',#31,#32,#33);
+#31 = CARTESIAN_POINT('',(0.,0.,0.));
+#32 = DIRECTION('',(0.,1.,0.));
+#33 = DIRECTION('',(1.,-0.,0.));
+#34 = ADVANCED_FACE('',(#35),#56,.T.);
+#35 = FACE_BOUND('',#36,.T.);
+#36 = EDGE_LOOP('',(#37,#38,#48,#55));
+#37 = ORIENTED_EDGE('',*,*,#21,.T.);
+#38 = ORIENTED_EDGE('',*,*,#39,.T.);
+#39 = EDGE_CURVE('',#22,#40,#42,.T.);
+#40 = VERTEX_POINT('',#41);
+#41 = CARTESIAN_POINT('',(14.,60.,0.));
+#42 = B_SPLINE_CURVE_WITH_KNOTS('',3,(#43,#44,#45,#46,#47),
+  .UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,0.45,1.),.UNSPECIFIED.);
+#43 = CARTESIAN_POINT('',(15.,0.,0.));
+#44 = CARTESIAN_POINT('',(32.,10.,0.));
+#45 = CARTESIAN_POINT('',(28.,35.,0.));
+#46 = CARTESIAN_POINT('',(6.,40.,0.));
+#47 = CARTESIAN_POINT('',(14.,60.,0.));
+#48 = ORIENTED_EDGE('',*,*,#49,.F.);
+#49 = EDGE_CURVE('',#40,#40,#50,.T.);
+#50 = CIRCLE('',#51,14.);
+#51 = AXIS2_PLACEMENT_3D('',#52,#53,#54);
+#52 = CARTESIAN_POINT('',(0.,60.,0.));
+#53 = DIRECTION('',(-0.,1.,0.));
+#54 = DIRECTION('',(1.,0.,0.));
+#55 = ORIENTED_EDGE('',*,*,#39,.F.);
+#56 = SURFACE_OF_REVOLUTION('',#57,#63);
+#57 = B_SPLINE_CURVE_WITH_KNOTS('',3,(#58,#59,#60,#61,#62),
+  .UNSPECIFIED.,.F.,.F.,(4,1,4),(0.,0.45,1.),.UNSPECIFIED.);
+#58 = CARTESIAN_POINT('',(15.,0.,0.));
+#59 = CARTESIAN_POINT('',(32.,10.,0.));
+#60 = CARTESIAN_POINT('',(28.,35.,0.));
+#61 = CARTESIAN_POINT('',(6.,40.,0.));
+#62 = CARTESIAN_POINT('',(14.,60.,0.));
+#63 = AXIS1_PLACEMENT('',#64,#65);
+#64 = CARTESIAN_POINT('',(0.,0.,0.));
+#65 = DIRECTION('',(0.,1.,0.));
+#66 = ADVANCED_FACE('',(#67),#70,.T.);
+#67 = FACE_BOUND('',#68,.T.);
+#68 = EDGE_LOOP('',(#69));
+#69 = ORIENTED_EDGE('',*,*,#49,.T.);
+#70 = PLANE('',#71);
+#71 = AXIS2_PLACEMENT_3D('',#72,#73,#74);
+#72 = CARTESIAN_POINT('',(0.,60.,0.));
+#73 = DIRECTION('',(0.,1.,0.));
+#74 = DIRECTION('',(1.,0.,0.));
+#75 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) 
+GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#79)) GLOBAL_UNIT_ASSIGNED_CONTEXT(
+(#76,#77,#78)) REPRESENTATION_CONTEXT('Context #1',
+  '3D Context with UNIT and UNCERTAINTY') );
+#76 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#77 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#78 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
+#79 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-04),#76,
+  'distance_accuracy_value','confusion accuracy');
+#80 = PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#7));
+ENDSEC;
+END-ISO-10303-21;

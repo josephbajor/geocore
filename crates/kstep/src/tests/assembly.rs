@@ -553,10 +553,10 @@ fn unusable_documents_are_refused() {
 }
 
 #[test]
-fn spline_carriers_are_refused_by_both_writers() {
+fn dangling_spline_handles_are_refused_by_both_writers() {
     use kmodel::brep::{BrepCurve, BrepSurface, SplineCurveRef, SplineSurfaceRef};
     let options = WriteOptions::default();
-    for table in ["curves", "surfaces"] {
+    for (table, named) in [("curves", "spline curves"), ("surfaces", "spline surfaces")] {
         let mut d = documents().remove(0).1;
         let brep = &mut d.products[4].solids[0].brep;
         if table == "curves" {
@@ -567,7 +567,10 @@ fn spline_carriers_are_refused_by_both_writers() {
         } else {
             brep.surfaces[2] = BrepSurface::Spline(SplineSurfaceRef(0));
         }
-        let refusal = Err(StepWriteError::UnsupportedCarrier { table, index: 2 });
+        let refusal = Err(StepWriteError::IndexOutOfRange {
+            table: named,
+            index: 0,
+        });
         assert_eq!(crate::write_step(brep, &options), refusal);
         assert_eq!(write_step_document(&d, &options), refusal);
     }

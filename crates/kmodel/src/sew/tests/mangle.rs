@@ -1,7 +1,5 @@
 //! Faces taken from a solid and damaged as other systems and files do.
 
-use core::f64::consts::TAU;
-
 use kgeom::curve::{Circle, Ellipse, Line};
 
 use super::*;
@@ -54,6 +52,8 @@ impl Damage {
 
 pub(super) struct Damaged {
     pub faces: Vec<SewFace>,
+    /// What their spline handles refer to.
+    pub splines: SplineTable,
     /// Faces shown from inside, ascending.
     pub flipped: Vec<usize>,
 }
@@ -62,6 +62,7 @@ pub(super) struct Damaged {
 /// edges run backwards or cut, rings started anywhere, end points shaken.
 pub(super) fn mangle(brep: &Brep, rng: &mut Rng, damage: &Damage) -> Damaged {
     let mut faces = explode(brep).unwrap();
+    let mut splines = brep.splines.clone();
     for i in (1..faces.len()).rev() {
         faces.swap(i, rng.below(i + 1));
     }
@@ -70,11 +71,11 @@ pub(super) fn mangle(brep: &Brep, rng: &mut Rng, damage: &Damage) -> Damaged {
         for l in &mut face.loops {
             let mut uses = Vec::new();
             for u in l.drain(..) {
-                cut(u, rng, damage, &mut uses);
+                cut(u, &splines, rng, damage, &mut uses);
             }
             for u in &mut uses {
                 if rng.chance(2) {
-                    backwards(u);
+                    backwards(u, &mut splines);
                 }
                 if let SewEdge::Arc { ends, .. } = &mut u.edge {
                     for p in ends {
@@ -91,7 +92,11 @@ pub(super) fn mangle(brep: &Brep, rng: &mut Rng, damage: &Damage) -> Damaged {
             flipped.push(i);
         }
     }
-    Damaged { faces, flipped }
+    Damaged {
+        faces,
+        splines,
+        flipped,
+    }
 }
 
 fn shake(rng: &mut Rng, size: f64) -> Vec3 {
@@ -111,8 +116,8 @@ pub(super) fn turn(face: &mut SewFace) {
 }
 
 /// The same edge described in the other direction.
-fn backwards(u: &mut SewUse) {
-    let turned = |c: &BrepCurve| match c {
+pub(super) fn backwards(u: &mut SewUse, splines: &mut SplineTable) {
+    let mut turned = |c: &BrepCurve| match c {
         BrepCurve::Line(l) => BrepCurve::Line(Line::new(l.origin(), -l.dir()).unwrap()),
         BrepCurve::Circle(k) => {
             BrepCurve::Circle(Circle::new(over(k.frame()), k.radius()).unwrap())
@@ -121,7 +126,10 @@ fn backwards(u: &mut SewUse) {
             Ellipse::new(over(e.frame()), e.major_radius(), e.minor_radius()).unwrap(),
         ),
         BrepCurve::Intersection(k) => BrepCurve::Intersection(k.reversed()),
-        BrepCurve::Spline(_) => unreachable!("not exploded"),
+        BrepCurve::Spline(handle) => {
+            let spline = splines.curve(*handle).unwrap().reversed().unwrap();
+            splines.add_curve(spline)
+        }
     };
     match &mut u.edge {
         SewEdge::Arc { curve, range, ends } => {
@@ -140,7 +148,7 @@ fn over(f: &Frame) -> Frame {
 }
 
 /// Cut some edges in two; give some rings one or two vertices.
-fn cut(u: SewUse, rng: &mut Rng, damage: &Damage, out: &mut Vec<SewUse>) {
+fn cut(u: SewUse, splines: &SplineTable, rng: &mut Rng, damage: &Damage, out: &mut Vec<SewUse>) {
     if damage.cut == 0 || !rng.chance(damage.cut) {
         out.push(u);
         return;
@@ -148,7 +156,7 @@ fn cut(u: SewUse, rng: &mut Rng, damage: &Damage, out: &mut Vec<SewUse>) {
     let (curve, range) = match &u.edge {
         SewEdge::Arc { curve, range, .. } => (curve, *range),
         SewEdge::Ring { curve } => {
-            let start = TAU * rng.unit();
+            let start = curve.period().unwrap() * rng.unit();
             (curve, (start, start + curve.period().unwrap()))
         }
         SewEdge::Approximate { .. } => {
@@ -162,7 +170,7 @@ fn cut(u: SewUse, rng: &mut Rng, damage: &Damage, out: &mut Vec<SewUse>) {
         edge: SewEdge::Arc {
             curve: curve.clone(),
             range,
-            ends: [curve.eval(range.0), curve.eval(range.1)],
+            ends: [range.0, range.1].map(|t| curve::Curves(splines).eval(curve, t)),
         },
         sense: u.sense,
     };

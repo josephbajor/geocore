@@ -127,6 +127,18 @@ impl Rigid {
             return Ok(brep.clone());
         }
         let mut out = brep.clone();
+        for c in &mut out.splines.curves {
+            let moved = c.image(|p| self.point(p), false);
+            let moved = moved.map_err(|_| "placed spline curve")?;
+            if moved.period() != c.period() {
+                return Err("placed spline curve");
+            }
+            *c = moved.into();
+        }
+        for s in &mut out.splines.surfaces {
+            let moved = s.image(|p| self.point(p), false);
+            *s = moved.map_err(|_| "placed spline surface")?.into();
+        }
         for v in &mut out.vertices {
             v.point = self.point(v.point);
         }
@@ -144,6 +156,8 @@ impl Rigid {
                         .map_err(|_| "placed ellipse")?,
                 ),
                 BrepCurve::Intersection(_) => self.section(c)?,
+                // The handle stays; its spline moves.
+                BrepCurve::Spline(_) => *c,
                 _ => return Err("unsupported carrier curve"),
             };
         }
@@ -165,6 +179,7 @@ impl Rigid {
                     Torus::new(self.frame(c.frame())?, c.major_radius(), c.minor_radius())
                         .map_err(|_| "placed torus")?,
                 ),
+                BrepSurface::Spline(_) => *s,
                 _ => return Err("unsupported carrier surface"),
             };
         }

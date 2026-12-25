@@ -17,13 +17,16 @@
 //! * an edge whose curve is only given approximately (or as a hyperbola or
 //!   parabola) gets its carrier once both faces using it are known: the
 //!   component of the intersection of their surfaces that the curve is proven
-//!   to follow ([`kmodel::ssi::recover`]).
+//!   to follow ([`kmodel::ssi::recover`]), or, with a spline surface on
+//!   either side, the given curve itself ([`super::settle`]).
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use kcore::math;
 use kgeom::curve::Curve;
+use kgeom::frame::Frame;
+use kgeom::surface::Plane;
 use kgeom::vec::Point3;
 use kmodel::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
@@ -34,16 +37,17 @@ use kmodel::ssi::SsiError;
 use kmodel::ssi::recover::{Ends, RecoverError, recover};
 use ktopo::entity::Sense;
 
-use super::geom::{self, FileCurve};
+use super::geom::{self, FileCurve, FileSurface};
 use super::model::{Model, Rec};
 use super::section::SectionCurve;
+use super::swept::Swept;
 use crate::error::{At, StepReadError};
 
 /// What [`crate::ReadOptions::max_topology_reads`] bounds.
 pub(crate) const TOPOLOGY_READS: &str = "topological instance reads";
 
 /// What [`crate::ReadOptions::max_curve_points`] bounds.
-pub(crate) const CURVE_POINTS: &str = "control points of approximate edge curves";
+pub(crate) const CURVE_POINTS: &str = "control points of B-splines and polylines";
 
 /// Sets of faces, closed or not.
 pub(crate) const SHEETS: [&str; 3] = ["CLOSED_SHELL", "OPEN_SHELL", "CONNECTED_FACE_SET"];
@@ -53,28 +57,30 @@ const MAX_ORIENTED: usize = 16;
 const TAU: f64 = core::f64::consts::TAU;
 
 /// An edge waiting for its carrier.
-struct Pending {
-    edge: EdgeIx,
-    at: At,
-    /// Instance and name of the curve.
-    base: u64,
-    curve: Rc<SectionCurve>,
+pub(super) struct Pending {
+    pub edge: EdgeIx,
+    pub at: At,
+    /// Instance of the curve.
+    pub base: u64,
+    pub curve: Rc<SectionCurve>,
 }
 
 /// Builds the raw neutral form of one solid.
 pub(crate) struct SolidBuilder<'m, 'a> {
-    m: &'m Model<'a>,
-    scale: f64,
+    pub(super) m: &'m Model<'a>,
+    pub(super) scale: f64,
     angle: Option<f64>,
-    tol: f64,
+    pub(super) tol: f64,
     pub brep: Brep,
-    surfaces: BTreeMap<u64, SurfaceIx>,
-    curves: BTreeMap<u64, CurveIx>,
+    pub(super) surfaces: BTreeMap<u64, SurfaceIx>,
+    pub(super) curves: BTreeMap<u64, CurveIx>,
     vertices: BTreeMap<u64, VertexIx>,
     edges: BTreeMap<u64, (EdgeIx, bool)>,
-    edge_ids: Vec<u64>,
+    pub(super) edge_ids: Vec<u64>,
     sections: BTreeMap<u64, Rc<SectionCurve>>,
-    pending: Vec<Pending>,
+    pub(super) pending: Vec<Pending>,
+    /// Swept surfaces waiting for the faces on them.
+    pub(super) swept: Vec<(SurfaceIx, Swept)>,
     /// STEP instance of each raw face, in face order.
     pub face_ids: Vec<u64>,
     /// Remaining topological reads (see [`TOPOLOGY_READS`]).
@@ -129,6 +135,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             edge_ids: Vec::new(),
             sections: BTreeMap::new(),
             pending: Vec::new(),
+            swept: Vec::new(),
             face_ids: Vec::new(),
             reads_left: 0,
             points_left: 0,
@@ -144,6 +151,18 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
                 what: TOPOLOGY_READS,
                 limit: 0,
             })?;
+        Ok(())
+    }
+
+    /// Spend control points.
+    fn spend_points(&mut self, count: usize) -> Result<(), StepReadError> {
+        self.points_left =
+            self.points_left
+                .checked_sub(count)
+                .ok_or(StepReadError::LimitExceeded {
+                    what: CURVE_POINTS,
+                    limit: 0,
+                })?;
         Ok(())
     }
 
@@ -176,12 +195,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let mut using: Vec<Vec<SurfaceIx>> = vec![Vec::new(); self.brep.edges.len()];
-        for f in &self.brep.faces {
-            for u in f.loops.iter().flat_map(|l| &l.uses) {
-                using[u.edge.0].push(f.surface);
-            }
-        }
+        let using = self.users();
         if let Some(p) = self.pending.iter().find(|p| using[p.edge.0].len() != 2) {
             return Err(StepReadError::Normalize {
                 solid: p.at,
@@ -193,7 +207,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         }
         for p in core::mem::take(&mut self.pending) {
             if let &[a, b] = &using[p.edge.0][..] {
-                self.recover_carrier(&p, a, b)?;
+                self.recover_carrier(&p, [a, b])?;
             }
         }
         Ok(())
@@ -202,8 +216,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
     fn recover_carrier(
         &mut self,
         p: &Pending,
-        a: SurfaceIx,
-        b: SurfaceIx,
+        users: [(SurfaceIx, u64); 2],
     ) -> Result<(), StepReadError> {
         let EdgeSpan::Bounded { vertices, .. } = self.brep.edges[p.edge.0].span else {
             return Ok(());
@@ -214,12 +227,20 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         } else {
             Ends::Arc(from, to)
         };
-        let surfaces = [a, b].map(|s| self.brep.surfaces[s.0]);
+        let surfaces = users.map(|(s, _)| self.brep.surfaces[s.0]);
         let found = p
             .curve
             .between([from, to])
-            .and_then(|curve| recover(&surfaces[0], &surfaces[1], &curve, &ends, self.tol))
-            .map_err(|error| self.no_carrier(p, error))?;
+            .and_then(|curve| recover(&surfaces[0], &surfaces[1], &curve, &ends, self.tol));
+        let found = match found {
+            // Both faces lie on one surface: no intersection defines the
+            // curve, so it is what the file says.
+            Err(RecoverError::Section(SsiError::Coincident)) => {
+                self.keep(p)?;
+                return self.certify(p.edge, &users);
+            }
+            found => found.map_err(|error| self.no_carrier(p, error))?,
+        };
         // Several edges may lie on one curve.
         let known = self.brep.curves.iter().position(|c| *c == found.carrier);
         let curve = CurveIx(known.unwrap_or_else(|| {
@@ -238,20 +259,12 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         Ok(())
     }
 
-    fn no_carrier(&self, p: &Pending, error: RecoverError) -> StepReadError {
+    pub(super) fn no_carrier(&self, p: &Pending, error: RecoverError) -> StepReadError {
         let entity = self.m.type_name(p.base);
-        match error {
-            // Both faces lie on one surface: no intersection defines
-            // the curve, and the neutral form has no class for it.
-            RecoverError::Section(SsiError::Coincident) => StepReadError::Unsupported {
-                entity,
-                at: self.m.at(p.base),
-            },
-            error => StepReadError::EdgeCurve {
-                edge: p.at,
-                entity,
-                error,
-            },
+        StepReadError::EdgeCurve {
+            edge: p.at,
+            entity,
+            error,
         }
     }
 
@@ -280,6 +293,12 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             self.face(f, flip, rec.at)?;
         }
         Ok(())
+    }
+
+    /// The instance of a vertex.
+    pub(super) fn vertex_id(&self, vertex: VertexIx) -> u64 {
+        let found = self.vertices.iter().find(|(_, v)| **v == vertex);
+        found.map_or(0, |(id, _)| *id)
     }
 
     /// Where the faces read start in the file.
@@ -358,10 +377,9 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         for b in rec.refs(1)? {
             loops.push(self.bound(b, flip, rec.at)?);
         }
-        let carrier = self.brep.surfaces[surface.0];
-        for l in &loops {
-            for u in &l.uses {
-                self.check_on_surface(u.edge, &carrier, rec.at.id)?;
+        if !self.is_open(surface) {
+            for u in loops.iter().flat_map(|l| &l.uses) {
+                self.check_on_surface(u.edge, surface, rec.at.id)?;
             }
         }
         self.face_ids.push(rec.at.id);
@@ -603,13 +621,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         curve: Rc<SectionCurve>,
         vertices: [VertexIx; 2],
     ) -> Result<EdgeIx, StepReadError> {
-        self.points_left =
-            self.points_left
-                .checked_sub(curve.size())
-                .ok_or(StepReadError::LimitExceeded {
-                    what: CURVE_POINTS,
-                    limit: 0,
-                })?;
+        self.spend_points(curve.size())?;
         self.sections.insert(base, curve.clone());
         let edge = EdgeIx(self.brep.edges.len());
         self.brep.edges.push(BrepEdge {
@@ -630,7 +642,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         Ok(edge)
     }
 
-    fn carrier(&mut self, base: u64, curve: BrepCurve) -> CurveIx {
+    pub(super) fn carrier(&mut self, base: u64, curve: BrepCurve) -> CurveIx {
         *self.curves.entry(base).or_insert_with(|| {
             self.brep.curves.push(curve);
             CurveIx(self.brep.curves.len() - 1)
@@ -641,9 +653,19 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
         if let Some(&s) = self.surfaces.get(&id) {
             return Ok(s);
         }
-        let s = geom::surface(self.m, id, self.scale, self.angle, from)?;
+        let ix = SurfaceIx(self.brep.surfaces.len());
+        let s = match geom::surface(self.m, id, self.scale, self.angle, from)? {
+            FileSurface::Exact(s) => s,
+            FileSurface::Spline(s) => {
+                self.spend_points(s.nurbs().points().len())?;
+                self.brep.splines.add_surface(*s)
+            }
+            FileSurface::Swept(s) => {
+                self.swept.push((ix, *s));
+                BrepSurface::Plane(Plane::new(Frame::world()))
+            }
+        };
         self.brep.surfaces.push(s);
-        let ix = SurfaceIx(self.brep.surfaces.len() - 1);
         self.surfaces.insert(id, ix);
         Ok(ix)
     }
@@ -651,12 +673,13 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
     /// Sample the edge and require every sample within tolerance of the
     /// surface. Lines need three samples (distance to a plane is affine and
     /// to a cylinder axis the root of a quadratic); arcs are sampled densely.
-    fn check_on_surface(
+    pub(super) fn check_on_surface(
         &self,
         edge: EdgeIx,
-        surface: &BrepSurface,
+        surface: SurfaceIx,
         face: u64,
     ) -> Result<(), StepReadError> {
+        let surface = &self.brep.surfaces[surface.0];
         let e = &self.brep.edges[edge.0];
         let EdgeSpan::Bounded { range, .. } = e.span else {
             return Ok(());

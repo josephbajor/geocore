@@ -6,7 +6,7 @@ use core::f64::consts::PI;
 use super::mangle::turn;
 use super::*;
 use crate::boolean::{BoolOp, boolean};
-use crate::brep::{BrepCurve, BrepSurface};
+use crate::brep::BrepSurface;
 use crate::build::{block, cylinder, sphere, torus};
 use crate::measure::{area, volume};
 
@@ -476,35 +476,18 @@ fn sides_are_relative_to_the_first_face_of_each_body() {
                 }
             })
             .collect();
-        assert_eq!(sides(&faces, TOL).unwrap(), expected, "{turned:b}");
+        assert_eq!(
+            sides(&faces, &SplineTable::default(), TOL).unwrap(),
+            expected,
+            "{turned:b}"
+        );
         for (_, f) in faces.iter_mut().enumerate().filter(|(k, _)| is(*k)) {
             turn(f);
         }
     }
     faces.remove(0);
-    assert!(matches!(sides(&faces, TOL), Err(SewError::Free(_))));
-}
-
-#[test]
-fn spline_carriers_are_refused() {
-    use crate::brep::{SplineCurveRef, SplineSurfaceRef};
-    let solid = cylinder(&Frame::world(), 0.5, 1.0).unwrap();
-    let curve = BrepCurve::Spline(SplineCurveRef {
-        index: 0,
-        period: None,
-    });
-    for (face, f) in soup(&[&solid]).iter().enumerate() {
-        let mut faces = soup(&[&solid]);
-        faces[face].surface = BrepSurface::Spline(SplineSurfaceRef(0));
-        assert_eq!(sew(&faces, TOL), Err(SewError::SplineCarrier { face }));
-        faces[face] = f.clone();
-        match &mut faces[face].loops[0][0].edge {
-            SewEdge::Arc { curve: c, .. } | SewEdge::Ring { curve: c } => **c = curve,
-            SewEdge::Approximate { .. } => unreachable!(),
-        }
-        assert_eq!(sew(&faces, TOL), Err(SewError::SplineCarrier { face }));
-    }
-    let mut form = solid;
-    form.curves[0] = curve;
-    assert_eq!(explode(&form), None);
+    assert!(matches!(
+        sides(&faces, &SplineTable::default(), TOL),
+        Err(SewError::Free(_))
+    ));
 }

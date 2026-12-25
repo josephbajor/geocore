@@ -41,7 +41,7 @@ fn a_drilled_plate_is_sewn() {
     let mut rng = Rng::new(7);
     let damaged = mangle(&plate, &mut rng, &Damage::within(TOL));
     let start = Instant::now();
-    let table = input::Table::new(&damaged.faces, TOL).unwrap();
+    let table = input::Table::new(&damaged.faces, &damaged.splines, TOL).unwrap();
     let matched = pair::match_edges(&table).unwrap();
     let paired = start.elapsed();
     drop(matched);

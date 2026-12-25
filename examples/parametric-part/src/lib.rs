@@ -484,7 +484,7 @@ mod tests {
     use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
     use kfeature::{EmbeddingCheck, Regenerator};
 
-    /// Parts on spline surfaces: the STEP writer and the mesher refuse them.
+    /// Parts on spline surfaces: the mesher refuses them.
     const FREE_FORM: [&str; 1] = ["cam"];
 
     /// Parameter changes per part: the defaults, then two edits each.
@@ -643,12 +643,6 @@ mod tests {
                 // The STEP file reads back as as many solids with the same
                 // measures.
                 last_document = document;
-                if FREE_FORM.contains(&part.name) {
-                    assert!(report.step.is_none());
-                    let line = "STEP export was refused";
-                    assert!(report.text.contains(line), "{}", report.text);
-                    continue;
-                }
                 let step = report.step.expect("exported");
                 let mut session = Kernel::new().create_session();
                 let copy = session.create_part();
@@ -676,6 +670,13 @@ mod tests {
                     let measure = outcome.measure().expect("measured");
                     assert!((measure.volume() - volume).abs() <= 1e-10 * volume);
                     assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
+                    if part.name == "cam" && edit.is_empty() {
+                        // OpenCascade's reading of the file: one valid solid
+                        // (`scripts/oracle/occt/step_spline_reference.py`).
+                        let (v, a) = (3.9810262106281544e-5, 9.821766584976497e-3);
+                        assert!((measure.volume() - v).abs() <= 1e-10 * v);
+                        assert!((measure.surface_area() - a).abs() <= 1e-10 * a);
+                    }
                 }
             }
 
@@ -885,7 +886,9 @@ mod tests {
         for part in catalogue() {
             let document = (part.document)();
             if FREE_FORM.contains(&part.name) {
-                for format in [Format::Step, Format::Stl, Format::Obj] {
+                let step = export_files(&document, Format::Step, 1e-4).unwrap();
+                assert!(step.len() == 1 && step[0].starts_with(b"ISO-10303-21;"));
+                for format in [Format::Stl, Format::Obj] {
                     let refusal = export_files(&document, format, 1e-4).unwrap_err();
                     assert!(refusal.contains("export was refused"), "{refusal}");
                 }

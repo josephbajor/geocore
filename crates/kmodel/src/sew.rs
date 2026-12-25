@@ -17,17 +17,20 @@
 //!   are proved to stay within the tolerance of each other over the whole
 //!   span: two lines by their ends, two circles or ellipses by an enclosure
 //!   of the largest distance between their aligned parametrizations, two
-//!   intersection curves by [`crate::ssi::canon::compare`]. Curves of
-//!   different classes are different.
+//!   intersection curves by [`crate::ssi::canon::compare`], and a spline with
+//!   a curve of any class by walking along one and bounding its distance from
+//!   the other in interval arithmetic. Other curves of different classes are
+//!   different.
 //! * An edge used by two faces whose surfaces cross is given the exact curve
 //!   the surfaces define ([`crate::ssi::components`]); both given curves
 //!   must lie within the tolerance of it. Where the surfaces do not fix the
 //!   curve (they are tangent along it, are the same surface, or their
-//!   meeting is not available) the first given curve is kept, once it is
-//!   certified on both surfaces.
+//!   meeting is not available, as with every spline surface) the first given
+//!   curve that is certified on both surfaces is kept.
 //! * A curve known only approximately ([`SewEdge::Approximate`]) is matched
 //!   by finding the exact curve it follows with
-//!   [`crate::ssi::recover::recover`]. Such an edge is not split.
+//!   [`crate::ssi::recover::recover`]. Such an edge is not split, and is not
+//!   matched on a spline surface: give the spline itself there.
 //!
 //! # Edges with more than two uses
 //!
@@ -48,6 +51,8 @@
 //! [`crate::check::check_orientation`] and
 //! [`crate::embed::check_embedding`] — the last unless the form has a
 //! carrier class that check does not read ([`Sewn::embedding`] tells).
+//! Whether a body lies inside one with spline carriers is undecided
+//! ([`SewError::Nesting`]) when their boxes do not tell them apart.
 //!
 //! # Cost
 //!
@@ -60,7 +65,7 @@ use std::sync::Arc;
 use kgeom::vec::Point3;
 use ktopo::entity::Sense;
 
-use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx};
+use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx, SplineTable};
 use crate::check::BrepCheckError;
 use crate::embed::EmbedError;
 use crate::normalize::NormalizeError;
@@ -70,6 +75,7 @@ mod assemble;
 mod carrier;
 mod cluster;
 mod curve;
+mod follow;
 mod gap;
 mod input;
 mod nest;
@@ -148,7 +154,7 @@ pub struct UseAt {
 pub enum Embedding {
     /// Certified by [`crate::embed::check_embedding`].
     Certified,
-    /// The form has a spline carrier, a class the check does not read.
+    /// The form has spline carriers and the check does not read them.
     NotRead,
 }
 
@@ -177,11 +183,6 @@ pub enum SewError {
     Tolerance,
     /// There is no face.
     NoFaces,
-    /// A face on a spline surface or with a spline edge: not sewn.
-    SplineCarrier {
-        /// The face.
-        face: usize,
-    },
     /// A face's own data is unusable.
     InvalidFace {
         /// The face.
@@ -295,9 +296,6 @@ impl core::fmt::Display for SewError {
         };
         match self {
             Self::Tolerance => write!(f, "the tolerance is not usable"),
-            Self::SplineCarrier { face } => {
-                write!(f, "face {face} has a spline carrier; those are not sewn")
-            }
             Self::NoFaces => write!(f, "no faces to sew"),
             Self::InvalidFace { face, reason } => write!(f, "face {face}: {reason}"),
             Self::InvalidUse { at: u, reason } => write!(f, "{}: {reason}", at(u)),
@@ -357,13 +355,14 @@ impl core::fmt::Display for SewError {
 
 impl std::error::Error for SewError {}
 
-/// Sew `faces` into closed solids (see the module docs).
+/// Sew `faces` into closed solids (see the module docs). Spline handles of
+/// the faces refer to `splines`; the result has a table of its own.
 ///
 /// `tolerance` (metres, at least the kernel's linear resolution) is the
 /// largest distance at which points and curves of different faces are the
 /// same. Deterministic; never panics.
-pub fn sew(faces: &[SewFace], tolerance: f64) -> Result<Sewn, SewError> {
-    let table = input::Table::new(faces, tolerance)?;
+pub fn sew(faces: &[SewFace], splines: &SplineTable, tolerance: f64) -> Result<Sewn, SewError> {
+    let table = input::Table::new(faces, splines, tolerance)?;
     let matched = pair::match_edges(&table)?;
     assemble::assemble(&table, matched)
 }
@@ -382,19 +381,20 @@ pub struct Side {
 /// alone. For callers that know more about the sides than [`sew`] does: it
 /// turns a face over and keeps the region it covers, where a source may have
 /// meant the region on the other side of the loops of a closed carrier.
-pub fn sides(faces: &[SewFace], tolerance: f64) -> Result<Vec<Side>, SewError> {
-    let table = input::Table::new(faces, tolerance)?;
+pub fn sides(
+    faces: &[SewFace],
+    splines: &SplineTable,
+    tolerance: f64,
+) -> Result<Vec<Side>, SewError> {
+    let table = input::Table::new(faces, splines, tolerance)?;
     let matched = pair::match_edges(&table)?;
     assemble::relative_sides(&table, &matched)
 }
 
 /// The faces of a form as independent values, in order: every use gets its
-/// own copy of its edge. `None` when an index is out of range or a carrier
-/// is a spline: its handle means nothing outside the form.
+/// own copy of its edge. Spline handles still refer to the form's own table.
+/// `None` when an index is out of range.
 pub fn explode(brep: &Brep) -> Option<Vec<SewFace>> {
-    if brep.has_splines() {
-        return None;
-    }
     brep.faces.iter().map(|f| explode_face(brep, f)).collect()
 }
 

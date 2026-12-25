@@ -11,7 +11,7 @@ use ktopo::entity::Sense;
 
 use super::carrier::{Carriers, Derived};
 use super::cluster::{Clusters, cluster, root, union};
-use super::curve::{self, boxes, deviation, foot, inside, may_reach, wrap};
+use super::curve::{self, Curves, inside, may_reach, wrap};
 use super::gap;
 use super::input::{Table, full_turn};
 use super::{SewEdge, SewError};
@@ -67,7 +67,7 @@ impl Table<'_> {
         match self.uses[piece.of].edge {
             SewEdge::Arc { curve, .. } | SewEdge::Ring { curve } => {
                 let (lo, hi) = piece.range;
-                curve.eval(lo + (hi - lo) * s)
+                self.curves.eval(curve, lo + (hi - lo) * s)
             }
             SewEdge::Approximate { curve, ends } => {
                 let n = curve.pieces() as f64;
@@ -148,14 +148,14 @@ fn cut_use(table: &Table<'_>, corners: &Tree, of: usize, out: &mut Vec<Piece>) {
             return;
         }
     };
-    let own = boxes(curve, range);
+    let own = table.curves.boxes(curve, range);
     let near = corners.query(|b| may_reach(curve, range, &own, b, table.tolerance));
     let mut cuts: Vec<(f64, usize)> = Vec::new();
     for v in near {
         if u.ends.is_some_and(|e| e.contains(&v)) {
             continue;
         }
-        let Some((t, d)) = foot(curve, table.vertices.points[v]) else {
+        let Some((t, d)) = table.curves.foot(curve, table.vertices.points[v]) else {
             continue;
         };
         if d > table.tolerance {
@@ -226,7 +226,7 @@ fn ring_groups(table: &Table<'_>, pieces: &[Piece]) -> Clusters {
     for (i, p) in pieces.iter().enumerate() {
         if let (None, Some(curve)) = (p.ends, table.exact(p)) {
             index[i] = centers.len();
-            centers.push(center(curve));
+            centers.push(center(table.curves, curve));
         }
     }
     // The centre of a box is off by the deviation in each direction.
@@ -237,7 +237,7 @@ fn ring_groups(table: &Table<'_>, pieces: &[Piece]) -> Clusters {
     groups
 }
 
-fn center(curve: &BrepCurve) -> Vec3 {
+fn center(curves: Curves<'_>, curve: &BrepCurve) -> Vec3 {
     match curve {
         BrepCurve::Circle(c) => c.frame().origin(),
         BrepCurve::Ellipse(e) => e.frame().origin(),
@@ -246,8 +246,9 @@ fn center(curve: &BrepCurve) -> Vec3 {
             Err(_) => Vec3::new(0.0, 0.0, 0.0),
         },
         BrepCurve::Line(l) => l.origin(),
-        // Refused on input.
-        BrepCurve::Spline(_) => Vec3::new(0.0, 0.0, 0.0),
+        // The mean over equal steps of length: the same whatever the
+        // parametrization and the start.
+        BrepCurve::Spline(_) => curves.centre(curve),
     }
 }
 
@@ -264,12 +265,14 @@ fn same_edge(
     let (Some(ca), Some(cb)) = (table.exact(p), table.exact(q)) else {
         return match carriers.recover(pieces, [a, b]) {
             Ok(_) => Ok(true),
-            // Nothing else could be the partner of either.
-            Err(e) if alone => Err(e),
+            // Nothing else could be the partner of either, except when both
+            // bound one face: then other faces are missing.
+            Err(e) if alone && table.face_of(p) != table.face_of(q) => Err(e),
             Err(_) => Ok(false),
         };
     };
-    if deviation(cb, q.range, ca).is_none_or(|d| d > table.tolerance) {
+    let deviation = |a, b, p: &Piece| table.curves.deviation(a, p.range, b, table.tolerance);
+    if deviation(cb, ca, q).is_none() {
         return Ok(false);
     }
     // One carrier: the spans agree when the middle of one is in the other.
@@ -277,9 +280,10 @@ fn same_edge(
     let whole = |c: &BrepCurve, p: &Piece| c.period().is_some_and(|t| full_turn(p.range, t));
     match (whole(ca, p), whole(cb, q)) {
         (true, true) => Ok(true),
-        (false, false) => {
-            Ok(foot(ca, table.middle(q)).is_some_and(|(t, _)| inside(ca, t, p.range)))
-        }
+        (false, false) => Ok(table
+            .curves
+            .foot(ca, table.middle(q))
+            .is_some_and(|(t, _)| inside(ca, t, p.range))),
         _ => Ok(false),
     }
 }

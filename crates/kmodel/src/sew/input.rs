@@ -4,13 +4,15 @@ use core::ops::Range;
 use std::collections::HashMap;
 
 use kcore::tolerance::{LINEAR_RESOLUTION, SIZE_BOX_HALF};
+use kgeom::surface::Dir;
 use kgeom::vec::Point3;
 use ktopo::entity::Sense;
 
 use super::cluster::{Clusters, cluster};
-use super::curve;
+use super::curve::Curves;
 use super::{SewEdge, SewError, SewFace, UseAt};
-use crate::brep::{BrepCurve, BrepSurface};
+use crate::brep::{BrepCurve, BrepSurface, SplineTable};
+use crate::check::freeform::is_closed;
 use crate::geom::{Surface, finite3};
 use crate::numeric::point_distance;
 use crate::ssi::Domain;
@@ -30,6 +32,9 @@ pub(super) struct Use<'a> {
 
 /// The validated input.
 pub(super) struct Table<'a> {
+    /// The carrier curves of the faces.
+    pub curves: Curves<'a>,
+    pub splines: &'a SplineTable,
     pub faces: &'a [SewFace],
     pub tolerance: f64,
     pub uses: Vec<Use<'a>>,
@@ -47,7 +52,12 @@ fn bounded(p: Point3) -> bool {
 }
 
 impl<'a> Table<'a> {
-    pub fn new(faces: &'a [SewFace], tolerance: f64) -> Result<Table<'a>, SewError> {
+    pub fn new(
+        faces: &'a [SewFace],
+        splines: &'a SplineTable,
+        tolerance: f64,
+    ) -> Result<Table<'a>, SewError> {
+        let curves = Curves(splines);
         if !(LINEAR_RESOLUTION..=MAX_TOLERANCE).contains(&tolerance) {
             return Err(SewError::Tolerance);
         }
@@ -58,14 +68,15 @@ impl<'a> Table<'a> {
         let mut loops = Vec::new();
         let mut points = Vec::new();
         for (face, f) in faces.iter().enumerate() {
-            if has_spline(f) {
-                return Err(SewError::SplineCarrier { face });
-            }
             let bad = |reason| SewError::InvalidFace { face, reason };
-            if Surface::of(&f.surface).is_none() {
+            let held = match &f.surface {
+                BrepSurface::Spline(handle) => splines.surface(*handle).is_some(),
+                surface => Surface::of(surface).is_some(),
+            };
+            if !held {
                 return Err(bad("the surface is not finite or has no positive size"));
             }
-            let closed = matches!(f.surface, BrepSurface::Sphere(_) | BrepSurface::Torus(_));
+            let closed = is_closed(&f.surface, splines);
             if f.loops.is_empty() && !closed {
                 return Err(bad("no loop on a surface that is not closed"));
             }
@@ -80,7 +91,7 @@ impl<'a> Table<'a> {
                         loop_index,
                         use_index,
                     };
-                    let ends = check_edge(&u.edge, tolerance)
+                    let ends = check_edge(curves, &u.edge, tolerance)
                         .map_err(|reason| SewError::InvalidUse { at, reason })?;
                     if ends.is_none() && l.len() > 1 {
                         return Err(SewError::InvalidUse {
@@ -106,7 +117,9 @@ impl<'a> Table<'a> {
             uses[pair[0].1].ends = Some(ends);
         }
         let table = Table {
-            surface: surface_classes(faces),
+            surface: surface_classes(faces, splines),
+            curves,
+            splines,
             faces,
             tolerance,
             uses,
@@ -182,10 +195,14 @@ pub(super) fn full_turn(range: (f64, f64), period: f64) -> bool {
 }
 
 /// The end points of a usable edge, `None` for a ring.
-fn check_edge(edge: &SewEdge, tolerance: f64) -> Result<Option<[Point3; 2]>, &'static str> {
+fn check_edge(
+    curves: Curves<'_>,
+    edge: &SewEdge,
+    tolerance: f64,
+) -> Result<Option<[Point3; 2]>, &'static str> {
     match edge {
         SewEdge::Ring { curve } => {
-            if !curve::usable(curve) {
+            if !curves.usable(curve) {
                 return Err("the curve is not finite or has no positive size");
             }
             if curve.period().is_none() {
@@ -200,7 +217,7 @@ fn check_edge(edge: &SewEdge, tolerance: f64) -> Result<Option<[Point3; 2]>, &'s
             Ok(Some(*ends))
         }
         SewEdge::Arc { curve, range, ends } => {
-            if !curve::usable(curve) {
+            if !curves.usable(curve) {
                 return Err("the curve is not finite or has no positive size");
             }
             if !ends.iter().copied().all(bounded) {
@@ -222,9 +239,14 @@ fn check_edge(edge: &SewEdge, tolerance: f64) -> Result<Option<[Point3; 2]>, &'s
             {
                 return Err("the parameter range leaves the curve");
             }
+            if let Some((a, b)) = curves.domain(curve)
+                && !(a <= lo && hi <= b)
+            {
+                return Err("the parameter range leaves the curve");
+            }
             for (t, p) in [lo, hi].into_iter().zip(ends) {
                 // Not-a-number compares false.
-                let near = point_distance(curve.eval(t), *p).hi() <= tolerance;
+                let near = point_distance(curves.eval(curve, t), *p).hi() <= tolerance;
                 if !near {
                     return Err("an end point is off the curve at the end of its range");
                 }
@@ -235,55 +257,57 @@ fn check_edge(edge: &SewEdge, tolerance: f64) -> Result<Option<[Point3; 2]>, &'s
 }
 
 /// Number the distinct surfaces, bit for bit.
-fn surface_classes(faces: &[SewFace]) -> Vec<usize> {
-    let mut seen: HashMap<[u64; 12], usize> = HashMap::new();
+fn surface_classes(faces: &[SewFace], splines: &SplineTable) -> Vec<usize> {
+    let mut seen: HashMap<Vec<u64>, usize> = HashMap::new();
     faces
         .iter()
         .map(|f| {
             let next = seen.len();
-            *seen.entry(surface_bits(&f.surface)).or_insert(next)
+            *seen
+                .entry(surface_bits(&f.surface, splines))
+                .or_insert(next)
         })
         .collect()
 }
 
-fn has_spline(f: &SewFace) -> bool {
-    let edge = |u: &super::SewUse| match &u.edge {
-        SewEdge::Arc { curve, .. } | SewEdge::Ring { curve } => {
-            matches!(**curve, BrepCurve::Spline(_))
-        }
-        SewEdge::Approximate { .. } => false,
-    };
-    matches!(f.surface, BrepSurface::Spline(_)) || f.loops.iter().flatten().any(edge)
-}
-
-fn surface_bits(s: &BrepSurface) -> [u64; 12] {
+fn surface_bits(s: &BrepSurface, splines: &SplineTable) -> Vec<u64> {
     let (class, f, a, b) = match s {
-        // Refused on input.
-        BrepSurface::Spline(handle) => {
-            let mut bits = [0; 12];
-            bits[0] = 5;
-            bits[1] = handle.0 as u64;
-            return bits;
-        }
         BrepSurface::Plane(p) => (0, p.frame(), 0.0, 0.0),
         BrepSurface::Cylinder(c) => (1, c.frame(), c.radius(), 0.0),
         BrepSurface::Cone(c) => (2, c.frame(), c.radius(), c.half_angle()),
         BrepSurface::Sphere(c) => (3, c.frame(), c.radius(), 0.0),
         BrepSurface::Torus(c) => (4, c.frame(), c.major_radius(), c.minor_radius()),
+        BrepSurface::Spline(handle) => {
+            let Some(s) = splines.surface(*handle) else {
+                return vec![5];
+            };
+            let s = s.nurbs();
+            let size = [
+                5,
+                s.degree_u(),
+                s.degree_v(),
+                s.net_size().0,
+                s.net_size().1,
+            ];
+            let knots = s
+                .knots(Dir::U)
+                .as_slice()
+                .iter()
+                .chain(s.knots(Dir::V).as_slice());
+            let points = s.points().iter().flat_map(|p| p.to_array());
+            let weights = s.weights().unwrap_or_default().iter();
+            let rest = knots.copied().chain(points).chain(weights.copied());
+            return size
+                .into_iter()
+                .map(|n| n as u64)
+                .chain(rest.map(f64::to_bits))
+                .collect();
+        }
     };
-    let (o, x, z) = (f.origin(), f.x(), f.z());
-    [
-        class,
-        o.x.to_bits(),
-        o.y.to_bits(),
-        o.z.to_bits(),
-        x.x.to_bits(),
-        x.y.to_bits(),
-        x.z.to_bits(),
-        z.x.to_bits(),
-        z.y.to_bits(),
-        z.z.to_bits(),
-        a.to_bits(),
-        b.to_bits(),
-    ]
+    let (o, x, z) = (f.origin().to_array(), f.x().to_array(), f.z().to_array());
+    let numbers = o.into_iter().chain(x).chain(z).chain([a, b]);
+    [class]
+        .into_iter()
+        .chain(numbers.map(f64::to_bits))
+        .collect()
 }

@@ -16,9 +16,10 @@
 //! area does not decide its orientation; a face covering a whole sphere or
 //! torus is checked against its shell instead ([`closed_face_sign`]).
 //!
-//! A face with non-positive area is refused.
+//! A face with non-positive area is refused. Solids with spline carriers are
+//! left to [`kmodel::check::check_orientation`], which measures every class.
 
-use crate::curves::section_area_vector;
+use crate::curves::{section_area_vector, spline_area_vector};
 use kcore::math;
 use kgeom::curve::Curve;
 use kgeom::vec::{Point3, Vec3};
@@ -39,13 +40,10 @@ fn window(c: &BrepCurve, span: EdgeSpan, sense: Sense) -> (f64, f64) {
     }
 }
 
-fn eval(c: &BrepCurve, t: f64) -> Option<Point3> {
+fn eval(b: &Brep, c: &BrepCurve, t: f64) -> Option<Point3> {
     Some(match c {
-        BrepCurve::Line(l) => l.eval(t),
-        BrepCurve::Circle(k) => k.eval(t),
-        BrepCurve::Ellipse(e) => e.eval(t),
-        BrepCurve::Intersection(c) => c.eval(t),
-        _ => return None,
+        BrepCurve::Spline(handle) => b.splines.curve(*handle)?.eval(t),
+        c => c.eval(t),
     })
 }
 
@@ -81,6 +79,9 @@ pub(crate) fn face_area(b: &Brep, f: &BrepFace) -> Option<f64> {
                         conic_area_vector(c.frame(), c.major_radius(), c.minor_radius(), ta, tb)
                     }
                     BrepCurve::Intersection(c) => section_area_vector(c, ta, tb),
+                    BrepCurve::Spline(handle) => {
+                        spline_area_vector(b.splines.curve(*handle)?, ta, tb)
+                    }
                     _ => return None,
                 };
             }
@@ -117,7 +118,7 @@ fn near_nappe(b: &Brep, f: &BrepFace, cone: &kgeom::surface::Cone) -> Option<kge
     let u = f.loops.iter().flat_map(|l| &l.uses).next()?;
     let e = b.edges.get(u.edge.0)?;
     let c = b.curves.get(e.curve.0)?;
-    let p = eval(c, window(c, e.span, u.sense).0)?;
+    let p = eval(b, c, window(c, e.span, u.sense).0)?;
     let (apex, frame) = (cone.apex(), cone.frame());
     if (p - apex).dot(frame.z()) >= 0.0 {
         return Some(*cone);
@@ -155,13 +156,13 @@ fn revolution_area(
         // Simpson on `G(v(t)) u'(t)`, `u'` from unwrapped angle differences
         // of neighbouring samples (central differences of the exact angle).
         let h = (tb - ta) / f64::from(2 * STEPS);
-        let mut prev = angle(eval(c, ta)?);
+        let mut prev = angle(eval(b, c, ta)?);
         let mut acc = 0.0;
         let mut samples = Vec::with_capacity(2 * STEPS as usize + 1);
-        samples.push((axial(eval(c, ta)?), 0.0));
+        samples.push((axial(eval(b, c, ta)?), 0.0));
         let mut unwrapped = 0.0;
         for k in 1..=2 * STEPS {
-            let p = eval(c, ta + h * f64::from(k))?;
+            let p = eval(b, c, ta + h * f64::from(k))?;
             let a = angle(p);
             let mut d = a - prev;
             if d > PI {

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use kgeom::curve::Curve;
 use kgeom::vec::Point3;
-use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
+use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan, SplineTable};
 use kmodel::ssi::Prepared;
 use ktopo::entity::Sense;
 
@@ -96,6 +96,8 @@ pub(super) struct Plan<'a> {
     pub curves: Vec<BrepCurve>,
     pub edges: Vec<PEdge>,
     pub faces: Vec<PFace>,
+    /// The form's splines and those made for seams and re-framed surfaces.
+    pub splines: SplineTable,
     /// The intersection curves among `Brep::curves`, set up for evaluation.
     sections: Rc<Vec<Option<Prepared>>>,
 }
@@ -148,6 +150,7 @@ impl<'a> Plan<'a> {
             curves: Vec::new(),
             edges,
             faces,
+            splines: brep.splines.clone(),
             sections: Rc::new(
                 brep.curves
                     .iter()
@@ -180,6 +183,10 @@ impl<'a> Plan<'a> {
             (BrepCurve::Line(l), _) => l.eval(t),
             (BrepCurve::Circle(k), _) => k.eval(t),
             (BrepCurve::Ellipse(e), _) => e.eval(t),
+            (BrepCurve::Spline(handle), _) => match self.splines.curve(*handle) {
+                Some(c) => c.eval(t),
+                None => Point3::new(f64::NAN, f64::NAN, f64::NAN),
+            },
             (BrepCurve::Intersection(_), CurveRef::Carrier(i)) => match &self.sections[i] {
                 Some(c) => c.eval(t),
                 None => Point3::new(f64::NAN, f64::NAN, f64::NAN),

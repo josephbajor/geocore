@@ -11,10 +11,11 @@
 //!   STEP consumers expect on periodic faces; an edge on an intersection
 //!   curve is written as a B-spline; output is byte-deterministic.
 //! * [`read_step`] parses any Part 21 file, resolves the solids of the
-//!   supported analytic subset (plane, cylinder, cone, sphere and ring-torus
-//!   faces; line, circle and ellipse edges, and edges given as B-splines,
-//!   polylines, hyperbolas or parabolas, whose exact carrier is recovered as
-//!   the intersection of the two faces' surfaces), scales lengths to metres and
+//!   supported subset (plane, cylinder, cone, sphere, ring-torus and B-spline
+//!   faces, and swept surfaces that are one of these; line, circle, ellipse
+//!   and B-spline edges; between analytic faces the exact carrier of an edge
+//!   given as a B-spline, polyline, hyperbola or parabola is recovered as the
+//!   intersection of the two surfaces), scales lengths to metres and
 //!   plane angles to radians, places them through assembly transforms,
 //!   verifies the geometry against the file's uncertainty, and normalizes
 //!   them with [`kmodel::normalize`]. Faces that share no edges (surface
@@ -33,6 +34,9 @@ mod write;
 
 #[cfg(test)]
 mod tests;
+/// Where fixtures shared with `kmodel` expect it.
+#[cfg(test)]
+use kmodel::brep;
 
 pub use document::{
     DocumentError, Rgb, StepComponent, StepDocument, StepInstance, StepProduct, StepSolid,
