@@ -4,18 +4,23 @@
 //! blend faces. The body is read into the neutral boundary form, each edge's
 //! blend is made there by the general Boolean engine, and the result is
 //! lowered and committed as a new body; the source body stays live. The Full
-//! report of the result is returned as evidence and may be indeterminate.
+//! report of the result is returned as evidence and may be indeterminate,
+//! and every face of the new body says which face, edge or vertex of the
+//! source body it comes from.
 
 use kcore::operation::OperationScope;
-use kmodel::blend::{BlendDomain, BlendError, EdgeBlend};
-use kmodel::brep::EdgeIx;
+use kgeom::curve::Curve;
+use kgeom::vec::Point3;
+use kmodel::blend::{BlendDomain, BlendError, Blended, EdgeBlend, FaceOrigin};
+use kmodel::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
+use ktopo::store::Store;
 
 use crate::boolean::{BooleanBudgetProfile, GeneralBooleanRefusal, validate_operand};
 use crate::lower::Lowered;
 use crate::operation::{
     ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
 };
-use crate::{BodyCheckReport, BodyId, EdgeId, Error, PartEdit, Result};
+use crate::{BodyCheckReport, BodyId, EdgeId, Error, FaceId, PartEdit, PartId, Result, VertexId};
 
 /// The shape of an edge blend.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,6 +32,23 @@ pub enum EdgeBlendShape {
         /// Distance from the edge along each neighbouring face.
         distance: f64,
     },
+    /// A flat face at different distances on the two neighbours. Needs
+    /// [`BlendEdgesRequest::with_reference_face`].
+    ChamferDistances {
+        /// Distance from the edge along the reference face.
+        on_reference: f64,
+        /// Distance from the edge along the other face.
+        on_other: f64,
+    },
+    /// A flat face at `distance` on one neighbour and inclined to it. Needs
+    /// [`BlendEdgesRequest::with_reference_face`].
+    ChamferAngle {
+        /// Distance from the edge along the reference face.
+        distance: f64,
+        /// Angle in radians between the chamfer and the reference face,
+        /// inside the corner that is cut off (or filled).
+        angle: f64,
+    },
     /// A circular face of `radius` tangent to both neighbouring faces.
     Fillet {
         /// Blend radius.
@@ -36,15 +58,18 @@ pub enum EdgeBlendShape {
 
 /// Request to blend edges of one solid body.
 ///
-/// Supported edges are straight edges between planar faces and circles or
-/// circular arcs between faces of revolution about the circle's axis
-/// (planes normal to it, coaxial cylinders and cones). Edges meeting at a
-/// vertex are blended independently, so chamfers mitre there.
+/// An edge can be blended when both its faces keep their shape along it:
+/// straight edges between planes and cylinders parallel to them, and circles
+/// or circular arcs between faces of revolution about the circle's axis
+/// (planes across it, coaxial cylinders, cones and tori, spheres centred on
+/// it). Chamfers that meet at a vertex mitre; three fillets that meet there
+/// get the rolling ball's spherical corner.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlendEdgesRequest {
     body: BodyId,
     edges: Vec<EdgeId>,
     shape: EdgeBlendShape,
+    reference: Option<FaceId>,
     settings: OperationSettings,
 }
 
@@ -55,8 +80,16 @@ impl BlendEdgesRequest {
             body,
             edges,
             shape,
+            reference: None,
             settings: OperationSettings::default(),
         }
+    }
+
+    /// Name the face the sizes of an unequal chamfer are measured on. Every
+    /// blended edge must bound it; symmetric shapes ignore it.
+    pub fn with_reference_face(mut self, face: FaceId) -> Self {
+        self.reference = Some(face);
+        self
     }
 
     /// Replace contextual operation settings.
@@ -80,6 +113,11 @@ impl BlendEdgesRequest {
         self.shape
     }
 
+    /// Face the sizes of an unequal chamfer are measured on.
+    pub const fn reference_face(&self) -> Option<&FaceId> {
+        self.reference.as_ref()
+    }
+
     /// Contextual operation settings.
     pub const fn settings(&self) -> &OperationSettings {
         &self.settings
@@ -92,8 +130,9 @@ impl BlendEdgesRequest {
 pub enum BlendEdgeFault {
     /// The edge is neither a straight segment nor a circle or circular arc.
     Carrier,
-    /// The neighbouring faces are not two planes (straight edge) or faces
-    /// of revolution about the circle's axis (circular edge).
+    /// A neighbouring face does not keep its shape along the edge: it is no
+    /// plane or cylinder parallel to a straight edge, or no face of
+    /// revolution about a circular edge's axis.
     Faces,
     /// The faces meet smoothly: there is nothing to blend.
     Smooth,
@@ -101,8 +140,8 @@ pub enum BlendEdgeFault {
     Sharp,
     /// The faces at an end of the edge are outside the supported layouts.
     End,
-    /// Three fillets meet at a vertex that is not a corner of three planar
-    /// faces with all three edges convex or all three concave.
+    /// Three or more fillets meet at a vertex with more than three faces, or
+    /// where no ball touches all three.
     Corner,
 }
 
@@ -124,6 +163,19 @@ pub enum BlendRefusal {
     },
     /// An edge is named twice.
     DuplicateEdge {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// An unequal chamfer was asked for without a reference face.
+    NoReferenceFace,
+    /// The reference face is not a face of the body.
+    FaceNotOnBody {
+        /// The face.
+        face: FaceId,
+    },
+    /// A named edge does not lie between the reference face and another
+    /// face.
+    EdgeOffReferenceFace {
         /// The edge.
         edge: EdgeId,
     },
@@ -167,10 +219,53 @@ pub enum BlendRefusal {
     },
 }
 
+/// An entity of the source body that a face of a blended body comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BlendSource {
+    /// The face is (a piece of) this face.
+    Face(FaceId),
+    /// The face blends this edge.
+    Edge(EdgeId),
+    /// The face rounds or turns around the corner that was at this vertex.
+    Vertex(VertexId),
+}
+
+/// A face of a blended body with what it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlendedFace {
+    face: FaceId,
+    sources: Vec<BlendSource>,
+}
+
+impl BlendedFace {
+    /// The face, on the blended body.
+    pub const fn face(&self) -> &FaceId {
+        &self.face
+    }
+
+    /// The entities of the source body it comes from. Several when pieces
+    /// from several places became one face, or when the source held one
+    /// geometric face or edge in several pieces.
+    pub fn sources(&self) -> &[BlendSource] {
+        &self.sources
+    }
+
+    /// Whether the blend made this face: it comes from edges or vertices
+    /// only.
+    pub fn is_created(&self) -> bool {
+        !self
+            .sources
+            .iter()
+            .any(|source| matches!(source, BlendSource::Face(_)))
+    }
+}
+
 /// A committed blend.
 #[derive(Debug)]
 pub struct BlendCreated {
     body: BodyId,
+    faces: Vec<BlendedFace>,
     journal: ChangeJournal,
     reports: Vec<BodyCheckReport>,
 }
@@ -179,6 +274,11 @@ impl BlendCreated {
     /// The blended body. The source body is still live.
     pub fn body(&self) -> BodyId {
         self.body.clone()
+    }
+
+    /// Every face of the blended body with what it comes from.
+    pub fn faces(&self) -> &[BlendedFace] {
+        &self.faces
     }
 
     /// Deterministic committed mutation evidence.
@@ -244,6 +344,7 @@ impl PartEdit<'_> {
             body,
             edges,
             shape,
+            reference,
             settings,
         } = request;
         validate_operand(self, &body)?;
@@ -254,6 +355,14 @@ impl PartEdit<'_> {
                     actual: edge.part().clone(),
                 });
             }
+        }
+        if let Some(face) = &reference
+            && face.part() != &self.id
+        {
+            return Err(Error::WrongPart {
+                expected: self.id.clone(),
+                actual: face.part().clone(),
+            });
         }
         let tolerances = settings.tolerances();
         let context = settings.context(self.policy)?.with_family_budget_defaults(
@@ -289,11 +398,11 @@ impl PartEdit<'_> {
                     named.push(edge);
                 }
             }
-            let shape = match shape {
-                EdgeBlendShape::Chamfer { distance } => EdgeBlend::Chamfer { distance },
-                EdgeBlendShape::Fillet { radius } => EdgeBlend::Fillet { radius },
+            let shape = match neutral_shape(&brep, shape, reference.as_ref()) {
+                Ok(shape) => shape,
+                Err(refusal) => return refused(refusal),
             };
-            let blended = match kmodel::blend::blend_edges(&brep, &indices, shape) {
+            let blended = match kmodel::blend::blend_edges_traced(&brep, &indices, shape) {
                 Ok(blended) => blended,
                 Err(error) => {
                     let name = |index: EdgeIx| {
@@ -302,42 +411,14 @@ impl PartEdit<'_> {
                             .position(|candidate| *candidate == index)
                             .map_or_else(|| edges[0].clone(), |at| named[at].clone())
                     };
-                    return refused(match error {
-                        BlendError::InvalidSize => BlendRefusal::InvalidSize,
-                        BlendError::InvalidIndex => BlendRefusal::BodyOutsideDomain,
-                        BlendError::DuplicateEdge { edge } => {
-                            BlendRefusal::DuplicateEdge { edge: name(edge) }
-                        }
-                        BlendError::OutsideDomain { edge, reason } => {
-                            BlendRefusal::EdgeOutsideDomain {
-                                edge: name(edge),
-                                fault: match reason {
-                                    BlendDomain::Carrier => BlendEdgeFault::Carrier,
-                                    BlendDomain::Faces => BlendEdgeFault::Faces,
-                                    BlendDomain::Smooth => BlendEdgeFault::Smooth,
-                                    BlendDomain::Sharp => BlendEdgeFault::Sharp,
-                                    BlendDomain::End => BlendEdgeFault::End,
-                                    BlendDomain::Corner => BlendEdgeFault::Corner,
-                                },
-                            }
-                        }
-                        BlendError::Tool { edge, .. } => {
-                            BlendRefusal::ToolRejected { edge: name(edge) }
-                        }
-                        BlendError::Boolean { edge, error } => BlendRefusal::EngineRefused {
-                            edge: name(edge),
-                            reason: GeneralBooleanRefusal::from_engine(error),
-                        },
-                        BlendError::Interference { edge } | BlendError::Measure { edge } => {
-                            BlendRefusal::Interference { edge: name(edge) }
-                        }
-                    });
+                    return refused(refusal_of(error, name));
                 }
             };
-            if blended.solids.len() != 1 {
+            if blended.brep.solids.len() != 1 {
                 return refused(BlendRefusal::LoweringRejected);
             }
-            let lowered = crate::lower::commit_lowered(self, &[&blended], tolerances, &mut scope)?;
+            let lowered =
+                crate::lower::commit_lowered(self, &[&blended.brep], tolerances, &mut scope)?;
             match lowered {
                 Lowered::Committed {
                     bodies,
@@ -352,6 +433,7 @@ impl PartEdit<'_> {
                     };
                     Ok(BlendOutcome::Created(BlendCreated {
                         body: BodyId::new(part.clone(), raw),
+                        faces: face_sources(&self.state.store, raw, &brep, &blended, &part),
                         journal: ChangeJournal::from_raw(part.clone(), journal),
                         reports: checks
                             .iter()
@@ -375,14 +457,192 @@ impl PartEdit<'_> {
     }
 }
 
+/// The neutral blend asked for, with its reference face looked up.
+fn neutral_shape(
+    brep: &Brep,
+    shape: EdgeBlendShape,
+    reference: Option<&FaceId>,
+) -> core::result::Result<EdgeBlend, BlendRefusal> {
+    let on = || {
+        let face = reference.ok_or(BlendRefusal::NoReferenceFace)?;
+        brep.faces
+            .iter()
+            .position(|candidate| candidate.sources.contains(&face.raw()))
+            .map(FaceIx)
+            .ok_or_else(|| BlendRefusal::FaceNotOnBody { face: face.clone() })
+    };
+    Ok(match shape {
+        EdgeBlendShape::Chamfer { distance } => EdgeBlend::Chamfer { distance },
+        EdgeBlendShape::ChamferDistances {
+            on_reference,
+            on_other,
+        } => EdgeBlend::ChamferDistances {
+            on: on()?,
+            distances: [on_reference, on_other],
+        },
+        EdgeBlendShape::ChamferAngle { distance, angle } => EdgeBlend::ChamferAngle {
+            on: on()?,
+            distance,
+            angle,
+        },
+        EdgeBlendShape::Fillet { radius } => EdgeBlend::Fillet { radius },
+    })
+}
+
+/// The refusal for a neutral blend error; `name` finds the caller's edge.
+fn refusal_of(error: BlendError, name: impl Fn(EdgeIx) -> EdgeId) -> BlendRefusal {
+    match error {
+        BlendError::InvalidSize => BlendRefusal::InvalidSize,
+        BlendError::InvalidIndex => BlendRefusal::BodyOutsideDomain,
+        BlendError::DuplicateEdge { edge } => BlendRefusal::DuplicateEdge { edge: name(edge) },
+        BlendError::ReferenceFace { edge } => {
+            BlendRefusal::EdgeOffReferenceFace { edge: name(edge) }
+        }
+        BlendError::OutsideDomain { edge, reason } => BlendRefusal::EdgeOutsideDomain {
+            edge: name(edge),
+            fault: match reason {
+                BlendDomain::Carrier => BlendEdgeFault::Carrier,
+                BlendDomain::Faces => BlendEdgeFault::Faces,
+                BlendDomain::Smooth => BlendEdgeFault::Smooth,
+                BlendDomain::Sharp => BlendEdgeFault::Sharp,
+                BlendDomain::End => BlendEdgeFault::End,
+                BlendDomain::Corner => BlendEdgeFault::Corner,
+            },
+        },
+        BlendError::Tool { edge, .. } => BlendRefusal::ToolRejected { edge: name(edge) },
+        BlendError::Boolean { edge, error } => BlendRefusal::EngineRefused {
+            edge: name(edge),
+            reason: GeneralBooleanRefusal::from_engine(error),
+        },
+        BlendError::Interference { edge } | BlendError::Measure { edge } => {
+            BlendRefusal::Interference { edge: name(edge) }
+        }
+    }
+}
+
+/// Points by which an edge is recognized in another reading of the same
+/// solid: its middle and ends, or a ring's centre and a point across it.
+fn edge_marks(brep: &Brep, edge: usize) -> Option<[Point3; 3]> {
+    let data = &brep.edges[edge];
+    let curve: &dyn Curve = match &brep.curves[data.curve.0] {
+        BrepCurve::Line(line) => line,
+        BrepCurve::Circle(circle) => circle,
+        BrepCurve::Ellipse(ellipse) => ellipse,
+        _ => return None,
+    };
+    Some(match data.span {
+        EdgeSpan::Bounded { range, vertices } => {
+            let [a, b] = vertices.map(|vertex| brep.vertices[vertex.0].point);
+            [curve.eval(0.5 * (range.0 + range.1)), a, b]
+        }
+        EdgeSpan::Ring => {
+            let half = 0.5 * core::f64::consts::TAU;
+            let across = curve.eval(0.0);
+            let center = across + (curve.eval(half) - across) * 0.5;
+            [center, across, across]
+        }
+    })
+}
+
+/// Read the committed body back and carry each neutral face's origins to
+/// the store faces that hold it.
+///
+/// Lowering keeps the faces and their order but not the neutral indices, so
+/// each face read back is matched to a face of `made` on the same carrier
+/// class with the same edges; faces that agree in both (two caps of one
+/// sphere) are told apart by their order. Should a face not be recognized,
+/// its sources stay empty.
+fn face_sources(
+    store: &Store,
+    body: ktopo::entity::BodyId,
+    source: &Brep,
+    made: &Blended,
+    part: &PartId,
+) -> Vec<BlendedFace> {
+    let Ok(read) = kmodel::extract::extract_solid(store, body) else {
+        return Vec::new();
+    };
+    let near = |a: Point3, b: Point3| a.dist(b) <= 1.0e-6;
+    let same_edge = |a: usize, b: usize| {
+        let ring = |brep: &Brep, edge: usize| matches!(brep.edges[edge].span, EdgeSpan::Ring);
+        let (Some(p), Some(q)) = (edge_marks(&made.brep, a), edge_marks(&read, b)) else {
+            return false;
+        };
+        if ring(&made.brep, a) || ring(&read, b) {
+            // The two may start anywhere on the ring.
+            let radius = |m: [Point3; 3]| m[0].dist(m[1]);
+            return ring(&made.brep, a) == ring(&read, b)
+                && near(p[0], q[0])
+                && (radius(p) - radius(q)).abs() <= 1.0e-6;
+        }
+        near(p[0], q[0])
+            && ((near(p[1], q[1]) && near(p[2], q[2])) || (near(p[1], q[2]) && near(p[2], q[1])))
+    };
+    let uses = |brep: &Brep, face: usize| -> Vec<usize> {
+        let loops = brep.faces[face].loops.iter();
+        loops
+            .flat_map(|lp| lp.uses.iter().map(|use_| use_.edge.0))
+            .collect()
+    };
+    let class = |brep: &Brep, face: usize| -> core::mem::Discriminant<BrepSurface> {
+        core::mem::discriminant(&brep.surfaces[brep.faces[face].surface.0])
+    };
+    let same_face = |a: usize, b: usize| {
+        let (p, q) = (uses(&made.brep, a), uses(&read, b));
+        class(&made.brep, a) == class(&read, b)
+            && p.len() == q.len()
+            && p.iter().all(|a| q.iter().any(|b| same_edge(*a, *b)))
+    };
+    let mut taken = vec![false; made.brep.faces.len()];
+    let mut out = Vec::new();
+    for face in 0..read.faces.len() {
+        let found = (face < taken.len() && !taken[face] && same_face(face, face))
+            .then_some(face)
+            .or_else(|| (0..taken.len()).find(|&at| !taken[at] && same_face(at, face)));
+        let mut sources = Vec::new();
+        if let Some(at) = found {
+            taken[at] = true;
+            for origin in &made.origins[at] {
+                match origin {
+                    FaceOrigin::Face(face) => sources.extend(
+                        source.faces[face.0]
+                            .sources
+                            .iter()
+                            .map(|raw| BlendSource::Face(FaceId::new(part.clone(), *raw))),
+                    ),
+                    FaceOrigin::Edge(edge) => sources.extend(
+                        source.edges[edge.0]
+                            .sources
+                            .iter()
+                            .map(|raw| BlendSource::Edge(EdgeId::new(part.clone(), *raw))),
+                    ),
+                    FaceOrigin::Vertex(vertex) => sources.extend(
+                        source.vertices[vertex.0]
+                            .source
+                            .iter()
+                            .map(|raw| BlendSource::Vertex(VertexId::new(part.clone(), *raw))),
+                    ),
+                }
+            }
+        }
+        for raw in &read.faces[face].sources {
+            out.push(BlendedFace {
+                face: FaceId::new(part.clone(), *raw),
+                sources: sources.clone(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         AnalyticCurve, BlockRequest, BooleanBodiesRequest, BooleanOperation, BooleanStrategy,
         CheckBodyRequest, CheckLevel, CheckOutcome, CylinderRequest, DeleteBodyRequest,
-        ExportStepRequest, Frame, ImportStepRequest, Kernel, MeasureBodyRequest, PartId, Point3,
-        Session, TessOptions, TessellateBodyRequest, Vec3,
+        ExportStepRequest, Frame, ImportStepRequest, Kernel, MeasureBodyRequest, Session,
+        SphereRequest, TessOptions, TessellateBodyRequest, Vec3,
     };
 
     const PI: f64 = core::f64::consts::PI;
@@ -779,5 +1039,254 @@ mod tests {
                 chamfer(0.2),
             ));
         assert!(matches!(result, Err(Error::WrongPart { .. })));
+    }
+
+    fn subtract(session: &mut Session, part: &PartId, a: BodyId, b: BodyId) -> BodyId {
+        let outcome = session
+            .edit_part(part.clone())
+            .unwrap()
+            .boolean_bodies(
+                BooleanBodiesRequest::new(BooleanOperation::Subtract, a, b)
+                    .with_strategy(BooleanStrategy::General),
+            )
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let crate::BooleanOutcome::Success(crate::BooleanResult::Created(made)) = outcome else {
+            panic!("subtraction was refused");
+        };
+        made.bodies()[0].clone()
+    }
+
+    /// Volume and area after writing the body as STEP and reading it back.
+    fn exchanged(session: &mut Session, part: &PartId, body: &BodyId) -> (f64, f64) {
+        let text = session
+            .part(part.clone())
+            .unwrap()
+            .export_step(ExportStepRequest::new(vec![body.clone()]))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .written()
+            .expect("exported")
+            .text()
+            .to_owned();
+        let copy = session.create_part();
+        let imported = session
+            .edit_part(copy.clone())
+            .unwrap()
+            .import_step(ImportStepRequest::new(text.as_bytes()))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let bodies = imported.imported().expect("imported").bodies().to_vec();
+        assert_eq!(bodies.len(), 1);
+        measure(session, &copy, &bodies[0])
+    }
+
+    /// How often `source` is the only source of a face.
+    fn made_from(created: &BlendCreated, source: &BlendSource) -> usize {
+        let faces = created.faces().iter();
+        faces
+            .filter(|face| face.sources() == core::slice::from_ref(source))
+            .count()
+    }
+
+    /// Three fillets at one corner of a block: three faces from edges, one
+    /// from the vertex, six from the block's own faces.
+    #[test]
+    fn every_face_of_a_blend_names_its_source() {
+        let r = 0.4;
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let solid = block(&mut session, &part, frame, [4.0, 3.0, 2.0]);
+            let corner = [2.0, 1.5, 1.0];
+            let at_corner = |end: &[f64; 3]| (0..3).all(|i| near(end[i], corner[i]));
+            let three = edges_where(&session, &part, &solid, &frame, |edge| {
+                edge.ends.iter().any(at_corner)
+            });
+            assert_eq!(three.len(), 3);
+            let view = session.part(part.clone()).unwrap();
+            let vertex = view
+                .edge(three[0].clone())
+                .unwrap()
+                .vertices()
+                .into_iter()
+                .flatten()
+                .find(|vertex| {
+                    let p = view.vertex(vertex.clone()).unwrap().position().unwrap();
+                    let p = frame.to_local(p);
+                    at_corner(&[p.x, p.y, p.z])
+                })
+                .unwrap();
+            let own: Vec<FaceId> = view.body(solid.clone()).unwrap().faces().unwrap().collect();
+            let shape = EdgeBlendShape::Fillet { radius: r };
+            let created = blend(&mut session, &part, &solid, three.clone(), shape)
+                .into_created()
+                .unwrap();
+            assert_eq!(created.faces().len(), 10);
+            for edge in three {
+                assert_eq!(made_from(&created, &BlendSource::Edge(edge)), 1);
+            }
+            for face in own {
+                assert_eq!(made_from(&created, &BlendSource::Face(face)), 1);
+            }
+            let rounded = BlendSource::Vertex(vertex);
+            assert_eq!(made_from(&created, &rounded), 1);
+            assert_eq!(created.faces().iter().filter(|f| f.is_created()).count(), 4);
+            // The faces named are the body's.
+            let view = session.part(part.clone()).unwrap();
+            let body = view.body(created.body()).unwrap();
+            let all: Vec<FaceId> = body.faces().unwrap().collect();
+            assert!(created.faces().iter().all(|f| all.contains(f.face())));
+
+            let run = 9.0 - 3.0 * r;
+            let section = (1.0 - 0.25 * PI) * r * r;
+            let volume = 24.0 - r.powi(3) * (1.0 - PI / 6.0) - section * run;
+            let area =
+                52.0 - (2.0 - 0.5 * PI) * r * run - 3.0 * section - 3.0 * r * r + 0.5 * PI * r * r;
+            let body = created.body();
+            assert_measures("corner", measure(&session, &part, &body), volume, area);
+            let copy = exchanged(&mut session, &part, &body);
+            assert_measures("exchanged corner", copy, volume, area);
+        }
+    }
+
+    /// Edges beside a sphere and beside a cylinder, through commit and STEP.
+    #[test]
+    fn edges_beside_round_faces_are_blended_and_exchanged() {
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            // A ball's flat, and a flat along a shaft.
+            let ball = session
+                .edit_part(part.clone())
+                .unwrap()
+                .create_sphere(SphereRequest::new(frame, 1.5))
+                .unwrap()
+                .into_result()
+                .unwrap()
+                .body();
+            let low = frame.with_origin(frame.point_at(0.0, 0.0, -1.5));
+            let slab = block(&mut session, &part, low, [4.0, 4.0, 2.0]);
+            let dome = subtract(&mut session, &part, ball, slab);
+            let shaft = session
+                .edit_part(part.clone())
+                .unwrap()
+                .create_cylinder(CylinderRequest::new(frame, 2.0, 3.0))
+                .unwrap()
+                .into_result()
+                .unwrap()
+                .body();
+            let beside = frame.with_origin(frame.point_at(2.5, 0.0, 1.5));
+            let tool = block(&mut session, &part, beside, [2.0, 6.0, 6.0]);
+            let flat = subtract(&mut session, &part, shaft, tool);
+            let rim = edges_where(&session, &part, &dome, &frame, |edge| edge.circle.is_some());
+            let sides = edges_where(&session, &part, &flat, &frame, |edge| {
+                edge.circle.is_none() && !near(edge.ends[0][2], edge.ends[1][2])
+            });
+            assert_eq!(sides.len(), 2);
+            for (solid, edges) in [(dome, rim), (flat, sides)] {
+                let before = measure(&session, &part, &solid);
+                for shape in [
+                    EdgeBlendShape::Chamfer { distance: 0.2 },
+                    EdgeBlendShape::Fillet { radius: 0.2 },
+                ] {
+                    let outcome = blend(&mut session, &part, &solid, edges.clone(), shape);
+                    let created = outcome
+                        .into_created()
+                        .unwrap_or_else(|| panic!("{shape:?} was refused"));
+                    let body = created.body();
+                    let after = measure(&session, &part, &body);
+                    assert!(after.0 < before.0 && after.1 < before.1, "{shape:?}");
+                    assert!(created.faces().iter().all(|f| !f.sources().is_empty()));
+                    let made = created.faces().iter().filter(|f| f.is_created()).count();
+                    assert!(made >= 1);
+                    let copy = exchanged(&mut session, &part, &body);
+                    assert_measures("exchanged", copy, after.0, after.1);
+                }
+            }
+        }
+    }
+
+    /// Two distances, and a distance with an angle, on a named face.
+    #[test]
+    fn unequal_chamfers_are_measured_on_the_reference_face() {
+        let tan = (1.0_f64 / 3.0).sqrt();
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let solid = block(&mut session, &part, frame, [4.0, 3.0, 2.0]);
+            let long = edges_where(&session, &part, &solid, &frame, |edge| {
+                edge.ends.iter().all(|p| near(p[1], 1.5) && near(p[2], 1.0))
+            });
+            let view = session.part(part.clone()).unwrap();
+            let level = |face: &FaceId, z: f64| {
+                let face = view.face(face.clone()).unwrap();
+                face.loops().into_iter().all(|lp| {
+                    let lp = view.loop_(lp).unwrap();
+                    lp.fins().into_iter().all(|fin| {
+                        let edge = view.edge(view.fin(fin).unwrap().edge()).unwrap();
+                        edge.vertices().into_iter().flatten().all(|vertex| {
+                            let p = view.vertex(vertex).unwrap().position().unwrap();
+                            near(frame.to_local(p).z, z)
+                        })
+                    })
+                })
+            };
+            let faces: Vec<FaceId> = view.body(solid.clone()).unwrap().faces().unwrap().collect();
+            let top = faces.iter().find(|face| level(face, 1.0)).unwrap().clone();
+            let bottom = faces.iter().find(|face| level(face, -1.0)).unwrap().clone();
+            let uneven = EdgeBlendShape::ChamferDistances {
+                on_reference: 0.3,
+                on_other: 0.6,
+            };
+            let angled = EdgeBlendShape::ChamferAngle {
+                distance: 0.6,
+                angle: PI / 6.0,
+            };
+            let mut ask = |face: Option<&FaceId>, shape: EdgeBlendShape| {
+                let mut request = BlendEdgesRequest::new(solid.clone(), long.clone(), shape);
+                if let Some(face) = face {
+                    request = request.with_reference_face(face.clone());
+                }
+                let mut edit = session.edit_part(part.clone()).unwrap();
+                edit.blend_edges(request).unwrap().into_result().unwrap()
+            };
+            let made = [(uneven, [0.3, 0.6]), (angled, [0.6, 0.6 * tan])]
+                .map(|(shape, sizes)| (ask(Some(&top), shape).into_created().unwrap(), sizes));
+            assert_eq!(
+                ask(None, uneven).refusal(),
+                Some(&BlendRefusal::NoReferenceFace)
+            );
+            assert_eq!(
+                ask(Some(&bottom), angled).refusal(),
+                Some(&BlendRefusal::EdgeOffReferenceFace {
+                    edge: long[0].clone()
+                })
+            );
+            let stale = made[0].0.faces()[0].face().clone();
+            assert_eq!(
+                ask(Some(&stale), uneven).refusal(),
+                Some(&BlendRefusal::FaceNotOnBody { face: stale })
+            );
+            for (created, [on_top, down]) in made {
+                let slope = (on_top * on_top + down * down).sqrt();
+                assert_measures(
+                    "unequal chamfer",
+                    measure(&session, &part, &created.body()),
+                    24.0 - 0.5 * on_top * down * 4.0,
+                    52.0 - (on_top + down - slope) * 4.0 - on_top * down,
+                );
+                // The contact on the top face lies at its own distance.
+                let contact = edges_where(&session, &part, &created.body(), &frame, |edge| {
+                    edge.ends
+                        .iter()
+                        .all(|p| near(p[1], 1.5 - on_top) && near(p[2], 1.0))
+                });
+                assert_eq!(contact.len(), 1);
+            }
+        }
     }
 }

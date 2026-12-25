@@ -215,10 +215,11 @@ fn inputs_and_edge_references_fail_typed() {
 }
 
 /// Edges outside the blend's domain, by the facade's fault: a straight
-/// edge between a plane and a tangent cylinder (Faces), an ellipse rim
-/// (Carrier), a rim against a sphere (Faces), an edge ending on a hole
-/// wall (End); a convex rim fillet whose torus would reach the axis
-/// (ToolRejected, at `r >= R / 2`; the same rim passes at `R / 5`).
+/// edge between a plane and a tangent cylinder (Smooth), an ellipse rim
+/// (Carrier); a convex rim fillet whose torus would reach the axis
+/// (ToolRejected, at `r >= R / 2`; the same rim passes at `R / 5`). Inside
+/// the domain, and held to closed forms: a rim against a sphere, and an
+/// edge ending on a hole wall.
 #[test]
 fn edges_outside_the_domain_are_refused_by_fault() {
     use BlockSide::{PosX, PosZ};
@@ -258,7 +259,7 @@ fn edges_outside_the_domain_are_refused_by_fault() {
     assert_eq!(
         refused(&model, tangent),
         (
-            BlendReason::EdgeOutsideDomain(BlendEdgeFault::Faces),
+            BlendReason::EdgeOutsideDomain(BlendEdgeFault::Smooth),
             Some(0)
         )
     );
@@ -325,13 +326,28 @@ fn edges_outside_the_domain_are_refused_by_fault() {
             "0.001",
         ),
     );
+    // The fillet builds. Between the top plane, the ball (radius `R`) and
+    // the tube (radius `q`, spine radius `a`, `a^2 = (R + q)^2 - q^2`) it
+    // adds, from the contact circle at radius `a R / (R + q)` out to `a`,
+    // `2 pi int x (q - sqrt(q^2 - (x - a)^2) - sqrt(R^2 - x^2)) dx`.
     let model = doc.regenerate();
-    assert_eq!(
-        refused(&model, sphere_rim),
-        (
-            BlendReason::EdgeOutsideDomain(BlendEdgeFault::Faces),
-            Some(0)
-        )
+    assert!(model.is_clean(), "{:?}", model.records());
+    let (big, q) = (0.004_f64, 0.001_f64);
+    let reach = big + q;
+    let a = (reach * reach - q * q).sqrt();
+    let (contact, u, w) = (a * big / reach, -a * q / reach, q * q / reach);
+    let under_tube =
+        (w * w * w - q * q * q) / 3.0 - a * (0.5 * u * w - 0.5 * q * q * kcore::math::atan2(a, q));
+    let under_ball = (big * big - contact * contact).powi(3).sqrt() / 3.0;
+    let added = 2.0 * PI * (0.5 * q * (a * a - contact * contact) - under_tube - under_ball);
+    // Block, less the tilted bore (section `pi r^2 / cos` over the height),
+    // plus the upper half of the ball, plus the fillet.
+    let bore = PI * 0.005 * 0.005 * 0.02 * 1.09_f64.sqrt();
+    let dome = 2.0 / 3.0 * PI * big * big * big;
+    assert_volume(
+        &model,
+        BodyRef::first(sphere_rim),
+        0.04 * 0.04 * 0.02 - bore + dome + added,
     );
     doc.feature_mut(ellipse).expect("feature").suppressed = false;
     let model = doc.regenerate();
@@ -369,10 +385,20 @@ fn edges_outside_the_domain_are_refused_by_fault() {
             "0.002",
         ),
     );
+    // The chamfer builds and stops at the hole wall: a strip at depth `d`
+    // behind the side face runs `0.03 - sqrt(r^2 - d^2)` along the edge.
+    // With `c = r / 2` the lost length integrates to
+    // `c (c sqrt(r^2 - c^2) / 2 + r^2 pi / 12) - (r^3 - (r^2 - c^2)^(3/2)) / 3`.
     let model = doc.regenerate();
-    assert_eq!(
-        refused(&model, end),
-        (BlendReason::EdgeOutsideDomain(BlendEdgeFault::End), Some(0))
+    assert!(model.is_clean(), "{:?}", model.records());
+    let (r, c) = (0.004_f64, 0.002_f64);
+    let rest = (r * r - c * c).sqrt();
+    let lost = c * (0.5 * c * rest + r * r * PI / 12.0) - (r * r * r - rest * rest * rest) / 3.0;
+    let quarter_bore = PI * r * r * 0.02 / 4.0;
+    assert_volume(
+        &model,
+        BodyRef::first(end),
+        0.04 * 0.03 * 0.02 - quarter_bore - (0.03 * c * c / 2.0 - lost),
     );
 
     // Convex cylinder rim: fillet passes at r = R / 5 (Pappus at

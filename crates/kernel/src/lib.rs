@@ -292,7 +292,8 @@ mod transform;
 mod view;
 
 pub use blend::{
-    BlendCreated, BlendEdgeFault, BlendEdgesRequest, BlendOutcome, BlendRefusal, EdgeBlendShape,
+    BlendCreated, BlendEdgeFault, BlendEdgesRequest, BlendOutcome, BlendRefusal, BlendSource,
+    BlendedFace, EdgeBlendShape,
 };
 pub use boolean::{
     BOOLEAN_BSP_FRAGMENTS, BOOLEAN_BSP_WORK, BOOLEAN_POST_SELECTION_WORK,

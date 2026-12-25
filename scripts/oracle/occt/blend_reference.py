@@ -61,6 +61,8 @@ from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeCone,
     BRepPrimAPI_MakeCylinder,
     BRepPrimAPI_MakePrism,
+    BRepPrimAPI_MakeSphere,
+    BRepPrimAPI_MakeTorus,
 )
 from OCP.GeomAbs import (
     GeomAbs_Circle,
@@ -125,13 +127,31 @@ def make_prism(v):
     return BRepPrimAPI_MakePrism(face, gp_Vec(*(height * z))).Shape()
 
 
-PRIMITIVES = {"block": make_block, "cylinder": make_cylinder, "cone": make_cone, "prism": make_prism}
+def make_sphere(v):
+    o, x, _, z = frame(v)
+    return BRepPrimAPI_MakeSphere(ax2(o, z, x), v[9]).Shape()
+
+
+def make_torus(v):
+    o, x, _, z = frame(v)
+    return BRepPrimAPI_MakeTorus(ax2(o, z, x), v[9], v[10]).Shape()
+
+
+PRIMITIVES = {
+    "block": make_block,
+    "cylinder": make_cylinder,
+    "cone": make_cone,
+    "prism": make_prism,
+    "sphere": make_sphere,
+    "torus": make_torus,
+}
 OPERATORS = {"unite": BRepAlgoAPI_Fuse, "subtract": BRepAlgoAPI_Cut, "intersect": BRepAlgoAPI_Common}
 SELECTORS = {"line": 6, "circle": 7, "arc": 10}
+STAGES = {"chamfer": 1, "fillet": 1, "chamfer2": 2, "chamfer_angle": 2}
 
 
 def parse(path):
-    """Cases as (name, family, program, stages); a stage is (kind, size, selectors)."""
+    """Cases as (name, family, program, stages); a stage is (kind, sizes, selectors, on)."""
     cases, current = [], None
     with open(path, encoding="utf-8") as handle:
         for raw in handle:
@@ -150,8 +170,12 @@ def parse(path):
                 if current["stages"]:
                     raise ValueError(f"{current['name']}: solid after a blend stage")
                 current["program"].append((head, values))
-            elif head in ("chamfer", "fillet"):
-                current["stages"].append((head, values[0], []))
+            elif head in STAGES:
+                if len(values) != STAGES[head]:
+                    raise ValueError(f"{current['name']}: bad stage {raw.strip()}")
+                current["stages"].append([head, values, [], None])
+            elif head == "on":
+                current["stages"][-1][3] = values
             elif head in SELECTORS:
                 if len(values) != SELECTORS[head]:
                     raise ValueError(f"{current['name']}: bad selector {raw.strip()}")
@@ -260,10 +284,28 @@ def approx_faces(shape):
     return sum(1 for f in unique(shape, TopAbs_FACE) if BRepAdaptor_Surface(TopoDS.Face(f)).GetType() not in ANALYTIC)
 
 
-def blend(shape, kind, size, edges):
-    maker = BRepFilletAPI_MakeChamfer(shape) if kind == "chamfer" else BRepFilletAPI_MakeFillet(shape)
+def plane_face(shape, on):
+    """The planar face through the point facing the direction."""
+    p, n = np.array(on[0:3]), np.array(on[3:6]) / np.linalg.norm(on[3:6])
+    found = []
+    for face in unique(shape, TopAbs_FACE):
+        plane = outward_plane(face)
+        if plane is not None and plane[0].dot(n) > 1 - 1e-9 and abs(plane[0].dot(p) - plane[1]) <= TOL:
+            found.append(TopoDS.Face(face))
+    (face,) = found
+    return face
+
+
+def blend(shape, kind, sizes, edges, on):
+    maker = BRepFilletAPI_MakeFillet(shape) if kind == "fillet" else BRepFilletAPI_MakeChamfer(shape)
     for e in edges:
-        maker.Add(size, TopoDS.Edge(e))
+        edge = TopoDS.Edge(e)
+        if kind in ("fillet", "chamfer"):
+            maker.Add(sizes[0], edge)
+        elif kind == "chamfer2":
+            maker.Add(sizes[0], sizes[1], edge, plane_face(shape, on))
+        else:
+            maker.AddDA(sizes[0], sizes[1], edge, plane_face(shape, on))
     maker.Build()
     if not maker.IsDone():
         raise RuntimeError("blend not done")
@@ -346,13 +388,13 @@ def evaluate(case, notes):
     """(status, kind, shape, occt_shape, edge counts)."""
     shape = build(case["program"])
     counts, kind, occt_shape = [], "occt", None
-    for index, (blend_kind, size, selectors) in enumerate(case["stages"]):
+    for index, (blend_kind, sizes, selectors, on) in enumerate(case["stages"]):
         edges = select(shape, selectors)
         if edges is None:
             return f"select:{index}", kind, None, None, counts
         counts.append(len(edges))
         try:
-            result, blended = blend(shape, blend_kind, size, edges)
+            result, blended = blend(shape, blend_kind, sizes, edges, on)
         except Exception:  # noqa: BLE001 - any OpenCascade failure is recorded
             return f"failed:blend{index}", kind, None, None, counts
         if blended != len(edges):
@@ -360,7 +402,7 @@ def evaluate(case, notes):
         if blend_kind == "chamfer":
             corner = corner_vertex(edges)
             if convex_polyhedron(shape):
-                cut = mitre(shape, size, edges)
+                cut = mitre(shape, sizes[0], edges)
                 (v1, a1, _), (v2, a2, _) = measure(result), measure(cut)
                 same = abs(v1 - v2) <= 1e-9 * abs(v2) and abs(a1 - a2) <= 1e-9 * abs(a2)
                 if corner:

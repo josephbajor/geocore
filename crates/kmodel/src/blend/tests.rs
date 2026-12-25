@@ -17,15 +17,15 @@ use kgeom::frame::Frame;
 use kgeom::vec::{Point2, Point3, Vec3};
 
 use super::{BlendDomain, BlendError, EdgeBlend, blend_edges};
-use crate::boolean::{BoolOp, BooleanError, boolean};
-use crate::brep::{Brep, BrepCurve, EdgeIx, EdgeSpan};
-use crate::build::{Profile, ProfileSegment, block, cone, cylinder, extrude_profile, sphere};
+use crate::boolean::{BoolOp, boolean};
+use crate::brep::{Brep, BrepCurve, EdgeIx, EdgeSpan, FaceIx};
+use crate::build::{Profile, ProfileSegment, block, cone, cylinder, extrude_profile};
 use crate::check::check_brep;
 use crate::measure::{area, volume};
 
-const TOLERANCE: f64 = 1.0e-10;
+pub(super) const TOLERANCE: f64 = 1.0e-10;
 
-fn frames() -> [Frame; 2] {
+pub(super) fn frames() -> [Frame; 2] {
     [
         Frame::world(),
         Frame::new(
@@ -115,12 +115,17 @@ fn section(corner: [f64; 2], leave: [[f64; 2]; 2], blend: EdgeBlend) -> Section 
                 curve_mid: toward(radius * cos_half / phi),
             }
         }
+        other => panic!("no closed form for {other:?}"),
     }
 }
 
 /// Edges whose representative point (mid point of a bounded edge, centre of
 /// a ring) in `frame` coordinates satisfies `wanted`.
-fn pick(brep: &Brep, frame: &Frame, wanted: impl Fn([f64; 3], &BrepCurve) -> bool) -> Vec<EdgeIx> {
+pub(super) fn pick(
+    brep: &Brep,
+    frame: &Frame,
+    wanted: impl Fn([f64; 3], &BrepCurve) -> bool,
+) -> Vec<EdgeIx> {
     let mut found = Vec::new();
     for (index, edge) in brep.edges.iter().enumerate() {
         let curve = &brep.curves[edge.curve.0];
@@ -146,11 +151,11 @@ fn pick(brep: &Brep, frame: &Frame, wanted: impl Fn([f64; 3], &BrepCurve) -> boo
     found
 }
 
-fn near(a: f64, b: f64) -> bool {
+pub(super) fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1.0e-9
 }
 
-fn blends(size: f64) -> [EdgeBlend; 2] {
+pub(super) fn blends(size: f64) -> [EdgeBlend; 2] {
     [
         EdgeBlend::Chamfer { distance: size },
         EdgeBlend::Fillet { radius: size },
@@ -158,7 +163,7 @@ fn blends(size: f64) -> [EdgeBlend; 2] {
 }
 
 /// Assert a valid solid with the expected volume, area and face count.
-fn expect(name: &str, result: &Brep, volume_: f64, area_: f64, faces: usize) {
+pub(super) fn expect(name: &str, result: &Brep, volume_: f64, area_: f64, faces: usize) {
     check_brep(result, Tolerances::default()).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     assert_eq!(result.solids.len(), 1, "{name}");
     assert_eq!(result.faces.len(), faces, "{name}: faces");
@@ -361,7 +366,7 @@ fn rims_are_blended_by_revolved_tools() {
     }
 }
 
-fn polygon(points: &[[f64; 2]]) -> Profile {
+pub(super) fn polygon(points: &[[f64; 2]]) -> Profile {
     let mut outer: Vec<ProfileSegment> = points[1..]
         .iter()
         .map(|p| ProfileSegment::Line {
@@ -531,24 +536,42 @@ fn blends_outside_the_domain_are_refused() {
     // Clear of the hole it goes through.
     assert!(blend_edges(&holed, &beside, chamfer(0.1)).is_ok());
 
-    // The rim of a ball's flat: one neighbour is a sphere.
-    let ball = sphere(&frame, 1.5).unwrap();
-    let slab = block(
-        &frame.with_origin(Point3::new(0.0, 0.0, -2.0)),
-        [4.0, 4.0, 4.0],
-    )
-    .unwrap();
-    let dome = boolean(&ball, &slab, BoolOp::Subtract).unwrap();
-    let rim = pick(&dome, &frame, |_, curve| {
-        matches!(curve, BrepCurve::Circle(_))
+    // A hole whose axis leans: the rim is an ellipse.
+    let axis = Vec3::new(0.0, 0.6, 0.8);
+    let lean = Frame::new(axis * -4.0, axis, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    let leaning = cylinder(&lean, 0.3, 8.0).unwrap();
+    let skewed = boolean(&solid, &leaning, BoolOp::Subtract).unwrap();
+    let rim = pick(&skewed, &frame, |_, curve| {
+        matches!(curve, BrepCurve::Ellipse(_))
     });
-    assert_eq!(rim.len(), 1);
+    assert_eq!(rim.len(), 2);
     assert_eq!(
-        blend_edges(&dome, &rim, chamfer(0.1)),
+        blend_edges(&skewed, &rim[..1], chamfer(0.1)),
         Err(BlendError::OutsideDomain {
             edge: rim[0],
-            reason: BlendDomain::Faces
+            reason: BlendDomain::Carrier
         })
+    );
+    let top = pick(&solid, &frame, |p, _| near(p[2], 1.0) && near(p[1], 1.5));
+    let bottom = solid.faces.iter().position(|face| {
+        face.loops
+            .iter()
+            .all(|lp| lp.uses.iter().all(|u| u.edge != top[0]))
+    });
+    // The distances are measured on a face the edge does not bound.
+    let on = FaceIx(bottom.unwrap());
+    let distances = [0.1, 0.2];
+    assert_eq!(
+        blend_edges(&solid, &top, EdgeBlend::ChamferDistances { on, distances }),
+        Err(BlendError::ReferenceFace { edge: top[0] })
+    );
+    let outside = EdgeBlend::ChamferDistances {
+        on: FaceIx(99),
+        distances,
+    };
+    assert_eq!(
+        blend_edges(&solid, &top, outside),
+        Err(BlendError::InvalidIndex)
     );
 
     // A rim blend that would reach the axis.
@@ -716,114 +739,6 @@ fn fillets_that_meet_and_chains_of_smooth_edges() {
     }
 }
 
-/// The corner cell less the ball, alone: a valid solid whose measures are
-/// the cell's (three pyramids from the centre, one on each face) less the
-/// ball's sector over the spherical triangle of the three feet.
-#[test]
-fn the_corner_patch_is_a_closed_solid_with_closed_form_measures() {
-    let unit = |v: Vec3| v.normalized().unwrap();
-    let radius = 0.4;
-    // Edge directions leaving the vertex: a box corner and a skew one.
-    let corners = [
-        [
-            Vec3::new(1.0, 0.0, 0.0),
-            Vec3::new(0.0, 1.0, 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-        ],
-        [
-            Vec3::new(1.0, 0.0, 0.0),
-            unit(Vec3::new(0.3, 1.0, 0.0)),
-            unit(Vec3::new(0.2, 0.3, 1.0)),
-        ],
-    ];
-    let vertex = Point3::new(0.5, -0.25, 2.0);
-    for leave in corners {
-        for convex in [true, false] {
-            // The face opposite edge `k` holds the other two; its outward
-            // normal points away from edge `k` when material fills the
-            // corner and toward it in a pocket.
-            let mut normals = [Vec3::new(0.0, 0.0, 0.0); 3];
-            for k in 0..3 {
-                let across = unit(leave[(k + 1) % 3].cross(leave[(k + 2) % 3]));
-                let inward = if across.dot(leave[k]) > 0.0 {
-                    across
-                } else {
-                    -across
-                };
-                normals[k] = if convex { -inward } else { inward };
-            }
-            let made = super::corner::corner(vertex, leave, normals, radius, convex).unwrap();
-            check_brep(&made.tool, Tolerances::default())
-                .unwrap_or_else(|e| panic!("{leave:?} {convex}: {e:?}"));
-            assert_eq!(made.tool.faces.len(), 7);
-
-            // Independently: the centre is `radius` from each face on the
-            // side the edges are on.
-            let det = normals[0].dot(normals[1].cross(normals[2]));
-            let h = if convex { -radius } else { radius };
-            let offset = (normals[1].cross(normals[2])
-                + normals[2].cross(normals[0])
-                + normals[0].cross(normals[1]))
-                * (h / det);
-            let mut cell = 0.0;
-            let mut flats = 0.0;
-            let mut sections = 0.0;
-            for k in 0..3 {
-                // Feet of the centre on the two edges of face `k` and on it.
-                let foot = offset - normals[k] * h;
-                let mut kite = 0.0;
-                for j in [(k + 1) % 3, (k + 2) % 3] {
-                    let along = offset.dot(leave[j]);
-                    assert!((made.setback[j] - along).abs() <= 1e-12);
-                    kite += 0.5 * along * (foot - leave[j] * along).norm();
-                }
-                cell += kite * radius / 3.0;
-                flats += kite;
-                // Cross-section of edge `k`: a kite with two right angles
-                // at the feet on its faces, less the ball's sector.
-                let on_edge = leave[k] * offset.dot(leave[k]);
-                let (a, b) = (
-                    offset - normals[(k + 1) % 3] * h - on_edge,
-                    offset - normals[(k + 2) % 3] * h - on_edge,
-                );
-                let to_centre = offset - on_edge;
-                let angle = kcore::math::atan2(
-                    (a - to_centre).cross(b - to_centre).norm(),
-                    (a - to_centre).dot(b - to_centre),
-                );
-                sections += 0.5 * radius * (a.norm() + b.norm()) - 0.5 * radius * radius * angle;
-            }
-            // Solid angle of the triangle of unit normals (Van Oosterom
-            // and Strackee).
-            let solid_angle = 2.0
-                * kcore::math::atan2(
-                    det.abs(),
-                    1.0 + normals[0].dot(normals[1])
-                        + normals[1].dot(normals[2])
-                        + normals[2].dot(normals[0]),
-                );
-            let expected_volume = cell - radius.powi(3) * solid_angle / 3.0;
-            let expected_area = flats + sections + radius * radius * solid_angle;
-            let (v, a) = (volume(&made.tool).unwrap(), area(&made.tool).unwrap());
-            assert!(
-                (v - expected_volume).abs() <= 1e-12,
-                "{leave:?} {convex}: volume {v} vs {expected_volume}"
-            );
-            assert!(
-                (a - expected_area).abs() <= 1e-12,
-                "{leave:?} {convex}: area {a} vs {expected_area}"
-            );
-        }
-    }
-    // The box corner in numbers: r³(1 − π/6) and r²(6 − π/4).
-    let made =
-        super::corner::corner(vertex, corners[0], corners[0].map(|d| -d), radius, true).unwrap();
-    let v = volume(&made.tool).unwrap();
-    assert!((v - radius.powi(3) * (1.0 - PI / 6.0)).abs() <= 1e-13);
-    let a = area(&made.tool).unwrap();
-    assert!((a - radius * radius * (6.0 - 0.25 * PI)).abs() <= 1e-13);
-}
-
 /// Three fillets at a corner: the edge tools start at the ball's
 /// cross-sections and the corner patch joins them. The patch's sphere
 /// touches each face of the block at one point, a vertex of the patch.
@@ -875,47 +790,6 @@ fn three_fillets_meet_in_a_spherical_corner() {
             26,
         );
     }
-    let frame = Frame::world();
-
-    // Three fillets at a vertex with edges of both kinds: the top of the
-    // inner corner of an L prism joins one concave and two convex edges,
-    // where no single ball fits.
-    let outline = [
-        [0.0, 0.0],
-        [4.0, 0.0],
-        [4.0, 1.0],
-        [1.0, 1.0],
-        [1.0, 3.0],
-        [0.0, 3.0],
-    ];
-    let bracket = extrude_profile(&frame, &polygon(&outline), 1.5).unwrap();
-    let mixed = pick(&bracket, &frame, |p, _| {
-        (near(p[0], 1.0) && near(p[1], 1.0))
-            || (near(p[2], 1.5) && near(p[1], 1.0) && near(p[0], 2.5))
-            || (near(p[2], 1.5) && near(p[0], 1.0) && near(p[1], 2.0))
-    });
-    assert_eq!(mixed.len(), 3);
-    assert_eq!(
-        blend_edges(&bracket, &mixed, EdgeBlend::Fillet { radius: 0.2 }),
-        Err(BlendError::OutsideDomain {
-            edge: mixed[0],
-            reason: BlendDomain::Corner
-        })
-    );
-    // Chamfers are made independently; at this vertex the piece added in
-    // the inner corner and the two pieces cut beside it would meet along a
-    // line, which is not a solid.
-    let result = blend_edges(&bracket, &mixed, EdgeBlend::Chamfer { distance: 0.2 });
-    assert!(
-        matches!(
-            result,
-            Err(BlendError::Boolean {
-                error: BooleanError::NonManifoldResult { .. },
-                ..
-            })
-        ),
-        "{result:?}"
-    );
 }
 
 /// Both rims of a hole chamfered so far that the two cones share their

@@ -1,6 +1,6 @@
 # Edge-blend differential fixtures
 
-`cases.txt` (366 cases, `scripts/oracle/occt/blend_cases.py`) and
+`cases.txt` (473 cases, `scripts/oracle/occt/blend_cases.py`) and
 `reference.tsv` (`scripts/oracle/occt/blend_reference.py`, OpenCascade
 `BRepFilletAPI_MakeChamfer` / `MakeFillet`) drive
 `crates/kmodel/src/blend/tests_occt.rs`. Regenerate both together; never edit
@@ -16,9 +16,15 @@ One case per `case NAME` … `end` block; `#` starts a comment.
 
     class FAMILY                          generator family (for tallies only)
     block | cylinder | cone ...           primitives of the CSG grammar
+    sphere <frame> r | torus <frame> R r
     prism ox oy oz zx zy zz xx xy xz h x1 y1 ... xn yn
     unite | subtract | intersect          as in the CSG grammar
     chamfer D | fillet R                  opens a blend stage
+    chamfer2 D1 D2                        distances on the reference face and the other
+    chamfer_angle D A                     distance on, and angle (radians) against, the
+                                          reference face
+    on px py pz nx ny nz                  the reference face of an unequal chamfer: the
+                                          plane face through p with outward normal n
     line ax ay az bx by bz                selector: straight edges on segment a-b
     circle cx cy cz nx ny nz r            selector: every edge on this circle
     arc cx cy cz nx ny nz r mx my mz      selector: the edge on the circle whose
@@ -42,9 +48,12 @@ occt_volume occt_area`. OpenCascade's base solids are merged with
 `ShapeUpgrade_UnifySameDomain` before blending; volumes and areas use
 adaptive integration at `1e-10` (the 40 world/tilted pairs of identical
 cases differ by at most `4e-10` relative). `approx` counts result faces that
-are not plane, cylinder, cone, sphere or torus: it is 0 for every row.
+are not plane, cylinder, cone, sphere or torus. It is 0 except beside spheres
+and tori and between two cylinders, where OpenCascade makes B-spline blends;
+three of those chamfers are good to `4e-7` only and are compared at `1e-6`
+(`APPROXIMATE` in the test; closed forms in `tests_carriers.rs` decide them).
 
-`status` is `ok` for 354 rows. Excluded rows (no comparable answer):
+`status` is `ok` for 461 rows. Excluded rows (no comparable answer):
 `failed:blendN` (OpenCascade did not complete stage N: 4 blends wider than
 the face, 2 chamfers over a rounded block's top loop with equal radii),
 `chain:N` (4; see below), `corner:N` (2; see below).
@@ -68,5 +77,8 @@ the face, 2 chamfers over a rounded block's top loop with equal radii),
   `occt_volume`/`occt_area` keep OpenCascade's own chamfer. On non-convex
   inputs there is no independent mitre; such rows are `corner:N`.
 - Fillets meeting at a vertex: OpenCascade builds the rolling-ball corner
-  (spherical where three meet). The kernel refuses these today; their
-  references are OpenCascade's corners, so the ratchet shows when that lands.
+  (spherical where three meet), as the kernel's.
+- Edges of both convexities at a vertex: OpenCascade has no answer for three
+  chamfers (`corner:N`); the kernel fills or cuts the edge that is alone in
+  its kind first and turns the others around the new face. For fillets this is
+  OpenCascade's corner too.

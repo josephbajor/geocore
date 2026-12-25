@@ -55,12 +55,12 @@ fn revolved_boolean_corpora_are_certified() {
 
 #[test]
 fn even_blend_corpora_are_certified() {
-    blends_are_certified(0, 169);
+    blends_are_certified(0, 223);
 }
 
 #[test]
 fn odd_blend_corpora_are_certified() {
-    blends_are_certified(1, 165);
+    blends_are_certified(1, 220);
 }
 
 /// Every second blend case from `first`, `count` of which give a solid.

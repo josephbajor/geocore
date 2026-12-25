@@ -9,8 +9,12 @@ cones, Booleans) plus a polygon prism and blend stages; see
     class <family>
     block | cylinder | cone ...           (as in csg_cases.py)
     prism ox oy oz zx zy zz xx xy xz height x1 y1 ... xn yn
+    sphere <frame> radius | torus <frame> major minor
     unite | subtract | intersect
     chamfer <distance> | fillet <radius>  (opens a blend stage)
+    chamfer2 <first> <second>             (distances on the reference face and the other)
+    chamfer_angle <distance> <radians>    (on and against the reference face)
+    on px py pz nx ny nz                  (the reference: the plane face through p facing n)
     line ax ay az bx by bz                (straight edges on segment a-b)
     circle cx cy cz nx ny nz r            (every edge on this circle)
     arc cx cy cz nx ny nz r mx my mz      (the edge on the circle through m)
@@ -83,6 +87,14 @@ def cone(fr, base, base_radius, top_radius, height):
     return "cone " + nums(*fr.p(base), *fr.v(Z), *fr.v(X), base_radius, top_radius, height)
 
 
+def sphere(fr, centre, radius):
+    return "sphere " + nums(*fr.p(centre), *fr.v(Z), *fr.v(X), radius)
+
+
+def torus(fr, centre, major, minor):
+    return "torus " + nums(*fr.p(centre), *fr.v(Z), *fr.v(X), major, minor)
+
+
 def prism(fr, points, height, base=(0, 0, 0)):
     flat = [c for p in points for c in p]
     return "prism " + nums(*fr.p(base), *fr.v(Z), *fr.v(X), height, *flat)
@@ -101,8 +113,13 @@ def arc(fr, centre, radius, mid, axis=Z):
     return "arc " + nums(*fr.p(centre), *fr.v(axis), radius, *fr.p(mid))
 
 
+def on(fr, p, n):
+    return "on " + nums(*fr.p(p), *fr.v(n))
+
+
 def stage(kind, size, selectors):
-    return [f"{kind} {fmt(size)}", *selectors]
+    sizes = size if isinstance(size, tuple) else (size,)
+    return [f"{kind} {nums(*sizes)}", *selectors]
 
 
 def r6(value: float) -> float:
@@ -557,6 +574,115 @@ def chain_families(c: Cases):
             c.add(f"l_concave_and_top_{kind}{tag}", "mixed_convex_concave", [prism(fr, points, 2.0)], stage(kind, 0.25, sel))
 
 
+# Reflex corners, curved neighbours and unequal chamfers -------------------
+
+def loop_edges(fr, points, z, chosen=None):
+    n = len(points)
+    return [line(fr, (*points[i], z), (*points[(i + 1) % n], z)) for i in (chosen or range(n))]
+
+
+def rectangle(hx, hy):
+    return [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
+
+
+def reflex_families(c: Cases):
+    # Blends that meet where the solid (or the space around it) turns by
+    # more than half a turn, so that both run on past the vertex.
+    points, height = CONCAVE_PROFILES["l"], 2.0
+    foot = rectangle(1.5, 1.0)
+    for tag, fr in FRAMES:
+        base = [prism(fr, points, height)]
+        plate = [block(fr, (0, 0, 0), (6, 5, 1)), block(fr, (0, 0, 1), (3, 2, 1)), "unite"]
+        pocket = [block(fr, (0, 0, 0), (6, 5, 2)), block(fr, (0, 0, 1), (3, 2, 2)), "subtract"]
+        for kind in KINDS:
+            c.add(f"reflex_pair_{kind}{tag}", "reflex", base, stage(kind, 0.25, loop_edges(fr, points, height, [2, 3])))
+            c.add(f"reflex_top_loop_{kind}{tag}", "reflex", base, stage(kind, 0.25, loop_edges(fr, points, height)))
+            c.add(f"boss_foot_loop_{kind}{tag}", "reflex", plate, stage(kind, 0.2, loop_edges(fr, foot, 0.5)))
+            c.add(f"pocket_floor_{kind}{tag}", "reflex", pocket, stage(kind, 0.2, loop_edges(fr, foot, 0.0)))
+            c.add(f"pocket_rim_{kind}{tag}", "reflex", pocket, stage(kind, 0.2, loop_edges(fr, foot, 1.0)))
+        up = [line(fr, (*p, 0.5), (*p, 1.5)) for p in foot]
+        if fr is WORLD:  # slow; the kernel's closed form covers the tilted frame
+            c.add("boss_foot_and_uprights_fillet", "mixed_convex_concave", plate,
+                  stage("fillet", 0.2, loop_edges(fr, foot, 0.5) + up))
+        down = [line(fr, (*p, 0.0), (*p, 1.0)) for p in foot]
+        c.add(f"pocket_floor_and_uprights_fillet{tag}", "mixed_convex_concave", pocket,
+              stage("fillet", 0.2, loop_edges(fr, foot, 0.0) + down))
+
+
+def ruling_families(c: Cases):
+    # Straight edges beside cylinders, and curved faces at an edge's end.
+    y = math.sqrt(4.0 - 1.5 * 1.5)
+    slot_x, slot_y = math.sqrt(4.0 - 0.25), 0.5
+    waist = math.sqrt(1.5**2 - 1.0)
+    pair = lambda fr, x, y: [line(fr, (x, s * y, 0.0), (x, s * y, 3.0)) for s in (-1, 1)]
+    for tag, fr in FRAMES:
+        shaft = cylinder(fr, (0, 0, 0), 2.0, 3.0)
+        flat = [shaft, block(fr, (2.5, 0, 1.5), (2.0, 6.0, 6.0)), "subtract"]
+        keyway = [shaft, block(fr, (2.0, 0, 1.5), (1.6, 1.0, 6.0)), "subtract"]
+        rib = [shaft, block(fr, (2.0, 0, 1.5), (1.6, 1.0, 3.0)), "unite"]
+        twins = [cylinder(fr, (-1, 0, 0), 1.5, 3.0), cylinder(fr, (1, 0, 0), 1.5, 3.0)]
+        scallop = [block(fr, (0, 0, 0), (6, 4, 2)), cylinder(fr, (3.0, 2.0, -2), 1.0, 4.0), "subtract"]
+        for kind in KINDS:
+            c.add(f"flat_uprights_{kind}{tag}", "line_beside_cylinder", flat, stage(kind, 0.2, pair(fr, 1.5, y)))
+            c.add(f"flat_top_loop_{kind}{tag}", "arc_off_axis", flat, stage(kind, 0.2, [
+                line(fr, (1.5, -y, 3.0), (1.5, y, 3.0)), arc(fr, (0, 0, 3.0), 2.0, (-2.0, 0, 3.0))]))
+            c.add(f"keyway_mouth_{kind}{tag}", "line_beside_cylinder", keyway, stage(kind, 0.15, pair(fr, slot_x, slot_y)))
+            c.add(f"keyway_floor_{kind}{tag}", "line_beside_cylinder", keyway, stage(kind, 0.15, pair(fr, 1.2, slot_y)))
+            c.add(f"rib_root_{kind}{tag}", "line_beside_cylinder", rib, stage(kind, 0.15, pair(fr, slot_x, slot_y)))
+            c.add(f"twin_waist_{kind}{tag}", "line_beside_cylinder", [*twins, "unite"], stage(kind, 0.2, pair(fr, 0.0, waist)))
+            c.add(f"lens_edges_{kind}{tag}", "line_beside_cylinder", [*twins, "intersect"], stage(kind, 0.2, pair(fr, 0.0, waist)))
+            c.add(f"edge_on_scallop_{kind}{tag}", "curved_end", scallop, stage(kind, 0.2, [line(fr, (-3, 2, 1), (2, 2, 1))]))
+            c.add(f"scallop_uprights_{kind}{tag}", "line_beside_cylinder", scallop, stage(kind, 0.2, [
+                line(fr, (2, 2, -1), (2, 2, 1)), line(fr, (3, 1, -1), (3, 1, 1))]))
+            s = math.sqrt(0.5)
+            c.add(f"scallop_rim_{kind}{tag}", "arc", scallop, stage(kind, 0.2, [arc(fr, (3, 2, 1), 1.0, (3 - s, 2 - s, 1))]))
+        post = [block(fr, (0, 0, 0), (1.4, 1.4, 6)), sphere(fr, (0, 0, 0), 2.0), "intersect"]
+        c.add(f"post_under_sphere_chamfer{tag}", "curved_end", post, stage("chamfer", 0.2, [line(fr, (0.7, 0.7, -3), (0.7, 0.7, 3))]))
+
+
+def round_families(c: Cases):
+    # Circular edges beside spheres and tori.
+    root = math.sqrt
+    for tag, fr in FRAMES:
+        plate = block(fr, (0, 0, 0), (5, 5, 2))
+        ball = sphere(fr, (0, 0, 0), 1.5)
+        ring = torus(fr, (0, 0, 0), 2.0, 0.6)
+        meet = (1.5**2 - 1.2**2 + 1.5**2) / 3.0
+        dimple = circle(fr, (0, 0, 1.0), root(1.2**2 - 0.16))
+        bases = {
+            "dome_rim": (0.2, [ball, block(fr, (0, 0, -1.5), (4, 4, 2.0)), "subtract"], [circle(fr, (0, 0, -0.5), root(2.0))]),
+            "dimple_rim": (0.2, [plate, sphere(fr, (0, 0, 1.4), 1.2), "subtract"], [dimple]),
+            "dome_foot": (0.2, [plate, sphere(fr, (0, 0, 1.4), 1.2), "unite"], [dimple]),
+            "ball_neck": (0.2, [ball, cylinder(fr, (0, 0, 0), 0.7, 3.0), "unite"], [circle(fr, (0, 0, root(1.5**2 - 0.49)), 0.7)]),
+            "two_balls": (0.15, [ball, sphere(fr, (0, 0, 1.5), 1.2), "unite"], [circle(fr, (0, 0, meet), root(1.5**2 - meet**2))]),
+            "ring_half": (0.1, [ring, block(fr, (0, 0, -1), (8, 8, 2.0)), "subtract"], [circle(fr, (0, 0, 0), 2.6), circle(fr, (0, 0, 0), 1.4)]),
+            "groove_rim": (0.1, [cylinder(fr, (0, 0, -1), 2.0, 2.0), torus(fr, (0, 0, 0), 2.1, 0.4), "subtract"], [circle(fr, (0, 0, root(0.15)), 2.0)]),
+        }
+        for name, (size, base, rims) in bases.items():
+            for kind in KINDS:
+                c.add(f"{name}_{kind}{tag}", "round_neighbour", base, stage(kind, size, rims))
+
+
+def uneven_families(c: Cases):
+    # Two distances, and distance and angle.
+    ext = (4.0, 3.0, 2.0)
+    points = CONCAVE_PROFILES["l"]
+    for tag, fr in FRAMES:
+        top = on(fr, (0, 0, 1), Z)
+        edge = line(fr, (-2, 1.5, 1), (2, 1.5, 1))
+        solid, rod = [block(fr, (0, 0, 0), ext)], [cylinder(fr, (0, 0, 0), 1.5, 1.0)]
+        rim = circle(fr, (0, 0, 1), 1.5)
+        c.add(f"uneven_edge{tag}", "uneven", solid, stage("chamfer2", (0.3, 0.6), [top, edge]))
+        c.add(f"angle_edge{tag}", "uneven", solid, stage("chamfer_angle", (0.4, r6(math.pi / 6)), [top, edge]))
+        c.add(f"uneven_top_loop{tag}", "uneven", solid, stage("chamfer2", (0.3, 0.6), [top, *loop_edges(fr, rectangle(2.0, 1.5), 1.0)]))
+        c.add(f"uneven_rim{tag}", "uneven", rod, stage("chamfer2", (0.3, 0.6), [top, rim]))
+        c.add(f"angle_rim{tag}", "uneven", rod, stage("chamfer_angle", (0.3, 1.0), [top, rim]))
+        c.add(f"angle_obtuse{tag}", "uneven", [prism(fr, CONVEX_PROFILES["triangle_obtuse"], 2.0)],
+              stage("chamfer_angle", (0.3, 0.5), [on(fr, (1, 0, 1), (0, -1, 0)), line(fr, (5, 0, 0), (5, 0, 2))]))
+        c.add(f"uneven_reflex_loop{tag}", "uneven", [prism(fr, points, 1.0)],
+              stage("chamfer2", (0.2, 0.35), [top, *loop_edges(fr, points, 1.0)]))
+
+
 def all_cases() -> list[list[str]]:
     c = Cases()
     block_families(c)
@@ -564,6 +690,10 @@ def all_cases() -> list[list[str]]:
     rim_families(c)
     arc_families(c)
     chain_families(c)
+    reflex_families(c)
+    ruling_families(c)
+    round_families(c)
+    uneven_families(c)
     return c.entries
 
 

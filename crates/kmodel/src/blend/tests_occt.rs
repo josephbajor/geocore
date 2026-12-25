@@ -23,10 +23,13 @@ use kgeom::vec::{Point2, Point3, Vec3};
 
 use super::{BlendDomain, BlendError, EdgeBlend, blend_edges};
 use crate::boolean::{BoolOp, BooleanError, boolean};
-use crate::brep::{Brep, BrepCurve, EdgeIx, EdgeSpan};
-use crate::build::{Profile, ProfileSegment, block, cone, cylinder, extrude_profile};
+use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
+use crate::build::{
+    Profile, ProfileSegment, block, cone, cylinder, extrude_profile, sphere, torus,
+};
 use crate::check::check_brep;
-use crate::measure::mass_properties;
+use crate::measure::{area, mass_properties, volume};
+use crate::tess::{Mesh, TessOptions};
 
 const CASES: &str = include_str!("../../tests/fixtures/blend/cases.txt");
 const REFERENCE: &str = include_str!("../../tests/fixtures/blend/reference.tsv");
@@ -56,8 +59,11 @@ pub enum Selector {
 
 /// One blend stage.
 pub struct Stage {
-    /// Chamfer or fillet and its size.
+    /// Chamfer or fillet and its size; a placeholder reference face is
+    /// resolved from `on`.
     pub blend: EdgeBlend,
+    /// Point and outward normal of the planar reference face.
+    pub on: Option<([f64; 3], [f64; 3])>,
     /// What to blend.
     pub selectors: Vec<Selector>,
 }
@@ -147,14 +153,32 @@ pub fn parse(text: &str) -> Vec<Case> {
             "unite" => case.program.push(Step::Op(BoolOp::Unite)),
             "subtract" => case.program.push(Step::Op(BoolOp::Subtract)),
             "intersect" => case.program.push(Step::Op(BoolOp::Intersect)),
-            "chamfer" => case.stages.push(Stage {
-                blend: EdgeBlend::Chamfer { distance: n[0] },
+            "sphere" => {
+                let solid = sphere(&frame(&n), n[9]).expect("sphere");
+                case.program.push(Step::Solid(solid));
+            }
+            "torus" => {
+                let solid = torus(&frame(&n), n[9], n[10]).expect("torus");
+                case.program.push(Step::Solid(solid));
+            }
+            "chamfer" | "fillet" | "chamfer2" | "chamfer_angle" => case.stages.push(Stage {
+                blend: match head {
+                    "chamfer" => EdgeBlend::Chamfer { distance: n[0] },
+                    "fillet" => EdgeBlend::Fillet { radius: n[0] },
+                    "chamfer2" => EdgeBlend::ChamferDistances {
+                        on: FaceIx(0),
+                        distances: [n[0], n[1]],
+                    },
+                    _ => EdgeBlend::ChamferAngle {
+                        on: FaceIx(0),
+                        distance: n[0],
+                        angle: n[1],
+                    },
+                },
+                on: None,
                 selectors: Vec::new(),
             }),
-            "fillet" => case.stages.push(Stage {
-                blend: EdgeBlend::Fillet { radius: n[0] },
-                selectors: Vec::new(),
-            }),
+            "on" => stage(case).on = Some((three(&n), three(&n[3..]))),
             "line" => stage(case)
                 .selectors
                 .push(Selector::Line(three(&n), three(&n[3..]))),
@@ -264,6 +288,7 @@ pub fn blend_class(error: &BlendError) -> String {
             BlendDomain::Corner => "domain:corner",
         }
         .into(),
+        BlendError::ReferenceFace { .. } => "reference-face".into(),
         BlendError::Tool { error, .. } => {
             let text = format!("{error:?}");
             let head: String = text
@@ -286,6 +311,42 @@ pub enum Outcome {
     Refused(String, Vec<usize>),
     /// A selector matched nothing at the given stage.
     Unselected(usize),
+}
+
+/// The stage's blend with its reference face looked up.
+fn resolved(brep: &Brep, stage: &Stage) -> EdgeBlend {
+    let Some((p, n)) = stage.on else {
+        return stage.blend;
+    };
+    let found: Vec<usize> = (0..brep.faces.len())
+        .filter(|&face| {
+            let BrepSurface::Plane(plane) = &brep.surfaces[brep.faces[face].surface.0] else {
+                return false;
+            };
+            let z = plane.frame().z();
+            let outward = if brep.faces[face].sense == ktopo::entity::Sense::Forward {
+                z
+            } else {
+                -z
+            };
+            outward.dot(v(n)) > 1.0 - 1e-9 && z.dot(v(p) - plane.frame().origin()).abs() <= SELECT
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "reference face");
+    match stage.blend {
+        EdgeBlend::ChamferDistances { distances, .. } => EdgeBlend::ChamferDistances {
+            on: FaceIx(found[0]),
+            distances,
+        },
+        EdgeBlend::ChamferAngle {
+            distance, angle, ..
+        } => EdgeBlend::ChamferAngle {
+            on: FaceIx(found[0]),
+            distance,
+            angle,
+        },
+        other => other,
+    }
 }
 
 /// Build the base solid and apply every stage.
@@ -313,7 +374,7 @@ pub fn run(case: &Case) -> Outcome {
             return Outcome::Unselected(index);
         };
         counts.push(edges.len());
-        match blend_edges(&solid, &edges, stage.blend) {
+        match blend_edges(&solid, &edges, resolved(&solid, stage)) {
             Ok(next) => solid = next,
             Err(error) => return Outcome::Refused(blend_class(&error), counts),
         }
@@ -373,9 +434,20 @@ fn joined(counts: &[usize]) -> String {
     }
 }
 
+/// References less exact than [`AGREE`]: OpenCascade approximates the edge
+/// between a sphere and a chamfer's cone here, and its own two frames differ
+/// by as much. The closed form decides these sections in
+/// `circular_edges_beside_every_carrier`.
+const APPROXIMATE: &[&str] = &[
+    "ball_neck_chamfer",
+    "ball_neck_chamfer_tilted",
+    "two_balls_chamfer",
+];
+const AGREE_APPROXIMATE: f64 = 1.0e-6;
+
 /// Compare a kernel result with its reference row; `Err` describes a
 /// disagreement.
-fn compare(solid: &Brep, counts: &[usize], row: &Row) -> Result<(), String> {
+fn compare(name: &str, solid: &Brep, counts: &[usize], row: &Row) -> Result<f64, String> {
     check_brep(solid, Tolerances::default()).map_err(|e| format!("check_brep: {e:?}"))?;
     if joined(counts) != row.edges {
         return Err(format!("selected {} vs {}", joined(counts), row.edges));
@@ -385,7 +457,12 @@ fn compare(solid: &Brep, counts: &[usize], row: &Row) -> Result<(), String> {
     }
     let measured = mass_properties(solid).map_err(|e| format!("measure: {e:?}"))?;
     let scale = row.area.sqrt();
-    let close = |a: f64, b: f64, size: f64| (a - b).abs() <= AGREE * size;
+    let within = if APPROXIMATE.contains(&name) {
+        AGREE_APPROXIMATE
+    } else {
+        AGREE
+    };
+    let close = |a: f64, b: f64, size: f64| (a - b).abs() <= within * size;
     let centroid = [
         measured.centroid.x,
         measured.centroid.y,
@@ -400,7 +477,8 @@ fn compare(solid: &Brep, counts: &[usize], row: &Row) -> Result<(), String> {
             measured.volume, row.volume, measured.area, row.area, row.centroid
         ));
     }
-    Ok(())
+    let error = |a: f64, b: f64| (a - b).abs() / b.abs();
+    Ok(error(measured.volume, row.volume).max(error(measured.area, row.area)))
 }
 
 /// Outcome of the whole differential.
@@ -413,6 +491,8 @@ struct Tally {
     /// kernel's outcome.
     excluded: Vec<(String, String)>,
     face_mismatch: Vec<String>,
+    /// Largest relative difference of volume or area, and its case.
+    worst: (f64, String),
 }
 
 fn differential() -> Tally {
@@ -420,19 +500,28 @@ fn differential() -> Tally {
     let rows = reference(REFERENCE);
     assert_eq!(cases.len(), rows.len(), "cases and reference rows");
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
-    let outcomes: Vec<Outcome> = std::thread::scope(|scope| {
-        let chunk = cases.len().div_ceil(workers);
-        let handles: Vec<_> = cases
-            .chunks(chunk)
-            .map(|part| scope.spawn(move || part.iter().map(run).collect::<Vec<_>>()))
-            .collect();
+    // The costs differ widely: each worker takes the next case.
+    let taken = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let index = taken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(case) = cases.get(index) else {
+                return done;
+            };
+            done.push((index, run(case)));
+        }
+    };
+    let mut outcomes: Vec<(usize, Outcome)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
         handles
             .into_iter()
             .flat_map(|h| h.join().expect("worker"))
             .collect()
     });
+    outcomes.sort_by_key(|(index, _)| *index);
     let mut t = Tally::default();
-    for (case, outcome) in cases.iter().zip(outcomes) {
+    for (case, (_, outcome)) in cases.iter().zip(outcomes) {
         let row = &rows[&case.name];
         let name = case.name.clone();
         if row.status != "ok" {
@@ -448,8 +537,11 @@ fn differential() -> Tally {
             continue;
         }
         match outcome {
-            Outcome::Solid(solid, counts) => match compare(&solid, &counts, row) {
-                Ok(()) => {
+            Outcome::Solid(solid, counts) => match compare(&case.name, &solid, &counts, row) {
+                Ok(error) => {
+                    if error > t.worst.0 && !APPROXIMATE.contains(&name.as_str()) {
+                        t.worst = (error, name.clone());
+                    }
                     if solid.faces.len() != row.faces {
                         t.face_mismatch.push(format!(
                             "{name}: {} vs {}",
@@ -483,13 +575,15 @@ fn differential() -> Tally {
     }
     let kinds = rows.values().filter(|r| r.kind == "mitre").count();
     eprintln!(
-        "blend occt: agree {} refused {} wrong {} excluded {} total {} (mitre references {kinds}, face count differs {})",
+        "blend occt: agree {} refused {} wrong {} excluded {} total {} (mitre references {kinds}, face count differs {}, worst {:.1e} {})",
         t.agree.len(),
         t.refused.len(),
         t.wrong.len(),
         t.excluded.len(),
         cases.len(),
-        t.face_mismatch.len()
+        t.face_mismatch.len(),
+        t.worst.0,
+        t.worst.1
     );
     if std::env::var_os("BLEND_OCCT_VERBOSE").is_some() {
         for (n, c) in &t.refused {
@@ -508,6 +602,7 @@ fn differential() -> Tally {
 /// Refused cases with their classes. Improvements must shrink this list; a
 /// new refusal or any disagreement fails the test.
 const REFUSED: &[(&str, &str)] = &[
+    ("boss_foot_loop_fillet_tilted", "boolean:ambiguous"),
     ("cone_rim_base_03_tilted", "tool:SpindleTorus"),
     ("cone_rim_base_07_tilted", "tool:SpindleTorus"),
     ("cone_rim_base_10", "tool:SpindleTorus"),
@@ -519,21 +614,20 @@ const REFUSED: &[(&str, &str)] = &[
     ("cylinder_rim_bottom_10", "tool:SpindleTorus"),
     ("cylinder_rim_top_03_tilted", "tool:SpindleTorus"),
     ("cylinder_rim_top_15_tilted", "tool:SpindleTorus"),
-    ("l_concave_and_top_fillet", "domain:corner"),
-    ("l_concave_and_top_fillet_tilted", "domain:corner"),
-    ("rounded_top_loop_fillet_0p4_0p4", "tool:AxisContact"),
-    ("rounded_top_loop_fillet_0p4_0p4_tilted", "tool:AxisContact"),
+    ("edge_on_scallop_fillet", "boolean:non-representable"),
+    ("edge_on_scallop_fillet_tilted", "boolean:non-representable"),
+    ("flat_top_loop_chamfer", "boolean:non-representable"),
+    ("flat_top_loop_chamfer_tilted", "boolean:non-representable"),
+    ("flat_top_loop_fillet", "boolean:non-representable"),
+    ("flat_top_loop_fillet_tilted", "boolean:non-representable"),
     ("rounded_top_loop_fillet_0p8_0p5", "tool:SpindleTorus"),
     (
         "rounded_top_loop_fillet_0p8_0p5_tilted",
         "tool:SpindleTorus",
     ),
-    ("shaft_flat_arc_chamfer", "domain:end"),
-    ("shaft_flat_arc_fillet", "domain:end"),
-    ("shaft_flat_top_line_chamfer", "domain:end"),
-    ("shaft_flat_top_line_fillet", "domain:end"),
-    ("shaft_flat_upright_chamfer", "domain:faces"),
-    ("shaft_flat_upright_fillet", "domain:faces"),
+    ("shaft_flat_arc_chamfer", "boolean:non-representable"),
+    ("shaft_flat_arc_fillet", "boolean:non-representable"),
+    ("shaft_flat_top_line_fillet", "boolean:non-representable"),
     ("stepped_shaft_end_10", "tool:SpindleTorus"),
 ];
 
@@ -550,20 +644,14 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("rounded_one_edge_chamfer", "chain:1 -> solid"),
     ("rounded_one_edge_fillet", "chain:1 -> solid"),
-    (
-        "l_concave_and_top_chamfer",
-        "corner:0 -> boolean:non-manifold",
-    ),
+    ("l_concave_and_top_chamfer", "corner:0 -> solid"),
     (
         "rounded_top_loop_chamfer_0p4_0p4_tilted",
         "failed:blend1 -> tool:ConeApex",
     ),
     ("rounded_one_edge_chamfer_tilted", "chain:1 -> solid"),
     ("rounded_one_edge_fillet_tilted", "chain:1 -> solid"),
-    (
-        "l_concave_and_top_chamfer_tilted",
-        "corner:0 -> boolean:non-manifold",
-    ),
+    ("l_concave_and_top_chamfer_tilted", "corner:0 -> solid"),
 ];
 
 /// Known wrong answers (minimal cases, kept failing until fixed).
@@ -592,5 +680,38 @@ fn occt_blend_differential_ratchet() {
         .map(|(n, c)| (n.to_string(), c.to_string()))
         .collect();
     assert_eq!(t.excluded, excluded, "excluded outcomes changed");
-    assert_eq!(t.agree.len(), 330);
+    assert_eq!(t.agree.len(), 437);
+}
+
+/// Development aid: the differential on case files named by
+/// `BLEND_CASES` and `BLEND_REFERENCE`, printed.
+#[test]
+#[ignore = "needs files named in the environment"]
+fn compare_named_files() {
+    let read = |name: &str| std::fs::read_to_string(std::env::var(name).unwrap()).unwrap();
+    let rows = reference(&read("BLEND_REFERENCE"));
+    for case in parse(&read("BLEND_CASES")) {
+        let row = &rows[&case.name];
+        let start = std::time::Instant::now();
+        let said = match run(&case) {
+            Outcome::Solid(solid, counts) => {
+                let faces = solid.faces.len();
+                let mesh = Mesh::of(&solid, &TessOptions::new(2.0e-3)).expect("mesh");
+                let gap = (mesh.volume() - volume(&solid).unwrap()).abs() / area(&solid).unwrap();
+                assert!(gap <= 2.0e-3, "{}: mesh off by {gap}", case.name);
+                match compare(&case.name, &solid, &counts, row) {
+                    Ok(_) => format!("agree, faces {faces} vs {}", row.faces),
+                    Err(why) => format!("DIFFER faces {faces} vs {}: {why}", row.faces),
+                }
+            }
+            Outcome::Refused(class, _) => format!("refused {class}"),
+            Outcome::Unselected(stage) => format!("unselected {stage}"),
+        };
+        println!(
+            "{} [{}] {said} ({:.1?})",
+            case.name,
+            row.status,
+            start.elapsed()
+        );
+    }
 }

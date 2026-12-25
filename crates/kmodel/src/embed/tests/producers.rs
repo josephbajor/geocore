@@ -2,7 +2,7 @@
 //! satisfies `check_brep` and `check_orientation` but is not embedded.
 
 use super::*;
-use crate::blend::{EdgeBlend, blend_edges};
+use crate::blend::{BlendError, EdgeBlend, blend_edges};
 use crate::build::sweep_profile;
 use crate::check::check_orientation;
 use crate::offset::offset_faces;
@@ -248,7 +248,7 @@ fn edge_about(brep: &Brep, p: Vec3) -> EdgeIx {
 }
 
 #[test]
-fn a_blend_grazing_a_neighbour_is_caught_and_a_swallowed_face_is_not() {
+fn a_blend_grazing_a_neighbour_is_caught_and_a_swallowed_face_is_refused() {
     let pocketed = subtract(
         &bx([0.0; 3], [4.0, 4.0, 2.0]),
         &bx([1.0, 1.0, 1.0], [3.0, 3.0, 3.0]),
@@ -268,12 +268,13 @@ fn a_blend_grazing_a_neighbour_is_caught_and_a_swallowed_face_is_not() {
         caught("chamfer", &grazed, &place, &kinds, |p| {
             near(p.x, 1.0) && near(p.y, 1.0) && within(p.z, 1.0, 2.0)
         });
-        // Out of reach: a chamfer as wide as the face beside it removes that
-        // face. The result is embedded, only not the solid asked for.
+        // A chamfer as wide as the face beside it would remove that face;
+        // the blend itself refuses, since it no longer meets both faces.
         let placed = transform(&plain, &place).unwrap();
-        let swallowed =
-            blend_edges(&placed, &[long], EdgeBlend::Chamfer { distance: 2.0 }).unwrap();
-        assert_eq!(swallowed.faces.len(), plain.faces.len());
-        check(&swallowed).unwrap();
+        let swallowed = blend_edges(&placed, &[long], EdgeBlend::Chamfer { distance: 2.0 });
+        assert!(
+            matches!(swallowed, Err(BlendError::Interference { .. })),
+            "{swallowed:?}"
+        );
     }
 }
