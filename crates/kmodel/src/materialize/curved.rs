@@ -14,17 +14,23 @@
 //! * no winding loop: one counterclockwise outer loop, clockwise holes;
 //! * a band: one loop winding `+1` and one `-1` in the same periodic
 //!   direction, in the order the sense requires (the `+1` loop below the
-//!   `-1` loop for `u`; to its right for `v`), with non-winding holes;
+//!   `-1` loop for `u`; to its right for `v`), with non-winding holes. The
+//!   order is read from both extremes of each loop across the band, so
+//!   winding loops whose ranges overlap (oblique ellipses on a cone) are
+//!   ordered too, and contradictory extremes are refused;
 //! * on a sphere, a cap: one winding loop around the pole in the face, with
-//!   non-winding holes.
+//!   non-winding holes;
+//! * on a torus, a pierced face: only clockwise holes, no outer loop (the
+//!   torus minus discs), with full windows in both directions.
 //!
 //! Anything else is refused with [`MaterializeError::ChartLayout`], as is a
 //! band whose loops contradict the face sense. In a winding direction the
 //! face domain is one full period `[a, a + P]`; `a` is chosen so that no
 //! bounded use or hole straddles it (and, for a cap, so that the opposite
 //! meridian `a + π` also avoids the holes, which is where the tessellator
-//! splits a cap); winding rings are re-ranged to start at `a`. Other
-//! directions get the padded box of the aligned loops.
+//! splits a cap); winding rings are re-ranged to start at `a`. When no such
+//! `a` exists the face declares no domain, as the plane/cylinder planner
+//! does. Other directions get the padded box of the aligned loops.
 
 use kgeom::curve::Circle;
 use kgeom::curve2d::Line2d;
@@ -383,6 +389,9 @@ enum Layout {
     Band { k: usize, plus: usize, minus: usize },
     /// One loop winds about the sphere pole contained in the face.
     Cap { winding: usize },
+    /// On a torus, no loop winds and every loop is a clockwise hole: the
+    /// face is the whole torus minus discs, charted on both full periods.
+    Pierced,
 }
 
 fn classify(
@@ -421,6 +430,9 @@ fn classify(
                 .collect();
             match outer[..] {
                 [outer] if holes_clockwise(&[outer]) => Ok(Layout::Disc),
+                [] if matches!(chart, Chart::Torus(_)) && holes_clockwise(&[]) => {
+                    Ok(Layout::Pierced)
+                }
                 _ => Err(layout(
                     face,
                     "the loops do not form one counterclockwise outer loop with clockwise holes for the face sense",
@@ -452,6 +464,14 @@ fn classify(
 /// the side the face sense puts it (below for `k = u`, right for `k = v`).
 /// Periodic across-directions are aligned first. Returns the alignment
 /// turns for the `minus` loop.
+///
+/// Two disjoint loops winding once in `k` are linearly ordered across it
+/// (on a doubly periodic surface: in the cover, between consecutive copies),
+/// and the lower loop has both the lower minimum and the lower maximum: the
+/// ray from a loop's lowest point downward meets no other point of it, so
+/// were the other loop's minimum higher, that ray would join the other loop
+/// to the lower end. The ranges may overlap (an oblique cut of a cone);
+/// both extremes must agree on the order, else the band is refused.
 fn band_order(
     face: FaceIx,
     loops: &[Vec<Piece>],
@@ -475,17 +495,24 @@ fn band_order(
     let wrong = || layout(face, "the band's winding loops contradict the face sense");
     match period {
         None => {
-            if low.1 < high.0 {
+            if low.0 < high.0 && low.1 < high.1 {
                 Ok(0)
             } else {
                 Err(wrong())
             }
         }
         Some(period) => {
-            // Lift `high` to the first copy above `low`.
-            let turns = ((low.1 - high.0) / period).floor() + 1.0;
+            // Lift `high` to the first copy whose minimum is above `low`'s.
+            let turns = ((low.0 - high.0) / period).floor() + 1.0;
+            if !turns.is_finite() || turns.abs() > f64::from(i32::MAX / 2) {
+                return Err(wrong());
+            }
             let lifted = (high.0 + turns * period, high.1 + turns * period);
-            if !(lifted.0 > low.1 && lifted.1 < low.0 + period) {
+            if !(lifted.0 > low.0
+                && lifted.0 < low.0 + period
+                && lifted.1 > low.1
+                && lifted.1 < low.1 + period)
+            {
                 return Err(wrong());
             }
             let turns = turns as i32;
@@ -667,13 +694,14 @@ pub(super) fn plan_face(
     };
     let shape = classify(face, &chart, &loops, &windings, orientation)?;
     let winding_loops: Vec<usize> = match shape {
-        Layout::Disc => Vec::new(),
+        Layout::Disc | Layout::Pierced => Vec::new(),
         Layout::Band { plus, minus, .. } => vec![plus, minus],
         Layout::Cap { winding } => vec![winding],
     };
     let full = [0, 1].map(|k| match shape {
         Layout::Band { k: band, .. } => band == k,
         Layout::Cap { .. } => k == 0,
+        Layout::Pierced => true,
         Layout::Disc => false,
     });
     if let Layout::Band { k, plus, minus } = shape {
@@ -731,12 +759,14 @@ pub(super) fn plan_face(
             .find(|piece| piece.ring)
             .map(|piece| piece.extent(k).0);
         let cap = matches!(shape, Layout::Cap { .. });
+        // When no window keeps every bounded use inside one period (two
+        // winding loops of bounded arcs whose vertices share no angle), the
+        // face declares no domain, as the plane/cylinder planner does.
         let a = match phase {
             Some(phase) => phase,
-            None => window_start(&loops, &winding_loops, k, period, cap).ok_or(layout(
-                face,
-                "no full-period window keeps every bounded use in one period",
-            ))?,
+            None => window_start(&loops, &winding_loops, k, period, cap)
+                .or_else(|| loops.iter().flatten().next().map(|piece| piece.extent(k).0))
+                .ok_or(layout(face, "a face loop has no use"))?,
         };
         for pieces in loops.iter_mut() {
             for piece in pieces.iter_mut() {

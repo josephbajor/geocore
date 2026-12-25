@@ -80,6 +80,8 @@ mod tests_ellipse;
 #[cfg(test)]
 mod tests_general;
 #[cfg(test)]
+mod tests_layouts;
+#[cfg(test)]
 mod tests_lineage;
 #[cfg(test)]
 mod tests_negative;
