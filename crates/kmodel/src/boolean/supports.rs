@@ -275,7 +275,7 @@ fn neutral_curve(c: &Curve) -> Result<(Curve, BrepCurve), BooleanError> {
 }
 
 /// Parameter interval of a line inside a box inflated by `pad`.
-fn line_in_box(o: Vec3, d: Vec3, b: (Vec3, Vec3), pad: f64) -> Option<(f64, f64)> {
+pub(crate) fn line_in_box(o: Vec3, d: Vec3, b: (Vec3, Vec3), pad: f64) -> Option<(f64, f64)> {
     let (o, d) = (o.to_array(), d.to_array());
     let (lo, hi) = (b.0.to_array(), b.1.to_array());
     let mut t0 = f64::NEG_INFINITY;

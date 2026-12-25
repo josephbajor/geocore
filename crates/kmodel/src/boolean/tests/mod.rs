@@ -8,7 +8,7 @@ mod fixtures;
 mod general_position;
 mod matrix;
 mod monge;
-mod occt;
+pub(crate) mod occt;
 mod oracles;
 mod revolved;
 mod smoke;

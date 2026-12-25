@@ -187,7 +187,7 @@ fn section_meets_only_vertices(m: &Model, f: usize, g: usize, h: &Surface) -> bo
 
 /// Points of a sphere or torus where the height above plane `h` is
 /// critical (`None` when the critical set is not finite).
-fn critical_points(s: &Surface, h: &Fr) -> Option<Vec<Vec3>> {
+pub(crate) fn critical_points(s: &Surface, h: &Fr) -> Option<Vec<Vec3>> {
     let n = h.z;
     match *s {
         Surface::Sphere(f, r) => Some(vec![f.o + n * r, f.o - n * r]),

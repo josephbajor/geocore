@@ -11,6 +11,7 @@ pub mod boolean;
 pub mod brep;
 pub mod build;
 pub mod check;
+pub mod embed;
 pub mod extract;
 mod geom;
 mod geom_meet;

@@ -59,7 +59,7 @@ mod corner;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tests_occt;
+pub(crate) mod tests_occt;
 
 /// Smallest angle, in radians, by which the two faces must differ from a
 /// knife edge and from a smooth junction for a blend to be defined.

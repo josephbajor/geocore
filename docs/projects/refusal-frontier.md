@@ -284,6 +284,8 @@ Pin: `crates/kernel/src/tessellation.rs` and `crates/kmodel/src/tess/tests*.rs` 
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::MeshRefusal::EdgeUnresolved --> `variant::MeshRefusal::EdgeUnresolved` @ `crates/kernel/src/tessellation.rs`; [open] <!-- frontier-key: variant::MeshRefusal::FaceBoundary --> `variant::MeshRefusal::FaceBoundary` @ `crates/kernel/src/tessellation.rs`; [open] <!-- frontier-key: variant::MeshRefusal::FaceNotProjectable --> `variant::MeshRefusal::FaceNotProjectable` @ `crates/kernel/src/tessellation.rs`
 - [open] <!-- frontier-key: variant::MeshRefusal::FaceUnresolved --> `variant::MeshRefusal::FaceUnresolved` @ `crates/kernel/src/tessellation.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::MeshRefusal::InvalidOptions --> `variant::MeshRefusal::InvalidOptions` @ `crates/kernel/src/tessellation.rs`; [open] <!-- frontier-key: variant::MeshRefusal::OutsideDomain --> `variant::MeshRefusal::OutsideDomain` @ `crates/kernel/src/tessellation.rs`
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::MeshRefusal::TriangleBudget --> `variant::MeshRefusal::TriangleBudget` @ `crates/kernel/src/tessellation.rs`
+### EMBED
+- [open] <!-- frontier-key: variant::EmbedError::Indeterminate --> `variant::EmbedError::Indeterminate` @ `crates/kmodel/src/embed.rs`. Pin: `crates/kmodel/src/embed/tests/` (guard-band gaps). Missing: torus against cylinder, cone or torus in general position without a separating plane.
 
 ## Audited exclusions
 

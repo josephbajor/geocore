@@ -189,7 +189,7 @@ pub fn locate_segments(m: &Model) -> Result<Locs, BooleanError> {
 }
 
 /// Fixed, deterministic ray directions (irrational-looking components).
-const RAYS: [[f64; 3]; 10] = [
+pub(crate) const RAYS: [[f64; 3]; 10] = [
     [0.267_261_241_9, 0.534_522_483_8, 0.801_783_725_7],
     [-0.618_033_988_7, 0.271_828_182_8, 0.737_208_6],
     [0.7, -0.316_227_766, 0.632_455_532],
@@ -205,7 +205,7 @@ const RAYS: [[f64; 3]; 10] = [
 /// Parameters where the ray `p + t·d` meets a support, `t` unrestricted;
 /// `Err` when the meet cannot be certified (retry another direction).
 /// Planes are handled by the caller.
-fn ray_roots(surf: &Surface, p: Vec3, d: Vec3, near: bool) -> Result<Vec<f64>, ()> {
+pub(crate) fn ray_roots(surf: &Surface, p: Vec3, d: Vec3, near: bool) -> Result<Vec<f64>, ()> {
     let quad = |qa: f64, qb: f64, qc: f64| -> Result<Vec<f64>, ()> {
         if qa.abs() < 1e-10 {
             if near {

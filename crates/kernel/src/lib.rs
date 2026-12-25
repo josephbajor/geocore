@@ -266,6 +266,7 @@ mod classify;
 mod delete;
 mod distance;
 mod edit;
+mod embedding;
 mod error;
 mod id;
 mod interchange;
@@ -322,6 +323,10 @@ pub use edit::{
     RemoveStrutRequest, RemoveStrutResult, SplitFaceRequest, SplitFaceResult,
     SplitHoleAsFaceRequest, SplitHoleAsFaceResult, SurfaceParameter, ToleranceGrowth,
     ToleranceGrowthTarget,
+};
+pub use embedding::{
+    BodyEmbeddingFault, BodyEmbeddingGap, BodyEmbeddingOutcome, BodyEmbeddingRequest,
+    BodyEmbeddingViolation,
 };
 pub use error::{
     BodyCopyError, BodyTessellationError, EntityKind, Error, GeometryEvaluationError,

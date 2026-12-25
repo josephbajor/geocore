@@ -24,23 +24,23 @@
 //! [`crate::numeric`]; anything not certifiable is a typed
 //! [`BooleanError`].
 
-mod apart;
-mod arrange;
-mod chart;
+pub(crate) mod apart;
+pub(crate) mod arrange;
+pub(crate) mod chart;
 mod chart_gen;
 mod chart_pick;
 mod classify;
 mod contact;
 mod emit;
-mod events;
-mod locate;
-mod model;
+pub(crate) mod events;
+pub(crate) mod locate;
+pub(crate) mod model;
 mod sew;
-mod supports;
+pub(crate) mod supports;
 pub mod validate;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::brep::Brep;
 use kgeom::vec::Vec3;

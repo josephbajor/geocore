@@ -1,0 +1,444 @@
+//! Working tables of the embedding check: internal geometry, exact boxes,
+//! topology of every edge and face, and one lazily built locating model per
+//! face.
+
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+
+use kgeom::aabb::Aabb3;
+use kgeom::vec::Vec3;
+use ktopo::entity::Sense;
+
+use super::{EmbedError, Entity, Indeterminate, Unsure};
+use crate::boolean::BooleanError;
+use crate::boolean::locate::{Loc, point_in_face};
+use crate::boolean::model::{Model, box_union, curve_box};
+use crate::boolean::{events, supports};
+use crate::brep::{
+    Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, CurveIx, EdgeIx, EdgeSpan, EdgeUse,
+    FaceIx, SurfaceIx, VertexIx,
+};
+use crate::geom::{Curve, Fr, Surface, TAU};
+use crate::geom_meet::Extent;
+use crate::numeric::{Mag, mag, same_point};
+
+/// An axis-aligned box `(lo, hi)`.
+pub(super) type Bx = (Vec3, Vec3);
+
+/// An edge with its geometry and topology.
+pub(super) struct Edge {
+    pub curve: Curve,
+    pub t0: f64,
+    pub t1: f64,
+    pub ring: bool,
+    /// End vertices (none for a ring).
+    pub verts: Option<[usize; 2]>,
+    /// Exact box.
+    pub bx: Bx,
+    /// The two faces using it.
+    pub faces: [usize; 2],
+}
+
+impl Edge {
+    /// Three-way membership of a point in the closed edge.
+    pub fn near(&self, p: Vec3) -> Mag {
+        mag(self.curve.dist_span(p, self.t0, self.t1, self.ring))
+    }
+
+    pub fn mid(&self) -> Vec3 {
+        self.curve.eval(0.5 * (self.t0 + self.t1))
+    }
+
+    /// Curve points at both ends of the parameter range.
+    pub fn ends(&self) -> [Vec3; 2] {
+        [self.t0, self.t1].map(|t| self.curve.eval(t))
+    }
+
+    pub fn has_vertex(&self, v: usize) -> bool {
+        self.verts.is_some_and(|w| w.contains(&v))
+    }
+
+    /// Box in the local coordinates of a frame.
+    pub fn box_in(&self, f: &Fr) -> Bx {
+        curve_box(&self.curve.in_frame(f), self.t0, self.t1, self.ring)
+    }
+}
+
+/// A face with its geometry and topology.
+pub(super) struct Face {
+    pub surf: Surface,
+    /// Outward normal agrees with the natural normal.
+    pub forward: bool,
+    /// Edges of every loop.
+    pub loops: Vec<Vec<usize>>,
+    /// All edges, sorted.
+    pub edges: Vec<usize>,
+    /// All vertices, sorted.
+    pub verts: Vec<usize>,
+    /// Conservative box.
+    pub bx: Bx,
+    /// Conservative box in the surface's own frame.
+    pub own: Bx,
+    /// Shell index (over all solids) and solid.
+    pub shell: usize,
+    pub solid: usize,
+}
+
+impl Face {
+    pub fn has_edge(&self, e: usize) -> bool {
+        self.edges.binary_search(&e).is_ok()
+    }
+
+    pub fn has_vertex(&self, v: usize) -> bool {
+        self.verts.binary_search(&v).is_ok()
+    }
+}
+
+/// A shell: its faces and its place in its solid.
+pub(super) struct Shell {
+    pub solid: usize,
+    pub index: usize,
+    pub faces: Vec<usize>,
+    pub bx: Bx,
+}
+
+pub(super) struct Scene<'a> {
+    pub brep: &'a Brep,
+    pub points: Vec<Vec3>,
+    pub edges: Vec<Edge>,
+    pub faces: Vec<Face>,
+    pub shells: Vec<Shell>,
+    /// Shell indices of every solid, outer first.
+    pub solids: Vec<Vec<usize>>,
+    models: Vec<OnceCell<Result<Model, Unsure>>>,
+}
+
+pub(super) fn face_entity(f: usize) -> Entity {
+    Entity::Face(FaceIx(f))
+}
+
+pub(super) fn edge_entity(e: usize) -> Entity {
+    Entity::Edge(EdgeIx(e))
+}
+
+pub(super) fn vertex_entity(v: usize) -> Entity {
+    Entity::Vertex(VertexIx(v))
+}
+
+pub(super) fn aabb(b: Bx) -> Aabb3 {
+    Aabb3 { min: b.0, max: b.1 }
+}
+
+/// The part common to two boxes inflated by `pad`; `None` when disjoint.
+pub(super) fn clip(a: Bx, b: Bx, pad: f64) -> Option<Bx> {
+    let p = Vec3::new(pad, pad, pad);
+    let out = ((a.0 - p).max(b.0 - p), (a.1 + p).min(b.1 + p));
+    (out.0.x <= out.1.x && out.0.y <= out.1.y && out.0.z <= out.1.z).then_some(out)
+}
+
+/// The region of interest spanned by a box.
+pub(super) fn extent(b: Bx) -> Extent {
+    Extent {
+        center: (b.0 + b.1) * 0.5,
+        len: (b.1 - b.0).norm().max(1e-3),
+    }
+}
+
+/// Refusal of an engine predicate.
+pub(super) fn refused(e: &BooleanError) -> Unsure {
+    let (what, at) = match *e {
+        BooleanError::AmbiguousGeometry { predicate, at } => (predicate, Some(at)),
+        BooleanError::TangentContact { what, at }
+        | BooleanError::NonRepresentableIntersection { what, at }
+        | BooleanError::NonManifoldResult { what, at } => (what, Some(at)),
+        BooleanError::DegenerateSliver { at } => ("region too thin to locate points in", Some(at)),
+        BooleanError::InvalidOperand { reason, .. }
+        | BooleanError::InternalInconsistency { reason } => (reason, None),
+    };
+    Unsure {
+        what,
+        near: at.map(Vec3::from_array),
+    }
+}
+
+/// Copy some faces with everything they reference into a form of its own.
+/// Solids are left to the caller.
+pub(super) fn excerpt(brep: &Brep, faces: &[usize]) -> Brep {
+    let mut out = Brep::default();
+    let mut surfaces: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut curves: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut vertices: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut edges: BTreeMap<usize, usize> = BTreeMap::new();
+    for &f in faces {
+        let face = &brep.faces[f];
+        let surface = *surfaces.entry(face.surface.0).or_insert_with(|| {
+            out.surfaces.push(brep.surfaces[face.surface.0]);
+            out.surfaces.len() - 1
+        });
+        let mut loops = Vec::with_capacity(face.loops.len());
+        for l in &face.loops {
+            let mut uses = Vec::with_capacity(l.uses.len());
+            for u in &l.uses {
+                let edge = *edges.entry(u.edge.0).or_insert_with(|| {
+                    let e = &brep.edges[u.edge.0];
+                    let curve = *curves.entry(e.curve.0).or_insert_with(|| {
+                        out.curves.push(brep.curves[e.curve.0]);
+                        out.curves.len() - 1
+                    });
+                    let span = match e.span {
+                        EdgeSpan::Ring => EdgeSpan::Ring,
+                        EdgeSpan::Bounded { range, vertices: v } => EdgeSpan::Bounded {
+                            range,
+                            vertices: v.map(|v| {
+                                VertexIx(*vertices.entry(v.0).or_insert_with(|| {
+                                    out.vertices.push(brep.vertices[v.0].clone());
+                                    out.vertices.len() - 1
+                                }))
+                            }),
+                        },
+                    };
+                    out.edges.push(BrepEdge {
+                        curve: CurveIx(curve),
+                        span,
+                        sources: Vec::new(),
+                    });
+                    out.edges.len() - 1
+                });
+                uses.push(EdgeUse {
+                    edge: EdgeIx(edge),
+                    sense: u.sense,
+                });
+            }
+            loops.push(BrepLoop { uses });
+        }
+        out.faces.push(BrepFace {
+            surface: SurfaceIx(surface),
+            sense: face.sense,
+            loops,
+            sources: Vec::new(),
+        });
+    }
+    out
+}
+
+/// One solid of a form as a form of its own.
+pub(super) fn solid_alone(brep: &Brep, solid: usize) -> Brep {
+    let s = &brep.solids[solid];
+    let mut faces = Vec::new();
+    let mut take = |shell: &BrepShell| {
+        let first = faces.len();
+        faces.extend(shell.faces.iter().map(|f| f.0));
+        BrepShell {
+            faces: (first..faces.len()).map(FaceIx).collect(),
+        }
+    };
+    let record = BrepSolid {
+        outer: take(&s.outer),
+        cavities: s.cavities.iter().map(take).collect(),
+    };
+    let mut out = excerpt(brep, &faces);
+    out.solids.push(record);
+    out
+}
+
+/// The locating model of one face (the face is number 0 in it).
+fn face_model(brep: &Brep, f: usize) -> Result<Model, Unsure> {
+    let alone = excerpt(brep, &[f]);
+    let mut m = supports::build(&[&alone]).map_err(|e| refused(&e))?;
+    events::run(&mut m).map_err(|e| refused(&e))?;
+    Ok(m)
+}
+
+impl<'a> Scene<'a> {
+    /// Tables of a form that passed [`crate::check::check_brep`].
+    pub fn new(brep: &'a Brep) -> Result<Scene<'a>, EmbedError> {
+        let bad = |what, e| {
+            EmbedError::Indeterminate(Indeterminate {
+                what,
+                entities: [e, e],
+                near: None,
+            })
+        };
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); brep.edges.len()];
+        for (f, face) in brep.faces.iter().enumerate() {
+            for u in face.loops.iter().flat_map(|l| &l.uses) {
+                users[u.edge.0].push(f);
+            }
+        }
+        let mut edges = Vec::with_capacity(brep.edges.len());
+        for (i, e) in brep.edges.iter().enumerate() {
+            let curve = Curve::of(&brep.curves[e.curve.0])
+                .ok_or_else(|| bad("curve outside the supported classes", edge_entity(i)))?;
+            let (t0, t1, ring, verts) = match e.span {
+                EdgeSpan::Ring => (0.0, TAU, true, None),
+                EdgeSpan::Bounded { range, vertices } => {
+                    (range.0, range.1, false, Some(vertices.map(|v| v.0)))
+                }
+            };
+            let faces = match users[i][..] {
+                [a, b] => [a, b],
+                _ => return Err(bad("edge without two faces", edge_entity(i))),
+            };
+            edges.push(Edge {
+                curve,
+                t0,
+                t1,
+                ring,
+                verts,
+                bx: curve_box(&curve, t0, t1, ring),
+                faces,
+            });
+        }
+        let mut faces = Vec::with_capacity(brep.faces.len());
+        for (f, face) in brep.faces.iter().enumerate() {
+            let surf = Surface::of(&brep.surfaces[face.surface.0])
+                .ok_or_else(|| bad("surface outside the supported classes", face_entity(f)))?;
+            faces.push(
+                face_tables(surf, face, &edges)
+                    .ok_or_else(|| bad("face without extent", face_entity(f)))?,
+            );
+        }
+        let mut shells = Vec::new();
+        let mut solids = Vec::new();
+        for (solid, s) in brep.solids.iter().enumerate() {
+            let mut own = Vec::new();
+            for (index, shell) in core::iter::once(&s.outer).chain(&s.cavities).enumerate() {
+                let list: Vec<usize> = shell.faces.iter().map(|f| f.0).collect();
+                let mut bx: Option<Bx> = None;
+                for &f in &list {
+                    faces[f].shell = shells.len();
+                    faces[f].solid = solid;
+                    bx = Some(bx.map_or(faces[f].bx, |b| box_union(b, faces[f].bx)));
+                }
+                let bx = bx.ok_or_else(|| {
+                    bad(
+                        "empty shell",
+                        Entity::Shell {
+                            solid,
+                            shell: index,
+                        },
+                    )
+                })?;
+                own.push(shells.len());
+                shells.push(Shell {
+                    solid,
+                    index,
+                    faces: list,
+                    bx,
+                });
+            }
+            solids.push(own);
+        }
+        Ok(Scene {
+            brep,
+            points: brep.vertices.iter().map(|v| v.point).collect(),
+            edges,
+            models: (0..faces.len()).map(|_| OnceCell::new()).collect(),
+            faces,
+            shells,
+            solids,
+        })
+    }
+
+    /// The locating model of a face.
+    pub fn model(&self, f: usize) -> Result<&Model, Unsure> {
+        self.models[f]
+            .get_or_init(|| face_model(self.brep, f))
+            .as_ref()
+            .map_err(|e| *e)
+    }
+
+    /// Certified location of a point on or near a face's surface.
+    pub fn locate(&self, f: usize, p: Vec3) -> Result<Loc, Unsure> {
+        let b = self.faces[f].bx;
+        if clip((p, p), b, crate::numeric::EPS_OFF).is_none() {
+            return Ok(Loc::Outside);
+        }
+        point_in_face(self.model(f)?, 0, p, None).map_err(|e| refused(&e))
+    }
+
+    /// Whether `p` is one of the given vertices.
+    pub fn among(&self, vertices: &[usize], p: Vec3) -> Mag {
+        let mut out = Mag::Off;
+        for &v in vertices {
+            match same_point(self.points[v], p) {
+                Mag::On => return Mag::On,
+                Mag::Off => {}
+                Mag::Ambiguous => out = Mag::Ambiguous,
+            }
+        }
+        out
+    }
+
+    /// The vertex at which loop `l` of face `f` leaves its use `k` (none for
+    /// a ring).
+    pub fn exit(&self, f: usize, l: usize, k: usize) -> Option<usize> {
+        let u = &self.brep.faces[f].loops[l].uses[k];
+        let [a, b] = self.edges[u.edge.0].verts?;
+        Some(if u.sense == Sense::Forward { b } else { a })
+    }
+
+    /// Vertices used by both faces.
+    pub fn shared_vertices(&self, f: usize, g: usize) -> Vec<usize> {
+        common(&self.faces[f].verts, &self.faces[g].verts)
+    }
+
+    /// Edges used by both faces.
+    pub fn shared_edges(&self, f: usize, g: usize) -> Vec<usize> {
+        common(&self.faces[f].edges, &self.faces[g].edges)
+    }
+
+    pub fn shell_entity(&self, shell: usize) -> Entity {
+        Entity::Shell {
+            solid: self.shells[shell].solid,
+            shell: self.shells[shell].index,
+        }
+    }
+}
+
+/// Elements of the shorter sorted list found in the other.
+fn common(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    a.iter()
+        .copied()
+        .filter(|x| b.binary_search(x).is_ok())
+        .collect()
+}
+
+fn face_tables(surf: Surface, face: &BrepFace, edges: &[Edge]) -> Option<Face> {
+    let loops: Vec<Vec<usize>> = face
+        .loops
+        .iter()
+        .map(|l| l.uses.iter().map(|u| u.edge.0).collect())
+        .collect();
+    let mut all: Vec<usize> = loops.iter().flatten().copied().collect();
+    all.sort_unstable();
+    let mut verts: Vec<usize> = all
+        .iter()
+        .filter_map(|&e| edges[e].verts)
+        .flatten()
+        .collect();
+    verts.sort_unstable();
+    verts.dedup();
+    // Extremes of a linear function over plane, cylinder and cone faces lie
+    // on their edges; a sphere or torus face may hold interior ones.
+    let frame = *surf.frame();
+    let mut bx = surf.closed_box();
+    let mut own = surf.closed_in_frame(&frame).and_then(|s| s.closed_box());
+    for &e in &all {
+        let (b, o) = (edges[e].bx, edges[e].box_in(&frame));
+        bx = Some(bx.map_or(b, |x| box_union(x, b)));
+        own = Some(own.map_or(o, |x| box_union(x, o)));
+    }
+    Some(Face {
+        surf,
+        forward: face.sense == Sense::Forward,
+        loops,
+        edges: all,
+        verts,
+        bx: bx?,
+        own: own?,
+        shell: 0,
+        solid: 0,
+    })
+}

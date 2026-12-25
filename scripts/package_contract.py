@@ -63,6 +63,7 @@ KERNEL_PACKAGE_FILES = {
     "src/classify/curved.rs",
     "src/distance.rs",
     "src/edit.rs",
+    "src/embedding.rs",
     "src/error.rs",
     "src/id.rs",
     "src/intersection.rs",

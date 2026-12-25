@@ -61,7 +61,7 @@ pub fn cases() -> Vec<(String, Vec<Step>)> {
     parse_cases(CASES)
 }
 
-fn parse_cases(text: &str) -> Vec<(String, Vec<Step>)> {
+pub fn parse_cases(text: &str) -> Vec<(String, Vec<Step>)> {
     let mut out = Vec::new();
     let mut cur: Option<(String, Vec<Step>)> = None;
     for line in text.lines() {
