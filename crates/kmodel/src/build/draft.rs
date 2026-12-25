@@ -197,7 +197,8 @@ pub fn extrude_traced(
 /// The mitred offset of `profile` by `distance`, outward when positive.
 ///
 /// Corners between lines stay sharp and every segment keeps its place, so
-/// the result has the loops and segments of the input. Refused when an arc
+/// the result has the loops and segments of the input, in its order and
+/// direction whichever way round each loop runs. Refused when an arc
 /// meets its neighbour at an angle ([`BuildError::CornerNotMitred`]) and
 /// when features meet at any smaller offset
 /// ([`BuildError::SectionCollapses`]); [`super::offset_profile`] trims
@@ -208,7 +209,13 @@ pub fn mitre_profile(profile: &Profile, distance: f64) -> Result<Profile, BuildE
     }
     let loops = outlines(profile)?;
     let family = Family::new(&loops, (distance.min(0.0), distance.max(0.0)))?;
-    let mut out = family.section(distance).into_iter().map(|segs| {
+    let sections = family.section(distance).into_iter().zip(&loops);
+    let mut out = sections.map(|(segs, outline)| {
+        let segs: Vec<Seg> = if outline.reversed {
+            segs.into_iter().rev().map(Seg::reversed).collect()
+        } else {
+            segs
+        };
         segs.into_iter()
             .map(super::profile::to_segment)
             .collect::<Vec<_>>()

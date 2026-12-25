@@ -186,6 +186,7 @@ fn solve(a: BrepSurface, b: BrepSurface, at: Vec3) -> (Got, bool, usize) {
                 BrepCurve::Circle(c) => c.eval(t),
                 BrepCurve::Ellipse(e) => e.eval(t),
                 BrepCurve::Intersection(c) => c.eval(t),
+                BrepCurve::Spline(_) => panic!("no such fixture"),
             };
             for s in [&a, &b] {
                 let (d, _) = distance(s, p).unwrap();
@@ -203,6 +204,7 @@ fn solve(a: BrepSurface, b: BrepSurface, at: Vec3) -> (Got, bool, usize) {
         BrepCurve::Circle(_) => Got::Circle,
         BrepCurve::Ellipse(_) => Got::Ellipse,
         BrepCurve::Intersection(_) => Got::General,
+        BrepCurve::Spline(_) => panic!("no such fixture"),
     };
     (kind, chosen.touching, count)
 }

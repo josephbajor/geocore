@@ -166,6 +166,7 @@ pub fn residual(s: &BrepSurface, p: Point3) -> f64 {
             let rho = (l.x * l.x + l.y * l.y).sqrt();
             ((rho - t.major_radius()).powi(2) + l.z * l.z).sqrt() - t.minor_radius()
         }
+        BrepSurface::Spline(_) => panic!("no such fixture"),
     }
 }
 

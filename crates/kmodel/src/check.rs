@@ -38,6 +38,7 @@ use crate::ssi::Domain;
 use crate::ssi::metric::{self, Angle};
 
 pub(crate) mod bounds;
+pub(crate) mod freeform;
 mod orientation;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -102,10 +103,11 @@ pub enum BrepCheckError {
     /// the carrier's period (a full turn of a circle or ellipse).
     ArcRangeNotBelowFullTurn(EdgeIx),
     /// A bounded edge's range leaves the parameter domain of its open
-    /// intersection curve.
+    /// intersection curve or spline.
     RangeOutsideCarrier(EdgeIx),
     /// An edge on an intersection curve passes twice through a point where
-    /// the curve crosses itself.
+    /// the curve crosses itself, or an edge on a spline could not be
+    /// certified to visit every point once.
     SelfCrossingEdge(EdgeIx),
     /// A ring edge has a carrier that is not closed.
     RingRequiresClosedCarrier(EdgeIx),
@@ -339,6 +341,7 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
                     && torus.major_radius().is_finite()
                     && torus.major_radius() > torus.minor_radius()
             }
+            BrepSurface::Spline(_) => freeform::surface_is_held(brep, surface),
         };
         if !valid {
             return Err(BrepCheckError::InvalidSurface(SurfaceIx(index)));
@@ -359,6 +362,7 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
             BrepCurve::Intersection(curve) => {
                 curve.is_finite() && curve.period().is_none_or(|period| period > 0.0)
             }
+            BrepCurve::Spline(_) => freeform::curve_is_held(brep, curve),
         };
         if !valid {
             return Err(BrepCheckError::InvalidCurve(CurveIx(index)));
@@ -398,7 +402,7 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
                 let Some(period) = curve.period() else {
                     return Err(BrepCheckError::RingRequiresClosedCarrier(edge_ix));
                 };
-                check_simple(curve, (0.0, period), edge_ix)?;
+                check_simple(brep, curve, (0.0, period), edge_ix)?;
             }
             EdgeSpan::Bounded { range, vertices } => {
                 let (lo, hi) = range;
@@ -417,10 +421,19 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
                     {
                         return Err(BrepCheckError::RangeOutsideCarrier(edge_ix));
                     }
-                    check_simple(curve, range, edge_ix)?;
+                    check_simple(brep, curve, range, edge_ix)?;
+                }
+                if let BrepCurve::Spline(handle) = curve
+                    && let Some(spline) = brep.splines.curve(*handle)
+                {
+                    let (start, end) = spline.domain();
+                    if spline.period().is_none() && !(start <= lo && hi <= end) {
+                        return Err(BrepCheckError::RangeOutsideCarrier(edge_ix));
+                    }
+                    check_simple(brep, curve, range, edge_ix)?;
                 }
                 for (end, parameter) in [lo, hi].into_iter().enumerate() {
-                    let on_carrier = eval_curve(curve, parameter);
+                    let on_carrier = brep.curve_point(edge.curve, parameter);
                     let vertex = brep.vertices[vertices[end].0].point;
                     let distance = (on_carrier - vertex).norm();
                     if !within(distance, magnitude(&[on_carrier, vertex]), tolerance) {
@@ -435,8 +448,21 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
 
 /// An edge visits every point once: an intersection curve may cross itself
 /// at a tangency of its two surfaces, and then needs a vertex there.
-fn check_simple(curve: &BrepCurve, range: (f64, f64), edge: EdgeIx) -> Result<(), BrepCheckError> {
+fn check_simple(
+    brep: &Brep,
+    curve: &BrepCurve,
+    range: (f64, f64),
+    edge: EdgeIx,
+) -> Result<(), BrepCheckError> {
     match curve {
+        BrepCurve::Spline(handle)
+            if !brep
+                .splines
+                .curve(*handle)
+                .is_some_and(|c| c.is_simple(range)) =>
+        {
+            Err(BrepCheckError::SelfCrossingEdge(edge))
+        }
         BrepCurve::Intersection(arc) if arc.crosses_itself(range) => {
             Err(BrepCheckError::SelfCrossingEdge(edge))
         }
@@ -458,10 +484,10 @@ pub(crate) fn directed_ends(brep: &Brep, edge: EdgeIx, sense: Sense) -> Option<[
 fn check_loops(brep: &Brep) -> Result<(), BrepCheckError> {
     for (index, face) in brep.faces.iter().enumerate() {
         let face_ix = FaceIx(index);
-        let closed_surface = matches!(
-            brep.surfaces.get(face.surface.0),
-            Some(BrepSurface::Sphere(_) | BrepSurface::Torus(_))
-        );
+        let closed_surface = brep
+            .surfaces
+            .get(face.surface.0)
+            .is_some_and(|surface| freeform::is_closed(surface, &brep.splines));
         if face.loops.is_empty() && !closed_surface {
             return Err(BrepCheckError::FaceWithoutLoop(face_ix));
         }
@@ -632,7 +658,9 @@ fn check_incidence(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
                 EdgeSpan::Bounded { range, .. } => Some(range),
                 EdgeSpan::Ring => None,
             };
-            if !edge_on_surface(curve, range, surface, tolerance) {
+            let on_surface = freeform::edge_on_surface(brep, edge, face.surface, tolerance)
+                .unwrap_or_else(|| edge_on_surface(curve, range, surface, tolerance));
+            if !on_surface {
                 return Err(BrepCheckError::EdgeOffSurface {
                     edge: use_.edge,
                     face: FaceIx(index),
@@ -692,8 +720,21 @@ fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> 
                     EdgeSpan::Bounded { range, .. } => Some(range),
                     EdgeSpan::Ring => None,
                 };
-                let carrier = bounds::Carrier::of(curve, range).ok_or(refused)?;
-                let reach = bounds::least_distance(&carrier, apex).ok_or(refused)? - guard;
+                let axes = [cone.frame().x(), cone.frame().y()];
+                let spline = match (curve, freeform::range_of(edge, curve)) {
+                    (BrepCurve::Spline(_), Some(range)) => {
+                        Some(freeform::around(brep, curve, range, apex, axes).ok_or(refused)?)
+                    }
+                    _ => None,
+                };
+                let carrier = bounds::Carrier::of(curve, range);
+                let reach = match (spline, &carrier) {
+                    (Some((_, least)), _) => least - guard,
+                    (None, Some(carrier)) => {
+                        bounds::least_distance(carrier, apex).ok_or(refused)? - guard
+                    }
+                    (None, None) => return Err(refused),
+                };
                 // On the cone within tolerance, |h| ≥ reach cos α - tol and
                 // ρ ≥ reach sin α - tol; both must stay clear of zero.
                 let height_floor = reach * cos_a - tolerance;
@@ -710,7 +751,7 @@ fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> 
                     (None, Some(period)) => (0.0, period),
                     (None, None) => return Err(refused),
                 };
-                let start = eval_curve(curve, lo);
+                let start = brep.curve_point(edge.curve, lo);
                 let upper = (start - apex).dot(axis) > 0.0;
                 if nappe
                     .replace(upper)
@@ -718,14 +759,21 @@ fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> 
                 {
                     return Err(refused);
                 }
-                // No revolution can be missed: every step between compared
-                // angles is certified to turn by less than a radian.
-                let about = Angle::Longitude {
-                    o: apex,
-                    x: cone.frame().x(),
-                    y: cone.frame().y(),
+                let advance = match (spline, &carrier) {
+                    (Some((advance, _)), _) => advance,
+                    (None, None) => return Err(refused),
+                    (None, Some(carrier)) => {
+                        // No revolution can be missed: every step between
+                        // compared angles is certified to turn by less than
+                        // a radian.
+                        let about = Angle::Longitude {
+                            o: apex,
+                            x: cone.frame().x(),
+                            y: cone.frame().y(),
+                        };
+                        metric::turning(carrier, (lo, hi), about).ok_or(refused)?.0
+                    }
                 };
-                let (advance, _) = metric::turning(&carrier, (lo, hi), about).ok_or(refused)?;
                 total += match use_.sense {
                     Sense::Forward => advance,
                     Sense::Reversed => -advance,

@@ -66,7 +66,7 @@ use kcore::tolerance::Tolerances;
 use kgeom::vec::{Point3, Vec3};
 use ktopo::entity::Sense;
 
-use super::{BrepCheckError, eval_curve};
+use super::BrepCheckError;
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
 use crate::measure::{
     FaceTerms, LoopShape, face_terms_about, loop_shapes, misplaced_spherical_loop, reference,
@@ -159,6 +159,12 @@ fn check_loop_roles(brep: &Brep, face: FaceIx, extent: &FaceExtent) -> Result<()
         };
     }
     let shapes = loop_shapes(brep, face.0).ok_or(undecided)?;
+    if let Some(BrepSurface::Spline(_)) = surface {
+        let floor =
+            |index: usize| extent.floor(extent.loops.get(index).copied().unwrap_or(f64::INFINITY));
+        return super::freeform::wrong_loop(brep, face, &shapes, floor)
+            .map_or(Ok(()), |index| Err(refused(index)));
+    }
     let (mut turns, mut winding, mut outer) = ((0_i64, 0_i64), None, None);
     for (index, shape) in shapes.iter().enumerate() {
         let floor = extent.floor(extent.loops.get(index).copied().unwrap_or(f64::INFINITY));
@@ -172,7 +178,7 @@ fn check_loop_roles(brep: &Brep, face: FaceIx, extent: &FaceExtent) -> Result<()
             LoopShape::Closed { .. } => return Err(refused(index)),
         }
     }
-    let closed = surface.is_some_and(|surface| closed_area(surface).is_some());
+    let closed = surface.is_some_and(|surface| closed_area(brep, surface).is_some());
     match (winding, outer) {
         (Some(last), _) if turns != (0, 0) => Err(refused(last)),
         (Some(_), Some(outer)) => Err(refused(outer)),
@@ -196,7 +202,7 @@ fn unmeasured(brep: &Brep, face: FaceIx, about: Vec3) -> BrepCheckError {
         .faces
         .get(face.0)
         .and_then(|record| brep.surfaces.get(record.surface.0))
-        .is_some_and(|surface| closed_area(surface).is_some());
+        .is_some_and(|surface| closed_area(brep, surface).is_some());
     match face_terms_about(&flipped, face.0, about) {
         Ok(terms) if !closed && terms.area > 0.0 => BrepCheckError::FaceAreaNotPositive(face),
         _ => BrepCheckError::FaceNotMeasurable(face),
@@ -239,6 +245,10 @@ impl FaceExtent {
             Some(BrepSurface::Torus(s)) => {
                 s.frame().origin().norm() + s.major_radius() + s.minor_radius()
             }
+            Some(BrepSurface::Spline(handle)) => brep
+                .splines
+                .surface(*handle)
+                .map_or(f64::INFINITY, |s| 2.0 * s.reach()),
             None => f64::INFINITY,
         };
         for lp in &record.loops {
@@ -260,11 +270,15 @@ impl FaceExtent {
                     BrepCurve::Line(_) | BrepCurve::Intersection(_) => 0.0,
                     BrepCurve::Circle(c) => c.frame().origin().norm() + c.radius(),
                     BrepCurve::Ellipse(e) => e.frame().origin().norm() + e.major_radius(),
+                    BrepCurve::Spline(handle) => brep
+                        .splines
+                        .curve(*handle)
+                        .map_or(f64::INFINITY, |c| 2.0 * c.reach()),
                 });
                 let mut previous: Option<Point3> = None;
                 for step in 0..=steps {
                     let part = f64::from(step) / f64::from(steps);
-                    let point = eval_curve(curve, range.0 + (range.1 - range.0) * part);
+                    let point = brep.curve_point(edge.curve, range.0 + (range.1 - range.0) * part);
                     coordinate = coordinate.max(point.norm());
                     length += previous.map_or(0.0, |p| (point - p).norm());
                     previous = Some(point);
@@ -314,10 +328,13 @@ fn check_folds(brep: &Brep) -> Result<(), BrepCheckError> {
 }
 
 /// Area of a closed carrier, `None` for an open one.
-fn closed_area(surface: &BrepSurface) -> Option<f64> {
+fn closed_area(brep: &Brep, surface: &BrepSurface) -> Option<f64> {
     use core::f64::consts::PI;
     match surface {
         BrepSurface::Sphere(s) => Some(4.0 * PI * s.radius() * s.radius()),
+        BrepSurface::Spline(handle) => {
+            crate::measure::freeform::whole_area(brep.splines.surface(*handle)?)
+        }
         BrepSurface::Torus(s) => Some(4.0 * PI * PI * s.major_radius() * s.minor_radius()),
         _ => None,
     }
@@ -347,7 +364,7 @@ fn check_coverage(brep: &Brep, terms: &[FaceTerms]) -> Result<(), BrepCheckError
         let Some(surface) = brep.surfaces.get(face.surface.0) else {
             continue;
         };
-        let Some(total) = closed_area(surface) else {
+        let Some(total) = closed_area(brep, surface) else {
             continue;
         };
         let area = terms.get(index).map_or(0.0, |t| t.area);

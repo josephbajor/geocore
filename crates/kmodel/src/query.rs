@@ -111,6 +111,12 @@ pub enum QueryError {
         /// Index of the offending face.
         face: usize,
     },
+    /// A face lies on a spline surface or is bounded by a spline edge;
+    /// inquiries do not cover those yet.
+    SplineCarrier {
+        /// Index of the face.
+        face: usize,
+    },
     /// A point that decides the answer lies within the guard band of a face
     /// boundary, so whether it belongs to the face cannot be certified.
     Ambiguous {

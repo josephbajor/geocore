@@ -61,6 +61,7 @@ use ktopo::entity::Sense;
 mod curves;
 mod faces;
 mod finish;
+mod freeform;
 mod merge;
 #[cfg(test)]
 mod tests;

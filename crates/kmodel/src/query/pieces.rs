@@ -36,7 +36,8 @@ pub(crate) enum Piece3 {
 
 impl Piece3 {
     /// The piece of a line, circle or ellipse; `None` for non-finite data
-    /// and for an intersection curve, whose piece depends on the arc.
+    /// for an intersection curve, whose piece depends on the arc, and for a
+    /// spline.
     pub(crate) fn of(c: &BrepCurve) -> Option<Piece3> {
         let piece = match c {
             BrepCurve::Line(l) => Piece3::Line {
@@ -59,7 +60,7 @@ impl Piece3 {
                     b: f.y() * e.minor_radius(),
                 }
             }
-            BrepCurve::Intersection(_) => return None,
+            BrepCurve::Intersection(_) | BrepCurve::Spline(_) => return None,
         };
         let finite = match piece {
             Piece3::Line { o, d } => finite3(o) && finite3(d),
@@ -151,6 +152,9 @@ impl<'a> Pieces<'a> {
         let invalid = QueryError::InvalidForm { face };
         let edge = self.brep.edges.get(index).ok_or(invalid.clone())?;
         let curve = self.brep.curves.get(edge.curve.0).ok_or(invalid.clone())?;
+        if matches!(curve, BrepCurve::Spline(_)) {
+            return Err(QueryError::SplineCarrier { face });
+        }
         let (range, ring) = match edge.span {
             EdgeSpan::Ring => ((0.0, curve.period().ok_or(invalid.clone())?), true),
             EdgeSpan::Bounded { range, .. } => (range, false),
@@ -182,6 +186,9 @@ impl<'a> Pieces<'a> {
             .faces
             .get(face)
             .ok_or(QueryError::InvalidForm { face })?;
+        if let Some(BrepSurface::Spline(_)) = self.brep.surfaces.get(f.surface.0) {
+            return Err(QueryError::SplineCarrier { face });
+        }
         f.loops
             .iter()
             .map(|lp| {
@@ -206,6 +213,9 @@ pub(crate) fn face_surface(b: &Brep, face: usize) -> Result<(BrepSurface, f64), 
         .surfaces
         .get(f.surface.0)
         .ok_or(QueryError::InvalidForm { face })?;
+    if matches!(s, BrepSurface::Spline(_)) {
+        return Err(QueryError::SplineCarrier { face });
+    }
     crate::geom::Surface::of(s).ok_or(QueryError::InvalidForm { face })?;
     Ok((*s, if f.sense == Sense::Forward { 1.0 } else { -1.0 }))
 }

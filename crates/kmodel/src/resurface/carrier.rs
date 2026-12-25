@@ -98,6 +98,7 @@ pub(crate) fn distance(surface: &BrepSurface, p: Vec3) -> Option<(f64, Vec3)> {
             let tube = e * (radial.norm() - torus.major_radius()) + frame.z() * q.dot(frame.z());
             Some((tube.norm() - torus.minor_radius(), tube.normalized()?))
         }
+        BrepSurface::Spline(_) => None,
     }
 }
 
@@ -108,6 +109,8 @@ pub(crate) fn curve_eval(curve: &BrepCurve, t: f64) -> (Vec3, Vec3) {
         BrepCurve::Circle(circle) => circle.eval_derivs(t, 1),
         BrepCurve::Ellipse(ellipse) => ellipse.eval_derivs(t, 1),
         BrepCurve::Intersection(curve) => curve.eval_derivs(t, 1),
+        // Refused by `refuse_splines` before any carrier is evaluated.
+        BrepCurve::Spline(_) => return (curve.eval(t), curve.eval(t)),
     };
     (derivs.d[0], derivs.d[1])
 }
@@ -148,6 +151,7 @@ pub(crate) fn project(curve: &BrepCurve, p: Vec3) -> f64 {
             t
         }
         BrepCurve::Intersection(curve) => super::general::foot(curve, p).0,
+        BrepCurve::Spline(_) => f64::NAN,
     }
 }
 
@@ -158,7 +162,7 @@ pub(crate) fn curve_radius(curve: &BrepCurve) -> f64 {
         BrepCurve::Circle(circle) => circle.radius(),
         BrepCurve::Ellipse(ellipse) => ellipse.minor_radius(),
         // No radius: `advance` measures along such a curve.
-        BrepCurve::Intersection(_) => f64::NAN,
+        BrepCurve::Intersection(_) | BrepCurve::Spline(_) => f64::NAN,
     }
 }
 
@@ -186,6 +190,7 @@ pub(crate) fn surface_extent(surface: &BrepSurface) -> f64 {
         BrepSurface::Torus(torus) => {
             torus.frame().origin().norm() + torus.major_radius() + torus.minor_radius()
         }
+        BrepSurface::Spline(_) => f64::NAN,
     }
 }
 
@@ -197,6 +202,7 @@ pub(crate) fn surface_origin(surface: &BrepSurface) -> Vec3 {
         BrepSurface::Sphere(sphere) => sphere.frame().origin(),
         BrepSurface::Cone(cone) => cone.frame().origin(),
         BrepSurface::Torus(torus) => torus.frame().origin(),
+        BrepSurface::Spline(_) => Vec3::new(f64::NAN, f64::NAN, f64::NAN),
     }
 }
 

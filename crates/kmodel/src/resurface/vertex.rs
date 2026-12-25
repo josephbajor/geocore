@@ -17,7 +17,7 @@ use kgeom::vec::Vec3;
 use super::carrier::{advance, ambiguous, curve_distance, curve_eval, decide, distance, project};
 use super::roots::continuation;
 use super::weave::Weave;
-use super::{FaceChange, Hint, ResurfaceError};
+use super::{FaceChange, Hint, ResurfaceError, not_resolved};
 use crate::brep::{
     BrepCurve, BrepEdge, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx,
 };
@@ -317,6 +317,7 @@ pub(super) fn span(
             Side::On => return Ok(Some(Extent::Zero)),
             _ => return Ok(Some(Extent::Reversed)),
         },
+        (BrepCurve::Spline(_), _) => return Err(not_resolved(EdgeIx(index))),
         // An open branch: one way between two points.
         (_, None) => match sign(p0.dist(p1), p0)? {
             Side::On => return Ok(Some(Extent::Zero)),

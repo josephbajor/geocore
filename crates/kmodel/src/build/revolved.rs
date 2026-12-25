@@ -147,6 +147,7 @@ pub fn cone(
             },
             cavities: Vec::new(),
         }],
+        ..Brep::default()
     })
 }
 
@@ -276,6 +277,7 @@ mod tests {
                 },
                 cavities: Vec::new(),
             }],
+            ..Brep::default()
         }
     }
 

@@ -48,10 +48,6 @@ fn same_carrier(a: &BrepSurface, b: &BrepSurface, tol: f64) -> bool {
     }
 }
 
-fn closed_surface(s: &BrepSurface) -> bool {
-    matches!(s, BrepSurface::Sphere(_) | BrepSurface::Torus(_))
-}
-
 fn find(parent: &mut [usize], mut x: usize) -> usize {
     while parent[x] != x {
         parent[x] = parent[parent[x]];
@@ -90,16 +86,14 @@ impl Work<'_> {
             return Ok(());
         }
         for fx in 0..self.faces.len() {
+            let closed = self.is_closed_surface(&self.brep.surfaces[self.faces[fx].surface.0]);
             let face = &mut self.faces[fx];
             let had_loops = !face.loops.is_empty();
             for l in &mut face.loops {
                 l.uses.retain(|u| !self.point[u.edge.0]);
             }
             face.loops.retain(|l| !l.uses.is_empty());
-            if had_loops
-                && face.loops.is_empty()
-                && !closed_surface(&self.brep.surfaces[face.surface.0])
-            {
+            if had_loops && face.loops.is_empty() && !closed {
                 return Err(NormalizeError::EmptyFace { face: FaceIx(fx) });
             }
         }
@@ -146,7 +140,10 @@ impl Work<'_> {
                 &self.brep.surfaces[fa.surface.0],
                 &self.brep.surfaces[fb.surface.0],
             );
-            if fa.surface != fb.surface && !same_carrier(sa, sb, self.tol) {
+            if fa.surface != fb.surface
+                && !same_carrier(sa, sb, self.tol)
+                && !self.same_spline_surface(sa, sb)
+            {
                 continue;
             }
             if matches!(sa, BrepSurface::Plane(_)) {
@@ -274,7 +271,9 @@ impl Work<'_> {
         for i in (0..n).filter(|&i| is_seam(i)) {
             self.alive[nodes[i].edge.0] = false;
         }
-        if loops.is_empty() && !closed_surface(&self.brep.surfaces[self.faces[fx].surface.0]) {
+        if loops.is_empty()
+            && !self.is_closed_surface(&self.brep.surfaces[self.faces[fx].surface.0])
+        {
             return Err(NormalizeError::EmptyFace { face });
         }
         self.faces[fx].loops = loops;
@@ -329,7 +328,10 @@ impl Work<'_> {
             };
             for k in 0..=steps {
                 let t = ta + (tb - ta) * (f64::from(k) / f64::from(steps));
-                let l = frame.to_local(eval(curve, t));
+                let point = self
+                    .spline(curve)
+                    .map_or_else(|| eval(curve, t), |s| s.eval(t));
+                let l = frame.to_local(point);
                 let a = math::atan2(l.y, l.x);
                 if let Some(prev) = last {
                     let mut d = a - prev;

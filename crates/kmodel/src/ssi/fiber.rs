@@ -126,6 +126,12 @@ impl Quad {
                 big: t.major_radius(),
                 small: t.minor_radius(),
             },
+            // No implicit form: a plane nowhere, which `finite_surface`
+            // refuses.
+            BrepSurface::Spline(_) => Quad::Plane {
+                o: [f64::NAN; 3],
+                n: [f64::NAN; 3],
+            },
         }
     }
 

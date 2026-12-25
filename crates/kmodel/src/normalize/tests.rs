@@ -209,6 +209,7 @@ fn seamed_cylinder(r: f64, h: f64) -> Brep {
             face(2, true, vec![vec![use_(1, true)]]),
         ],
         solids: one_solid(3),
+        ..Brep::default()
     }
 }
 
@@ -583,6 +584,7 @@ fn vertex_loop_on_a_sphere_becomes_a_face_without_loops() {
         edges: vec![bounded(0, (0.0, 0.0), 0, 0)],
         faces: vec![face(0, true, vec![vec![use_(0, true)]])],
         solids: one_solid(1),
+        ..Brep::default()
     };
     let out = checked(&b);
     assert_eq!(
@@ -633,6 +635,7 @@ fn seamed_torus_becomes_a_face_without_loops() {
             ]],
         )],
         solids: one_solid(1),
+        ..Brep::default()
     };
     let out = checked(&b);
     assert_eq!(
@@ -672,6 +675,7 @@ fn seamed_cap(h: f64) -> Brep {
             face(1, true, vec![vec![use_(0, true)]]),
         ],
         solids: one_solid(2),
+        ..Brep::default()
     }
 }
 
@@ -710,6 +714,7 @@ fn hemispheres_split_along_the_equator_join_into_one_sphere_face() {
             face(1, true, vec![vec![use_(0, false)]]),
         ],
         solids: one_solid(2),
+        ..Brep::default()
     };
     let joined = normalize_traced(&b, tol()).expect("normalize");
     crate::check::check_brep(&joined.brep, tol()).expect("check");
@@ -754,6 +759,7 @@ fn full_cone(with_seam: bool) -> Brep {
             face(1, true, vec![vec![use_(0, true)]]),
         ],
         solids: one_solid(2),
+        ..Brep::default()
     };
     if !with_seam {
         b.faces[0].loops[0].uses.truncate(1);
@@ -823,6 +829,7 @@ fn ellipse_arcs_merge_into_a_ring() {
             face(2, true, vec![vec![use_(1, true), use_(2, true)]]),
         ],
         solids: one_solid(3),
+        ..Brep::default()
     };
     let out = checked(&b);
     assert_eq!(

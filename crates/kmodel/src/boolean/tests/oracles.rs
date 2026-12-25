@@ -374,6 +374,7 @@ impl Xf {
                     )
                     .unwrap(),
                 ),
+                BrepSurface::Spline(_) => panic!("no such fixture"),
             };
         }
         for c in &mut o.curves {
@@ -393,6 +394,7 @@ impl Xf {
                     .unwrap(),
                 ),
                 BrepCurve::Intersection(_) => panic!("no such fixture"),
+                BrepCurve::Spline(_) => panic!("no such fixture"),
             };
         }
         o

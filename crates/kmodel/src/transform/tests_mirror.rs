@@ -59,6 +59,7 @@ fn points(brep: &Brep) -> Vec<Vec3> {
                 BrepCurve::Ellipse(e) => e.frame().origin(),
                 BrepCurve::Line(l) => l.origin(),
                 BrepCurve::Intersection(c) => c.eval(0.0),
+                BrepCurve::Spline(_) => panic!("no such fixture"),
             }),
         }
     }

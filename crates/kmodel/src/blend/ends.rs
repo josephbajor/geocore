@@ -276,6 +276,7 @@ fn beside(cut: &Cut, tool: &Brep) -> Result<(Brep, BoolOp), BuildError> {
             torus(t.frame(), t.major_radius(), t.minor_radius())?,
             inside,
         ),
+        BrepSurface::Spline(_) => return Err(broken),
     })
 }
 

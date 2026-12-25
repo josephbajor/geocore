@@ -393,15 +393,23 @@ pub(super) struct Boundary {
 fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
     let mut out = Vec::with_capacity(uses.len());
     for (path, ts, te) in uses {
-        let Path::Section { curve, about } = path else {
-            out.push((path.clone(), *ts, *te));
-            continue;
+        let (curve, about) = match path {
+            Path::Section { curve, about } => (Some(curve), *about),
+            Path::Spline { about, .. } => (None, *about),
+            _ => {
+                out.push((path.clone(), *ts, *te));
+                continue;
+            }
         };
-        let o = fr.o + *about;
+        let o = fr.o + about;
         let longitude = Angle::Longitude {
             o,
             x: fr.x,
             y: fr.y,
+        };
+        let major = match *m {
+            Meridian::Torus { major, .. } => Some(major),
+            _ => None,
         };
         let tube = match *m {
             Meridian::Torus { major, .. } => Some(Angle::Tube { o, z: fr.z, major }),
@@ -410,6 +418,9 @@ fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
         let mut stack = vec![(*ts, *te, 0)];
         while let Some((a, b, depth)) = stack.pop() {
             let steady = |angle: Angle| {
+                let Some(curve) = curve else {
+                    return Some(true);
+                };
                 let step = (b - a) / TABLE as f64;
                 (0..TABLE).try_fold(true, |steady, index| {
                     let (s, t) = (a + step * index as f64, a + step * (index as f64 + 1.0));
@@ -417,7 +428,19 @@ fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
                     Some(steady && variation < 1.0)
                 })
             };
-            let settled = steady(longitude).unwrap_or(false)
+            let calm = match path {
+                Path::Spline { curve, .. } => {
+                    let step = (b - a) / TABLE as f64;
+                    (0..TABLE).all(|index| {
+                        let (s, t) = (a + step * index as f64, a + step * (index as f64 + 1.0));
+                        let axes = [o, fr.x, fr.y, fr.z];
+                        super::freeform::steady(curve, (s.min(t), s.max(t)), axes, major)
+                    })
+                }
+                _ => true,
+            };
+            let settled = calm
+                && steady(longitude).unwrap_or(false)
                 && tube.is_none_or(|tube| steady(tube).unwrap_or(false));
             let at_apex = |t: f64| chart_point(m, fr, path, t).is_some_and(|point| point.apex);
             if settled || (depth == MAX_CUTS && (at_apex(a) || at_apex(b))) {
@@ -682,7 +705,8 @@ pub(super) fn loop_shape(m: Meridian, fr: &Fr, uses: &Vec<Use>) -> Option<LoopSh
 /// of a turn for conics, one for lines.
 pub(super) fn panels_of(path: &Path, ts: f64, te: f64) -> usize {
     match path {
-        Path::Line { .. } => 1,
+        // One use of a spline is one polynomial piece.
+        Path::Line { .. } | Path::Spline { .. } => 1,
         _ => ((te - ts).abs() / (0.25 * PI)) as usize + 1,
     }
 }

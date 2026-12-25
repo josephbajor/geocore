@@ -65,6 +65,7 @@ fn eval_surface(s: &BrepSurface, uv: [f64; 2]) -> Point3 {
         BrepSurface::Cone(s) => s.eval(uv),
         BrepSurface::Sphere(s) => s.eval(uv),
         BrepSurface::Torus(s) => s.eval(uv),
+        BrepSurface::Spline(_) => panic!("no such fixture"),
     }
 }
 

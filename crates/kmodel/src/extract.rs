@@ -727,6 +727,7 @@ fn reversed(curve: &BrepCurve, (lo, hi): (f64, f64)) -> Option<(BrepCurve, (f64,
             .ok()?,
         ),
         BrepCurve::Intersection(curve) => BrepCurve::Intersection(curve.reversed()),
+        BrepCurve::Spline(_) => return None,
     };
     let (lo, hi) = (-hi, -lo);
     let shift = out.period().map_or(0.0, |p| p * (lo / p).floor());

@@ -84,7 +84,7 @@ fn carrier(curve: BrepCurve) -> Option<AnalyticShellCurve> {
     match curve {
         BrepCurve::Line(line) => Some(AnalyticShellCurve::Line(line)),
         BrepCurve::Circle(circle) => Some(AnalyticShellCurve::Circle(circle)),
-        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) => None,
+        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) | BrepCurve::Spline(_) => None,
     }
 }
 
@@ -183,7 +183,10 @@ pub(super) fn plan_face(
             }
             (shifts, domain)
         }
-        BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_) => {
+        BrepSurface::Cone(_)
+        | BrepSurface::Sphere(_)
+        | BrepSurface::Torus(_)
+        | BrepSurface::Spline(_) => {
             return Err(geometry(face, None, "surface class is not lowered"));
         }
     };

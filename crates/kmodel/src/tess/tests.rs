@@ -332,6 +332,7 @@ fn signed_distance(surface: &BrepSurface, p: Vec3) -> f64 {
             let w = rho - s.major_radius();
             (w * w + z * z).sqrt() - s.minor_radius()
         }
+        BrepSurface::Spline(_) => panic!("no such fixture"),
     }
 }
 
@@ -446,6 +447,7 @@ fn curve_distance(curve: &BrepCurve, p: Vec3) -> f64 {
             let (a, b) = c.surfaces();
             meeting_distance(&a, &b, p)
         }
+        BrepCurve::Spline(_) => panic!("no such fixture"),
     }
 }
 

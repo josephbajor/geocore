@@ -3,7 +3,7 @@
 //! Used on both operands (violations are `InvalidOperand`) and on every
 //! result before it is returned (violations are `InternalInconsistency`).
 
-use crate::brep::{Brep, BrepCurve, EdgeSpan};
+use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeSpan};
 use crate::geom::{Curve, Surface, TAU};
 use crate::measure;
 use kcore::tolerance::SIZE_BOX_HALF;
@@ -26,7 +26,10 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
         .surfaces
         .iter()
         .enumerate()
-        .map(|(i, s)| Surface::of(s).ok_or(("non-finite surface", i)))
+        .map(|(i, s)| match s {
+            BrepSurface::Spline(_) => Err(("face on a spline surface", i)),
+            _ => Surface::of(s).ok_or(("non-finite surface", i)),
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let curves = b
         .curves
@@ -34,6 +37,7 @@ pub fn validate(b: &Brep) -> Result<(), Violation> {
         .enumerate()
         .map(|(i, c)| match c {
             BrepCurve::Intersection(_) => Err(("edge on a general intersection curve", i)),
+            BrepCurve::Spline(_) => Err(("edge on a spline curve", i)),
             _ => Curve::of(c).ok_or(("non-finite curve", i)),
         })
         .collect::<Result<Vec<_>, _>>()?;

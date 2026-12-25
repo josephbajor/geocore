@@ -142,6 +142,7 @@ pub(super) fn pick(
                 ellipse.eval(0.5 * (range.0 + range.1))
             }
             (BrepCurve::Line(_), EdgeSpan::Ring) | (BrepCurve::Intersection(_), _) => continue,
+            (BrepCurve::Spline(_), _) => panic!("no such fixture"),
         };
         let local = frame.to_local(point);
         if wanted([local.x, local.y, local.z], curve) {

@@ -420,6 +420,7 @@ pub fn chart_uv(s: &BrepSurface, p: Point3) -> [f64; 2] {
             let rho = (l.x * l.x + l.y * l.y).sqrt();
             [at2(l.y, l.x), at2(l.z, rho - t.major_radius())]
         }
+        BrepSurface::Spline(_) => [f64::NAN; 2],
     }
 }
 
@@ -444,6 +445,7 @@ pub fn pcurve(
         BrepSurface::Plane(_) => [false, false],
         BrepSurface::Cylinder(_) | BrepSurface::Cone(_) | BrepSurface::Sphere(_) => [true, false],
         BrepSurface::Torus(_) => [true, true],
+        BrepSurface::Spline(_) => return Err(SsiError::InvalidInput("spline surface")),
     };
     let pts = polyline(c, t0, t1, tol)?;
     let tau = core::f64::consts::TAU;
@@ -502,12 +504,15 @@ fn chart_jet<T: Num, const N: usize>(
     s: &BrepSurface,
     p: &JV<T, N>,
 ) -> ([Jet<T, N>; 2], [Jet<T, N>; 2]) {
+    // A spline has no analytic chart; callers refuse it.
+    let none = [Jet::cst(T::cst(f64::NAN)); 2];
     let frame = match s {
         BrepSurface::Plane(s) => s.frame(),
         BrepSurface::Cylinder(s) => s.frame(),
         BrepSurface::Cone(s) => s.frame(),
         BrepSurface::Sphere(s) => s.frame(),
         BrepSurface::Torus(s) => s.frame(),
+        BrepSurface::Spline(_) => return (none, none),
     };
     let o = frame.origin().to_array();
     let q: JV<T, N> = [0, 1, 2].map(|i| p[i].add_s(T::cst(-o[i])));
@@ -538,6 +543,7 @@ fn chart_jet<T: Num, const N: usize>(
                 ],
             )
         }
+        BrepSurface::Spline(_) => (none, none),
     }
 }
 
@@ -577,6 +583,7 @@ pub fn chart_spline_shared(
     let periodic = match surface {
         BrepSurface::Plane(_) => [false, false],
         BrepSurface::Torus(_) => [true, true],
+        BrepSurface::Spline(_) => return Err(SsiError::InvalidInput("spline surface")),
         _ => [true, false],
     };
     let at = |t: f64| (t0 + (t1 - t0) * t).clamp(t0, t1);

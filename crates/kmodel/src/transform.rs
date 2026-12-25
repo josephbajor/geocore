@@ -39,6 +39,7 @@
 //! Vertex, edge and face `sources` are carried over unchanged.
 
 use core::fmt;
+use std::sync::Arc;
 
 use kcore::math::sincos;
 use kgeom::curve::{Circle, Ellipse, Line};
@@ -47,7 +48,7 @@ use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::{Point3, Vec3};
 
 use crate::brep::{
-    Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepSurface, BrepVertex, EdgeSpan,
+    Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepSurface, BrepVertex, EdgeSpan, SplineTable,
 };
 use crate::ssi::Similarity;
 
@@ -356,10 +357,13 @@ impl Transform {
                     Torus::new(self.frame(torus.frame())?, major, minor).map_err(rejected)?,
                 )
             }
+            // The table is mapped as a whole; handles keep their index.
+            BrepSurface::Spline(handle) => BrepSurface::Spline(*handle),
         })
     }
 
-    fn curve(&self, curve: &BrepCurve) -> Result<BrepCurve, TransformError> {
+    /// Image of a carrier; a spline handle stands for the mapped table.
+    pub(crate) fn curve(&self, curve: &BrepCurve) -> Result<BrepCurve, TransformError> {
         let rejected = |_| TransformError::ImageNotRepresentable;
         Ok(match curve {
             BrepCurve::Line(line) => {
@@ -395,7 +399,29 @@ impl Transform {
                 }
                 BrepCurve::Intersection(image)
             }
+            // As for surfaces; the width of the domain, the period, is kept.
+            BrepCurve::Spline(handle) => BrepCurve::Spline(*handle),
         })
+    }
+
+    /// Images of the splines, in order: control points are mapped; under a
+    /// reflection the parameter of a curve and the first parameter of a
+    /// surface change sign.
+    fn splines(&self, table: &SplineTable) -> Result<SplineTable, TransformError> {
+        let rejected = |_| TransformError::ImageNotRepresentable;
+        let curves = table
+            .curves
+            .iter()
+            .map(|c| c.image(|p| self.point(p), self.reverses).map(Arc::new))
+            .collect::<Result<_, _>>()
+            .map_err(rejected)?;
+        let surfaces = table
+            .surfaces
+            .iter()
+            .map(|s| s.image(|p| self.point(p), self.reverses).map(Arc::new))
+            .collect::<Result<_, _>>()
+            .map_err(rejected)?;
+        Ok(SplineTable { curves, surfaces })
     }
 
     /// Image of an edge range on a carrier: a line's parameter is a length,
@@ -515,5 +541,6 @@ pub fn transform(brep: &Brep, transform: &Transform) -> Result<Brep, TransformEr
         edges,
         faces,
         solids: brep.solids.clone(),
+        splines: transform.splines(&brep.splines)?,
     })
 }

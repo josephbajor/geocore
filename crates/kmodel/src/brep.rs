@@ -42,6 +42,16 @@
 //!   open domain and a ring is not allowed. An edge visits each point once.
 //!   Its carrier is one connected component of the meeting of the curve's two
 //!   surfaces, not all of it; the using faces normally lie on those surfaces.
+//! * **Spline carriers.** A [`BrepCurve::Spline`] or [`BrepSurface::Spline`]
+//!   is a handle into [`Brep::splines`], meaningful only together with that
+//!   table: comparing handles of two forms compares positions in different
+//!   tables, and [`BrepCurve::eval`] on a bare handle gives NaN coordinates
+//!   ([`Brep::curve_point`] resolves it). A spline surface's natural normal
+//!   is `S_u × S_v`. A closed spline curve repeats with the period of its
+//!   handle; its ring covers one period from any start, and a bounded range
+//!   may extend past the domain by less than a period. The range of an edge
+//!   on an open spline lies inside the closed domain. No edge runs along the
+//!   seam of a closed spline surface as such, and none covers a pole.
 //! * **Loop orientation.** A loop is a closed chain of edge uses. Walking the
 //!   uses in order, with the solid's outward normal pointing at the viewer,
 //!   the face interior lies on the left. Outer boundaries are therefore
@@ -58,7 +68,8 @@
 //!   bands are bounded by arcs and straight rulings. A spherical cap is one
 //!   face with one ring loop.
 //! * **Closed faces.** A face has at least one loop, except a face that
-//!   covers a whole sphere or a whole torus, which has none.
+//!   covers a whole sphere, a whole torus or a whole closed spline surface,
+//!   which has none.
 //! * **Regular faces.** A cone face does not contain or touch the cone's
 //!   apex. Sphere poles and the parameter origins of periodic surfaces have
 //!   no topological meaning: a face may contain or cross them freely.
@@ -66,11 +77,14 @@
 //!   same [`SurfaceIx`], and edges on the same carrier curve the same
 //!   [`CurveIx`], but equal geometry is not required to be shared.
 
+use std::sync::Arc;
+
 use kgeom::curve::{Circle, Curve, Ellipse, Line};
 use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::Point3;
 use ktopo::entity::{EdgeId, FaceId, Sense, VertexId};
 
+use crate::freeform::{SplineCurve, SplineSurface};
 use crate::ssi::SsiCurve;
 
 /// Index of a carrier surface in [`Brep::surfaces`].
@@ -93,6 +107,59 @@ pub struct EdgeIx(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FaceIx(pub usize);
 
+/// Handle of a spline curve in [`SplineTable::curves`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplineCurveRef {
+    /// Table index.
+    pub index: usize,
+    /// The spline's period when it is closed, as
+    /// [`SplineCurve::period`] reports it.
+    pub period: Option<f64>,
+}
+
+/// Handle of a spline surface in [`SplineTable::surfaces`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SplineSurfaceRef(pub usize);
+
+/// The spline geometry of one [`Brep`]: shared immutable values behind the
+/// `Copy` handles of the carrier enums.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SplineTable {
+    /// Spline curves.
+    pub curves: Vec<Arc<SplineCurve>>,
+    /// Spline surfaces.
+    pub surfaces: Vec<Arc<SplineSurface>>,
+}
+
+impl SplineTable {
+    /// Add a curve and return its carrier value.
+    pub fn add_curve(&mut self, curve: impl Into<Arc<SplineCurve>>) -> BrepCurve {
+        let curve = curve.into();
+        let period = curve.period();
+        self.curves.push(curve);
+        BrepCurve::Spline(SplineCurveRef {
+            index: self.curves.len() - 1,
+            period,
+        })
+    }
+
+    /// Add a surface and return its carrier value.
+    pub fn add_surface(&mut self, surface: impl Into<Arc<SplineSurface>>) -> BrepSurface {
+        self.surfaces.push(surface.into());
+        BrepSurface::Spline(SplineSurfaceRef(self.surfaces.len() - 1))
+    }
+
+    /// The curve behind a handle, unless it dangles.
+    pub fn curve(&self, handle: SplineCurveRef) -> Option<&Arc<SplineCurve>> {
+        self.curves.get(handle.index)
+    }
+
+    /// The surface behind a handle, unless it dangles.
+    pub fn surface(&self, handle: SplineSurfaceRef) -> Option<&Arc<SplineSurface>> {
+        self.surfaces.get(handle.0)
+    }
+}
+
 /// Carrier surface classes representable in the neutral form.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
@@ -107,6 +174,8 @@ pub enum BrepSurface {
     Sphere(Sphere),
     /// A ring torus.
     Torus(Torus),
+    /// A B-spline or NURBS surface of the form's [`SplineTable`].
+    Spline(SplineSurfaceRef),
 }
 
 /// Carrier curve classes representable in the neutral form.
@@ -127,16 +196,20 @@ pub enum BrepCurve {
     /// is not a line, circle or ellipse, in its own parametrization (see
     /// [`crate::ssi`]). It carries its two defining surfaces.
     Intersection(SsiCurve),
+    /// A B-spline or NURBS curve of the form's [`SplineTable`].
+    Spline(SplineCurveRef),
 }
 
 impl BrepCurve {
-    /// Position at a carrier parameter.
+    /// Position at a carrier parameter; NaN for a spline handle, which only
+    /// [`Brep::curve_point`] can resolve.
     pub fn eval(&self, t: f64) -> Point3 {
         match self {
             BrepCurve::Line(line) => line.eval(t),
             BrepCurve::Circle(circle) => circle.eval(t),
             BrepCurve::Ellipse(ellipse) => ellipse.eval(t),
             BrepCurve::Intersection(curve) => curve.eval(t),
+            BrepCurve::Spline(_) => Point3::new(f64::NAN, f64::NAN, f64::NAN),
         }
     }
 
@@ -148,6 +221,7 @@ impl BrepCurve {
             BrepCurve::Line(_) => None,
             BrepCurve::Circle(_) | BrepCurve::Ellipse(_) => Some(core::f64::consts::TAU),
             BrepCurve::Intersection(curve) => curve.period(),
+            BrepCurve::Spline(handle) => handle.period,
         }
     }
 }
@@ -247,9 +321,31 @@ pub struct Brep {
     pub faces: Vec<BrepFace>,
     /// Solids; each face belongs to exactly one shell of exactly one solid.
     pub solids: Vec<BrepSolid>,
+    /// Spline geometry behind the spline carriers of `surfaces` and `curves`.
+    pub splines: SplineTable,
 }
 
 impl Brep {
+    /// Whether any carrier in the tables is a spline.
+    pub fn has_splines(&self) -> bool {
+        let curve = |c: &BrepCurve| matches!(c, BrepCurve::Spline(_));
+        let surface = |s: &BrepSurface| matches!(s, BrepSurface::Spline(_));
+        self.curves.iter().any(curve) || self.surfaces.iter().any(surface)
+    }
+
+    /// Position on a carrier of the curve table, splines included; NaN
+    /// coordinates when the index or the handle dangles.
+    pub fn curve_point(&self, curve: CurveIx, t: f64) -> Point3 {
+        match self.curves.get(curve.0) {
+            Some(BrepCurve::Spline(handle)) => match self.splines.curve(*handle) {
+                Some(curve) => curve.eval(t),
+                None => Point3::new(f64::NAN, f64::NAN, f64::NAN),
+            },
+            Some(curve) => curve.eval(t),
+            None => Point3::new(f64::NAN, f64::NAN, f64::NAN),
+        }
+    }
+
     /// Append every solid of `other` to this form.
     ///
     /// The tables of `other` are copied after this form's tables and every
@@ -270,8 +366,27 @@ impl Brep {
                 .collect(),
         };
 
-        self.surfaces.extend_from_slice(&other.surfaces);
-        self.curves.extend_from_slice(&other.curves);
+        let (spline_curves, spline_surfaces) =
+            (self.splines.curves.len(), self.splines.surfaces.len());
+        self.surfaces
+            .extend(other.surfaces.iter().map(|surface| match *surface {
+                BrepSurface::Spline(handle) => {
+                    BrepSurface::Spline(SplineSurfaceRef(handle.0 + spline_surfaces))
+                }
+                analytic => analytic,
+            }));
+        self.curves
+            .extend(other.curves.iter().map(|curve| match *curve {
+                BrepCurve::Spline(handle) => BrepCurve::Spline(SplineCurveRef {
+                    index: handle.index + spline_curves,
+                    ..handle
+                }),
+                analytic => analytic,
+            }));
+        self.splines.curves.extend_from_slice(&other.splines.curves);
+        self.splines
+            .surfaces
+            .extend_from_slice(&other.splines.surfaces);
         self.vertices.extend_from_slice(&other.vertices);
         self.edges.extend(other.edges.iter().map(|edge| BrepEdge {
             curve: CurveIx(edge.curve.0 + curves),

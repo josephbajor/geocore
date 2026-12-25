@@ -198,6 +198,7 @@ fn chart_of(brep: &Brep, face: FaceIx) -> Result<(Chart, bool), MaterializeError
         BrepSurface::Cylinder(cylinder) => (Chart::Cylinder(cylinder), false),
         BrepSurface::Cone(cone) => (Chart::Cone(upper_nappe(brep, face, cone)?), false),
         BrepSurface::Torus(torus) => (Chart::Torus(torus), false),
+        BrepSurface::Spline(_) => return Err(layout(face, "spline surface")),
         BrepSurface::Sphere(sphere) if record.loops.is_empty() => (Chart::Sphere(sphere), false),
         BrepSurface::Sphere(sphere) => {
             let (frame, pole) = sphere_frame::choose(brep, record, &sphere).ok_or(layout(

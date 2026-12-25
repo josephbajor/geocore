@@ -49,7 +49,8 @@
 //! an edge or vertex, on carriers whose intersection is not available (a
 //! torus against a cylinder, cone or torus in general position), without a
 //! plane between them. A form with an edge on a general intersection curve
-//! is not examined: [`GapKind::IntersectionEdge`].
+//! is not examined: [`GapKind::IntersectionEdge`]; nor is one with a spline
+//! carrier: [`GapKind::SplineCarrier`].
 //!
 //! # Producers
 //!
@@ -160,6 +161,8 @@ pub enum GapKind {
     /// The form has an edge on a general intersection curve, a class the
     /// check does not read: nothing is known about the form.
     IntersectionEdge,
+    /// The form has a spline carrier, a class the check does not read.
+    SplineCarrier,
 }
 
 /// A question that could not be decided.

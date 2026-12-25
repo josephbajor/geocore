@@ -345,6 +345,7 @@ impl Carrier {
                 },
                 curve: Box::new(curve.prepare()),
             },
+            BrepCurve::Spline(_) => return None,
         })
     }
 
@@ -509,6 +510,7 @@ fn expanded_bound(carrier: &Carrier, surface: &BrepSurface) -> Option<f64> {
         BrepSurface::Sphere(sphere) => sphere_residual(carrier, sphere),
         BrepSurface::Cone(cone) => cone_residual(carrier, cone),
         BrepSurface::Torus(torus) => torus_residual(carrier, torus),
+        BrepSurface::Spline(_) => None,
     }?;
     let total = bound + coordinate_guard(carrier);
     total.is_finite().then_some(total)

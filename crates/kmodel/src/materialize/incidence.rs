@@ -184,6 +184,7 @@ pub(super) fn vertex_curve_bound(curve: &BrepCurve, parameter: f64, point: Point
                     .scale(radius),
             )
         }
+        BrepCurve::Spline(_) => return None,
     };
     magnitude(on_curve.sub(Box3::of(point)?).norm()?)
 }

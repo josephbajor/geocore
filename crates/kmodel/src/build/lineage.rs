@@ -130,6 +130,15 @@ impl LoopOrder {
             .collect()
     }
 
+    /// The order of loop `loop_index` of `count` segments.
+    pub(super) const fn new(loop_index: usize, count: usize, reversed: bool) -> LoopOrder {
+        LoopOrder {
+            loop_index,
+            count,
+            reversed,
+        }
+    }
+
     /// Caller's index of normalized segment `index`.
     pub(super) fn segment(&self, index: usize) -> usize {
         caller_index(index, self.count, self.reversed)

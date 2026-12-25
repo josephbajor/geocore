@@ -106,6 +106,7 @@ impl Work<'_> {
             (BrepCurve::Intersection(sa), BrepCurve::Intersection(sb)) => {
                 sa == sb || matches!(compare(sa, sb), Relation::Same { .. })
             }
+            (BrepCurve::Spline(_), BrepCurve::Spline(_)) => self.spline(a) == self.spline(b),
             _ => false,
         }
     }
@@ -169,8 +170,15 @@ impl Work<'_> {
         if !self.same_curve(ca, cb, far) {
             return None;
         }
-        let ta = tangent(ca, at(ra, enda));
-        let tb = tangent(cb, at(rb, endb));
+        let (sa, sb) = (at(ra, enda), at(rb, endb));
+        if self.spline(ca).is_some() && !self.continues_on_spline(ca, cb, (sa, sb)) {
+            return None;
+        }
+        let along = |c: &BrepCurve, t: f64| {
+            self.spline(c)
+                .map_or_else(|| tangent(c, t), |s| s.eval_derivs(t, 1).d[1])
+        };
+        let (ta, tb) = (along(ca, sa), along(cb, sb));
         let out_a = if enda == 1 { ta } else { -ta };
         let into_b = if endb == 0 { tb } else { -tb };
         if out_a.dot(into_b) <= 0.0 {
@@ -223,7 +231,10 @@ impl Work<'_> {
         let mut range = plan.range;
         let carrier = self.curve(self.edges[ea].curve);
         if let Some(period) = carrier.period() {
-            let r = speed(carrier, range);
+            let r = self.spline(carrier).map_or_else(
+                || speed(carrier, range),
+                |s| crate::freeform::arc::Arc::Spline(s.clone()).speed(s.domain()),
+            );
             let sweep = range.1 - range.0;
             let closed = plan.vertices[0] == plan.vertices[1];
             let slack = 4.0 * self.tol;

@@ -74,6 +74,7 @@ impl Path {
                 };
                 return Section::of(curve, range, surfaces).map(|s| Path::Section(Box::new(s)));
             }
+            BrepCurve::Spline(_) => return None,
         }))
     }
 

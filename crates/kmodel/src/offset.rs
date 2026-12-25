@@ -98,6 +98,7 @@ fn offset_tracked(
     offsets: &[(FaceIx, f64)],
 ) -> Result<(Brep, Vec<Option<FaceIx>>), OffsetError> {
     check_brep(brep, Tolerances::default()).map_err(OffsetError::InvalidInput)?;
+    crate::resurface::refuse_splines(brep)?;
     let distances = listed(brep, offsets)?;
     if let Some(&(_, bad)) = offsets.iter().find(|(_, d)| !d.is_finite()) {
         return Err(OffsetError::InvalidDistance(bad));

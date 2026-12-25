@@ -171,6 +171,9 @@ enum Revolution {
     Normal(Vec3),
 }
 
+/// No point: every decision reads it as ambiguous.
+const NOWHERE: Vec3 = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+
 fn revolution(surface: &BrepSurface) -> Revolution {
     match surface {
         BrepSurface::Plane(plane) => Revolution::Normal(plane.frame().z()),
@@ -178,6 +181,8 @@ fn revolution(surface: &BrepSurface) -> Revolution {
         BrepSurface::Cone(c) => Revolution::Axis(c.frame().origin(), c.frame().z()),
         BrepSurface::Torus(t) => Revolution::Axis(t.frame().origin(), t.frame().z()),
         BrepSurface::Sphere(s) => Revolution::Center(s.frame().origin()),
+        // Refused by `refuse_splines` before any meeting is solved.
+        BrepSurface::Spline(_) => Revolution::Center(NOWHERE),
     }
 }
 
@@ -249,6 +254,10 @@ fn meridian(surface: &BrepSurface, o: Vec3, z: Vec3) -> Shape {
         BrepSurface::Torus(t) => Shape::Circle {
             c: Vec2::new(t.major_radius(), h(t.frame().origin())),
             r: t.minor_radius(),
+        },
+        BrepSurface::Spline(_) => Shape::Circle {
+            c: Vec2::new(f64::NAN, f64::NAN),
+            r: f64::NAN,
         },
     }
 }

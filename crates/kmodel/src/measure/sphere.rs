@@ -143,6 +143,9 @@ fn distance(path: &Path, ts: f64, te: f64, point: Vec3) -> f64 {
         Path::Section { ref curve, about } => {
             return metric::least_distance(curve, range, point + about).unwrap_or(0.0);
         }
+        Path::Spline { ref curve, about } => {
+            return super::freeform::clearance(curve, range, point + about);
+        }
     };
     least_distance(&carrier, point).unwrap_or(0.0)
 }
@@ -237,6 +240,9 @@ fn turns_about(uses: &[Use], chart: &Fr, radius: f64, point: Vec3, pole: Vec3) -
             Path::Circle { r, .. } => *r,
             Path::Ellipse { a, .. } => *a,
             Path::Section { curve, .. } => metric::speed(curve, (ts.min(*te), ts.max(*te)))?,
+            Path::Spline { curve, .. } => {
+                crate::freeform::arc::Arc::Spline(curve.clone()).speed((ts.min(*te), ts.max(*te)))
+            }
         };
         let mut stack = vec![(*ts, *te, 0)];
         while let Some((a, b, depth)) = stack.pop() {

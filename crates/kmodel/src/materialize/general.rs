@@ -501,6 +501,7 @@ fn surface_node(
         Some(BrepSurface::Cone(cone)) => SurfaceGeom::Cone(*cone),
         Some(BrepSurface::Sphere(sphere)) => SurfaceGeom::Sphere(*sphere),
         Some(BrepSurface::Torus(torus)) => SurfaceGeom::Torus(*torus),
+        Some(BrepSurface::Spline(_)) => return Err(missing("stored spline surface")),
         None => return Err(missing("surface index")),
     };
     let descriptor = plan.surface.clone().unwrap_or(natural);
@@ -558,6 +559,7 @@ fn curve_node(
         Some(BrepCurve::Intersection(_)) => {
             return Err(missing("stored carrier of an intersection curve"));
         }
+        Some(BrepCurve::Spline(_)) => return Err(missing("stored spline curve")),
         None => return Err(missing("curve index")),
     };
     let handle = store.insert_curve(descriptor)?;

@@ -86,16 +86,19 @@ pub(super) fn conic_param(curve: &BrepCurve, p: Point3) -> f64 {
         BrepCurve::Ellipse(e) => ellipse_param(e, p),
         BrepCurve::Line(l) => line_param(l, p),
         BrepCurve::Intersection(c) => nearest(&c.prepare(), p).map_or(f64::NAN, |(t, _)| t),
+        BrepCurve::Spline(_) => f64::NAN,
     }
 }
 
-/// Distance from `p` to a carrier curve.
+/// Distance from `p` to a carrier curve (NaN for a spline, which needs its
+/// table: see [`super::freeform`]).
 pub(super) fn curve_distance(curve: &BrepCurve, p: Point3) -> f64 {
     match curve {
         BrepCurve::Line(l) => line_distance(l, p),
         BrepCurve::Circle(c) => circle_distance(c, p),
         BrepCurve::Ellipse(e) => ellipse_distance(e, p),
         BrepCurve::Intersection(c) => nearest(&c.prepare(), p).map_or(f64::NAN, |(_, d)| d),
+        BrepCurve::Spline(_) => f64::NAN,
     }
 }
 
@@ -106,6 +109,7 @@ pub(super) fn tangent(curve: &BrepCurve, t: f64) -> Vec3 {
         BrepCurve::Circle(c) => c.eval_derivs(t, 1).d[1],
         BrepCurve::Ellipse(e) => e.eval_derivs(t, 1).d[1],
         BrepCurve::Intersection(c) => c.eval_derivs(t, 1).d[1],
+        BrepCurve::Spline(_) => curve.eval(t),
     }
 }
 
@@ -116,6 +120,7 @@ pub(super) fn eval(curve: &BrepCurve, t: f64) -> Point3 {
         BrepCurve::Circle(c) => c.eval(t),
         BrepCurve::Ellipse(e) => e.eval(t),
         BrepCurve::Intersection(c) => c.eval(t),
+        BrepCurve::Spline(_) => curve.eval(t),
     }
 }
 
@@ -127,6 +132,7 @@ pub(super) fn speed(curve: &BrepCurve, range: (f64, f64)) -> f64 {
         BrepCurve::Circle(c) => c.radius(),
         BrepCurve::Ellipse(e) => e.major_radius(),
         BrepCurve::Intersection(c) => metric::speed(&c.prepare(), range).unwrap_or(f64::INFINITY),
+        BrepCurve::Spline(_) => f64::INFINITY,
     }
 }
 
@@ -140,6 +146,12 @@ impl Work<'_> {
             };
             let edge = EdgeIx(ix);
             let curve = *self.curve(self.edges[ix].curve);
+            if let Some(spline) = self.spline(&curve) {
+                let (span, flip) = self.spline_span(edge, spline, range, vertices)?;
+                self.edges[ix].span = span;
+                flipped[ix] = flip;
+                continue;
+            }
             for v in vertices {
                 let distance = curve_distance(&curve, self.point(v));
                 if distance.is_nan() || distance > self.tol {

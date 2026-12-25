@@ -263,6 +263,12 @@ fn piece(brep: &Brep, plane: &Plane, sign: f64, u: &EdgeUse, changed: bool) -> P
             x: frame.x(),
             y: frame.y() * sign,
         },
+        // Refused by `refuse_splines` before any carrier moves; nothing is
+        // decided from it.
+        BrepCurve::Spline(_) => Flat::Line {
+            p: Vec2::new(f64::NAN, f64::NAN),
+            d: Vec2::new(f64::NAN, f64::NAN),
+        },
     };
     let (range, vertices) = match edge.span {
         EdgeSpan::Bounded { range, vertices } => (range, Some(vertices.map(|v| v.0))),
@@ -406,6 +412,7 @@ pub(super) fn general_edges(brep: &Brep, changed: &[bool]) -> Result<(), Resurfa
             BrepCurve::Circle(c) => Some(c.bounding_box(whole)).map(|b| (b.min, b.max)),
             BrepCurve::Ellipse(c) => Some(c.bounding_box(whole)).map(|b| (b.min, b.max)),
             BrepCurve::Intersection(c) => reach::coarse_box(c, lo, hi),
+            BrepCurve::Spline(_) => None,
         }
     };
     for (index, face) in brep.faces.iter().enumerate() {

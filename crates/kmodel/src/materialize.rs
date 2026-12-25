@@ -245,6 +245,18 @@ pub fn materialize(
         .collect())
 }
 
+/// Spline carriers have no store lowering yet.
+fn refuse_splines(brep: &Brep) -> Result<(), MaterializeError> {
+    let surface = |s: &BrepSurface| matches!(s, BrepSurface::Spline(_));
+    let curve = |c: &BrepCurve| matches!(c, BrepCurve::Spline(_));
+    let surface = brep.surfaces.iter().position(surface).map(SurfaceIx);
+    let curve = brep.curves.iter().position(curve).map(CurveIx);
+    if surface.is_some() || curve.is_some() {
+        return Err(MaterializeError::CarrierClass { surface, curve });
+    }
+    Ok(())
+}
+
 /// Lower every solid of `brep` into `transaction` and return one new body
 /// per solid, in solid order, with the tier that built it, without
 /// committing.
@@ -297,7 +309,7 @@ pub struct Lowering<'a> {
 #[derive(Debug)]
 enum TierPlan<'a> {
     Certified(CertifiedPlan),
-    General(general::Plan<'a>),
+    General(Box<general::Plan<'a>>),
 }
 
 /// Check `brep` and plan its lowering into `store`, which is only read to
@@ -311,11 +323,12 @@ pub fn plan_lowering<'a>(
     tolerances: Tolerances,
 ) -> Result<Lowering<'a>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
+    refuse_splines(brep)?;
     check_orientation(brep, tolerances).map_err(MaterializeError::Check)?;
     let tolerance = tolerances.linear();
     let plan = match certified_plan(store, brep, tolerance) {
         Some(plan) => TierPlan::Certified(plan),
-        None => TierPlan::General(general::Plan::new(brep, tolerance)?),
+        None => TierPlan::General(Box::new(general::Plan::new(brep, tolerance)?)),
     };
     Ok(Lowering { brep, plan })
 }
@@ -474,7 +487,7 @@ fn assembled_carrier(
         EdgeSpan::Ring => None,
     };
     match curve {
-        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) => None,
+        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) | BrepCurve::Spline(_) => None,
         BrepCurve::Circle(circle) => Some((AnalyticShellCurve::Circle(circle), range)),
         BrepCurve::Line(line) => {
             let range = range?;
@@ -594,7 +607,10 @@ fn face_input(
     let (analytic, periodic) = match surface {
         BrepSurface::Plane(plane) => (AnalyticShellSurface::Plane(plane), false),
         BrepSurface::Cylinder(cylinder) => (AnalyticShellSurface::Cylinder(cylinder), true),
-        BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_) => {
+        BrepSurface::Cone(_)
+        | BrepSurface::Sphere(_)
+        | BrepSurface::Torus(_)
+        | BrepSurface::Spline(_) => {
             return Err(MaterializeError::CarrierClass {
                 surface: Some(record.surface),
                 curve: None,

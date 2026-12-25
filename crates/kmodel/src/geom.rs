@@ -198,7 +198,8 @@ pub enum Surface {
 }
 
 impl Surface {
-    /// Convert a neutral-form surface; `None` for non-finite data.
+    /// Convert a neutral-form surface; `None` for non-finite data and for
+    /// a spline, which has no internal class.
     pub fn of(s: &BrepSurface) -> Option<Surface> {
         let out = match s {
             BrepSurface::Plane(p) => Surface::Plane(Fr::of(p.frame())),
@@ -216,6 +217,7 @@ impl Surface {
             BrepSurface::Torus(t) => {
                 Surface::Torus(Fr::of(t.frame()), t.major_radius(), t.minor_radius())
             }
+            BrepSurface::Spline(_) => return None,
         };
         out.is_finite().then_some(out)
     }
@@ -431,7 +433,7 @@ impl Curve {
             BrepCurve::Ellipse(e) => {
                 Curve::Ellipse(Fr::of(e.frame()), e.major_radius(), e.minor_radius())
             }
-            BrepCurve::Intersection(_) => return None,
+            BrepCurve::Intersection(_) | BrepCurve::Spline(_) => return None,
         };
         let pos = |r: f64| r.is_finite() && r > 0.0;
         let ok = match &out {

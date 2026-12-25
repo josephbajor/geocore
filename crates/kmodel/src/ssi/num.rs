@@ -31,6 +31,9 @@ impl Iv {
         hi: f64::INFINITY,
     };
 
+    /// The point `0`.
+    pub const ZERO: Iv = Iv { lo: 0.0, hi: 0.0 };
+
     /// Interval from two bounds in either order; NaN gives the whole line.
     pub fn new(a: f64, b: f64) -> Iv {
         if a.is_nan() || b.is_nan() {

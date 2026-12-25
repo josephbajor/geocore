@@ -15,8 +15,8 @@ use crate::boolean::locate::{Loc, point_in_face};
 use crate::boolean::model::{Model, box_union, curve_box};
 use crate::boolean::{events, supports};
 use crate::brep::{
-    Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, CurveIx, EdgeIx, EdgeSpan,
-    EdgeUse, FaceIx, SurfaceIx, VertexIx,
+    Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, CurveIx,
+    EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::geom::{Curve, Fr, Surface, TAU};
 use crate::geom_meet::Extent;
@@ -271,6 +271,22 @@ impl<'a> Scene<'a> {
                 kind: GapKind::IntersectionEdge,
                 what: "edge on a general intersection curve",
                 entities: [edge_entity(e); 2],
+                near: None,
+            }));
+        }
+        let face = |f: &BrepFace| matches!(brep.surfaces[f.surface.0], BrepSurface::Spline(_));
+        let edge = |e: &BrepEdge| matches!(brep.curves[e.curve.0], BrepCurve::Spline(_));
+        let face = brep
+            .faces
+            .iter()
+            .position(face)
+            .map(|f| Entity::Face(FaceIx(f)));
+        let place = face.or_else(|| brep.edges.iter().position(edge).map(edge_entity));
+        if let Some(place) = place {
+            return Err(EmbedError::Indeterminate(Indeterminate {
+                kind: GapKind::SplineCarrier,
+                what: "spline carrier",
+                entities: [place; 2],
                 near: None,
             }));
         }

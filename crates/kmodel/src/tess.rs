@@ -214,10 +214,33 @@ fn validate(options: &TessOptions) -> Result<(), TessError> {
 pub fn tessellate(brep: &Brep, options: &TessOptions) -> Result<Mesh, TessError> {
     validate(options)?;
     check_brep(brep, Tolerances::default()).map_err(TessError::InvalidForm)?;
+    refuse_splines(brep)?;
     let mut work = Work::new(brep, options)?;
     work.mesh_faces()?;
     work.part_chords()?;
     Ok(work.assemble())
+}
+
+/// Spline carriers have no mesh yet.
+fn refuse_splines(brep: &Brep) -> Result<(), TessError> {
+    use crate::brep::{BrepCurve, BrepSurface};
+    let face = |f: &crate::brep::BrepFace| {
+        matches!(brep.surfaces.get(f.surface.0), Some(BrepSurface::Spline(_)))
+    };
+    let edge = |e: &crate::brep::BrepEdge| {
+        matches!(brep.curves.get(e.curve.0), Some(BrepCurve::Spline(_)))
+    };
+    if let Some(index) = brep.faces.iter().position(face) {
+        return Err(TessError::FaceUnresolved {
+            face: FaceIx(index),
+        });
+    }
+    match brep.edges.iter().position(edge) {
+        Some(index) => Err(TessError::EdgeUnresolved {
+            edge: EdgeIx(index),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Everything known while meshing.

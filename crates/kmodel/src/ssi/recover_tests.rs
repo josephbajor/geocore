@@ -360,6 +360,7 @@ fn conics_come_back_as_conics() {
                 BrepCurve::Ellipse(_) => "ellipse",
                 BrepCurve::Line(_) => "line",
                 BrepCurve::Intersection(_) => "general",
+                BrepCurve::Spline(_) => panic!("no such fixture"),
             };
             assert_eq!(got, class);
             assert!((r.range.1 - r.range.0 - (t1 - t0)).abs() < 1e-12);

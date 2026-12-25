@@ -77,6 +77,8 @@ pub(crate) fn move_surface(surface: &BrepSurface, delta: f64, nappe: f64, scale:
             )
             .map(BrepSurface::Cone)
         }
+        // Refused by `refuse_splines` before any carrier moves.
+        BrepSurface::Spline(_) => return Moved::Ambiguous,
     };
     match made {
         Ok(surface) => Moved::Surface(surface),

@@ -2,8 +2,8 @@
 
 use super::{NormalizeError, Normalized, Work};
 use crate::brep::{
-    Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex, CurveIx,
-    EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
+    Brep, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepVertex, CurveIx, EdgeIx,
+    EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 
 impl Work<'_> {
@@ -14,11 +14,7 @@ impl Work<'_> {
                 continue;
             }
             let broken = NormalizeError::BrokenLoop { face: FaceIx(fx) };
-            if face.loops.is_empty()
-                && !matches!(
-                    self.brep.surfaces[face.surface.0],
-                    BrepSurface::Sphere(_) | BrepSurface::Torus(_)
-                )
+            if face.loops.is_empty() && !self.is_closed_surface(&self.brep.surfaces[face.surface.0])
             {
                 return Err(NormalizeError::EmptyFace { face: FaceIx(fx) });
             }
@@ -167,6 +163,7 @@ impl Work<'_> {
                 edges,
                 faces,
                 solids,
+                splines: brep.splines.clone(),
             },
             face_origin,
         }

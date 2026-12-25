@@ -451,6 +451,7 @@ fn classes(brep: &Brep) -> [usize; 5] {
             BrepSurface::Cone(_) => 2,
             BrepSurface::Sphere(_) => 3,
             BrepSurface::Torus(_) => 4,
+            BrepSurface::Spline(_) => panic!("no such fixture"),
         }] += 1;
     }
     out

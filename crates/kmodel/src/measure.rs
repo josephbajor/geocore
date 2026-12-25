@@ -30,6 +30,7 @@
 //! ([`crate::check::check_brep`]); edges are taken to lie on their faces.
 
 mod chart;
+pub mod freeform;
 pub mod inertia;
 pub(crate) mod planar;
 pub(crate) mod quad;
@@ -46,7 +47,8 @@ mod tests_inertia;
 
 pub use inertia::{AXIS_SEPARATION, PrincipalInertia, face_second_moments, principal_inertia};
 
-use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx};
+use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx, SplineTable};
+use crate::freeform::SplineCurve;
 use crate::geom::Fr;
 use crate::ssi::Prepared;
 use kcore::math::{atan2, sincos};
@@ -55,6 +57,7 @@ use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 use revolved::Meridian;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Samples per intersection arc for its extent in a plane chart.
 const PLANE_SAMPLES: u32 = 32;
@@ -96,17 +99,26 @@ enum Path {
         /// The reference point.
         about: Vec3,
     },
+    /// A spline, less the reference point; one use covers one polynomial
+    /// piece.
+    Spline {
+        /// The curve in world coordinates.
+        curve: Arc<SplineCurve>,
+        /// The reference point.
+        about: Vec3,
+    },
 }
 
 impl Path {
-    /// The carrier in coordinates relative to `about`.
-    fn of(c: &BrepCurve, about: Vec3) -> Path {
+    /// The carrier in coordinates relative to `about`; `None` for a
+    /// spline that is not in the table.
+    fn of(c: &BrepCurve, splines: &SplineTable, about: Vec3) -> Option<Path> {
         let local = |frame: &Frame| {
             let mut fr = Fr::of(frame);
             fr.o -= about;
             fr
         };
-        match c {
+        Some(match c {
             BrepCurve::Line(l) => Path::Line {
                 o: l.origin() - about,
                 d: l.dir(),
@@ -124,7 +136,11 @@ impl Path {
                 curve: Rc::new(c.prepare()),
                 about,
             },
-        }
+            BrepCurve::Spline(handle) => Path::Spline {
+                curve: splines.curve(*handle)?.clone(),
+                about,
+            },
+        })
     }
 
     fn eval(&self, t: f64) -> Vec3 {
@@ -139,6 +155,7 @@ impl Path {
                 fr.o + fr.x * (a * c) + fr.y * (b * s)
             }
             Path::Section { ref curve, about } => curve.eval(t) - about,
+            Path::Spline { ref curve, about } => curve.eval(t) - about,
         }
     }
 
@@ -166,6 +183,7 @@ impl Path {
                 fr.y * (b * c) - fr.x * (a * s)
             }
             Path::Section { ref curve, .. } => curve.derivs(t, 1).d[1],
+            Path::Spline { ref curve, .. } => curve.eval_derivs(t, 1).d[1],
         }
     }
 }
@@ -237,8 +255,17 @@ pub(crate) fn face_terms_about(
 ) -> Result<FaceTerms, MeasureError> {
     let (f, s) = face_of(b, face)?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
+    if let BrepSurface::Spline(_) = s {
+        let t = freeform::terms(b, face, about)?;
+        return Ok(FaceTerms {
+            area: t[0],
+            volume: t[1],
+            moment: [t[2], t[3], t[4]],
+        });
+    }
     let loops = use_loops(b, f, face, about)?;
-    let (fr, meridian) = chart::chart(s, about, &loops);
+    let (fr, meridian) =
+        chart::chart(s, about, &loops).ok_or(MeasureError::UnsupportedEdge { face })?;
     match meridian {
         None => plane_terms(&loops, &fr, sign, face),
         Some(Meridian::Cylinder { radius: r })
@@ -290,9 +317,12 @@ pub(crate) enum LoopShape {
 pub(crate) fn loop_shapes(b: &Brep, face: usize) -> Option<Vec<LoopShape>> {
     let (f, s) = face_of(b, face).ok()?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
+    if let BrepSurface::Spline(_) = s {
+        return freeform::shapes(b, face);
+    }
     let about = chart::reference(b, core::iter::once(FaceIx(face)));
     let loops = use_loops(b, f, face, about).ok()?;
-    let (fr, meridian) = chart::chart(s, about, &loops);
+    let (fr, meridian) = chart::chart(s, about, &loops)?;
     let shape = |uses: &Vec<Use>| match meridian {
         None => {
             let terms = plane_terms(core::slice::from_ref(uses), &fr, sign, face).ok()?;
@@ -318,7 +348,7 @@ pub(crate) fn misplaced_spherical_loop(b: &Brep, face: usize) -> Option<Option<u
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
     let about = sphere.frame().origin();
     let loops = use_loops(b, f, face, about).ok()?;
-    let (fr, _) = chart::chart(s, about, &loops);
+    let (fr, _) = chart::chart(s, about, &loops)?;
     sphere::misplaced_loop(&fr, sphere.radius(), sign, &loops)
 }
 
@@ -341,11 +371,21 @@ fn use_loops(
                 (EdgeSpan::Ring, Some(period)) => (0.0, period),
                 (EdgeSpan::Ring, None) => return Err(MeasureError::UnsupportedEdge { face }),
             };
-            let c = Path::of(c, about);
+            let c = Path::of(c, &b.splines, about).ok_or(MeasureError::InvalidIndex)?;
+            // A spline is analytic only between its knots.
+            let mut parts = match &c {
+                Path::Spline { curve, .. } => curve
+                    .spans((t0, t1))
+                    .into_iter()
+                    .map(|(lo, hi, ..)| (lo, hi))
+                    .collect(),
+                _ => vec![(t0, t1)],
+            };
             if u.sense == Sense::Forward {
-                uses.push((c, t0, t1));
+                uses.extend(parts.into_iter().map(|(lo, hi)| (c.clone(), lo, hi)));
             } else {
-                uses.push((c, t1, t0));
+                parts.reverse();
+                uses.extend(parts.into_iter().map(|(lo, hi)| (c.clone(), hi, lo)));
             }
         }
         out.push(uses);
@@ -364,7 +404,7 @@ fn on_cylinder_exactly(c: &Path, fr: &Fr, r: f64) -> bool {
                 && (l.x * l.x + l.y * l.y).sqrt() <= 1e-6
                 && (rr - r).abs() <= 1e-6
         }
-        Path::Ellipse { .. } | Path::Section { .. } => false,
+        Path::Ellipse { .. } | Path::Section { .. } | Path::Spline { .. } => false,
     }
 }
 
@@ -375,7 +415,7 @@ fn shallow(path: &Path, ts: f64, te: f64) -> bool {
     let radius = match *path {
         Path::Circle { r, .. } => r,
         Path::Ellipse { a, .. } => a,
-        Path::Line { .. } | Path::Section { .. } => return false,
+        Path::Line { .. } | Path::Section { .. } | Path::Spline { .. } => return false,
     };
     let start = path.eval(ts);
     let spread = [0.5 * (ts + te), te].map(|t| (path.eval(t) - start).norm());
@@ -522,7 +562,7 @@ fn plane_terms(
                 }
                 curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
             }
-            Path::Section { .. } => {
+            Path::Section { .. } | Path::Spline { .. } => {
                 curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
             }
         };
@@ -582,7 +622,10 @@ fn cyl_terms(loops: &[Vec<Use>], fr: &Fr, r: f64, sign: f64) -> Result<FaceTerms
         let (ts, te) = (*ts, *te);
         match *c {
             // `dθ = 0` on a ruling; the caller admitted nothing else.
-            Path::Line { .. } | Path::Ellipse { .. } | Path::Section { .. } => {}
+            Path::Line { .. }
+            | Path::Ellipse { .. }
+            | Path::Section { .. }
+            | Path::Spline { .. } => {}
             Path::Circle { fr: cf, .. } => {
                 let h = fr.local(cf.o).z;
                 let sg = if cf.z.dot(fr.z) > 0.0 { 1.0 } else { -1.0 };

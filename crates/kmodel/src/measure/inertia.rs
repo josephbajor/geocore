@@ -26,7 +26,7 @@ use super::chart::chart;
 use super::planar::{DEGREE, Moments, Piece2, affine_product, moments};
 use super::revolved;
 use super::{MeasureError, Path, Use, face_of, plane_reach, quad, shallow, use_loops};
-use crate::brep::Brep;
+use crate::brep::{Brep, BrepSurface};
 use crate::geom::Fr;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
@@ -61,8 +61,12 @@ pub(super) fn face_second_moments_about(
 ) -> Result<[f64; 6], MeasureError> {
     let (f, s) = face_of(b, face)?;
     let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
+    if let BrepSurface::Spline(_) = s {
+        let t = super::freeform::terms(b, face, about)?;
+        return Ok([t[5], t[6], t[7], t[8], t[9], t[10]]);
+    }
     let loops = use_loops(b, f, face, about)?;
-    let (fr, meridian) = chart(s, about, &loops);
+    let (fr, meridian) = chart(s, about, &loops).ok_or(MeasureError::UnsupportedEdge { face })?;
     match meridian {
         None => plane_second(&loops, &fr, face),
         Some(meridian) => revolved::second_terms(meridian, &fr, sign, &loops, face),
@@ -89,7 +93,9 @@ fn chart_pieces(loops: &[Vec<Use>], fr: &Fr) -> Option<Vec<Piece2>> {
             }
             Path::Circle { fr: cf, r } => conic_piece(fr, &cf, r, r, ts, te)?,
             Path::Ellipse { fr: ef, a, b } => conic_piece(fr, &ef, a, b, ts, te)?,
-            Path::Section { .. } => Piece2::Integrated(section_moments(c, fr, ts, te)?),
+            Path::Section { .. } | Path::Spline { .. } => {
+                Piece2::Integrated(section_moments(c, fr, ts, te)?)
+            }
         });
     }
     Some(pieces)

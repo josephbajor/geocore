@@ -45,6 +45,13 @@ pub(super) fn reference(b: &Brep, faces: impl Iterator<Item = FaceIx>) -> Vec3 {
                 Some(BrepSurface::Torus(t)) => {
                     (t.frame().origin(), t.major_radius() + t.minor_radius())
                 }
+                Some(BrepSurface::Spline(handle)) => {
+                    let poles = b.splines.surface(*handle);
+                    for point in poles.iter().flat_map(|s| s.nurbs().points()) {
+                        cover(*point);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
             cover(centre - Vec3::new(r, r, r));
@@ -66,7 +73,7 @@ pub(super) fn reference(b: &Brep, faces: impl Iterator<Item = FaceIx>) -> Vec3 {
                     };
                     let period = curve.period().unwrap_or(0.0);
                     for k in 0..SPREAD {
-                        cover(curve.eval(period * f64::from(k) / f64::from(SPREAD)));
+                        cover(b.curve_point(edge.curve, period * f64::from(k) / f64::from(SPREAD)));
                     }
                 }
             }
@@ -85,11 +92,12 @@ pub(super) fn reference(b: &Brep, faces: impl Iterator<Item = FaceIx>) -> Vec3 {
 
 /// The chart of a carrier: its frame, and its meridian unless it is a
 /// plane. Coordinates are relative to `about`, as those of `loops` are.
+/// `None` for a spline, which [`super::freeform`] measures.
 pub(super) fn chart(
     surface: &BrepSurface,
     about: Vec3,
     loops: &[Vec<Use>],
-) -> (Fr, Option<Meridian>) {
+) -> Option<(Fr, Option<Meridian>)> {
     let local = |frame: &Frame| {
         let mut fr = Fr::of(frame);
         fr.o -= about;
@@ -124,10 +132,11 @@ pub(super) fn chart(
                 minor: torus.minor_radius(),
             }),
         ),
+        BrepSurface::Spline(_) => return None,
     };
     // Slide the frame along its plane or axis to the boundary.
     let Some((first, size)) = spread(loops) else {
-        return (fr, meridian);
+        return Some((fr, meridian));
     };
     let at = fr.local(first);
     match meridian {
@@ -140,12 +149,12 @@ pub(super) fn chart(
             if moved > 0.0 {
                 fr.o += fr.z * at.z;
                 let radius = moved;
-                return (fr, Some(Meridian::Cone { radius, sin, cos }));
+                return Some((fr, Some(Meridian::Cone { radius, sin, cos })));
             }
         }
         _ => {}
     }
-    (fr, meridian)
+    Some((fr, meridian))
 }
 
 /// A boundary point and the largest distance of a sampled one from it.

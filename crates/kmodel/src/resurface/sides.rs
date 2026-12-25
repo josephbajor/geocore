@@ -153,7 +153,7 @@ fn roots(curve: &BrepCurve, plane: &Plane) -> Vec<f64> {
                 f.y() * e.minor_radius(),
             )
         }
-        BrepCurve::Intersection(_) => return Vec::new(),
+        BrepCurve::Intersection(_) | BrepCurve::Spline(_) => return Vec::new(),
     };
     let (h, a, b) = ((o - c).dot(n), x.dot(n), y.dot(n));
     let r = (a * a + b * b).sqrt();

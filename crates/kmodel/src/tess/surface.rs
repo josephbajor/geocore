@@ -232,6 +232,8 @@ fn carrier(surface: &BrepSurface) -> (Kind, Fr) {
             },
             Fr::of(torus.frame()),
         ),
+        // Refused by `tessellate` before any chart is made.
+        BrepSurface::Spline(_) => (Kind::Plane, Fr::of(&kgeom::frame::Frame::world())),
     }
 }
 

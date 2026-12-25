@@ -405,3 +405,44 @@ fn mitred_offsets_keep_the_segments_and_follow_the_polynomial() {
     }
     println!("worst area error: {worst:e}");
 }
+
+#[test]
+fn mitred_offsets_keep_the_order_and_direction_of_every_loop() {
+    // Outer loop clockwise, hole counter-clockwise: both against the
+    // normalized orientation.
+    let profile = Profile {
+        outer: vec![
+            line(0.0, 0.0),
+            line(0.0, 3.0),
+            line(4.0, 3.0),
+            line(4.0, 0.0),
+        ],
+        holes: vec![vec![
+            line(1.0, 1.0),
+            line(2.0, 1.0),
+            line(2.0, 2.0),
+            line(1.0, 2.0),
+        ]],
+    };
+    let expected = Profile {
+        outer: vec![
+            line(-0.25, -0.25),
+            line(-0.25, 3.25),
+            line(4.25, 3.25),
+            line(4.25, -0.25),
+        ],
+        holes: vec![vec![
+            line(1.25, 1.25),
+            line(1.75, 1.25),
+            line(1.75, 1.75),
+            line(1.25, 1.75),
+        ]],
+    };
+    assert_eq!(mitre_profile(&profile, 0.25), Ok(expected));
+    let mut turned = profile;
+    turned.outer.reverse();
+    turned.holes[0].reverse();
+    let offset = mitre_profile(&turned, 0.25).unwrap();
+    assert_eq!(offset.outer[0], line(4.25, -0.25));
+    assert_eq!(offset.holes[0][0], line(1.25, 1.75));
+}

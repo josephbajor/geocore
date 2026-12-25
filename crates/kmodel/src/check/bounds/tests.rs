@@ -281,7 +281,7 @@ fn displaced(curve: &BrepCurve, by: Vec3) -> BrepCurve {
         BrepCurve::Ellipse(c) => BrepCurve::Ellipse(
             Ellipse::new(moved(c.frame()), c.major_radius(), c.minor_radius()).unwrap(),
         ),
-        BrepCurve::Intersection(_) => unreachable!(),
+        BrepCurve::Intersection(_) | BrepCurve::Spline(_) => unreachable!(),
     }
 }
 

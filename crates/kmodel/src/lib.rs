@@ -17,6 +17,7 @@ pub mod build;
 pub mod check;
 pub mod embed;
 pub mod extract;
+pub mod freeform;
 mod geom;
 mod geom_meet;
 mod geom_rev;

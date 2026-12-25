@@ -23,6 +23,10 @@
 //! [`offset_profile`] and [`stroke_profile`], which round the corners that
 //! open and trim the ones that close.
 //!
+//! [`extrude_curves`] and [`revolve_curves`] take a [`CurveProfile`], whose
+//! segments may also be ellipses, elliptical arcs and splines; those sweep
+//! faces on spline surfaces.
+//!
 //! The `_traced` generators also return the [`Lineage`] of the solid: the
 //! profile segment and path piece every face and edge comes from.
 //!
@@ -42,7 +46,10 @@ use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
+use crate::freeform::FreeformError;
 
+mod carry;
+mod curved;
 mod draft;
 mod lineage;
 mod offset;
@@ -52,6 +59,8 @@ mod revolve;
 mod revolved;
 mod sweep;
 
+pub use carry::{extrude_curves, revolve_curves};
+pub use curved::{CurveProfile, CurveSegment};
 pub use draft::{Draft, DraftPlane, ExtrudeExtent, Extrusion, extrude_traced, mitre_profile};
 pub use lineage::{EdgeSource, FaceSource, Generated, Lineage, Lowering, lowered_entities};
 pub use offset::{
@@ -61,7 +70,11 @@ pub use revolve::{RevolveAxis, RevolveSweep, revolve_profile, revolve_traced};
 pub use revolved::{cone, sphere, torus};
 pub use sweep::{PathPiece, sweep_profile, sweep_traced};
 #[cfg(test)]
+pub(crate) mod curved_solids;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_curved;
 #[cfg(test)]
 mod tests_draft;
 #[cfg(test)]
@@ -260,6 +273,24 @@ pub enum BuildError {
     SpindleTorus {
         /// Offending loop.
         loop_index: usize,
+    },
+    /// A spline or ellipse of a profile, or the surface it sweeps, is
+    /// outside the canonical form of the spline carriers.
+    Spline {
+        /// Offending loop.
+        loop_index: usize,
+        /// Offending segment.
+        segment: usize,
+        /// What the carrier refused.
+        reason: FreeformError,
+    },
+    /// A closed spline does not return to its start with one tangent; split
+    /// it at the corner.
+    OpenSpline {
+        /// Offending loop.
+        loop_index: usize,
+        /// Offending segment.
+        segment: usize,
     },
     /// A sweep path has no piece.
     EmptyPath,

@@ -195,6 +195,7 @@ fn distance(carrier: &Carrier, surface: &BrepSurface, m: f64, h: f64) -> Option<
         BrepSurface::Sphere(sphere) => sphere.frame().origin(),
         BrepSurface::Cone(cone) => cone.apex(),
         BrepSurface::Torus(torus) => torus.frame().origin(),
+        BrepSurface::Spline(_) => return None,
     };
     let w = Box::new(offset(carrier, origin, m, h)?);
     match surface {
@@ -203,6 +204,7 @@ fn distance(carrier: &Carrier, surface: &BrepSurface, m: f64, h: f64) -> Option<
         BrepSurface::Sphere(sphere) => sphere_distance(&w, sphere, h),
         BrepSurface::Cone(cone) => cone_distance(&w, cone, h),
         BrepSurface::Torus(torus) => torus_distance(&w, torus, h),
+        BrepSurface::Spline(_) => None,
     }
 }
 

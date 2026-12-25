@@ -550,6 +550,7 @@ pub(crate) fn substitute_tracked(
     collapsed: &[FaceIx],
     motion: Option<&Transform>,
 ) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
+    refuse_splines(brep)?;
     let new = &rolling::follow(brep, asked, collapsed, motion)[..];
     let mut changes = face_changes(brep, new, motion);
     for (change, listed) in changes.iter_mut().zip(asked) {
@@ -661,6 +662,34 @@ fn assemble(
     }
     check_orientation(&out, tolerances).map_err(ResurfaceError::InvalidResult)?;
     Ok(out)
+}
+
+/// Refusal for a form with spline carriers.
+pub(crate) fn not_resolved(edge: EdgeIx) -> ResurfaceError {
+    ResurfaceError::NonRepresentableMeeting {
+        edge,
+        what: "spline carriers are not re-solved",
+    }
+}
+
+/// Refuse a form with spline carriers, naming an edge on one of them.
+pub(crate) fn refuse_splines(brep: &Brep) -> Result<(), ResurfaceError> {
+    if !brep.has_splines() {
+        return Ok(());
+    }
+    let on_curve = |edge: &crate::brep::BrepEdge| {
+        matches!(brep.curves.get(edge.curve.0), Some(BrepCurve::Spline(_)))
+    };
+    let on_face = brep.faces.iter().find_map(|face| {
+        let spline = matches!(
+            brep.surfaces.get(face.surface.0),
+            Some(BrepSurface::Spline(_))
+        );
+        let first = face.loops.first().and_then(|l| l.uses.first());
+        first.filter(|_| spline).map(|use_| use_.edge)
+    });
+    let edge = brep.edges.iter().position(on_curve).map(EdgeIx).or(on_face);
+    Err(not_resolved(edge.unwrap_or(EdgeIx(0))))
 }
 
 /// The carrier of `edge` after its faces' carriers changed.
@@ -801,6 +830,7 @@ fn orient(
             .map_err(collapsed)?,
         ),
         BrepCurve::Intersection(curve) => BrepCurve::Intersection(curve.reversed()),
+        BrepCurve::Spline(_) => return Err(not_resolved(edge)),
     })
 }
 
