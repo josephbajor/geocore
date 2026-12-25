@@ -10,388 +10,16 @@ use kgeom::vec::Vec2;
 use kgraph::{EvalBudgetProfile, EvalLimits};
 use kmodel::build::{
     self, BuildError, Draft, EdgeSource, ExtrudeExtent, Extrusion, FaceSource, Generated,
-    OffsetRegion, Profile, ProfileSegment, RevolveAxis, RevolveSweep,
+    RevolveAxis, RevolveSweep,
 };
 
 use crate::operation::{BodyCreated, ChangeJournal, OperationOutcome, OperationSettings};
 use crate::{BodyId, EdgeId, Error, FaceId, Frame, PartEdit, Point2, Result};
 
-/// One segment of a closed planar boundary loop.
-///
-/// A segment starts where the previous segment of its loop ends; the first
-/// segment starts where the last one ends.
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[non_exhaustive]
-pub enum RegionSegment {
-    /// Straight segment to `to`.
-    Line {
-        /// End point in region coordinates.
-        to: Point2,
-    },
-    /// Circular arc about `center` to `to`.
-    Arc {
-        /// End point, at the start point's distance from `center`.
-        to: Point2,
-        /// Arc center.
-        center: Point2,
-        /// Whether the arc runs counter-clockwise in region coordinates.
-        ccw: bool,
-    },
-    /// A whole circle, which must be the only segment of its loop.
-    Circle {
-        /// Center.
-        center: Point2,
-        /// Radius.
-        radius: f64,
-    },
-}
+mod region;
+mod through;
 
-/// A planar region bounded by lines, circular arcs, and whole circles: one
-/// outer loop and any number of holes, in the `(x, y)` coordinates of a
-/// placement frame. Loop direction does not matter.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct PlanarRegion {
-    outer: Vec<RegionSegment>,
-    holes: Vec<Vec<RegionSegment>>,
-}
-
-impl PlanarRegion {
-    /// Region with the given outer loop and no holes.
-    pub fn new(outer: Vec<RegionSegment>) -> Self {
-        Self {
-            outer,
-            holes: Vec::new(),
-        }
-    }
-
-    /// Polygonal region through `points`, without a repeated closing point.
-    pub fn polygon(points: &[Point2]) -> Self {
-        Self::new(polygon_loop(points))
-    }
-
-    /// Circular region.
-    pub fn circle(center: Point2, radius: f64) -> Self {
-        Self::new(vec![RegionSegment::Circle { center, radius }])
-    }
-
-    /// Add one hole loop.
-    pub fn with_hole(mut self, hole: Vec<RegionSegment>) -> Self {
-        self.holes.push(hole);
-        self
-    }
-
-    /// Add one polygonal hole through `points`.
-    pub fn with_polygon_hole(self, points: &[Point2]) -> Self {
-        self.with_hole(polygon_loop(points))
-    }
-
-    /// Add one circular hole.
-    pub fn with_circle_hole(self, center: Point2, radius: f64) -> Self {
-        self.with_hole(vec![RegionSegment::Circle { center, radius }])
-    }
-
-    /// Outer boundary segments.
-    pub fn outer(&self) -> &[RegionSegment] {
-        &self.outer
-    }
-
-    /// Hole boundaries.
-    pub fn holes(&self) -> &[Vec<RegionSegment>] {
-        &self.holes
-    }
-
-    /// Grow the region by `distance`, or erode it when negative, into the
-    /// connected regions of the result.
-    ///
-    /// The new boundary lies at exactly that distance: corners that open
-    /// are rounded about the corner, corners that close are trimmed, and
-    /// features too small to survive disappear. An offset at which features
-    /// just touch or vanish is refused.
-    pub fn offset(&self, distance: f64) -> core::result::Result<Vec<Self>, RegionFault> {
-        build::offset_profile(&self.lower(), distance)
-            .map(Self::all_of)
-            .map_err(RegionFault::from_build)
-    }
-
-    /// Shift every segment outward by `distance` (inward when negative),
-    /// keeping sharp corners sharp and every segment in its place.
-    ///
-    /// Refused when an arc meets its neighbour at an angle, and when a
-    /// segment would vanish or meet another one on the way.
-    pub fn offset_mitred(&self, distance: f64) -> core::result::Result<Self, RegionFault> {
-        build::mitre_profile(&self.lower(), distance)
-            .map(Self::of)
-            .map_err(RegionFault::from_build)
-    }
-
-    /// Everything within `half_width` of the open path of lines and arcs
-    /// from `start`: a slot or a rib with round ends.
-    pub fn stroke(
-        start: Point2,
-        path: &[RegionSegment],
-        half_width: f64,
-    ) -> core::result::Result<Vec<Self>, RegionFault> {
-        build::stroke_profile(start, &lower_loop(path), half_width)
-            .map(Self::all_of)
-            .map_err(RegionFault::from_build)
-    }
-
-    /// The walls along the region's outline, reaching `outward` from it away
-    /// from the region and `inward` into it: one around the outside and one
-    /// around each hole, unless they merge.
-    pub fn walls(&self, outward: f64, inward: f64) -> core::result::Result<Vec<Self>, RegionFault> {
-        build::wall_profiles(&self.lower(), outward, inward)
-            .map(Self::all_of)
-            .map_err(RegionFault::from_build)
-    }
-
-    fn all_of(regions: Vec<OffsetRegion>) -> Vec<Self> {
-        regions
-            .into_iter()
-            .map(|region| Self::of(region.profile))
-            .collect()
-    }
-
-    fn of(profile: Profile) -> Self {
-        let lift = |segments: Vec<ProfileSegment>| {
-            segments
-                .into_iter()
-                .map(|segment| match segment {
-                    ProfileSegment::Line { to } => RegionSegment::Line { to },
-                    ProfileSegment::Arc { to, center, ccw } => {
-                        RegionSegment::Arc { to, center, ccw }
-                    }
-                    ProfileSegment::Circle { center, radius } => {
-                        RegionSegment::Circle { center, radius }
-                    }
-                })
-                .collect()
-        };
-        Self {
-            outer: lift(profile.outer),
-            holes: profile.holes.into_iter().map(lift).collect(),
-        }
-    }
-
-    pub(crate) fn lower(&self) -> Profile {
-        Profile {
-            outer: lower_loop(&self.outer),
-            holes: self.holes.iter().map(|hole| lower_loop(hole)).collect(),
-        }
-    }
-}
-
-fn lower_loop(segments: &[RegionSegment]) -> Vec<ProfileSegment> {
-    segments
-        .iter()
-        .map(|segment| match *segment {
-            RegionSegment::Line { to } => ProfileSegment::Line { to },
-            RegionSegment::Arc { to, center, ccw } => ProfileSegment::Arc { to, center, ccw },
-            RegionSegment::Circle { center, radius } => ProfileSegment::Circle { center, radius },
-        })
-        .collect()
-}
-
-fn polygon_loop(points: &[Point2]) -> Vec<RegionSegment> {
-    // Each segment ends at the next point, so the loop starts at the first.
-    points
-        .iter()
-        .cycle()
-        .skip(1)
-        .take(points.len())
-        .map(|&to| RegionSegment::Line { to })
-        .collect()
-}
-
-/// Rule a region or sweep violated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum RegionFaultKind {
-    /// A sweep dimension is not finite and positive.
-    InvalidDimension,
-    /// The placement frame is not finite.
-    InvalidFrame,
-    /// A loop has no segment.
-    EmptyLoop,
-    /// A loop of bounded segments has fewer than two segments.
-    TooFewSegments,
-    /// A coordinate or radius is not finite.
-    NonFinite,
-    /// A whole circle shares its loop with other segments.
-    CircleNotAlone,
-    /// A segment has no length or radius.
-    DegenerateSegment,
-    /// An arc's end point is not at its start point's radius.
-    ArcRadiusMismatch,
-    /// Two consecutive segments lie on one line or one circle.
-    CollinearJoin,
-    /// A loop encloses no area.
-    DegenerateLoop,
-    /// Two segments of one loop cross, touch, or overlap.
-    SelfIntersection,
-    /// Two loops cross or touch.
-    LoopsIntersect,
-    /// A hole is not inside the outer loop.
-    HoleOutsideOuter,
-    /// One hole lies inside another.
-    NestedHoles,
-    /// Whether one loop lies inside another could not be certified.
-    UndecidedNesting,
-    /// An arc meets its neighbour at an angle where a draft or a mitred
-    /// offset needs a straight or tangent corner; the named segment starts
-    /// at the corner.
-    CornerNotMitred,
-    /// Along a draft or a mitred offset, a segment vanishes or meets
-    /// another part of the outline.
-    SectionCollapses,
-    /// The trim of an offset outline could not be certified: features
-    /// touch, coincide, or have only just vanished.
-    OffsetUndecided,
-    /// Nothing is left of the eroded region.
-    OffsetVanishes,
-    /// Placing the region in model space produced invalid geometry.
-    Placement,
-    /// The two points of a revolve axis coincide or are not finite.
-    InvalidAxis,
-    /// A revolved region has points on both sides of its axis.
-    CrossesAxis,
-    /// A revolved region touches its axis at an isolated point, where the
-    /// solid would pinch to a point.
-    AxisContact,
-    /// A slanted line of a revolved region ends on the axis, so its cone
-    /// face would reach the apex.
-    ConeApex,
-    /// An arc or circle of a revolved region, not centred on the axis, lies
-    /// on a circle that reaches or crosses the axis.
-    SpindleTorus,
-}
-
-/// A violated region rule with the loops and segments it names.
-///
-/// Loop index `0` is the outer loop and `1 + k` is hole `k`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RegionFault {
-    kind: RegionFaultKind,
-    loops: [Option<usize>; 2],
-    segments: [Option<usize>; 2],
-}
-
-impl RegionFault {
-    /// Violated rule.
-    pub const fn kind(&self) -> RegionFaultKind {
-        self.kind
-    }
-
-    /// Offending loops, when the rule names any.
-    pub const fn loops(&self) -> [Option<usize>; 2] {
-        self.loops
-    }
-
-    /// Offending segments within the first named loop, when the rule names
-    /// any.
-    pub const fn segments(&self) -> [Option<usize>; 2] {
-        self.segments
-    }
-
-    pub(crate) fn from_build(error: BuildError) -> Self {
-        use RegionFaultKind as Kind;
-        let fault = |kind, loops: [Option<usize>; 2], segments: [Option<usize>; 2]| Self {
-            kind,
-            loops,
-            segments,
-        };
-        let one = |kind, loop_index: usize, segment: usize| {
-            fault(kind, [Some(loop_index), None], [Some(segment), None])
-        };
-        match error {
-            BuildError::InvalidDimension(_) => fault(Kind::InvalidDimension, [None; 2], [None; 2]),
-            BuildError::InvalidFrame => fault(Kind::InvalidFrame, [None; 2], [None; 2]),
-            BuildError::EmptyLoop { loop_index } => {
-                fault(Kind::EmptyLoop, [Some(loop_index), None], [None; 2])
-            }
-            BuildError::TooFewSegments { loop_index } => {
-                fault(Kind::TooFewSegments, [Some(loop_index), None], [None; 2])
-            }
-            BuildError::NonFinite {
-                loop_index,
-                segment,
-            } => one(Kind::NonFinite, loop_index, segment),
-            BuildError::CircleNotAlone {
-                loop_index,
-                segment,
-            } => one(Kind::CircleNotAlone, loop_index, segment),
-            BuildError::DegenerateSegment {
-                loop_index,
-                segment,
-            } => one(Kind::DegenerateSegment, loop_index, segment),
-            BuildError::ArcRadiusMismatch {
-                loop_index,
-                segment,
-            } => one(Kind::ArcRadiusMismatch, loop_index, segment),
-            BuildError::CollinearJoin {
-                loop_index,
-                segment,
-            } => one(Kind::CollinearJoin, loop_index, segment),
-            BuildError::DegenerateLoop { loop_index } => {
-                fault(Kind::DegenerateLoop, [Some(loop_index), None], [None; 2])
-            }
-            BuildError::SelfIntersection {
-                loop_index,
-                first,
-                second,
-            } => fault(
-                Kind::SelfIntersection,
-                [Some(loop_index), None],
-                [Some(first), Some(second)],
-            ),
-            BuildError::LoopsIntersect {
-                first_loop,
-                second_loop,
-            } => fault(
-                Kind::LoopsIntersect,
-                [Some(first_loop), Some(second_loop)],
-                [None; 2],
-            ),
-            BuildError::HoleOutsideOuter { hole } => {
-                fault(Kind::HoleOutsideOuter, [Some(1 + hole), None], [None; 2])
-            }
-            BuildError::NestedHoles { first, second } => fault(
-                Kind::NestedHoles,
-                [Some(1 + first), Some(1 + second)],
-                [None; 2],
-            ),
-            BuildError::UndecidedNesting {
-                first_loop,
-                second_loop,
-            } => fault(
-                Kind::UndecidedNesting,
-                [Some(first_loop), Some(second_loop)],
-                [None; 2],
-            ),
-            BuildError::CornerNotMitred { loop_index, vertex } => {
-                one(Kind::CornerNotMitred, loop_index, vertex)
-            }
-            BuildError::SectionCollapses {
-                loop_index,
-                segment,
-            } => one(Kind::SectionCollapses, loop_index, segment),
-            BuildError::OffsetUndecided => fault(Kind::OffsetUndecided, [None; 2], [None; 2]),
-            BuildError::OffsetVanishes => fault(Kind::OffsetVanishes, [None; 2], [None; 2]),
-            BuildError::InvalidAxis => fault(Kind::InvalidAxis, [None; 2], [None; 2]),
-            BuildError::CrossesAxis => fault(Kind::CrossesAxis, [None; 2], [None; 2]),
-            BuildError::AxisContact { loop_index } => {
-                fault(Kind::AxisContact, [Some(loop_index), None], [None; 2])
-            }
-            BuildError::ConeApex { loop_index } => {
-                fault(Kind::ConeApex, [Some(loop_index), None], [None; 2])
-            }
-            BuildError::SpindleTorus { loop_index } => {
-                fault(Kind::SpindleTorus, [Some(loop_index), None], [None; 2])
-            }
-            _ => fault(Kind::Placement, [None; 2], [None; 2]),
-        }
-    }
-}
+pub use region::{PlanarRegion, RegionFault, RegionFaultKind, RegionSegment};
 
 /// Why a well-formed solid construction request built nothing.
 #[derive(Debug, Clone, PartialEq)]
@@ -511,14 +139,15 @@ impl GeneratedLineage {
     }
 }
 
-/// Typed request to sweep a planar line/arc/circle region into a solid.
+/// Typed request to sweep a planar region into a solid.
 ///
 /// The region lies in the frame's `(x, y)` plane and is swept by `height`
 /// along the frame's positive `z` axis, or over another
 /// [`extent`](Self::with_extent). Lines become planar side faces, arcs
 /// partial cylindrical faces, and whole circles complete cylindrical faces;
 /// under a [`draft`](Self::with_draft) lines become leaning planes and arcs
-/// and circles cones.
+/// and circles cones. An ellipse, elliptical arc or spline becomes one face
+/// on a spline surface; a region with one takes no draft and no wall.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtrudeRegionRequest {
     frame: Frame,
@@ -622,14 +251,14 @@ pub enum RevolveExtent {
     Angle(f64),
 }
 
-/// Typed request to revolve a planar line/arc/circle region about an axis
-/// in its plane.
+/// Typed request to revolve a planar region about an axis in its plane.
 ///
 /// The region lies in the frame's `(x, y)` plane, on one side of the axis
 /// through `axis[0]` toward `axis[1]` (region coordinates). It may run
 /// along the axis but not cross it or touch it at an isolated point. Lines
 /// sweep planes, cylinders and cones; arcs sweep spheres (centred on the
-/// axis) and tori.
+/// axis) and tori; ellipses, elliptical arcs and splines sweep spline
+/// surfaces.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RevolveRegionRequest {
     frame: Frame,
@@ -689,7 +318,7 @@ impl RevolveRegionRequest {
 }
 
 impl PartEdit<'_> {
-    /// Revolve a planar line/arc/circle region into one checked solid.
+    /// Revolve a planar region into one checked solid.
     ///
     /// The candidate is Fast-checked and committed atomically; an invalid
     /// region or axis, an assembly rejection, or a Fast fault is returned
@@ -716,11 +345,15 @@ impl PartEdit<'_> {
             RevolveExtent::Angle(angle) => RevolveSweep::Angle(angle),
         };
         self.commit_solid(settings, || {
-            build::revolve_traced(&frame, &region.lower(), axis, sweep).map_err(invalid_region)
+            let built = match region.lines_and_arcs() {
+                Ok(profile) => build::revolve_traced(&frame, &profile, axis, sweep),
+                Err(_) => build::revolve_curves(&frame, &region.curves(), axis, sweep),
+            };
+            built.map_err(invalid_region)
         })
     }
 
-    /// Sweep a planar line/arc/circle region into one checked solid.
+    /// Sweep a planar region into one checked solid.
     ///
     /// The candidate is Fast-checked and committed atomically; an invalid
     /// region, an assembly rejection, or a Fast fault is returned as a
@@ -739,7 +372,10 @@ impl PartEdit<'_> {
             settings,
         } = request;
         self.commit_solid(settings, || {
-            let profile = region.lower();
+            let profile = match region.lines_and_arcs() {
+                Ok(profile) => profile,
+                Err(free) => return extrude_free_form(&frame, &region, &extrusion, wall, free),
+            };
             let Some([outward, inward]) = wall else {
                 return build::extrude_traced(&frame, &profile, &extrusion).map_err(invalid_region);
             };
@@ -850,10 +486,42 @@ pub(crate) enum NotBuilt<R> {
     Faults(usize),
 }
 
+/// Extrude a region whose segment `free` is an ellipse or a spline.
+fn extrude_free_form(
+    frame: &Frame,
+    region: &PlanarRegion,
+    extrusion: &Extrusion,
+    wall: Option<[f64; 2]>,
+    free: RegionFault,
+) -> core::result::Result<Generated, SolidRefusal> {
+    if wall.is_some() || extrusion.draft.is_some_and(|draft| draft.angle != 0.0) {
+        return Err(SolidRefusal::InvalidRegion(free));
+    }
+    let (backward, forward) = match extrusion.extent {
+        ExtrudeExtent::Forward(height) => (0.0, height),
+        ExtrudeExtent::Symmetric(height) => (0.5 * height, 0.5 * height),
+        ExtrudeExtent::TwoSided { forward, backward } => (backward, forward),
+    };
+    // The generator refuses a sum that is not finite and positive.
+    if !(backward >= 0.0 && forward >= 0.0) {
+        return Err(invalid_region(BuildError::InvalidDimension(
+            "extrusion height",
+        )));
+    }
+    let base = if backward > 0.0 {
+        frame.with_origin(frame.point_at(0.0, 0.0, -backward))
+    } else {
+        *frame
+    };
+    build::extrude_curves(&base, &region.curves(), backward + forward).map_err(invalid_region)
+}
+
 fn invalid_region(error: BuildError) -> SolidRefusal {
     SolidRefusal::InvalidRegion(RegionFault::from_build(error))
 }
 
+#[cfg(test)]
+mod tests_free_form;
 #[cfg(test)]
 mod tests_generators;
 #[cfg(test)]
@@ -988,6 +656,29 @@ mod tests {
                 mesh.enclosed_volume()
             );
         }
+    }
+
+    /// Topology's own mesher does not take spline walls and says so.
+    #[test]
+    fn the_topological_mesher_fails_on_an_elliptic_wall_without_a_panic() {
+        let mut session = Kernel::new().create_session();
+        let part_id = session.create_part();
+        let ellipse = RegionSegment::Ellipse {
+            center: point(1.0, 0.5),
+            axis: Vec2::new(1.5, 0.0),
+            other: 0.8,
+        };
+        let region = PlanarRegion::new(vec![ellipse]);
+        let body = extrude(&mut session, &part_id, region, 2.0).body().unwrap();
+        let options = TessOptions {
+            chord_tol: 0.01,
+            max_edge_len: None,
+        };
+        let part = session.part(part_id).unwrap();
+        let outcome = part
+            .tessellate_body(TessellateBodyRequest::new(body, options))
+            .unwrap();
+        assert!(outcome.into_result().is_err());
     }
 
     fn revolve(

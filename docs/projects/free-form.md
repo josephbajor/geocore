@@ -4,9 +4,11 @@ Spline curves and surfaces as carriers of the neutral form
 (`kmodel::brep`), and the certified primitives every consumer builds on.
 Serves critical-path rung 8 in `ORCHESTRATION.md`.
 
-Status: stage 1 landed (neutral form, primitives, generators, check,
-measure, normalize, transform). Every other consumer refuses spline
-carriers by type. Stages 2-8 are listed below with their files.
+Status: stages 1 (neutral form, primitives, generators, check, measure,
+normalize, transform), 2 (facade and features) and 6 (store) landed: a
+sketch with an ellipse or a spline becomes a committed solid that can be
+measured, moved, mirrored and exchanged as X_T. Every other consumer
+refuses spline carriers by type. The open stages are listed below.
 
 ## Contract
 
@@ -47,6 +49,28 @@ carriers by type. Stages 2-8 are listed below with their files.
   form), `normalize` and `transform` take spline carriers;
   `measure::freeform::enclosed` returns certified bounds.
 
+- Store boundary (`materialize::spline`, `extract::spline`):
+  - a surface or curve is stored with its own poles, weights and knots;
+    every fin of a spline face has a pcurve from `trace`, within `1e-9` m
+    of its edge at every parameter, or the form is refused
+    (`MaterializeError::Geometry`);
+  - the store has no spline ring, evaluates pcurves inside the domain only
+    and admits faces without loops on spheres and tori only. So lowering
+    ends a closed spline edge at a vertex on its start, cuts edges where
+    they cross the seam of a closed surface, and cuts whole closed surfaces
+    open along seam edges; extraction removes all three. A loop around a
+    closed direction is not closed in parameter space across the seam;
+  - an edge that crosses a seam within about `1e-7` m of its end is refused,
+    already by `check_brep` or `check_orientation`;
+  - Fast is `Valid`; Full has no fault but is `Indeterminate`;
+  - a rational seam is stored closed, not periodic: `kgeom`'s periodicity
+    certificate wants equal weight derivatives, which a full turn lacks.
+- Facade: `RegionSegment` has ellipses, elliptical arcs, splines through
+  points (end tangents optional) and in control-point form, open or closed.
+  Drafts, walls, offsets, strokes and path sweeps refuse them as
+  `RegionFaultKind::FreeFormSegment`; a corner in a spline is
+  `SplineCorner`.
+
 ## Evidence
 
 - `freeform::tests*` (inversion, traces, roots and sections against
@@ -57,18 +81,22 @@ carriers by type. Stages 2-8 are listed below with their files.
   of OpenCascade (`scripts/oracle/occt/curved_solids.py`), centroid
   `1e-5`; a spheroid against its closed form; a fixture moved `1e4` from
   the origin keeps volume, area, centroid and central inertia to `1e-9`.
-- `consumers_without_spline_support_refuse`: tessellation, lowering,
-  Booleans, offsets, blends, queries and embedding each refuse by type.
+- `materialize::tests_spline`: the eight fixtures in two placements, a
+  spheroid and an elliptical ring without edges, and circles across a seam
+  lower, pass Fast, extract to the same poles, knots and loops with equal
+  measures, and pass through X_T; dense samples keep the pcurve bound.
+- `kernel` `solid::tests_free_form`: closed-form volumes, lineage, X_T, and
+  today's refusal of every other operation. `kfeature` `tests::free_form`:
+  closed forms over parameter edits with stable names. Catalogue part `cam`.
+- `consumers_without_spline_support_refuse`: tessellation, Booleans, offsets, blends, queries and embedding each refuse by type.
 
 ## Stages still to land
 
 | Stage | Work | Files |
 |---|---|---|
-| 2 | Facade and features: `ksketch::ProfileSegment` to `CurveSegment`; lift the refusal in `kfeature::sketch::solve` | `crates/kernel/src/solid.rs`, `crates/kfeature/src/exec/**` |
 | 3 | Meshes on traced parameter loops | `crates/kmodel/src/tess/**` |
 | 4 | STEP import and export of B-spline carriers | `crates/kstep/src/{read,write}/**` |
 | 5 | Queries and embedding through `invert` and `roots` | `crates/kmodel/src/{query,embed}/**` |
-| 6 | Store lowering and extraction | `crates/kmodel/src/materialize/**`, `extract.rs` |
 | 7 | Booleans: spline × analytic from `section`, then spline × spline (four unknowns, certified continuation tubes, complete seeding) | `crates/kmodel/src/boolean/**`, new files in `freeform/` |
 | 8 | Offset, carrier substitution and blends on spline carriers | `crates/kmodel/src/{offset,resurface,blend}/**` |
 

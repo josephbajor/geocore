@@ -16,7 +16,6 @@ use ktopo::store::Store;
 use super::OffsetOrigin;
 use super::profile::{Outline, caller_index};
 use crate::brep::{Brep, BrepCurve, BrepFace, EdgeIx, EdgeSpan};
-use crate::check::eval_curve;
 use crate::numeric::EPS_ON;
 
 /// What a face of a generated solid was made from.
@@ -318,7 +317,8 @@ fn same_span(a: &Brep, ea: EdgeIx, b: &Brep, eb: EdgeIx) -> bool {
         let curve = *form.curves.get(record.curve.0)?;
         Some(match record.span {
             EdgeSpan::Bounded { range, .. } => {
-                (curve, eval_curve(&curve, 0.5 * (range.0 + range.1)), false)
+                let middle = 0.5 * (range.0 + range.1);
+                (curve, form.curve_point(record.curve, middle), false)
             }
             // The centre, since a ring's parameter origin is free.
             EdgeSpan::Ring => {
@@ -326,6 +326,11 @@ fn same_span(a: &Brep, ea: EdgeIx, b: &Brep, eb: EdgeIx) -> bool {
                 let ends = match &curve {
                     BrepCurve::Circle(c) => c.eval(0.0) + c.eval(half),
                     BrepCurve::Ellipse(c) => c.eval(0.0) + c.eval(half),
+                    BrepCurve::Spline(at) => {
+                        let spline = form.splines.curve(*at)?;
+                        let (lo, hi) = spline.domain();
+                        spline.eval(lo) + spline.eval(0.5 * (lo + hi))
+                    }
                     _ => return None,
                 };
                 (curve, ends * 0.5, true)

@@ -71,8 +71,10 @@ Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form,
 the store boundary, meshes, STEP, queries, carrier substitution and the
 embedding check; the engine does not build such edges yet. The engine
 stage of rung 7 is the queue head. Rung 8 has its neutral form, certified
-primitives and generators (`docs/projects/free-form.md`, which lists the
-remaining stages); every other consumer refuses spline carriers by type.
+primitives, generators, store boundary, facade entry points and feature
+wiring (`docs/projects/free-form.md`, which lists the remaining stages):
+a sketch with an ellipse or spline becomes a committed, measurable solid;
+every other consumer refuses spline carriers by type.
 `examples/parametric-part` is the end-to-end check; operation chains
 against OpenCascade (`docs/projects/quality-harness.md`) are the
 differential check, and their open defects are pinned in

@@ -27,6 +27,8 @@ fn point(p: [f64; 2]) -> Point2 {
 /// Facade boundary loop of one sketch loop (each segment ends where the
 /// next starts, so only end points are passed).
 pub(super) fn lower(profile_loop: &ProfileLoop) -> Vec<RegionSegment> {
+    // A spline that is a whole loop closes on itself.
+    let alone = profile_loop.segments.len() == 1;
     profile_loop
         .segments
         .iter()
@@ -43,10 +45,51 @@ pub(super) fn lower(profile_loop: &ProfileLoop) -> Vec<RegionSegment> {
                 center: point(center),
                 radius,
             },
-            // Refused when the sketch is solved; not a number is refused here.
-            _ => RegionSegment::Line {
-                to: point([f64::NAN; 2]),
+            ProfileSegment::EllipticArc {
+                end,
+                center,
+                axis,
+                minor,
+                ccw,
+                ..
+            } => RegionSegment::EllipticArc {
+                to: point(end),
+                center: point(center),
+                axis: point(axis),
+                other: minor,
+                ccw,
             },
+            ProfileSegment::Ellipse {
+                center,
+                axis,
+                minor,
+                ..
+            } => RegionSegment::Ellipse {
+                center: point(center),
+                axis: point(axis),
+                other: minor,
+            },
+            ProfileSegment::Spline { ref curve, .. } => {
+                let form = curve.bspline();
+                let mut points: Vec<Point2> = form.control_points.into_iter().map(point).collect();
+                let (degree, knots, weights) = (form.degree, form.knots, None);
+                if alone {
+                    RegionSegment::ClosedSpline {
+                        degree,
+                        knots,
+                        points,
+                        weights,
+                    }
+                } else {
+                    points.drain(..points.len().min(1));
+                    RegionSegment::Spline {
+                        degree,
+                        knots,
+                        points,
+                        weights,
+                    }
+                }
+            }
         })
         .collect()
 }
@@ -354,12 +397,12 @@ fn follow_orientation(roles: &mut SegmentRoles, region: &PlanarRegion, moved: &P
     }
 }
 
-/// Orientation of a simple loop: the sign of its enclosed area.
+/// Orientation of a simple loop of lines, arcs and circles: the sign of its
+/// enclosed area.
 fn counter_clockwise(segments: &[RegionSegment]) -> Option<bool> {
     let end = |segment: &RegionSegment| match *segment {
-        RegionSegment::Line { to } | RegionSegment::Arc { to, .. } => Some(to),
         RegionSegment::Circle { center, .. } => Some(center),
-        _ => None,
+        _ => segment.end(),
     };
     let mut from = end(segments.last()?)?;
     let mut twice_area = 0.0;

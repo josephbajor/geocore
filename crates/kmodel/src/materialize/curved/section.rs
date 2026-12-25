@@ -295,9 +295,10 @@ fn clear_angle(brep: &Brep, face: FaceIx, chart: &Chart, k: usize) -> Option<f64
                 let f = f64::from(step) / 64.0;
                 let f = if use_.sense.is_forward() { f } else { 1.0 - f };
                 let t = lo + (hi - lo) * f;
-                let point = section
-                    .as_ref()
-                    .map_or_else(|| curve.eval(t), |section| section.eval(t));
+                let point = section.as_ref().map_or_else(
+                    || brep.curve_point(edge.curve, t),
+                    |section| section.eval(t),
+                );
                 let angle = super::coordinate(chart.invert(point), k);
                 let angle = match last {
                     None => {

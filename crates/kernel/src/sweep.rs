@@ -346,7 +346,14 @@ impl PartEdit<'_> {
             settings,
         } = request;
         let outcome = self.commit_generated(settings, || {
-            build::sweep_traced(&frame, &region.lower(), &lower_path(&path)).map_err(refusal_of)
+            let profile = region
+                .lines_and_arcs()
+                .map_err(|fault| SweepRefusal::InvalidRegion {
+                    kind: fault.kind(),
+                    loops: fault.loops(),
+                    segments: fault.segments(),
+                })?;
+            build::sweep_traced(&frame, &profile, &lower_path(&path)).map_err(refusal_of)
         })?;
         Ok(outcome.map(|built| match built {
             Ok(created) => SweepOutcome::Created(created),

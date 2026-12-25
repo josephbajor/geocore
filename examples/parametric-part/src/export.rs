@@ -56,14 +56,16 @@ pub fn export_files(
         return Err("the document has no final bodies".to_owned());
     }
     if format == Format::Step {
-        let text = model.export_final_step().map_err(|e| e.to_string())?;
+        let text = model
+            .export_final_step()
+            .map_err(|error| format!("STEP export was refused: {error}"))?;
         return Ok(vec![text.into_bytes()]);
     }
     let mut files = Vec::new();
     for &body in model.final_bodies() {
         let mesh = model
             .mesh(body, MeshOptions::new(chord))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("mesh export was refused: {error}"))?;
         files.push(match format {
             Format::Obj => mesh.to_obj().into_bytes(),
             _ => mesh.to_stl(),

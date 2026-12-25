@@ -29,6 +29,7 @@ use super::MaterializeError;
 use super::charts::{FacePlan, plan_face};
 use super::curved::section;
 use super::incidence::{edge_surface_bound, vertex_curve_bound};
+use super::spline;
 use crate::brep::{
     Brep, BrepCurve, BrepShell, BrepSolid, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx,
     SurfaceIx, VertexIx,
@@ -46,7 +47,7 @@ pub(super) struct Handles {
 pub(super) struct Plan<'a> {
     /// The form as given; lineage is recorded for its entities.
     neutral: &'a Brep,
-    /// The form with its section rings cut, when it has any.
+    /// The form with its section rings and spline edges cut, when it has any.
     cut: Option<Brep>,
     faces: Vec<FacePlan>,
     carriers: Vec<Option<CurveGeom>>,
@@ -56,13 +57,20 @@ impl<'a> Plan<'a> {
     /// Certify and plan every solid of `brep`, which has already passed
     /// [`crate::check::check_brep`].
     pub(super) fn new(neutral: &'a Brep, tolerance: f64) -> Result<Self, MaterializeError> {
-        let cut = section::cut_rings(neutral);
+        let traces = spline::Traces::default();
+        let mut cut = section::cut_rings(neutral);
+        if let Some(further) = spline::cut(cut.as_ref().unwrap_or(neutral), &traces)? {
+            cut = Some(further);
+        }
         let brep = cut.as_ref().unwrap_or(neutral);
-        certify(brep, tolerance)?;
+        certify(brep, tolerance, &traces)?;
         closed_face_senses(brep)?;
         let arcs = section::SharedArcs::default();
         let faces = (0..brep.faces.len())
-            .map(|face| plan_face(brep, FaceIx(face), tolerance, &arcs))
+            .map(|face| match FaceIx(face) {
+                face if spline::applies(brep, face) => spline::plan_face(brep, face, &traces),
+                face => plan_face(brep, face, tolerance, &arcs),
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let carriers = section_carriers(brep, &arcs)?;
         Ok(Self {
@@ -79,7 +87,7 @@ impl<'a> Plan<'a> {
         transaction: &mut Transaction<'_>,
     ) -> Result<Vec<BodyId>, MaterializeError> {
         let (bodies, handles) = self.allocate(transaction)?;
-        for event in super::lineage::general_events(self.neutral, &handles) {
+        for event in super::lineage::general_events(self.neutral, self.cut.as_ref(), &handles) {
             transaction
                 .record_assembly_lineage(event)
                 .map_err(MaterializeError::Store)?;
@@ -212,7 +220,11 @@ pub(super) fn section_carriers(
 /// Certified tolerant incidence of every vertex on its carriers and every
 /// edge span on both using surfaces. An intersection curve is stored within
 /// [`section::ACCURACY`] of itself, which its bounds have to leave room for.
-pub(super) fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
+pub(super) fn certify(
+    brep: &Brep,
+    tolerance: f64,
+    traces: &spline::Traces,
+) -> Result<(), MaterializeError> {
     let admitted = |curve: Option<&BrepCurve>, bound: Option<f64>| {
         let stored = match curve {
             Some(BrepCurve::Intersection(_)) => section::ACCURACY,
@@ -227,9 +239,10 @@ pub(super) fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeErro
         let curve = brep.curves.get(edge.curve.0);
         for (end, (parameter, vertex)) in [range.0, range.1].into_iter().zip(vertices).enumerate() {
             let point = brep.vertices.get(vertex.0).map(|vertex| vertex.point);
-            let bound = curve
-                .zip(point)
-                .and_then(|(curve, point)| vertex_curve_bound(curve, parameter, point));
+            let bound = curve.zip(point).and_then(|(curve, point)| match curve {
+                BrepCurve::Spline(_) => spline::vertex_bound(brep, edge.curve, parameter, point),
+                _ => vertex_curve_bound(curve, parameter, point),
+            });
             if !admitted(curve, bound) {
                 return Err(MaterializeError::VertexOffCurve {
                     edge: EdgeIx(index),
@@ -243,13 +256,16 @@ pub(super) fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeErro
         for use_ in face.loops.iter().flat_map(|loop_| &loop_.uses) {
             let edge = brep.edges.get(use_.edge.0);
             let curve = edge.and_then(|edge| brep.curves.get(edge.curve.0));
-            let bound = edge.and_then(|edge| {
+            let analytic = || {
+                let edge = edge?;
                 let range = match edge.span {
                     EdgeSpan::Bounded { range, .. } => Some(range),
                     EdgeSpan::Ring => None,
                 };
                 edge_surface_bound(curve?, range, surface?)
-            });
+            };
+            let bound = spline::edge_bound(brep, use_.edge, face.surface, tolerance, traces)
+                .unwrap_or_else(analytic);
             if !admitted(curve, bound) {
                 return Err(MaterializeError::EdgeOffSurface {
                     edge: use_.edge,
@@ -501,7 +517,10 @@ fn surface_node(
         Some(BrepSurface::Cone(cone)) => SurfaceGeom::Cone(*cone),
         Some(BrepSurface::Sphere(sphere)) => SurfaceGeom::Sphere(*sphere),
         Some(BrepSurface::Torus(torus)) => SurfaceGeom::Torus(*torus),
-        Some(BrepSurface::Spline(_)) => return Err(missing("stored spline surface")),
+        Some(BrepSurface::Spline(handle)) => {
+            let surface = (brep.splines.surface(*handle)).ok_or(missing("spline surface"))?;
+            spline::stored_surface(surface)
+        }
         None => return Err(missing("surface index")),
     };
     let descriptor = plan.surface.clone().unwrap_or(natural);
@@ -559,7 +578,10 @@ fn curve_node(
         Some(BrepCurve::Intersection(_)) => {
             return Err(missing("stored carrier of an intersection curve"));
         }
-        Some(BrepCurve::Spline(_)) => return Err(missing("stored spline curve")),
+        Some(BrepCurve::Spline(handle)) => {
+            let curve = (brep.splines.curve(*handle)).ok_or(missing("spline curve"))?;
+            CurveGeom::Nurbs(curve.nurbs().clone())
+        }
         None => return Err(missing("curve index")),
     };
     let handle = store.insert_curve(descriptor)?;

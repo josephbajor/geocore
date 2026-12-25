@@ -245,7 +245,7 @@ regeneration, inquiry in persistent names; STEP, X_T, STL and OBJ output.
 | Drill tip: a cone face cannot reach its apex | `RevolveRefused(ConeApex)`; flip: closed form | `tests::holes::a_drill_tip_waits_for_cones_with_an_apex` |
 | Split beside the axis of a countersink (hyperbola) | `General(NonRepresentableIntersection)`; flip: halves add up | `tests::splits::a_cut_along_a_cone_waits_for_hyperbolas` |
 | Rib whose round end starts within about 2e-5 m of the plane of a far side | `General(AmbiguousGeometry)` | `tests::kernel_gaps` |
-| Ellipse and spline profiles | `SketchFailure::Profile(Unsupported)`; flip: closed forms | `tests::free_form` |
+| Cut into, or blend on, a body with an ellipse or spline face | `General(OperandInvalid)`, `BlendRefused`; flip: closed forms | `tests::free_form` |
 
 ## Evidence
 
@@ -286,9 +286,9 @@ regeneration, inquiry in persistent names; STEP, X_T, STL and OBJ output.
 - Split discriminators follow geometry order and can renumber when a parameter
   change alters the split pattern; multi-body output order follows centroids
   and can swap when pieces trade places.
-- Creating or deleting one body takes the facade time in proportion to the
-  bodies in the part (1.2 ms empty, 23 ms with 1,280 cylinders): most of a
-  row of 256 holes, whose Boolean takes 0.1-0.4 s.
+- Bodies with an ellipse or spline face take no hole, cut, blend, shell or
+  STEP export yet (typed refusals, `tests::free_form`); the facade has
+  `delete_faces` but no feature offers it.
 - Tools that split or merge a face, or that are not proved clear (geometry
   other than planes, cylinders, cones, spheres and tori), go one by one.
 - `PlanarRegion::{offset, stroke}` do not say which segment theirs come from:

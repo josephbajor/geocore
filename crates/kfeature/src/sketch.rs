@@ -441,16 +441,6 @@ pub(crate) fn solve(
             return Err(failed(SketchFailure::Profile { error, diagnostics }));
         }
     };
-    let segments = profiles
-        .iter()
-        .flat_map(|p| std::iter::once(&p.outer).chain(&p.holes))
-        .flat_map(|l| &l.segments);
-    for source in segments.map(segment_source) {
-        if !sweepable(source) {
-            let error = ProfileError::Unsupported { source };
-            return Err(failed(SketchFailure::Profile { error, diagnostics }));
-        }
-    }
     Ok(SolvedSketch {
         frame,
         sketch,
@@ -458,16 +448,6 @@ pub(crate) fn solve(
         diagnostics,
         measures,
     })
-}
-
-/// Whether features build walls on this kind of entity: the one place that
-/// refuses free-form profiles. When it accepts one, `exec::region` has to
-/// lower it.
-const fn sweepable(source: ProfileSource) -> bool {
-    matches!(
-        source,
-        ProfileSource::Line(_) | ProfileSource::Arc(_) | ProfileSource::Circle(_)
-    )
 }
 
 /// What of the profile geometry can still move, in id order.

@@ -54,6 +54,10 @@
 //! proven within a tenth of the session resolution of the exact curve (see
 //! `curved::section`); [`crate::extract`] reads the exact curve back.
 //!
+//! A spline surface or curve goes to the general tier too and is stored with
+//! its own poles, weights and knots; the pcurves on a spline surface are
+//! proven within the same bound of their edges (see [`spline`]).
+//!
 //! In the certified tier, line edges used by a cylinder face are re-expressed
 //! on a carrier whose direction is exactly the signed cylinder axis, which
 //! the ruling certificates require; the vertices and span are unchanged. The
@@ -91,6 +95,7 @@ pub(crate) mod general;
 mod incidence;
 mod lineage;
 mod seam;
+mod spline;
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
@@ -115,6 +120,8 @@ mod tests_plan;
 mod tests_section;
 #[cfg(test)]
 mod tests_sphere_arcs;
+#[cfg(test)]
+mod tests_spline;
 #[cfg(test)]
 mod tests_winding;
 #[cfg(test)]
@@ -143,7 +150,7 @@ pub enum MaterializeError {
         face: FaceIx,
     },
     /// The certified tier's analytic shell input has no slot for a carrier
-    /// class (cone, sphere, torus, ellipse); such forms go to the general
+    /// class (cone, sphere, torus, ellipse, spline); such forms go to the general
     /// tier, so this is internal to tier selection.
     CarrierClass {
         /// First such surface, if any.
@@ -245,18 +252,6 @@ pub fn materialize(
         .collect())
 }
 
-/// Spline carriers have no store lowering yet.
-fn refuse_splines(brep: &Brep) -> Result<(), MaterializeError> {
-    let surface = |s: &BrepSurface| matches!(s, BrepSurface::Spline(_));
-    let curve = |c: &BrepCurve| matches!(c, BrepCurve::Spline(_));
-    let surface = brep.surfaces.iter().position(surface).map(SurfaceIx);
-    let curve = brep.curves.iter().position(curve).map(CurveIx);
-    if surface.is_some() || curve.is_some() {
-        return Err(MaterializeError::CarrierClass { surface, curve });
-    }
-    Ok(())
-}
-
 /// Lower every solid of `brep` into `transaction` and return one new body
 /// per solid, in solid order, with the tier that built it, without
 /// committing.
@@ -323,7 +318,6 @@ pub fn plan_lowering<'a>(
     tolerances: Tolerances,
 ) -> Result<Lowering<'a>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
-    refuse_splines(brep)?;
     check_orientation(brep, tolerances).map_err(MaterializeError::Check)?;
     let tolerance = tolerances.linear();
     let plan = match certified_plan(store, brep, tolerance) {

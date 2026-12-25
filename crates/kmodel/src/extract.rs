@@ -7,7 +7,9 @@
 //! line or circle). An edge stored on a B-spline between two such faces is
 //! read back onto the exact intersection curve of the two face surfaces
 //! ([`crate::ssi::recover`]), which must follow the stored curve within the
-//! session resolution over the whole edge; its direction is kept. Store
+//! session resolution over the whole edge; its direction is kept. A face on
+//! a B-spline surface and the B-spline edges of such faces become spline
+//! carriers with the same poles, weights and knots ([`spline`]). Store
 //! order is preserved for faces, loops, and uses; geometry handles shared in
 //! the store are shared as indices. Everything else is a typed refusal.
 //!
@@ -53,6 +55,7 @@ use kgeom::surface::Cone;
 use kgeom::vec::Point3;
 use ktopo::entity::Sense;
 
+mod spline;
 #[cfg(test)]
 mod tests;
 
@@ -69,7 +72,8 @@ pub enum ExtractError {
     /// A solid region has no shell.
     EmptyRegion,
     /// A face lies on a surface outside the plane, cylinder, cone, sphere,
-    /// and torus classes.
+    /// torus and B-spline classes, or on a B-spline surface that is not
+    /// regular.
     UnsupportedSurface(FaceId),
     /// A face has no loop but its surface is not a sphere or torus.
     FaceWithoutLoop(FaceId),
@@ -157,6 +161,7 @@ pub fn extract_solid(store: &Store, body: BodyId) -> Result<Brep, ExtractError> 
     // Drop what only seams used before deciding whether a closed edge's
     // vertex is shared.
     reader.compact();
+    reader.join_at_seams();
     reader.close_rings();
     reader.compact();
     reader.refuse_seams_and_open_edges()?;
@@ -233,8 +238,14 @@ impl Reader<'_> {
         if let Some(index) = self.surfaces.get(&handle) {
             return Ok(*index);
         }
-        let surface =
-            analytic(self.store.surface(handle)?).ok_or(ExtractError::UnsupportedSurface(face))?;
+        let stored = self.store.surface(handle)?;
+        let carrier = match stored {
+            SurfaceGeom::Nurbs(stored) => {
+                spline::carrier(stored).map(|own| self.brep.splines.add_surface(own))
+            }
+            stored => analytic(stored),
+        };
+        let surface = carrier.ok_or(ExtractError::UnsupportedSurface(face))?;
         self.brep.surfaces.push(surface);
         let index = SurfaceIx(self.brep.surfaces.len() - 1);
         self.surfaces.insert(handle, index);
@@ -292,7 +303,11 @@ impl Reader<'_> {
             return Err(ExtractError::TolerantEdge(handle));
         };
         if let CurveGeom::Nurbs(spline) = self.store.curve(curve_handle)? {
-            return self.recovered_edge(handle, spline);
+            return if self.beside_spline(handle)? {
+                self.spline_edge(handle, spline)
+            } else {
+                self.recovered_edge(handle, spline)
+            };
         }
         let curve = self.curve(handle, curve_handle)?;
         let is_circle = matches!(
@@ -444,15 +459,12 @@ impl Reader<'_> {
     fn remove_seams(&mut self) -> Result<(), ExtractError> {
         for face_index in 0..self.brep.faces.len() {
             let face = &self.brep.faces[face_index];
-            let periodic = matches!(
-                self.brep.surfaces.get(face.surface.0),
-                Some(
-                    BrepSurface::Cylinder(_)
-                        | BrepSurface::Cone(_)
-                        | BrepSurface::Sphere(_)
-                        | BrepSurface::Torus(_)
-                )
-            );
+            let periodic = match self.brep.surfaces.get(face.surface.0) {
+                Some(BrepSurface::Spline(at)) => (self.brep.splines.surface(*at))
+                    .is_some_and(|s| (0..2).any(|k| s.period(k).is_some())),
+                Some(surface) => !matches!(surface, BrepSurface::Plane(_)),
+                None => false,
+            };
             if !periodic {
                 continue;
             }
@@ -547,15 +559,24 @@ impl Reader<'_> {
             }
             let middle = 0.5 * range.0 + 0.5 * range.1;
             let curve = self.brep.edges[index].curve;
-            let point = eval_curve(&self.brep.curves[curve.0], middle);
-            let period = self.brep.curves[curve.0].period().unwrap_or(FULL_TURN);
+            let point = self.brep.curve_point(curve, middle);
+            let period = match self.brep.curves[curve.0] {
+                // Stored inside the spline's domain already.
+                BrepCurve::Spline(_) => None,
+                other => Some(other.period().unwrap_or(FULL_TURN)),
+            };
+            let window = |lo, hi| {
+                period
+                    .and_then(|period| normalize_window(lo, hi, period))
+                    .unwrap_or((lo, hi))
+            };
             self.brep.vertices.push(BrepVertex {
                 point,
                 source: None,
             });
             let split = VertexIx(self.brep.vertices.len() - 1);
-            let first = normalize_window(range.0, middle, period).unwrap_or((range.0, middle));
-            let second = normalize_window(middle, range.1, period).unwrap_or((middle, range.1));
+            let first = window(range.0, middle);
+            let second = window(middle, range.1);
             self.brep.edges[index].span = EdgeSpan::Bounded {
                 range: first,
                 vertices: [vertices[0], split],

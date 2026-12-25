@@ -253,8 +253,15 @@ fn class_events<T: Copy + Eq + Hash>(
     }
 }
 
-/// Lineage events of a general-tier assembly, in recording order.
-pub(super) fn general_events(brep: &Brep, handles: &Handles) -> Vec<LineageEvent> {
+/// Lineage events of a general-tier assembly, in recording order. `cut` is
+/// the form as assembled when its edges were divided further: the pieces of
+/// an edge keep its sources and follow the edges of `neutral`.
+pub(super) fn general_events(
+    neutral: &Brep,
+    cut: Option<&Brep>,
+    handles: &Handles,
+) -> Vec<LineageEvent> {
+    let brep = cut.unwrap_or(neutral);
     let mut out = Vec::new();
     let faces: Vec<Option<EntityRef>> = handles
         .faces
@@ -272,7 +279,8 @@ pub(super) fn general_events(brep: &Brep, handles: &Handles) -> Vec<LineageEvent
     );
 
     let ring = |index: usize| {
-        brep.edges
+        neutral
+            .edges
             .get(index)
             .is_some_and(|edge| matches!(edge.span, EdgeSpan::Ring))
     };

@@ -12,7 +12,7 @@ use kernel::Part;
 
 use crate::failure::FeatureFailure;
 use crate::feature::BodyRef;
-use crate::geom::{face_support, lexicographic, tolerance};
+use crate::geom::{face_point, face_support, lexicographic, tolerance};
 use crate::naming::propagate::same_support;
 use crate::regen::{FeatureStatus, QueryError, RegenResult};
 
@@ -110,7 +110,15 @@ fn body_difference(
         );
         let same = match supports {
             (Ok(a), Ok(b)) => same_support(a, b, tolerance(a.scale())),
-            (a, b) => a.is_err() == b.is_err(),
+            // A spline surface: the same middle.
+            (Err(_), Err(_)) => {
+                let (a, b) = (
+                    face_point(&parts.0, &face_a)?,
+                    face_point(&parts.1, &face_b)?,
+                );
+                (a - b).norm() <= tolerance(a.norm())
+            }
+            _ => false,
         };
         if !same {
             return Ok(Some(format!("{body:?}: {name_a} on another surface")));

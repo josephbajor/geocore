@@ -35,6 +35,8 @@
 //! When some use leaves the window, a second ring starting elsewhere for
 //! one, the face declares no domain, as the plane/cylinder planner does. Other directions get the padded box of the aligned loops.
 
+use std::sync::Arc as Shared;
+
 use kgeom::curve::{Circle, Curve};
 use kgeom::curve2d::Line2d;
 use kgeom::param::ParamRange;
@@ -47,6 +49,7 @@ use super::MaterializeError;
 use super::charts::{FacePlan, FinPlan, decorrelate_circles};
 use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
 use crate::check::{FULL_TURN, eval_curve};
+use crate::freeform::SplineCurve;
 
 pub(super) mod pcurves;
 pub(super) mod section;
@@ -69,9 +72,19 @@ pub(super) fn applies(brep: &Brep, face: FaceIx) -> bool {
                 .get(use_.edge.0)
                 .and_then(|edge| brep.curves.get(edge.curve.0))
                 .is_some_and(|curve| {
-                    matches!(curve, BrepCurve::Ellipse(_) | BrepCurve::Intersection(_))
+                    matches!(
+                        curve,
+                        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) | BrepCurve::Spline(_)
+                    )
                 })
+                || closed_edge(brep, use_.edge)
         })
+}
+
+/// Whether an edge runs from one vertex back to it, as cut rings do.
+fn closed_edge(brep: &Brep, edge: EdgeIx) -> bool {
+    let span = brep.edges.get(edge.0).map(|edge| edge.span);
+    matches!(span, Some(EdgeSpan::Bounded { vertices: [a, b], .. }) if a == b)
 }
 
 fn layout(face: FaceIx, reason: &'static str) -> MaterializeError {
@@ -87,6 +100,8 @@ struct Piece {
     edge: EdgeIx,
     sense: Sense,
     curve: BrepCurve,
+    /// The spline behind a spline carrier.
+    spline: Option<Shared<SplineCurve>>,
     ring: bool,
     /// A bounded edge through one vertex: the whole of a closed carrier.
     closed: bool,
@@ -153,6 +168,9 @@ fn sample(piece: &mut Piece, chart: &Chart) {
     let (lo, hi) = piece.range;
     let count = match piece.curve {
         BrepCurve::Line(_) => 16,
+        BrepCurve::Spline(_) => (piece.spline.as_ref())
+            .map_or(16, |spline| 16 * spline.spans((lo, hi)).len())
+            .clamp(16, 4096),
         _ => ((48.0 * (hi - lo) / FULL_TURN).ceil() as usize).clamp(16, 4096),
     };
     let mut samples: Vec<Point2> = Vec::with_capacity(count + 1);
@@ -160,7 +178,10 @@ fn sample(piece: &mut Piece, chart: &Chart) {
         let t = lo + (hi - lo) * step as f64 / count as f64;
         let mut uv = match &piece.exact {
             Some(exact) => exact.curve.as_curve().eval(exact.map.0 * t + exact.map.1),
-            None => chart.invert(eval_curve(&piece.curve, t)),
+            None => chart.invert(match &piece.spline {
+                Some(spline) => spline.eval(t),
+                None => eval_curve(&piece.curve, t),
+            }),
         };
         if let Some(previous) = samples.last() {
             for (k, period) in periods.iter().enumerate() {
@@ -224,7 +245,7 @@ fn upper_nappe(brep: &Brep, face: FaceIx, cone: Cone) -> Result<Cone, Materializ
         EdgeSpan::Bounded { range, .. } => range.0,
         EdgeSpan::Ring => 0.0,
     };
-    let point = eval_curve(&brep.curves[edge.curve.0], t);
+    let point = brep.curve_point(edge.curve, t);
     let apex = cone.apex();
     let frame = cone.frame();
     if (point - apex).dot(frame.z()) >= 0.0 {
@@ -289,13 +310,14 @@ fn pieces_of(
     let record = &brep.faces[face.0];
     // A section image is always declared; the circles beside it on a cylinder
     // are then declared too, as a periodic face declares all pcurves or none.
+    // So are circles cut at a vertex, which the ruling planner does not take.
     // (Without section edges those circles keep their undeclared form.)
     let sectioned = record.loops.iter().flat_map(|l| &l.uses).any(|use_| {
         let curve = brep.edges.get(use_.edge.0).map(|edge| edge.curve.0);
         matches!(
             curve.and_then(|curve| brep.curves.get(curve)),
             Some(BrepCurve::Intersection(_))
-        )
+        ) || closed_edge(brep, use_.edge)
     });
     let mut loops = Vec::with_capacity(record.loops.len());
     for loop_ in &record.loops {
@@ -314,6 +336,10 @@ fn pieces_of(
                 EdgeSpan::Bounded { range, vertices } => (range, Some(vertices)),
                 EdgeSpan::Ring => ((0.0, FULL_TURN), None),
             };
+            let spline = match &curve {
+                BrepCurve::Spline(handle) => brep.splines.curve(*handle).cloned(),
+                _ => None,
+            };
             let ring = ends.is_none();
             let bounded = (!ring).then_some(range);
             let exact = match (chart, &curve) {
@@ -321,6 +347,14 @@ fn pieces_of(
                     section::pcurve(chart, &arcs.of(use_.edge, curve), range, ends)
                         .map_err(|reason| geometry(face, Some(use_.edge), reason))?,
                 ),
+                (Chart::Plane(plane), BrepCurve::Spline(_)) => spline
+                    .as_ref()
+                    .and_then(|spline| super::spline::on_plane(plane, spline.nurbs()))
+                    .map(|curve| Exact {
+                        curve,
+                        map: (1.0, 0.0),
+                        turn: [0, 0],
+                    }),
                 (Chart::Cylinder(cylinder), BrepCurve::Circle(circle)) if sectioned => {
                     pcurves::cylinder_circle(cylinder, circle, tolerance)
                 }
@@ -334,6 +368,7 @@ fn pieces_of(
                 edge: use_.edge,
                 sense: use_.sense,
                 curve,
+                spline,
                 ring,
                 closed: ends.is_some_and(|[a, b]| a == b),
                 range,

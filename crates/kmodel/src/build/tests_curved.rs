@@ -496,12 +496,6 @@ fn consumers_without_spline_support_refuse() {
             );
         }
     }
-    let mut store = ktopo::store::Store::new();
-    let mut transaction = store.transaction().unwrap();
-    assert!(matches!(
-        crate::materialize::materialize(&mut transaction, &brep, Tolerances::default()),
-        Err(crate::materialize::MaterializeError::CarrierClass { .. })
-    ));
     assert!(matches!(
         crate::embed::check_embedding(&brep, Tolerances::default()),
         Err(crate::embed::EmbedError::Indeterminate(i))

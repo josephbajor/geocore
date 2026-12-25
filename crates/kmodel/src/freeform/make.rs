@@ -9,6 +9,7 @@ use core::f64::consts::{FRAC_PI_2, TAU};
 use kcore::math::sincos;
 use kgeom::curve::Curve;
 use kgeom::nurbs::{NurbsCurve, NurbsSurface};
+use kgeom::surface::Dir;
 use kgeom::vec::{Point3, Vec3};
 
 use super::{FreeformError, SplineCurve, SplineSurface};
@@ -159,6 +160,28 @@ pub fn revolution(
     )
     .map_err(|_| FreeformError::Invalid("surface of revolution"))
     .and_then(SplineSurface::new)
+}
+
+/// The curve a surface has where the parameter `axis` is at its low end, in
+/// the other parameter: the first row of its control net.
+pub fn side(surface: &SplineSurface, axis: usize) -> Result<SplineCurve, FreeformError> {
+    let net = surface.nurbs();
+    let (nu, nv) = net.net_size();
+    let (dir, degree, count, step) = if axis == 0 {
+        (Dir::V, net.degree_v(), nv, 1)
+    } else {
+        (Dir::U, net.degree_u(), nu, nv)
+    };
+    let row = |i: usize| i * step;
+    NurbsCurve::new(
+        degree,
+        net.knots(dir).as_slice().to_vec(),
+        (0..count).map(|i| net.points()[row(i)]).collect(),
+        net.weights()
+            .map(|w| (0..count).map(|i| w[row(i)]).collect()),
+    )
+    .map_err(|_| FreeformError::Invalid("side of a surface"))
+    .and_then(SplineCurve::new)
 }
 
 /// First and last point of a spline.

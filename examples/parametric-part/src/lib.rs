@@ -10,6 +10,7 @@
 //! round trip through the document text format, and exports to STEP.
 
 mod bodies;
+mod cams;
 mod export;
 mod plates;
 
@@ -356,6 +357,12 @@ pub fn catalogue() -> Vec<Part> {
             document: plates::cover,
             volume: plates::cover_volume,
         },
+        Part {
+            name: "cam",
+            summary: "elliptical cam: an ellipse about an eccentric shaft bore",
+            document: cams::cam,
+            volume: cams::cam_volume,
+        },
     ]
 }
 
@@ -477,6 +484,9 @@ mod tests {
     use kernel::{ImportStepRequest, Kernel, MeasureBodyRequest};
     use kfeature::{EmbeddingCheck, Regenerator};
 
+    /// Parts on spline surfaces: the STEP writer and the mesher refuse them.
+    const FREE_FORM: [&str; 1] = ["cam"];
+
     /// Parameter changes per part: the defaults, then two edits each.
     fn edits(name: &str) -> Vec<Vec<(&'static str, &'static str)>> {
         match name {
@@ -582,6 +592,15 @@ mod tests {
                     ("screws", "2"),
                 ],
             ],
+            "cam" => vec![
+                vec![],
+                vec![("long", "55 mm"), ("offset", "18 mm")],
+                vec![
+                    ("long", "25 mm"),
+                    ("bore_d", "20 mm"),
+                    ("thickness", "8 mm"),
+                ],
+            ],
             _ => vec![vec![]],
         }
     }
@@ -623,6 +642,13 @@ mod tests {
 
                 // The STEP file reads back as as many solids with the same
                 // measures.
+                last_document = document;
+                if FREE_FORM.contains(&part.name) {
+                    assert!(report.step.is_none());
+                    let line = "STEP export was refused";
+                    assert!(report.text.contains(line), "{}", report.text);
+                    continue;
+                }
                 let step = report.step.expect("exported");
                 let mut session = Kernel::new().create_session();
                 let copy = session.create_part();
@@ -651,7 +677,6 @@ mod tests {
                     assert!((measure.volume() - volume).abs() <= 1e-10 * volume);
                     assert!((measure.surface_area() - area).abs() <= 1e-10 * area);
                 }
-                last_document = document;
             }
 
             // The last parameter drives late features only.
@@ -822,6 +847,11 @@ mod tests {
     }
 
     #[test]
+    fn cam_follows_its_closed_form() {
+        check("cam");
+    }
+
+    #[test]
     fn the_plates_equal_their_sequences() {
         check_sequence(&["manifold", "cover"]);
     }
@@ -839,7 +869,8 @@ mod tests {
                 "elbow",
                 "mirrored",
                 "manifold",
-                "cover"
+                "cover",
+                "cam"
             ]
         );
         assert!(names.iter().all(|name| edits(name).len() == 3));
@@ -853,6 +884,13 @@ mod tests {
         assert!(step.len() == 1 && step[0].starts_with(b"ISO-10303-21;"));
         for part in catalogue() {
             let document = (part.document)();
+            if FREE_FORM.contains(&part.name) {
+                for format in [Format::Step, Format::Stl, Format::Obj] {
+                    let refusal = export_files(&document, format, 1e-4).unwrap_err();
+                    assert!(refusal.contains("export was refused"), "{refusal}");
+                }
+                continue;
+            }
             let stl = export_files(&document, Format::Stl, 1e-4).unwrap();
             let obj = export_files(&document, Format::Obj, 1e-4).unwrap();
             let bodies = if part.name == "manifold" { 2 } else { 1 };
