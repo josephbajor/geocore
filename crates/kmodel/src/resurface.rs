@@ -1,10 +1,10 @@
 //! Carrier substitution over the neutral [`Brep`] form.
 //!
-//! [`resurface`] replaces the carrier surfaces of chosen faces and keeps the
-//! topology: every face keeps its loops and every edge and vertex its
-//! incidences, while the geometry of every edge and vertex next to a changed
-//! face is solved again from the new carriers. It is the one mechanism
-//! behind every topology-preserving local operation:
+//! [`resurface`] replaces the carrier surfaces of chosen faces: the geometry
+//! of every edge and vertex next to a changed face is solved again from the
+//! new carriers. The topology stays, except that faces and edges certified
+//! to have vanished are taken out and their neighbours joined (see
+//! *Vanishing*). It is the one mechanism behind every local operation:
 //!
 //! * [`crate::offset::offset_faces`] and [`crate::offset::shell`]: each
 //!   carrier replaced by its offset surface;
@@ -41,7 +41,23 @@
 //! # Vertices
 //!
 //! A vertex becomes the meeting point of its edges (see `vertex`); it is
-//! certified on every carrier and edge curve around it.
+//! certified on every carrier and edge curve around it. Of several such
+//! points it is the nearest along the edge at which that edge passes the
+//! face the way it did at the old vertex, with all of them isolated and the
+//! nearest certified nearer than the next (see `roots`).
+//!
+//! # Vanishing
+//!
+//! Where the source topology has no certified solution, what is certified
+//! to have vanished is taken out and the geometry solved again (see
+//! `vanish` for the predicates and `weave` for the topology): a carrier
+//! shrunk onto its spine, a face or band turned inside out, two faces that
+//! met back to back, an edge whose ends met or passed each other. The
+//! neighbours are joined along the meeting curves of their new carriers,
+//! shells that come apart are regrouped by containment and sign, and every
+//! gate below applies to the result. When no such step applies the refusal
+//! is the first one the source topology met. Sizes within the guard band of
+//! vanishing are refused.
 //!
 //! # Decisions and refusals
 //!
@@ -49,7 +65,8 @@
 //! (`carrier::decide`): certified zero within `EPS_ON`, certified signed
 //! beyond `EPS_OFF`, and a typed [`ResurfaceError::AmbiguousGeometry`] in
 //! the band. Nothing invalid is returned: an edge whose length or arc
-//! vanishes or reverses, faces that stop meeting, a vertex whose faces stop
+//! vanishes or reverses with nothing certified to take its place, faces
+//! that stop meeting, a vertex whose faces stop
 //! passing through one point, a cone face reaching its apex, a face whose
 //! signed area or a solid whose volume is no longer positive, and a result
 //! that fails [`check_brep`] or [`check_orientation`] are refused, each with
@@ -67,8 +84,8 @@
 //! opposite, unconnected wall of a thin U-section, a boss grown or moved
 //! into a remote feature, a blind hole deepened through the far side — and
 //! the result then still satisfies [`check_brep`] but is not an
-//! embedded solid. A moved vertex is certified on its carriers but not as
-//! the nearest such point.
+//! embedded solid. A moved vertex continues the old one as far as the old
+//! and new positions can tell; the path between them is not followed.
 
 use core::fmt;
 
@@ -78,8 +95,7 @@ use ktopo::entity::Sense;
 
 use crate::boolean::BooleanError;
 use crate::brep::{
-    Brep, BrepCurve, BrepEdge, BrepFace, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx,
-    VertexIx,
+    Brep, BrepCurve, BrepEdge, BrepFace, BrepSurface, EdgeIx, EdgeSpan, FaceIx, VertexIx,
 };
 use crate::check::{BrepCheckError, check_brep, check_orientation};
 use crate::numeric::{ANGLE_DISTINCT, ANGLE_TIE, GRAZE_COSINE, Side};
@@ -90,6 +106,8 @@ mod draft;
 mod embed;
 mod meet;
 mod motion;
+mod pipes;
+mod roots;
 mod section;
 #[cfg(test)]
 mod tests;
@@ -99,10 +117,14 @@ mod tests_conic;
 mod tests_draft;
 #[cfg(test)]
 mod tests_motion;
+mod vanish;
 mod vertex;
+mod weave;
 
 pub use draft::draft_faces;
 pub use motion::{move_faces, replace_face};
+pub(crate) use vanish::layer;
+pub(crate) use weave::regroup;
 
 use carrier::{ambiguous, curve_eval, decide, distance, project};
 
@@ -342,6 +364,13 @@ fn outward(face: &FaceChange, p: Vec3) -> Result<Vec3, ResurfaceError> {
         .ok_or_else(|| ambiguous("face normal on a carrier axis", p))
 }
 
+/// Outward normal of a face at `p` on its new carrier.
+fn outward_new(face: &FaceChange, p: Vec3) -> Result<Vec3, ResurfaceError> {
+    distance(&face.new, p)
+        .map(|(_, n)| n * face.sign)
+        .ok_or_else(|| ambiguous("face normal on a carrier axis", p))
+}
+
 /// Whether the old junction along an edge is tangent (`true`) or
 /// transversal (`false`), from the old outward normals at the samples.
 pub(crate) fn tangent_junction(
@@ -349,13 +378,14 @@ pub(crate) fn tangent_junction(
     samples: &[Vec3],
     faces: [&FaceChange; 2],
 ) -> Result<bool, ResurfaceError> {
-    let (mut tangent, mut transverse) = (false, false);
+    // Faces that cross anywhere along an edge form no smooth junction, even
+    // where they touch at its end (two fillets mitred onto one plane).
+    let mut undecided = None;
+    let mut transverse = false;
     for &p in samples {
         let (na, nb) = (outward(faces[0], p)?, outward(faces[1], p)?);
         let deviation = (na - nb).norm();
-        if deviation <= ANGLE_TIE {
-            tangent = true;
-        } else if deviation >= ANGLE_DISTINCT {
+        if deviation >= ANGLE_DISTINCT {
             if (na + nb).norm() < ANGLE_DISTINCT {
                 return Err(ResurfaceError::NonRepresentableMeeting {
                     edge,
@@ -363,14 +393,14 @@ pub(crate) fn tangent_junction(
                 });
             }
             transverse = true;
-        } else {
-            return Err(ambiguous("tangency of the faces along an edge", p));
+        } else if deviation > ANGLE_TIE {
+            undecided = Some(p);
         }
     }
-    if tangent && transverse {
-        return Err(ambiguous("tangency of the faces along an edge", samples[0]));
+    match undecided {
+        Some(p) if !transverse => Err(ambiguous("tangency of the faces along an edge", p)),
+        _ => Ok(!transverse),
     }
-    Ok(tangent)
 }
 
 /// The old faces' carriers and the new ones for every face.
@@ -394,24 +424,37 @@ pub(crate) fn face_changes(brep: &Brep, new: &[Option<BrepSurface>]) -> Vec<Face
 ///
 /// The new carrier must face the same way as the old one (see the module
 /// documentation for the orientation convention). Unlisted faces keep their
-/// carriers; the topology is unchanged and every edge and vertex next to a
-/// changed face is solved again. Lineage is kept for faces and edges; a
-/// moved vertex has no source.
+/// carriers; every edge and vertex next to a changed face is solved again,
+/// and faces and edges certified to have vanished are missing from the
+/// result. Lineage is kept for the faces and edges that remain; a moved
+/// vertex has no source.
 pub fn resurface(brep: &Brep, changes: &[(FaceIx, BrepSurface)]) -> Result<Brep, ResurfaceError> {
     check_brep(brep, Tolerances::default()).map_err(ResurfaceError::InvalidInput)?;
     let new = listed(brep, changes)?;
-    substitute(brep, &new, None)
+    substitute(brep, &new, &[], None)
 }
 
 /// The substitution core: `new[f]` replaces face `f`'s carrier when given;
-/// `motion` guides candidate choice for faces moved rigidly. The input must
-/// already have passed [`check_brep`].
+/// `collapsed` lists the faces whose new carrier would have a certified
+/// non-positive radius; `motion` guides candidate choice for faces moved
+/// rigidly. The input must already have passed [`check_brep`].
 pub(crate) fn substitute(
     brep: &Brep,
     new: &[Option<BrepSurface>],
+    collapsed: &[FaceIx],
     motion: Option<&Transform>,
 ) -> Result<Brep, ResurfaceError> {
-    let tolerances = Tolerances::default();
+    substitute_tracked(brep, new, collapsed, motion).map(|(out, _)| out)
+}
+
+/// [`substitute`], with the face of the result each input face became
+/// (`None` for one that vanished or was absorbed by a coincident one).
+pub(crate) fn substitute_tracked(
+    brep: &Brep,
+    new: &[Option<BrepSurface>],
+    collapsed: &[FaceIx],
+    motion: Option<&Transform>,
+) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
     if let Some(index) = brep
         .edges
         .iter()
@@ -423,70 +466,71 @@ pub(crate) fn substitute(
     let extents = changes.iter().map(|c| carrier::surface_extent(&c.new));
     let scale = extents.fold(model_scale(brep), f64::max);
     let hint = Hint(motion.copied());
-    let users = edge_users(brep);
-
-    let mut curves = Vec::with_capacity(brep.edges.len());
-    for (index, edge) in brep.edges.iter().enumerate() {
-        let old = brep.curves[edge.curve.0];
-        let [a, b] = users[index];
-        if !changes[a.0].changed && !changes[b.0].changed {
-            curves.push(old);
-            continue;
-        }
-        curves.push(edge_curve(
-            EdgeIx(index),
-            brep,
-            edge,
-            [(a, &changes[a.0]), (b, &changes[b.0])],
-            &hint,
-            scale,
-        )?);
-    }
-
-    let solving = vertex::Solving {
-        brep,
-        users: &users,
-        changes: &changes,
-        curves: &curves,
-        hint: &hint,
-        scale,
-    };
-    let vertices = vertex::vertices(&solving)?;
-    let mut edges = Vec::with_capacity(brep.edges.len());
-    for (index, edge) in brep.edges.iter().enumerate() {
-        edges.push(BrepEdge {
-            curve: CurveIx(index),
-            span: vertex::span(&solving, index, edge, &vertices)?,
-            sources: edge.sources.clone(),
-        });
-    }
-    let faces = brep
-        .faces
-        .iter()
-        .enumerate()
-        .map(|(index, face)| BrepFace {
-            surface: SurfaceIx(index),
-            sense: face.sense,
-            loops: face.loops.clone(),
-            sources: face.sources.clone(),
+    let settled = vanish::settle(brep, &changes, collapsed, &hint, scale)?;
+    let first = settled.first.clone();
+    let mut live = 0;
+    let track = settled.weave.faces.iter().map(|&kept| {
+        live += usize::from(kept);
+        kept.then(|| FaceIx(live - 1))
+    });
+    let track = track.collect();
+    let out = assemble(brep, &changes, &settled, scale);
+    out.map(|out| (out, track))
+        .map_err(|refusal| match (first, refusal) {
+            // A gate that fails after faces vanished says that what is left is
+            // no solid: the vanishing itself is what is refused.
+            (Some(first), refusal)
+                if !matches!(refusal, ResurfaceError::AmbiguousGeometry { .. }) =>
+            {
+                first
+            }
+            (_, refusal) => refusal,
         })
-        .collect();
-    let out = Brep {
-        surfaces: changes.iter().map(|c| c.new).collect(),
-        curves,
-        vertices,
-        edges,
-        faces,
-        solids: brep.solids.clone(),
-    };
+}
+
+/// Whether the loops of every planar face are disjoint and nested as a
+/// face's must be; `None` when undecided.
+pub(crate) fn nested(brep: &Brep) -> Option<bool> {
+    let every = vec![true; brep.edges.len()];
+    match embed::planar_faces(brep, &every, model_scale(brep)) {
+        Ok(()) => Some(true),
+        Err(ResurfaceError::BoundaryCrosses { .. }) => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// See [`embed::winding`].
+pub(crate) fn winding(brep: &Brep, face: FaceIx, p: Vec3) -> Option<f64> {
+    embed::winding(brep, face, p)
+}
+
+/// The solved form, once it has passed every gate.
+fn assemble(
+    source: &Brep,
+    changes: &[FaceChange],
+    settled: &vanish::Settled,
+    scale: f64,
+) -> Result<Brep, ResurfaceError> {
+    let tolerances = Tolerances::default();
+    let weave = &settled.weave;
+    let surfaces: Vec<BrepSurface> = changes.iter().map(|c| c.new).collect();
+    let out = weave
+        .finish(
+            &surfaces,
+            &settled.curves,
+            &settled.spans,
+            &settled.vertices,
+        )
+        .map_err(|_| ResurfaceError::VolumeNotPositive)?;
     apex_clear(&out, scale)?;
     check_brep(&out, tolerances).map_err(ResurfaceError::InvalidResult)?;
     orientation(&out, scale)?;
-    let solved: Vec<bool> = users
-        .iter()
-        .zip(brep.edges.iter().zip(&out.edges))
-        .map(|([a, b], (old, new))| {
-            changes[a.0].changed || changes[b.0].changed || old.span != new.span
+    let solved: Vec<bool> = (0..source.edges.len())
+        .filter(|&e| weave.edges[e])
+        .map(|e| {
+            weave.edge_touched[e]
+                || settled.users[e].iter().any(|f| changes[f.0].changed)
+                || source.edges[e].span != settled.spans[e]
         })
         .collect();
     embed::planar_faces(&out, &solved, scale)?;
@@ -536,9 +580,7 @@ fn edge_curve(
         let closed = matches!(change.new, BrepSurface::Sphere(_) | BrepSurface::Torus(_));
         if change.changed && closed {
             let before = hint.vector(outward(change, old_point)?);
-            let after = distance(&change.new, near)
-                .map(|(_, n)| n * change.sign)
-                .ok_or_else(|| ambiguous("face normal on a carrier axis", near))?;
+            let after = outward_new(change, near)?;
             if before.dot(after) < ANGLE_DISTINCT {
                 return Err(ResurfaceError::FacesOtherWay { face });
             }

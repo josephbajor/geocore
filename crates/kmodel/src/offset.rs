@@ -1,8 +1,9 @@
 //! Face offsets and shelling over the neutral [`Brep`] form.
 //!
 //! [`offset_faces`] moves chosen faces along their outward normals by signed
-//! distances and keeps the topology: every face keeps its loops and every
-//! edge and vertex its incidences, while the geometry is recomputed.
+//! distances and recomputes the geometry around them. Faces and edges the
+//! move uses up (a blend thinner than the wall, a closed hole, a step moved
+//! flush) are taken out and their neighbours joined.
 //!
 //! * **Faces.** A plane shifts along its normal; a cylinder's or sphere's
 //!   radius and a torus's tube radius change by the natural-normal
@@ -22,28 +23,23 @@
 //! kept face moved inward by the wall thickness and every open face moved
 //! outward by it, so that the cavity breaks through the open faces; the
 //! result is the general Boolean difference of the solid and the inner
-//! solid. [`shell_outward`] adds the walls outside instead.
+//! solid. [`shell_outward`] adds the walls outside instead. Where the
+//! Boolean refuses, the two boundaries are sewn along the rims of the open
+//! faces, once every outer face is certified clear of every inner one it
+//! shares no edge with (see `sew` and `clear`).
 //!
 //! # Decisions and refusals
 //!
 //! Every metric decision is a guarded three-way comparison: certified zero
 //! within `EPS_ON`, certified signed beyond `EPS_OFF`, and a typed
-//! [`OffsetError::AmbiguousGeometry`] in the band between. Nothing invalid is returned. Refused, each with its own
-//! variant: a radius reaching zero or a torus tube its spine; an edge whose
-//! length or arc vanishes, or whose ends overtake each other; faces that no
-//! longer meet; a vertex whose faces no longer pass through one point; a
-//! meeting curve outside lines, circles and ellipses; unequal offsets
-//! across a tangent junction; a cone face reaching its apex; a face whose
-//! signed area or a solid whose volume is no longer positive; and a result
-//! that fails [`check_brep`] or [`crate::check::check_orientation`].
-//!
-//! Where several meeting curves exist, the one nearest the old edge must be
-//! certified nearer than every other. A moved vertex is the root Newton
-//! reaches from the old vertex along the most transverse edge and face, and
-//! it is then certified on every face and edge carrier around the vertex;
-//! that no other such root lies nearer is not separately certified. A wrong
-//! root shows as a reversed span (the old midpoint must stay inside every
-//! moved arc), a failed [`check_brep`], or a non-positive face area.
+//! [`OffsetError::AmbiguousGeometry`] in the band between: a wall within
+//! the band of using up a face is refused, one exactly as thick is not.
+//! Nothing invalid is returned; [`crate::resurface`] describes what is taken
+//! out, how roots are certified, and what is refused. Offsets add these
+//! refusals: a torus tube grown onto its own axis, and unequal offsets
+//! across a tangent junction. A radius reaching zero is refused only where
+//! nothing certified can close the gap, as is an edge that vanishes or
+//! reverses.
 //!
 //! # What is not detected
 //!
@@ -66,15 +62,19 @@ use crate::brep::{Brep, EdgeIx, FaceIx};
 use crate::check::check_brep;
 use crate::resurface::carrier::surface_origin;
 use crate::resurface::{
-    cone_nappe, edge_samples, edge_users, face_changes, listed, model_scale, substitute,
+    cone_nappe, edge_samples, edge_users, face_changes, listed, model_scale, substitute_tracked,
     tangent_junction,
 };
 
 mod carrier;
+mod clear;
+mod sew;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_shell;
+#[cfg(test)]
+mod tests_vanish;
 
 /// Typed refusal of a face offset or a shell: the refusals of a carrier
 /// substitution.
@@ -82,12 +82,21 @@ pub use crate::resurface::ResurfaceError as OffsetError;
 
 /// Move each listed face along its outward normal by its signed distance.
 ///
-/// Unlisted faces stay on their carriers; the topology is unchanged and
-/// the geometry of every affected edge and vertex is recomputed. Lineage
-/// is kept for faces and edges; a moved vertex has no source. See the
+/// Unlisted faces stay on their carriers; the geometry of every affected
+/// edge and vertex is recomputed, and faces and edges certified to have
+/// vanished are missing from the result. Lineage is kept for the faces and
+/// edges that remain; a moved vertex has no source. See the
 /// module documentation for the construction, the refusals and the
 /// self-intersection that is not detected.
 pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, OffsetError> {
+    offset_tracked(brep, offsets).map(|(out, _)| out)
+}
+
+/// [`offset_faces`], with the face of the result each input face became.
+fn offset_tracked(
+    brep: &Brep,
+    offsets: &[(FaceIx, f64)],
+) -> Result<(Brep, Vec<Option<FaceIx>>), OffsetError> {
     check_brep(brep, Tolerances::default()).map_err(OffsetError::InvalidInput)?;
     let distances = listed(brep, offsets)?;
     if let Some(&(_, bad)) = offsets.iter().find(|(_, d)| !d.is_finite()) {
@@ -95,6 +104,7 @@ pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, Offs
     }
     let scale = model_scale(brep);
     let mut new = vec![None; brep.faces.len()];
+    let mut collapsed = Vec::new();
     for (index, face) in brep.faces.iter().enumerate() {
         let offset = distances[index].unwrap_or(0.0);
         if offset == 0.0 {
@@ -107,6 +117,10 @@ pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, Offs
             match carrier::move_surface(&old, offset * sign, nappe, scale) {
                 carrier::Moved::Surface(surface) => surface,
                 carrier::Moved::Collapsed => {
+                    collapsed.push(FaceIx(index));
+                    continue;
+                }
+                carrier::Moved::SelfMeeting => {
                     return Err(OffsetError::SurfaceCollapses {
                         face: FaceIx(index),
                     });
@@ -131,7 +145,7 @@ pub fn offset_faces(brep: &Brep, offsets: &[(FaceIx, f64)]) -> Result<Brep, Offs
             });
         }
     }
-    substitute(brep, &new, None)
+    substitute_tracked(brep, &new, &collapsed, None)
 }
 
 /// Validated shell inputs: the per-face open flags.
@@ -153,24 +167,35 @@ fn shell_faces(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Vec<bool>
     Ok(flags)
 }
 
+/// The offsets of every face that is not open, by `distance`.
+fn kept(flags: &[bool], distance: f64) -> Vec<(FaceIx, f64)> {
+    let faces = flags.iter().enumerate().filter(|&(_, &open)| !open);
+    faces.map(|(index, _)| (FaceIx(index), distance)).collect()
+}
+
 /// Hollow a solid, leaving walls of `thickness` inside its boundary and
 /// removing the `open` faces; with no open face the cavity is closed.
 ///
 /// The inner solid is [`offset_faces`] with every kept face moved inward
-/// by `thickness` and every open face outward by it; the result is the
-/// general Boolean difference of `brep` and the inner solid.
+/// by `thickness` and every open face outward by it, and the wall is the
+/// general Boolean difference of `brep` and the inner solid. Where the
+/// engine refuses, because carriers of the two sides meet in curves it does
+/// not represent although the faces keep the wall's distance, the wall is
+/// sewn along the open faces instead, if the two sides are certified clear
+/// of each other.
 pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, OffsetError> {
     let flags = shell_faces(brep, open, thickness)?;
-    let offsets: Vec<(FaceIx, f64)> = flags
-        .iter()
-        .enumerate()
-        .map(|(index, &is_open)| {
-            let distance = if is_open { thickness } else { -thickness };
-            (FaceIx(index), distance)
-        })
-        .collect();
+    let mut offsets = kept(&flags, -thickness);
+    let sides = offsets.clone();
+    offsets.extend(open.iter().map(|&face| (face, thickness)));
     let inner = offset_faces(brep, &offsets)?;
-    boolean(brep, &inner, BoolOp::Subtract).map_err(OffsetError::Boolean)
+    boolean(brep, &inner, BoolOp::Subtract).or_else(|refusal| {
+        let sewn = offset_tracked(brep, &sides).ok().and_then(|(inner, to)| {
+            let lids: Option<Vec<_>> = open.iter().map(|&f| Some((f, to[f.0]?))).collect();
+            sew::sew(brep, &inner, &lids?)
+        });
+        sewn.ok_or(OffsetError::Boolean(refusal))
+    })
 }
 
 /// Hollow-wall a solid outward: walls of `thickness` outside its boundary,
@@ -178,17 +203,16 @@ pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, Offse
 ///
 /// The outer solid is [`offset_faces`] with every kept face moved outward
 /// by `thickness`; the subtracted solid is `brep` with every open face
-/// moved outward by it, so the cavity breaks through the open faces.
+/// moved outward by it, so the cavity breaks through the open faces. Where
+/// the engine refuses, the wall is sewn as in [`shell`].
 pub fn shell_outward(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, OffsetError> {
     let flags = shell_faces(brep, open, thickness)?;
-    let grow: Vec<(FaceIx, f64)> = flags
-        .iter()
-        .enumerate()
-        .filter(|&(_, &is_open)| !is_open)
-        .map(|(index, _)| (FaceIx(index), thickness))
-        .collect();
     let breach: Vec<(FaceIx, f64)> = open.iter().map(|&face| (face, thickness)).collect();
-    let outer = offset_faces(brep, &grow)?;
+    let (outer, to) = offset_tracked(brep, &kept(&flags, thickness))?;
     let inner = offset_faces(brep, &breach)?;
-    boolean(&outer, &inner, BoolOp::Subtract).map_err(OffsetError::Boolean)
+    boolean(&outer, &inner, BoolOp::Subtract).or_else(|refusal| {
+        let lids: Option<Vec<_>> = open.iter().map(|&f| Some((to[f.0]?, f))).collect();
+        lids.and_then(|lids| sew::sew(&outer, brep, &lids))
+            .ok_or(OffsetError::Boolean(refusal))
+    })
 }

@@ -3,8 +3,9 @@
 //! The source body is read into the neutral boundary form, its faces are
 //! moved ([`kmodel::offset::offset_faces`]) or the solid is hollowed
 //! ([`kmodel::offset::shell`], which subtracts an offset inner solid with
-//! the general Boolean engine), and the result is lowered and committed as
-//! a new body; the source stays live. Facade faces are matched to neutral
+//! the general Boolean engine, or sews the wall where that engine refuses),
+//! and the result is lowered and committed as a new body; the source stays
+//! live. Faces and edges the move uses up are missing from the result. Facade faces are matched to neutral
 //! faces through the lineage extraction records. Full reports of the
 //! result are returned as evidence and may be indeterminate; when a Full
 //! proof exhausts the work budget the result rests on its Fast check.
@@ -395,10 +396,11 @@ impl PartEdit<'_> {
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        AnalyticSurface, BlockRequest, CheckBodyRequest, CheckLevel, CheckOutcome, Error,
-        ExportStepRequest, Frame, ImportStepRequest, Kernel, MeasureBodyRequest, PartId,
-        PlanarRegion, Point2, RevolveExtent, RevolveRegionRequest, Sense, Session, SphereRequest,
-        Vec3,
+        AnalyticSurface, BlendEdgesRequest, BlendOutcome, BlockRequest, BooleanBodiesRequest,
+        BooleanOperation, BooleanOutcome, CheckBodyRequest, CheckLevel, CheckOutcome,
+        CylinderRequest, EdgeBlendShape, Error, ExportStepRequest, Frame, ImportStepRequest,
+        Kernel, MeasureBodyRequest, PartId, PlanarRegion, Point2, RevolveExtent,
+        RevolveRegionRequest, Sense, Session, SphereRequest, Vec3,
     };
 
     pub(crate) const PI: f64 = core::f64::consts::PI;
@@ -635,6 +637,164 @@ pub(crate) mod tests {
                 .shell_body(ShellBodyRequest::new(foreign, Vec::new(), t))
                 .unwrap_err();
             assert!(matches!(error, Error::WrongPart { .. }));
+        }
+    }
+
+    fn block(session: &mut Session, part: &PartId, frame: Frame, size: [f64; 3]) -> BodyId {
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .create_block(BlockRequest::new(frame, size))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body()
+    }
+
+    /// A block centred on `frame` with its uprights, or all edges, blended.
+    fn blended(
+        session: &mut Session,
+        part: &PartId,
+        (frame, size): (Frame, [f64; 3]),
+        all: bool,
+        shape: EdgeBlendShape,
+    ) -> BodyId {
+        let block = block(session, part, frame, size);
+        let view = session.part(part.clone()).unwrap();
+        let body = view.body(block.clone()).unwrap();
+        let mut edges: Vec<_> = body.edges().unwrap().collect();
+        edges.retain(|edge| {
+            let ends = view.edge(edge.clone()).unwrap().vertices();
+            let [a, b] = ends.map(|v| {
+                let at = view.vertex(v.unwrap()).unwrap().position().unwrap();
+                frame.to_local(at).z
+            });
+            all || (a - b).abs() > 1.0
+        });
+        let outcome = session
+            .edit_part(part.clone())
+            .unwrap()
+            .blend_edges(BlendEdgesRequest::new(block, edges, shape))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        match outcome {
+            BlendOutcome::Created(made) => made.body().clone(),
+            BlendOutcome::Refused(refusal) => panic!("{refusal:?}"),
+        }
+    }
+
+    /// Closed shells of a box with every edge rounded, thinner than, equal
+    /// to and thicker than the rounding.
+    #[test]
+    fn rounded_box_shells_through_the_facade() {
+        let (size, b) = ([4.0, 3.0, 2.0], 0.3);
+        // Volume and area of a box with every edge rounded by `r`.
+        let ball = |size: [f64; 3], r: f64| {
+            let [x, y, z] = size.map(|e| e - 2.0 * r);
+            let faces = 2.0 * (x * y + y * z + z * x);
+            let volume = x * y * z + faces * r + PI * r * r * (x + y + z);
+            let area = faces + 2.0 * PI * r * (x + y + z) + 4.0 * PI * r * r;
+            (volume + 4.0 / 3.0 * PI * r * r * r, area)
+        };
+        for (frame, walls) in frames().into_iter().zip([[0.2, b], [b, 0.5]]) {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let shape = EdgeBlendShape::Fillet { radius: b };
+            let rounded = blended(&mut session, &part, (frame, size), true, shape);
+            for t in walls {
+                let request = ShellBodyRequest::new(rounded.clone(), Vec::new(), t);
+                let hollow = created(shell(&mut session, &part, request));
+                let (vo, ao) = ball(size, b);
+                let (vi, ai) = ball(size.map(|e| e - 2.0 * t), (b - t).max(0.0));
+                assert_body(&mut session, &part, &hollow, (vo - vi, ao + ai));
+            }
+        }
+    }
+
+    /// Open shells of a block with blended uprights, thinner than, equal to
+    /// and thicker than what uses the blend up.
+    #[test]
+    fn blended_uprights_shell_through_the_facade() {
+        let root2 = core::f64::consts::SQRT_2;
+        let ([l, w, h], b) = ([4.0, 3.0, 2.0], 0.3);
+        // Area and perimeter of a rectangle with blended corners.
+        let section = |l: f64, w: f64, b: f64, round: bool| {
+            let (cut, saved) = if round {
+                ((4.0 - PI) * b * b, (8.0 - 2.0 * PI) * b)
+            } else {
+                (2.0 * b * b, (8.0 - 4.0 * root2) * b)
+            };
+            (l * w - cut, 2.0 * (l + w) - saved)
+        };
+        for frame in frames() {
+            for (round, shape) in [
+                (true, EdgeBlendShape::Fillet { radius: b }),
+                (false, EdgeBlendShape::Chamfer { distance: b }),
+            ] {
+                let mut session = Kernel::new().create_session();
+                let part = session.create_part();
+                let solid = blended(&mut session, &part, (frame, [l, w, h]), false, shape);
+                let shrink = if round { 1.0 } else { 2.0 - root2 };
+                let top = facing(&session, &part, &solid, frame.z());
+                for t in [0.2, b / shrink, 0.6] {
+                    let request = ShellBodyRequest::new(solid.clone(), vec![top.clone()], t);
+                    let tray = created(shell(&mut session, &part, request));
+                    let (so, po) = section(l, w, b, round);
+                    let left = (b - shrink * t).max(0.0);
+                    let (si, pi) = section(l - 2.0 * t, w - 2.0 * t, left, round);
+                    let volume = so * h - si * (h - t);
+                    // Floor outside, walls, rim with floor inside, walls.
+                    let area = so + po * h + so + pi * (h - t);
+                    assert_body(&mut session, &part, &tray, (volume, area));
+                }
+            }
+        }
+    }
+
+    /// A through hole closes when its wall moves in by its radius.
+    #[test]
+    fn a_hole_closes_through_the_facade() {
+        let [l, w, h] = [4.0, 3.0, 2.0];
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let block = block(&mut session, &part, frame, [l, w, h]);
+            let base = frame.with_origin(frame.point_at(0.5, 0.2, -3.0));
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let drill = edit
+                .create_cylinder(CylinderRequest::new(base, 0.4, 6.0))
+                .unwrap()
+                .into_result()
+                .unwrap()
+                .body();
+            let request =
+                BooleanBodiesRequest::new(BooleanOperation::Subtract, block.clone(), drill);
+            let outcome = edit.boolean_bodies(request).unwrap().into_result().unwrap();
+            drop(edit);
+            let BooleanOutcome::Success(made) = outcome else {
+                panic!("{outcome:?}");
+            };
+            let plate = made.bodies()[0].clone();
+            let view = session.part(part.clone()).unwrap();
+            let body = view.body(plate.clone()).unwrap();
+            let mut walls: Vec<_> = body.faces().unwrap().collect();
+            walls.retain(|face| {
+                let surface = view.face(face.clone()).unwrap().surface();
+                let surface = view.surface(surface).unwrap().analytic();
+                matches!(surface, Some(AnalyticSurface::Cylinder { .. }))
+            });
+            let moves = walls.into_iter().map(|face| (face, 0.4)).collect();
+            let outcome = session
+                .edit_part(part.clone())
+                .unwrap()
+                .offset_faces(OffsetFacesRequest::new(plate, moves))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let closed = created(outcome);
+            let area = 2.0 * (l * w + w * h + h * l);
+            assert_body(&mut session, &part, &closed, (l * w * h, area));
         }
     }
 

@@ -21,6 +21,7 @@
 //! again, or crossings on faces that are not planar.
 
 use kcore::math::{atan2, sincos};
+use kgeom::surface::Plane;
 use kgeom::vec::{Vec2, Vec3};
 
 use super::carrier::{ambiguous, decide};
@@ -190,6 +191,63 @@ fn may_meet(a: &Piece, b: &Piece, scale: f64, at: Vec3) -> Result<bool, Resurfac
     })
 }
 
+/// One edge use of a planar face in its chart, seen from outside.
+fn piece(brep: &Brep, plane: &Plane, sign: f64, u: &EdgeUse, changed: bool) -> Option<Piece> {
+    let frame = plane.frame();
+    // `x`, and `y` turned over with the normal.
+    let vector = |v: Vec3| Vec2::new(v.dot(frame.x()), v.dot(frame.y()) * sign);
+    let point = |p: Vec3| vector(p - frame.origin());
+    let edge = &brep.edges[u.edge.0];
+    let curve = &brep.curves[edge.curve.0];
+    let conic = |f: &kgeom::frame::Frame, a: f64, b: f64| Flat::Conic {
+        c: point(f.origin()),
+        x: vector(f.x()) * a,
+        y: vector(f.y()) * b,
+    };
+    let flat = match curve {
+        BrepCurve::Line(l) => Flat::Line {
+            p: point(l.origin()),
+            d: vector(l.dir()),
+        },
+        BrepCurve::Circle(c) => conic(c.frame(), c.radius(), c.radius()),
+        BrepCurve::Ellipse(e) => conic(e.frame(), e.major_radius(), e.minor_radius()),
+        BrepCurve::Intersection(_) => return None,
+    };
+    let (range, vertices) = match edge.span {
+        EdgeSpan::Bounded { range, vertices } => (range, Some(vertices.map(|v| v.0))),
+        EdgeSpan::Ring => ((0.0, TAU), None),
+    };
+    Some(Piece {
+        flat,
+        range,
+        ring: vertices.is_none(),
+        forward: sense_sign(u.sense) > 0.0,
+        vertices,
+        changed,
+        exact: !matches!(curve, BrepCurve::Ellipse(_)),
+    })
+}
+
+/// How often the boundary of a planar face winds around a point of its
+/// plane, seen from outside: 1 on the face, 0 off it. `None` for other
+/// carriers and for a face with an intersection-curve edge. The point must
+/// lie clear of every edge.
+pub(super) fn winding(brep: &Brep, face: FaceIx, p: Vec3) -> Option<f64> {
+    let record = &brep.faces[face.0];
+    let BrepSurface::Plane(plane) = brep.surfaces[record.surface.0] else {
+        return None;
+    };
+    let (frame, sign) = (plane.frame(), sense_sign(record.sense));
+    let q = p - frame.origin();
+    let q = Vec2::new(q.dot(frame.x()), q.dot(frame.y()) * sign);
+    let uses = record.loops.iter().flat_map(|l| &l.uses);
+    let mut angle = 0.0;
+    for u in uses {
+        angle += piece(brep, &plane, sign, u, false)?.angle(q);
+    }
+    Some((angle / TAU).round())
+}
+
 /// Check every planar face with a re-solved edge (`changed[e]`).
 pub(super) fn planar_faces(
     brep: &Brep,
@@ -205,40 +263,9 @@ pub(super) fn planar_faces(
             continue;
         }
         let frame = plane.frame();
-        let sign = sense_sign(face.sense);
-        // Seen from outside: `x`, and `y` turned over with the normal.
-        let vector = |v: Vec3| Vec2::new(v.dot(frame.x()), v.dot(frame.y()) * sign);
-        let point = |p: Vec3| vector(p - frame.origin());
-        let piece = |u: &EdgeUse| -> Result<Piece, ResurfaceError> {
-            let edge = &brep.edges[u.edge.0];
-            let curve = &brep.curves[edge.curve.0];
-            let conic = |f: &kgeom::frame::Frame, a: f64, b: f64| Flat::Conic {
-                c: point(f.origin()),
-                x: vector(f.x()) * a,
-                y: vector(f.y()) * b,
-            };
-            let flat = match curve {
-                BrepCurve::Line(l) => Flat::Line {
-                    p: point(l.origin()),
-                    d: vector(l.dir()),
-                },
-                BrepCurve::Circle(c) => conic(c.frame(), c.radius(), c.radius()),
-                BrepCurve::Ellipse(e) => conic(e.frame(), e.major_radius(), e.minor_radius()),
-                BrepCurve::Intersection(_) => return Err(not_resolved(u.edge)),
-            };
-            let (range, vertices) = match edge.span {
-                EdgeSpan::Bounded { range, vertices } => (range, Some(vertices.map(|v| v.0))),
-                EdgeSpan::Ring => ((0.0, TAU), None),
-            };
-            Ok(Piece {
-                flat,
-                range,
-                ring: vertices.is_none(),
-                forward: sense_sign(u.sense) > 0.0,
-                vertices,
-                changed: changed[u.edge.0],
-                exact: !matches!(curve, BrepCurve::Ellipse(_)),
-            })
+        let piece = |u: &EdgeUse| {
+            piece(brep, &plane, sense_sign(face.sense), u, changed[u.edge.0])
+                .ok_or_else(|| not_resolved(u.edge))
         };
         let loops: Vec<Vec<Piece>> = face
             .loops

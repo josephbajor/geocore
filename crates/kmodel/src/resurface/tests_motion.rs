@@ -216,10 +216,12 @@ fn lowered_floors_and_step_walls_follow_or_refuse() {
         let shift = |x: f64| Transform::translation(dir(&frame, x, 0.0, 0.0)).unwrap();
         let out = moved(&step, &[riser], &shift(-1.5));
         assert_result(&step, &out, 9.5, 19.0 + 14.0, "longer step");
-        assert!(matches!(
-            move_faces(&step, &[riser], &shift(-2.0)),
-            Err(ResurfaceError::EdgeCollapses { .. })
-        ));
+        // The riser flush with the wall below it: the tread is gone and the
+        // two are one face.
+        let flush = moved(&step, &[riser], &shift(-2.0));
+        assert_eq!((flush.faces.len(), flush.edges.len()), (6, 12));
+        close(measure::volume(&flush).unwrap(), 10.0, "filled step");
+        close(measure::area(&flush).unwrap(), 34.0, "filled step area");
         assert!(matches!(
             move_faces(&step, &[riser], &shift(-2.5)),
             Err(ResurfaceError::EdgeReverses { .. })
@@ -442,8 +444,7 @@ fn loops_that_leave_their_planar_face_are_refused() {
             ccw: true,
         };
         let section = 4.5 * PI + 10.0 * atan2(3.0, 1.0) - 3.0 - 0.25 * PI;
-        // The hole starts off the chord: the profile builder refuses it on
-        // the chord (see the test below).
+        // The hole starts off the chord and is moved onto it.
         let disc = |y: f64| Profile {
             outer: vec![arc(-3.0, 0.0), arc(3.0, 1.0)],
             holes: vec![vec![ProfileSegment::Circle {

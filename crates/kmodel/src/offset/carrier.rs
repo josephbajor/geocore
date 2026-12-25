@@ -11,8 +11,11 @@ use crate::resurface::carrier::decide;
 pub(super) enum Moved {
     /// The moved surface.
     Surface(BrepSurface),
-    /// A radius reached zero, or a torus tube its spine.
+    /// The surface shrank onto its spine: a radius (of a torus, the
+    /// tube's) is certified not positive.
     Collapsed,
+    /// The surface would meet itself: a torus tube reached its axis.
+    SelfMeeting,
     /// The decision fell in the guard band.
     Ambiguous,
 }
@@ -59,7 +62,7 @@ pub(super) fn move_surface(surface: &BrepSurface, delta: f64, nappe: f64, scale:
             };
             match positive(torus.major_radius() - r, scale) {
                 Some(true) => {}
-                Some(false) => return Moved::Collapsed,
+                Some(false) => return Moved::SelfMeeting,
                 None => return Moved::Ambiguous,
             }
             Torus::new(*torus.frame(), torus.major_radius(), r).map(BrepSurface::Torus)
@@ -77,6 +80,6 @@ pub(super) fn move_surface(surface: &BrepSurface, delta: f64, nappe: f64, scale:
     };
     match made {
         Ok(surface) => Moved::Surface(surface),
-        Err(_) => Moved::Collapsed,
+        Err(_) => Moved::SelfMeeting,
     }
 }

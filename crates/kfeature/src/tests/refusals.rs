@@ -1,37 +1,15 @@
-//! Engine refusals of whole-body features on parts that have a closed
-//! form, each pinned with the value it must flip to.
+//! Whole-body features on parts with a closed form that the engine once
+//! refused: each now builds and is held to its closed-form value.
 
 use super::blends::{block_face, fillet};
 use super::sketcher::Sketcher;
 use super::{assert_volume, e, e3};
-use crate::failure::ShellReason;
 use crate::{
-    BlockSide, BodyRef, CombineMode, Document, EdgeRef, FeatureFailure, FeatureId, FeatureKind,
-    FeatureStatus, PathSegment, Placement, Profile, ProfileSelection, ShellSide, SketchProfile,
+    BlockSide, BodyRef, CombineMode, Document, EdgeRef, FeatureId, FeatureKind, PathSegment,
+    Placement, Profile, ProfileSelection, ShellSide, SketchProfile,
 };
 
 const PI: f64 = core::f64::consts::PI;
-
-/// `feature` is refused today for an `expected` failure; once it builds,
-/// its volume must be `flip` and this pin becomes a passing test.
-fn pinned(
-    doc: &Document,
-    feature: FeatureId,
-    expected: impl Fn(&FeatureFailure) -> bool,
-    flip: f64,
-) {
-    let model = doc.regenerate();
-    match model.status(feature) {
-        Some(FeatureStatus::Failed(failure)) => {
-            assert!(expected(failure), "unexpected failure {failure:?}");
-        }
-        Some(FeatureStatus::Ok) => {
-            assert_volume(&model, BodyRef::first(feature), flip);
-            panic!("pinned refusal now builds and matches its flip value {flip}: unpin it");
-        }
-        other => panic!("{other:?}"),
-    }
-}
 
 /// Block `4 x 3 x 2` with its upright edges, and optionally its bottom
 /// edges, filleted with radius `r`, then shelled by `t` through the top.
@@ -68,46 +46,37 @@ fn shelled(r: &str, t: &str, bottom: bool) -> (Document, FeatureId) {
     (doc, shell)
 }
 
-fn shell_reason(failure: &FeatureFailure) -> Option<ShellReason> {
-    match failure {
-        FeatureFailure::ShellRefused { reason, .. } => Some(*reason),
-        _ => None,
-    }
-}
-
 /// A wall as thick as the corner fillet, or thicker, has a sharp-cornered
-/// cavity; the shell refuses instead of dropping the collapsed fillet.
+/// cavity: the collapsed inner fillets vanish and their neighbours join.
 /// Outer `(LW - (4 - pi) r^2) H`, cavity `(L - 2t)(W - 2t)(H - t)`.
 #[test]
-fn shell_at_least_as_thick_as_a_fillet_is_pinned() {
+fn a_shell_at_least_as_thick_as_a_fillet_has_a_sharp_cavity() {
     for (r, t) in [(0.5, 0.5), (0.25, 0.5)] {
         let (doc, shell) = shelled(&format!("{r}"), &format!("{t}"), false);
         let outer = (12.0 - (4.0 - PI) * r * r) * 2.0;
         let cavity = (4.0 - 2.0 * t) * (3.0 - 2.0 * t) * (2.0 - t);
-        pinned(
-            &doc,
-            shell,
-            |f| shell_reason(f) == Some(ShellReason::SurfaceCollapses),
-            outer - cavity,
-        );
+        let model = doc.regenerate();
+        assert!(model.is_clean(), "{:?}", model.records());
+        assert_volume(&model, BodyRef::first(shell), outer - cavity);
     }
 }
 
-/// Uprights and bottom edges filleted meet in sphere corners; the shell of
-/// that body is refused as ambiguous at a corner. A box rounded so has
+/// Uprights and bottom edges filleted meet in sphere corners, and the
+/// shell keeps them. A box rounded so has
 /// `LWH - (1 - pi/4) r^2 (2(L - 2r) + 2(W - 2r) + 4(H - r))
 /// - 4 (1 - pi/6) r^3`; the cavity is the same shape by `t` smaller.
 #[test]
-fn shell_with_sphere_corners_is_pinned() {
+fn a_shell_of_a_body_with_sphere_corners() {
     let (doc, shell) = shelled("0.5", "0.2", true);
     let rounded = |l: f64, w: f64, h: f64, r: f64| {
         let runs = 2.0 * (l - 2.0 * r) + 2.0 * (w - 2.0 * r) + 4.0 * (h - r);
         l * w * h - (1.0 - PI / 4.0) * r * r * runs - 4.0 * (1.0 - PI / 6.0) * r * r * r
     };
-    pinned(
-        &doc,
-        shell,
-        |f| shell_reason(f) == Some(ShellReason::AmbiguousGeometry),
+    let model = doc.regenerate();
+    assert!(model.is_clean(), "{:?}", model.records());
+    assert_volume(
+        &model,
+        BodyRef::first(shell),
         rounded(4.0, 3.0, 2.0, 0.5) - rounded(3.6, 2.6, 1.8, 0.3),
     );
 }

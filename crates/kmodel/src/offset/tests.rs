@@ -179,11 +179,13 @@ fn hole_is_resized_by_offsetting_its_cylinder() {
             );
             assert_eq!(moved.faces.len(), 7);
         }
-        // Offsetting by the radius closes the hole.
-        assert_eq!(
-            offset_faces(&plate, &[(hole, r)]),
-            Err(OffsetError::SurfaceCollapses { face: hole })
-        );
+        // Offsetting by the radius or more closes the hole.
+        for offset in [r, r + 1e-6, 1.7 * r] {
+            let closed = offset_faces(&plate, &[(hole, offset)]).unwrap();
+            let area = 2.0 * w * d + 2.0 * (w + d) * h;
+            assert_measures(&closed, w * d * h, area, "closed hole");
+            assert_eq!((closed.faces.len(), closed.edges.len()), (6, 12));
+        }
     }
 }
 
@@ -270,12 +272,15 @@ fn rounded_and_reentrant_prisms_offset_like_resized_profiles() {
             offset_faces(&prism, &[(fillet, 0.25)]),
             Err(OffsetError::UnequalTangentOffsets { .. })
         ));
-        // Shrinking past the corner radius collapses the fillets.
-        let shrink: Vec<(FaceIx, f64)> = sides.iter().map(|&(f, _)| (f, -0.5)).collect();
-        assert!(matches!(
-            offset_faces(&prism, &shrink),
-            Err(OffsetError::SurfaceCollapses { .. })
-        ));
+        // Shrinking by the corner radius or more leaves sharp corners.
+        for t in [0.5, 0.7] {
+            let shrink: Vec<(FaceIx, f64)> = sides.iter().map(|&(f, _)| (f, -t)).collect();
+            let sharp = offset_faces(&prism, &shrink).unwrap();
+            let (w, d) = (6.0 - 2.0 * t, 4.0 - 2.0 * t);
+            let area = 2.0 * w * d + 2.0 * (w + d) * h;
+            assert_measures(&sharp, w * d * h, area, "sharp prism");
+            assert_eq!((sharp.faces.len(), sharp.edges.len()), (6, 12));
+        }
 
         // A re-entrant corner: the L's two inner faces pushed into the
         // material equal the L built with thinner legs.
@@ -387,11 +392,12 @@ fn collapsing_and_invalid_offsets_are_refused() {
         })
         .collect();
     assert_eq!(walls.len(), 4);
-    let closing: Vec<(FaceIx, f64)> = walls.iter().map(|&f| (f, 1.25)).collect();
-    assert!(matches!(
-        offset_faces(&plate, &closing),
-        Err(OffsetError::EdgeReverses { .. })
-    ));
+    for offset in [1.0, 1.25] {
+        let closing: Vec<(FaceIx, f64)> = walls.iter().map(|&f| (f, offset)).collect();
+        let closed = offset_faces(&plate, &closing).unwrap();
+        assert_measures(&closed, 16.0, 48.0, "closed square hole");
+        assert_eq!((closed.faces.len(), closed.edges.len()), (6, 12));
+    }
     let narrowed: Vec<(FaceIx, f64)> = walls.iter().map(|&f| (f, 0.5)).collect();
     let narrowed = offset_faces(&plate, &narrowed).unwrap();
     assert_measures(

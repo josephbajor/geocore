@@ -9,9 +9,9 @@ use crate::transform::{Transform, transform};
 
 /// Move the carriers of the listed faces by one rigid motion.
 ///
-/// Translating a boss, a hole or a pocket floor along a plate, or rotating
-/// a slot, keeps the topology: every edge and vertex next to a moved face
-/// is solved again from the moved carriers, guided by the motion (the image
+/// A boss, a hole or a pocket floor is translated along a plate, or a slot
+/// is rotated: every edge and vertex next to a moved face is solved again
+/// from the moved carriers, guided by the motion (the image
 /// of the old edge picks among candidate curves). Only rigid motions are
 /// accepted ([`ResurfaceError::NotRigid`]); the refusals of
 /// [`super::resurface`] apply.
@@ -35,7 +35,7 @@ pub fn move_faces(
         .zip(&marked)
         .map(|(face, mark)| mark.map(|()| image.surfaces[face.surface.0]))
         .collect();
-    substitute(brep, &new, Some(motion))
+    substitute(brep, &new, &[], Some(motion))
 }
 
 /// Replace one face's carrier by `surface`, of the same or another class,

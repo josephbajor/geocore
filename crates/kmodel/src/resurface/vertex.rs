@@ -2,19 +2,27 @@
 //!
 //! A moved vertex is the meeting point of its edges. Of the incident edges
 //! and the faces around the vertex not containing that edge, the pair whose
-//! old tangent and normal are the most transverse is intersected (Newton
-//! along the new edge carrier from the old vertex), and the point is then
-//! required to lie on every face around the vertex and every incident edge
-//! carrier. A vertex whose faces no longer pass through one point (four
-//! planes that stop being concurrent) is refused.
+//! old tangent and normal are the most transverse is intersected, at the
+//! crossing certified to continue the old vertex (see [`super::roots`]);
+//! where every face is tangent to every edge (a ball's patch running out
+//! into fillets) two edges crossing each other are taken instead. The point
+//! is then required to lie on every face around the vertex and every
+//! incident edge carrier. A vertex whose faces no longer pass through one
+//! point (four planes that stop being concurrent) is refused.
 
+use kgeom::frame::Frame;
+use kgeom::surface::Plane;
 use kgeom::vec::Vec3;
 
 use super::carrier::{
     ambiguous, curve_distance, curve_eval, curve_radius, decide, distance, project,
 };
+use super::roots::continuation;
+use super::weave::Weave;
 use super::{FaceChange, Hint, ResurfaceError, not_resolved};
-use crate::brep::{Brep, BrepCurve, BrepEdge, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx};
+use crate::brep::{
+    BrepCurve, BrepEdge, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx,
+};
 use crate::numeric::{ANGLE_DISTINCT, Side};
 
 const TAU: f64 = core::f64::consts::TAU;
@@ -25,38 +33,14 @@ pub(super) fn turn(a: f64) -> f64 {
     if (0.0..TAU).contains(&r) { r } else { 0.0 }
 }
 
-/// Newton on the signed distance to `surface` along `curve`, from the
-/// parameter nearest `start`.
-fn curve_surface_root(
-    curve: &BrepCurve,
-    surface: &crate::brep::BrepSurface,
-    start: Vec3,
-    scale: f64,
-) -> Option<Vec3> {
-    let mut t = project(curve, start);
-    let radius = curve_radius(curve);
-    for _ in 0..64 {
-        let (p, d) = curve_eval(curve, t);
-        let (f, n) = distance(surface, p)?;
-        let slope = n.dot(d);
-        if slope == 0.0 || !slope.is_finite() || !f.is_finite() {
-            return None;
-        }
-        let step = f / slope;
-        t -= step;
-        if (step * radius).abs() <= 1e-16 * scale {
-            break;
-        }
-    }
-    Some(curve_eval(curve, t).0)
-}
-
 /// Inputs shared by the vertex and span passes.
 pub(super) struct Solving<'a> {
-    pub(super) brep: &'a Brep,
+    /// Current topology over source geometry.
+    pub(super) weave: &'a Weave,
     pub(super) users: &'a [[FaceIx; 2]],
     pub(super) changes: &'a [FaceChange],
-    pub(super) curves: &'a [BrepCurve],
+    /// The new curve of every live edge that has one.
+    pub(super) curves: &'a [Option<BrepCurve>],
     pub(super) hint: &'a Hint,
     pub(super) scale: f64,
 }
@@ -70,36 +54,68 @@ fn on(deviation: f64, scale: f64, at: Vec3, miss: ResurfaceError) -> Result<(), 
     }
 }
 
-/// Every vertex after the substitution.
-pub(super) fn vertices(m: &Solving<'_>) -> Result<Vec<BrepVertex>, ResurfaceError> {
-    let mut incident: Vec<Vec<(EdgeIx, f64)>> = vec![Vec::new(); m.brep.vertices.len()];
-    for (index, edge) in m.brep.edges.iter().enumerate() {
+/// Every vertex after the substitution: `None` where no live edge ends or
+/// an incident edge has no curve, and the refusal of each other vertex that
+/// cannot be placed. Undecided geometry refuses at once.
+pub(super) fn vertices(
+    m: &Solving<'_>,
+) -> Result<Vec<Option<Result<BrepVertex, ResurfaceError>>>, ResurfaceError> {
+    let brep = &m.weave.brep;
+    let mut incident: Vec<Vec<(EdgeIx, f64)>> = vec![Vec::new(); brep.vertices.len()];
+    for (index, edge) in brep.edges.iter().enumerate() {
         if let EdgeSpan::Bounded {
             range,
             vertices: [start, end],
         } = edge.span
+            && m.weave.edges[index]
         {
             incident[start.0].push((EdgeIx(index), range.0));
             incident[end.0].push((EdgeIx(index), range.1));
         }
     }
-    let mut out = Vec::with_capacity(m.brep.vertices.len());
-    for (index, vertex) in m.brep.vertices.iter().enumerate() {
+    let mut out = Vec::with_capacity(brep.vertices.len());
+    for (index, vertex) in brep.vertices.iter().enumerate() {
         let edges = &incident[index];
         let mut faces: Vec<FaceIx> = edges.iter().flat_map(|(e, _)| m.users[e.0]).collect();
         faces.sort();
         faces.dedup();
-        if faces.iter().all(|f| !m.changes[f.0].changed) {
-            out.push(vertex.clone());
+        let touched = m.weave.vertex_touched[index];
+        if !touched && faces.iter().all(|f| !m.changes[f.0].changed) {
+            out.push(Some(Ok(vertex.clone())));
             continue;
         }
-        let point = solve(m, VertexIx(index), vertex.point, edges, &faces)?;
-        out.push(BrepVertex {
+        if edges.is_empty() || edges.iter().any(|(e, _)| m.curves[e.0].is_none()) {
+            out.push(None);
+            continue;
+        }
+        let solved = solve(m, VertexIx(index), vertex.point, edges, &faces, touched);
+        if let Err(refusal @ ResurfaceError::AmbiguousGeometry { .. }) = solved {
+            return Err(refusal);
+        }
+        out.push(Some(solved.map(|point| BrepVertex {
             point,
             source: None,
-        });
+        })));
     }
     Ok(out)
+}
+
+/// A curve and a surface whose crossing places a vertex.
+struct Crossing {
+    /// How transverse the two are (the cosine of tangent and normal).
+    weight: f64,
+    edge: EdgeIx,
+    surface: BrepSurface,
+    /// Which way the edge curve passed the surface at the old vertex, when
+    /// the vertex had the same faces there.
+    way: Option<f64>,
+}
+
+/// Keep the more transverse of two crossings, the earlier on a tie.
+fn offer(best: &mut Option<Crossing>, crossing: Crossing) {
+    if best.as_ref().is_none_or(|b| crossing.weight > b.weight) {
+        *best = Some(crossing);
+    }
 }
 
 fn solve(
@@ -108,57 +124,154 @@ fn solve(
     old: Vec3,
     edges: &[(EdgeIx, f64)],
     faces: &[FaceIx],
+    touched: bool,
 ) -> Result<Vec3, ResurfaceError> {
     let unresolved = ResurfaceError::VertexUnresolved { vertex };
-    let mut best: Option<(f64, EdgeIx, FaceIx)> = None;
+    let start = m.hint.point(old);
+    let new_curve = |edge: EdgeIx| m.curves[edge.0].ok_or_else(|| unresolved.clone());
+    // Tangent of an edge at the vertex: the old one while the vertex keeps
+    // its faces, otherwise that of the new curve near the expected place.
+    let tangent = |edge: EdgeIx, t: f64| -> Result<Option<(Vec3, Vec3)>, ResurfaceError> {
+        let (point, along) = if touched {
+            let curve = new_curve(edge)?;
+            curve_eval(&curve, project(&curve, start))
+        } else {
+            let (_, along) = curve_eval(&m.weave.brep.curves[edge.0], t);
+            (old, along)
+        };
+        Ok(along.normalized().map(|along| (point, along)))
+    };
+    let mut best: Option<Crossing> = None;
     for &(edge, t) in edges {
-        let curve = &m.brep.curves[m.brep.edges[edge.0].curve.0];
-        let Some(tangent) = curve_eval(curve, t).1.normalized() else {
+        let Some((point, along)) = tangent(edge, t)? else {
             continue;
         };
         for &face in faces {
             if m.users[edge.0].contains(&face) {
                 continue;
             }
-            let Some((_, normal)) = distance(&m.changes[face.0].old, old) else {
+            let change = &m.changes[face.0];
+            let carrier = if touched { &change.new } else { &change.old };
+            let Some((_, normal)) = distance(carrier, point) else {
                 continue;
             };
-            let weight = tangent.dot(normal).abs();
-            if best.is_none_or(|(w, _, _)| weight > w) {
-                best = Some((weight, edge, face));
+            let cosine = along.dot(normal);
+            offer(
+                &mut best,
+                Crossing {
+                    weight: cosine.abs(),
+                    edge,
+                    surface: change.new,
+                    way: (!touched).then_some(cosine),
+                },
+            );
+        }
+    }
+    let crosses = |c: &Option<Crossing>| c.as_ref().is_some_and(|c| c.weight >= ANGLE_DISTINCT);
+    if !crosses(&best) {
+        // Every face is tangent to every edge here (blends that run out
+        // into one another): two of the edges still cross, and one of them
+        // crosses a plane through the other.
+        best = None;
+        for &(edge, t) in edges {
+            for &(other, s) in edges {
+                if let (true, Some((_, along)), Some((_, across))) =
+                    (edge != other, tangent(edge, t)?, tangent(other, s)?)
+                    && let Some((old_normal, plane)) = plane_through(
+                        &m.weave.brep.curves[other.0],
+                        &new_curve(other)?,
+                        &new_curve(edge)?,
+                        (along, across),
+                        start,
+                    )
+                {
+                    let normal = if touched {
+                        plane.frame().z()
+                    } else {
+                        old_normal
+                    };
+                    let cosine = along.dot(normal);
+                    offer(
+                        &mut best,
+                        Crossing {
+                            weight: cosine.abs(),
+                            edge,
+                            surface: BrepSurface::Plane(plane),
+                            way: (!touched).then_some(cosine),
+                        },
+                    );
+                }
             }
         }
     }
-    let start = m.hint.point(old);
     let point = match best {
-        Some((weight, edge, face)) if weight >= ANGLE_DISTINCT => {
-            curve_surface_root(&m.curves[edge.0], &m.changes[face.0].new, start, m.scale)
+        Some(c) if c.weight >= ANGLE_DISTINCT => {
+            continuation(&new_curve(c.edge)?, &c.surface, start, c.way, m.scale)?
                 .ok_or_else(|| unresolved.clone())?
         }
         _ if faces.len() == 2 => {
             let Some(&(edge, _)) = edges.first() else {
                 return Err(unresolved);
             };
-            let curve = &m.curves[edge.0];
-            curve_eval(curve, project(curve, start)).0
+            let curve = new_curve(edge)?;
+            curve_eval(&curve, project(&curve, start)).0
         }
         _ => return Err(ambiguous("transversality at a moved vertex", old)),
     };
     for &face in faces {
-        let Some((d, _)) = distance(&m.changes[face.0].new, point) else {
-            return Err(ambiguous("vertex on a carrier axis", point));
+        let carrier = &m.changes[face.0].new;
+        let Some((d, _)) = distance(carrier, point) else {
+            return Err(match carrier {
+                BrepSurface::Cone(_) => ResurfaceError::ApexInFace { face },
+                _ => ambiguous("vertex on a carrier axis", point),
+            });
         };
         on(d.abs(), m.scale, point, unresolved.clone())?;
     }
     for &(edge, _) in edges {
-        on(
-            curve_distance(&m.curves[edge.0], point),
-            m.scale,
-            point,
-            unresolved.clone(),
-        )?;
+        let miss = curve_distance(&new_curve(edge)?, point);
+        on(miss, m.scale, point, unresolved.clone())?;
     }
     Ok(point)
+}
+
+/// A plane containing the curve `new` and crossed by the curve `edge`: the
+/// plane of a circle or ellipse, or the plane through a line that `edge`
+/// crosses most squarely. Also its normal on the old curve; `(along,
+/// across)` are the unit tangents of the two curves at the vertex.
+fn plane_through(
+    old: &BrepCurve,
+    new: &BrepCurve,
+    edge: &BrepCurve,
+    (along, across): (Vec3, Vec3),
+    start: Vec3,
+) -> Option<(Vec3, Plane)> {
+    let flat = |curve: &BrepCurve| match curve {
+        BrepCurve::Circle(circle) => Some(*circle.frame()),
+        BrepCurve::Ellipse(ellipse) => Some(*ellipse.frame()),
+        _ => None,
+    };
+    if let BrepCurve::Line(line) = new {
+        let square = |a: Vec3, b: Vec3| (a - b * a.dot(b)).normalized();
+        let direction = curve_eval(edge, project(edge, start)).1.normalized()?;
+        let normal = square(direction, line.dir())?;
+        let frame = Frame::from_z(line.origin(), normal).ok()?;
+        return Some((square(along, across)?, Plane::new(frame)));
+    }
+    let frame = flat(new)?;
+    let before = flat(old).map_or(frame.z(), |f| f.z());
+    Some((before, Plane::new(frame)))
+}
+
+/// What became of an edge between its new vertices.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Extent {
+    /// A span of positive length.
+    Span(EdgeSpan),
+    /// The ends are one point: certified zero length.
+    Zero,
+    /// The ends have passed each other.
+    Reversed,
 }
 
 /// The span of an edge on its new carrier between its new vertices.
@@ -166,40 +279,53 @@ pub(super) fn span(
     m: &Solving<'_>,
     index: usize,
     edge: &BrepEdge,
-    vertices: &[BrepVertex],
-) -> Result<EdgeSpan, ResurfaceError> {
+    curve: &BrepCurve,
+    vertices: &[Option<Result<BrepVertex, ResurfaceError>>],
+) -> Result<Option<Extent>, ResurfaceError> {
     let EdgeSpan::Bounded {
         range,
         vertices: [start, end],
     } = edge.span
     else {
-        return Ok(EdgeSpan::Ring);
+        return Ok(Some(Extent::Span(EdgeSpan::Ring)));
     };
-    let edge_ix = EdgeIx(index);
-    let curve = &m.curves[index];
-    let old_curve = &m.brep.curves[edge.curve.0];
+    let brep = &m.weave.brep;
+    let old_curve = &brep.curves[edge.curve.0];
+    let (Some(Ok(v0)), Some(Ok(v1))) = (&vertices[start.0], &vertices[end.0]) else {
+        return Ok(None);
+    };
+    let (p0, p1) = (v0.point, v1.point);
     if *curve == *old_curve
-        && vertices[start.0].point == m.brep.vertices[start.0].point
-        && vertices[end.0].point == m.brep.vertices[end.0].point
+        && !m.weave.edge_touched[index]
+        && p0 == brep.vertices[start.0].point
+        && p1 == brep.vertices[end.0].point
     {
-        return Ok(edge.span);
+        return Ok(Some(Extent::Span(edge.span)));
     }
-    let (p0, p1) = (vertices[start.0].point, vertices[end.0].point);
-    let length = |value: f64, at: Vec3| match decide(value, m.scale) {
-        Side::Pos => Ok(()),
-        Side::On => Err(ResurfaceError::EdgeCollapses { edge: edge_ix }),
-        Side::Neg => Err(ResurfaceError::EdgeReverses { edge: edge_ix }),
+    let sign = |value: f64, at: Vec3| match decide(value, m.scale) {
         Side::Ambiguous => Err(ambiguous("length of a moved edge", at)),
+        side => Ok(side),
     };
     let t0 = project(curve, p0);
     let t1 = project(curve, p1);
     let new_range = match curve {
-        BrepCurve::Line(_) => {
-            length(t1 - t0, p0)?;
-            (t0, t1)
-        }
+        BrepCurve::Line(_) => match sign(t1 - t0, p0)? {
+            Side::Pos => (t0, t1),
+            Side::On => return Ok(Some(Extent::Zero)),
+            _ => return Ok(Some(Extent::Reversed)),
+        },
         BrepCurve::Circle(_) | BrepCurve::Ellipse(_) => {
-            length(p0.dist(p1), p0)?;
+            if start == end || sign(p0.dist(p1), p0)? == Side::On {
+                // An arc of at most half a turn has shrunk; a longer one
+                // may as well have closed up.
+                return if range.1 - range.0 <= core::f64::consts::PI && start != end {
+                    Ok(Some(Extent::Zero))
+                } else {
+                    Err(ResurfaceError::EdgeCollapses {
+                        edge: EdgeIx(index),
+                    })
+                };
+            }
             let t0 = turn(t0);
             let sweep = turn(t1 - t0);
             // The old midpoint must stay inside the new arc: an arc whose
@@ -209,14 +335,18 @@ pub(super) fn span(
                 .point(curve_eval(old_curve, 0.5 * (range.0 + range.1)).0);
             let inside = turn(project(curve, middle) - t0);
             let radius = curve_radius(curve);
-            length((sweep - inside) * radius, middle)?;
-            length(inside * radius, middle)?;
+            for rest in [sweep - inside, inside] {
+                match sign(rest * radius, middle)? {
+                    Side::Pos => {}
+                    _ => return Ok(Some(Extent::Reversed)),
+                }
+            }
             (t0, t0 + sweep)
         }
-        BrepCurve::Intersection(_) => return Err(not_resolved(edge_ix)),
+        BrepCurve::Intersection(_) => return Err(not_resolved(EdgeIx(index))),
     };
-    Ok(EdgeSpan::Bounded {
+    Ok(Some(Extent::Span(EdgeSpan::Bounded {
         range: new_range,
         vertices: [start, end],
-    })
+    })))
 }

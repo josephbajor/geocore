@@ -159,11 +159,14 @@ fn l_rounded_and_stadium_prisms_shell_with_tangent_junctions() {
             t,
         );
         assert_measures(&tray, volume, area, "rounded prism");
-        // A wall at least the corner radius collapses the inner fillets.
-        assert!(matches!(
-            shell(&rounded_prism, &[open_top(&rounded_prism)], r),
-            Err(OffsetError::SurfaceCollapses { .. })
-        ));
+        // A wall at least the corner radius leaves the cavity sharp.
+        for t in [r, 1.5 * r] {
+            let tray = shell(&rounded_prism, &[open_top(&rounded_prism)], t).unwrap();
+            let (wi, di) = (2.0 * (a - t), 2.0 * (b - t));
+            let outer = (rounded_area(a, b, r), rounded_perimeter(a, b, r));
+            let (volume, area) = open_prism(outer, (wi * di, 2.0 * (wi + di)), h, t);
+            assert_measures(&tray, volume, area, "sharp cavity");
+        }
 
         // The hole's arcs are not internally tangent to the inner wall's
         // (1.5 - 0.8 differs from 1.0 - 0.5): the engine refuses that

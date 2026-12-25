@@ -121,5 +121,5 @@ pub fn draft_faces(
             new[index] = Some(surface);
         }
     }
-    substitute(brep, &new, None)
+    substitute(brep, &new, &[], None)
 }

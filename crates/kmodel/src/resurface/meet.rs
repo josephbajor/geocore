@@ -16,13 +16,16 @@
 //!   about the apex are circles, and every meeting point sweeps a ruling;
 //! * **meridian plane** — a plane containing a torus's axis meets it in the
 //!   two tube circles;
+//! * **pipes** — cylinders and tori of one tube radius whose spines touch
+//!   meet in a tube circle, cylinders whose axes cross in two ellipses (see
+//!   [`super::pipes`]);
 //! * **plane section** — a plane oblique to a cylinder meets it in an
 //!   ellipse, and a plane oblique to a cone not through its apex in an
 //!   ellipse when it is steeper than the rulings (`|n·z| > sin α`); the
 //!   parabola (`=`) and the hyperbola (`<`) are refused.
 //!
-//! Any other pair (skew cylinders, a plane oblique to a torus, a cylinder
-//! off a sphere's centre, …) is refused as
+//! Any other pair (cylinders with skew axes or unequal radii, a plane
+//! oblique to a torus, a cylinder off a sphere's centre, …) is refused as
 //! [`ResurfaceError::NonRepresentableMeeting`].
 //!
 //! Each meeting point in the reduced configuration is decided by a guarded
@@ -39,6 +42,7 @@ use kgeom::vec::{Vec2, Vec3};
 
 use super::ResurfaceError;
 use super::carrier::{ambiguous, curve_distance, decide, is_zero, perp};
+use super::pipes::pipes;
 use super::section::{self, Meets, Shape};
 use crate::brep::{BrepCurve, BrepSurface, EdgeIx};
 use crate::numeric::Side;
@@ -89,6 +93,9 @@ pub(super) fn candidates(
     }
     if let Some(circles) = meridian_plane(a, b, scale, at)? {
         return Ok(circles);
+    }
+    if let Some(curves) = pipes(a, b, scale, at)? {
+        return Ok(curves);
     }
     plane_section(edge, a, b, scale, at).map(|candidate| vec![candidate])
 }

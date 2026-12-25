@@ -375,16 +375,16 @@ fn undraftable_faces_and_invalid_requests_are_refused() {
                 Err(ResurfaceError::InvalidAngle(angle))
             );
         }
-        // Half the width over the height: the top closes to an edge, then
-        // reverses.
-        assert!(matches!(
-            draft_faces(&block, &sides, k, &base, kcore::math::atan(0.5)),
-            Err(ResurfaceError::EdgeCollapses { .. })
-        ));
-        assert!(matches!(
-            draft_faces(&block, &sides, k, &base, kcore::math::atan(0.6)),
-            Err(ResurfaceError::EdgeReverses { .. })
-        ));
+        // At half the width over the height the top closes to a ridge, and
+        // past it the walls meet below it: a hipped roof of slope 1/s over
+        // the 2 by 3 base, `6 z − 5 s z² + 4 s² z³ / 3` high to z = 1/s.
+        for s in [0.5, 0.6] {
+            let roof = draft_faces(&block, &sides, k, &base, kcore::math::atan(s)).unwrap();
+            let z = 1.0 / s;
+            let volume = 6.0 * z - 5.0 * s * z * z + 4.0 * s * s * z * z * z / 3.0;
+            close(measure::volume(&roof).unwrap(), volume, "hipped roof");
+            assert_eq!((roof.faces.len(), roof.edges.len()), (5, 9));
+        }
         // The pull's length and the neutral plane's side do not matter; a
         // zero angle is the identity.
         let flipped =

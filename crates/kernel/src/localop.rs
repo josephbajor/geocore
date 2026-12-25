@@ -1,5 +1,5 @@
-//! Topology-preserving local operations through the neutral modeling layer:
-//! draft, move and replace faces.
+//! Local operations through the neutral modeling layer: draft, move and
+//! replace faces. Faces and edges that vanish under one are taken out.
 //!
 //! The source body is read into the neutral boundary form, the carriers of
 //! the chosen faces are substituted ([`kmodel::resurface`]), and the result
@@ -611,8 +611,8 @@ impl PartEdit<'_> {
     /// Draft faces of a body into a new body (see
     /// [`DraftFacesRequest::new`] for the sign convention).
     ///
-    /// The topology is kept; every edge and vertex next to a drafted face
-    /// is solved again. The source body is left unchanged. Wrong-part and
+    /// Every edge and vertex next to a drafted face is solved again, and
+    /// faces and edges that vanish are missing from the result. The source body is left unchanged. Wrong-part and
     /// stale identities are errors; every other failure is a refusal value
     /// that leaves the part unchanged.
     pub fn draft_faces(
