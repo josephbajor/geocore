@@ -87,6 +87,11 @@ Pin: Boolean owner tests and `crates/kernel/tests/lifecycle/*`. Missing: exact s
 - [open] <!-- frontier-key: variant::PlanarSourceGap::TolerantEntity --> `variant::PlanarSourceGap::TolerantEntity` @ `crates/kernel/src/boolean/extract.rs`; [open] <!-- frontier-key: variant::SectionDiskArrangementError::IncompleteSectionGraph --> `variant::SectionDiskArrangementError::IncompleteSectionGraph` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`
 - [open] <!-- frontier-key: variant::SectionDiskArrangementError::UnsupportedCapBoundary --> `variant::SectionDiskArrangementError::UnsupportedCapBoundary` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`; [open] <!-- frontier-key: variant::SectionDiskArrangementError::UnsupportedCapFragment --> `variant::SectionDiskArrangementError::UnsupportedCapFragment` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`
 - [open] <!-- frontier-key: variant::SectionDiskArrangementError::UnsupportedCapSurface --> `variant::SectionDiskArrangementError::UnsupportedCapSurface` @ `crates/kernel/src/boolean/disk_face_arrangement.rs`
+- [open] <!-- frontier-key: variant::BooleanRefusal::General --> `variant::BooleanRefusal::General` @ `crates/kernel/src/boolean/mod.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::GeneralBooleanRefusal::AmbiguousGeometry --> `variant::GeneralBooleanRefusal::AmbiguousGeometry` @ `crates/kernel/src/boolean/general.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::GeneralBooleanRefusal::DegenerateSliver --> `variant::GeneralBooleanRefusal::DegenerateSliver` @ `crates/kernel/src/boolean/general.rs`; [open] <!-- frontier-key: variant::GeneralBooleanRefusal::EngineInconsistency --> `variant::GeneralBooleanRefusal::EngineInconsistency` @ `crates/kernel/src/boolean/general.rs`
+- [open] <!-- frontier-key: variant::GeneralBooleanRefusal::LoweringRejected --> `variant::GeneralBooleanRefusal::LoweringRejected` @ `crates/kernel/src/boolean/general.rs`; [open] <!-- frontier-key: variant::GeneralBooleanRefusal::NonManifoldResult --> `variant::GeneralBooleanRefusal::NonManifoldResult` @ `crates/kernel/src/boolean/general.rs`
+- [open] <!-- frontier-key: variant::GeneralBooleanRefusal::NonRepresentableIntersection --> `variant::GeneralBooleanRefusal::NonRepresentableIntersection` @ `crates/kernel/src/boolean/general.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::GeneralBooleanRefusal::OperandInvalid --> `variant::GeneralBooleanRefusal::OperandInvalid` @ `crates/kernel/src/boolean/general.rs`
+- [open] <!-- frontier-key: variant::GeneralBooleanRefusal::OperandOutsideDomain --> `variant::GeneralBooleanRefusal::OperandOutsideDomain` @ `crates/kernel/src/boolean/general.rs`; [open] <!-- frontier-key: variant::GeneralBooleanRefusal::TangentContact --> `variant::GeneralBooleanRefusal::TangentContact` @ `crates/kernel/src/boolean/general.rs`
 
 ### KFEATURE
 
@@ -180,6 +185,11 @@ Pin: evidence paths named by each ledger row. Missing: its `next_required_step`.
 - [open] <!-- frontier-key: ledger::modeling.booleans --> `ledger::modeling.booleans` @ `docs/kernel-support.tsv:33`; [open] <!-- frontier-key: ledger::modeling.copy_transform --> `ledger::modeling.copy_transform` @ `docs/kernel-support.tsv:22`
 - [open] <!-- frontier-key: ledger::modeling.sectioning --> `ledger::modeling.sectioning` @ `docs/kernel-support.tsv:32`; [open] <!-- frontier-key: ledger::tessellation.periodic_loop_vertical_separation --> `ledger::tessellation.periodic_loop_vertical_separation` @ `docs/kernel-support.tsv:2`
 - [open] <!-- frontier-key: ledger::topology.face_domains --> `ledger::topology.face_domains` @ `docs/kernel-support.tsv:16`
+
+### MEASURE
+
+Pin: `crates/kernel/src/measure.rs` owner tests. Missing: closed-form boundary integrals for carriers beyond Plane/Cylinder faces with Line/Circle edges. Dependencies: critical-path rung 6 carrier breadth.
+- [open] <!-- frontier-key: variant::BodyMeasureRefusal::OutsideDomain --> `variant::BodyMeasureRefusal::OutsideDomain` @ `crates/kernel/src/measure.rs`
 
 ### OTHER
 

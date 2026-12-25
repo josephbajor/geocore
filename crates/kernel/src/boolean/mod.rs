@@ -15,6 +15,8 @@ use crate::operation::{
 };
 use crate::{BodyId, PartEdit};
 
+pub use general::{BooleanStrategy, GeneralBooleanRefusal};
+
 #[allow(dead_code)]
 mod axial_contact_adapter;
 #[allow(dead_code)]
@@ -45,6 +47,7 @@ mod dispatch;
 mod extract;
 #[allow(dead_code)]
 mod face_arrangement;
+mod general;
 #[allow(dead_code)]
 mod mixed_boundary;
 #[allow(dead_code)]
@@ -123,6 +126,7 @@ pub struct BooleanBodiesRequest {
     left: BodyId,
     right: BodyId,
     settings: OperationSettings,
+    strategy: BooleanStrategy,
 }
 
 impl BooleanBodiesRequest {
@@ -133,6 +137,7 @@ impl BooleanBodiesRequest {
             left,
             right,
             settings: OperationSettings::default(),
+            strategy: BooleanStrategy::default(),
         }
     }
 
@@ -140,6 +145,17 @@ impl BooleanBodiesRequest {
     pub fn with_settings(mut self, settings: OperationSettings) -> Self {
         self.settings = settings;
         self
+    }
+
+    /// Choose the algorithm; the default is [`BooleanStrategy::Certified`].
+    pub fn with_strategy(mut self, strategy: BooleanStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    /// Algorithm the request runs.
+    pub const fn strategy(&self) -> BooleanStrategy {
+        self.strategy
     }
 
     /// Requested regularized CSG operation.
@@ -296,6 +312,8 @@ pub enum BooleanRefusal {
     },
     /// A deterministic work/count upper-bound calculation overflowed.
     WorkCountOverflow,
+    /// The general engine built nothing; see [`BooleanStrategy::General`].
+    General(GeneralBooleanRefusal),
 }
 
 /// Successful Boolean result with an explicit empty/created contract.
@@ -359,6 +377,9 @@ impl BooleanCreatedResult {
     }
 
     /// Full reports in the same order as [`Self::bodies`].
+    ///
+    /// Every report is valid after the certified pipelines. After the
+    /// general engine a report may be indeterminate, never faulted.
     pub fn reports(&self) -> &[BodyCheckReport] {
         &self.reports
     }
@@ -380,11 +401,15 @@ pub enum BooleanOutcome {
 }
 
 impl PartEdit<'_> {
-    /// Execute one certified body/body Boolean through a single operation scope.
+    /// Execute one body/body Boolean through a single operation scope.
     ///
     /// Wrong-part and stale operands are rejected before operation settings are
     /// validated. Source bodies remain live. Nonempty success is allocated and
-    /// Full-committed atomically; refusal returns no live candidate identity.
+    /// Full-checked atomically; refusal returns no live candidate identity.
+    /// [`BooleanBodiesRequest::with_strategy`] selects the algorithm, and
+    /// with it whether an indeterminate Full report can be committed. With
+    /// [`BooleanStrategy::CertifiedThenGeneral`] the returned outcome and its
+    /// resource report describe the attempt that produced it.
     pub fn boolean_bodies(
         &mut self,
         request: BooleanBodiesRequest,
@@ -394,7 +419,24 @@ impl PartEdit<'_> {
             left,
             right,
             settings,
+            strategy,
         } = request;
+        match strategy {
+            BooleanStrategy::Certified => {}
+            BooleanStrategy::General => {
+                return general::execute_general(self, operation, left, right, settings);
+            }
+            BooleanStrategy::CertifiedThenGeneral => {
+                let certified = self.boolean_bodies(
+                    BooleanBodiesRequest::new(operation, left.clone(), right.clone())
+                        .with_settings(settings.clone()),
+                )?;
+                if matches!(certified.result(), Ok(BooleanOutcome::Refused(_))) {
+                    return general::execute_general(self, operation, left, right, settings);
+                }
+                return Ok(certified);
+            }
+        }
         let operation = match operation {
             BooleanOperation::Unite => select::PlanarBooleanOperation::Unite,
             BooleanOperation::Intersect => select::PlanarBooleanOperation::Intersect,

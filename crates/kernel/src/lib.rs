@@ -270,6 +270,7 @@ mod id;
 mod interchange;
 mod intersection;
 mod iter;
+mod measure;
 mod operation;
 mod primitive;
 mod properties;
@@ -284,7 +285,7 @@ pub use boolean::{
     BOOLEAN_REALIZED_VERTICES, BOOLEAN_SOURCE_EXTRACTION_WORK, BooleanBodiesRequest,
     BooleanBudgetProfile, BooleanCreatedResult, BooleanOperand, BooleanOperandProofFailure,
     BooleanOperandUnsupportedReason, BooleanOperation, BooleanOutcome, BooleanRefusal,
-    BooleanResult,
+    BooleanResult, BooleanStrategy, GeneralBooleanRefusal,
 };
 pub use classify::{
     ClassifyPointInBodyRequest, ClassifyPointOnFaceRequest, POINT_CLASSIFICATION_RAYS,
@@ -324,6 +325,7 @@ pub use iter::{
     BodyIds, CurveIds, EdgeIds, FaceIds, FinIds, LoopIds, PartIds, PcurveIds, RegionIds, ShellIds,
     SurfaceIds, VertexIds,
 };
+pub use measure::{BodyMeasure, BodyMeasureOutcome, BodyMeasureRefusal, MeasureBodyRequest};
 pub use operation::{
     BlockRequest, BodyCheckReport, BodyCreated, BoundedCurve, ChangeJournal, CheckBodyRequest,
     CheckEntity, CheckFault, CheckGap, CheckReport, CopyBodyRequest, CurveContactKind,

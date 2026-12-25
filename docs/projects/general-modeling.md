@@ -173,6 +173,29 @@ Implemented slice: rung 1 engine for Plane/Cylinder × Line/Circle.
 OpenCascade differential: 313/319 succeed, 6 refuse, 0 disagree; max
 relative volume error 8.1e-15; merged face counts match on all 313.
 
+Facade: `BooleanBodiesRequest::with_strategy(BooleanStrategy::{Certified,
+General, CertifiedThenGeneral})` in `crates/kernel/src/boolean/general.rs`.
+`General` extracts both operands, runs the engine, lowers the result with
+`materialize`, and commits when Full checking finds no fault; the Full
+reports are returned and may be indeterminate. The default stays
+`Certified`. `Part::measure_body` (`crates/kernel/src/measure.rs`) gives
+closed-form volume, area, centroid, and face areas for bodies without a
+Full proof.
+
+Store-level differential (`csg_differential --strategy=...`, 319 cases,
+agreement at 1e-7 relative, 0 disagree under every strategy):
+
+| Strategy | Agree, certified | Agree, closed form | Refused |
+| --- | --- | --- | --- |
+| `certified` | 173 | 0 | 146 |
+| `general` | 218 | 73 | 28 |
+| `fallback` | 239 | 37 | 43 |
+
+`general` refusals: 22 lowering, 5 non-representable, 1 non-manifold.
+`fallback` refuses more because results of the certified planar pipeline
+keep coplanar facets; the engine merges them into faces with up to eight
+sources, which `materialize` refuses (binary lineage).
+
 ### Evidence
 
 `crates/kmodel/src/boolean/tests/`: `occt::occt_differential_ratchet`
@@ -198,4 +221,5 @@ relative volume error 8.1e-15; merged face counts match on all 313.
   (`ANGLE_TIE`, `ANGLE_DISTINCT`) are float comparisons, not intervals.
 - Lineage (`sources`) is filled but not yet exercised by tests (needs store
   handles; cover once extraction feeds the engine).
+- The facade path charges no engine work to the operation budget.
 - Facade strategy wiring through `extract`/`materialize`.

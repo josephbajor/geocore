@@ -1,0 +1,501 @@
+//! General cell-complex Boolean through the neutral modeling layer.
+//!
+//! The certified pipelines accept only configurations they can prove end to
+//! end. This path reads both operands into the neutral boundary form,
+//! combines them with the general engine, lowers the result into topology,
+//! and commits it when it is Fast valid. The Full report of every result
+//! body is returned as evidence and may be indeterminate: the engine decides
+//! with certified tolerant predicates, but the store's Full proofs do not
+//! yet cover every boundary it can produce.
+
+use kcore::operation::OperationScope;
+use kmodel::boolean::{BoolOp, BooleanError, Operand};
+use ktopo::transaction::FullCommitRequirement;
+
+use super::pipeline::validate_operand;
+use super::{
+    BooleanCreatedResult, BooleanOperand, BooleanOperation, BooleanOutcome, BooleanRefusal,
+    BooleanResult,
+};
+use crate::error::Result;
+use crate::operation::{
+    ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
+};
+use crate::session::PartEdit;
+use crate::{BodyId, Point3};
+
+/// Which algorithm a body/body Boolean runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum BooleanStrategy {
+    /// Only the proof-carrying pipelines. Every result body is Full valid;
+    /// configurations outside their coverage are refused.
+    #[default]
+    Certified,
+    /// The general cell-complex engine over planes, cylinders, lines, and
+    /// circles. Results are Fast valid; their Full reports are returned and
+    /// may be indeterminate.
+    General,
+    /// The certified pipelines first, then the general engine when they
+    /// refuse. The refusal of the general engine is reported if both refuse.
+    CertifiedThenGeneral,
+}
+
+/// Why the general engine built nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum GeneralBooleanRefusal {
+    /// An operand has a carrier or boundary form outside planes and
+    /// cylinders bounded by lines and circles.
+    OperandOutsideDomain {
+        /// Operand that could not be read.
+        operand: BooleanOperand,
+    },
+    /// An operand violates a structural rule of the neutral boundary form.
+    OperandInvalid {
+        /// Offending operand.
+        operand: BooleanOperand,
+    },
+    /// A comparison fell between the certified-same and certified-distinct
+    /// tolerances.
+    AmbiguousGeometry {
+        /// Model-space point near the ambiguity.
+        at: Point3,
+    },
+    /// The operands touch tangentially where their faces meet.
+    TangentContact {
+        /// Point on the tangency.
+        at: Point3,
+    },
+    /// Two faces meet in a curve that is neither a line nor a circle.
+    NonRepresentableIntersection {
+        /// Point near the meeting faces.
+        at: Point3,
+    },
+    /// The regularized result is not a manifold solid.
+    NonManifoldResult {
+        /// Point on the non-manifold edge or vertex.
+        at: Point3,
+    },
+    /// A result region is too thin to classify with certified clearance.
+    DegenerateSliver {
+        /// Point in or near the sliver.
+        at: Point3,
+    },
+    /// The engine detected an inconsistency in its own intermediate state.
+    EngineInconsistency,
+    /// The result boundary could not be lowered into checked topology.
+    LoweringRejected,
+}
+
+impl GeneralBooleanRefusal {
+    fn from_engine(error: BooleanError) -> Self {
+        let point = |at: [f64; 3]| Point3::new(at[0], at[1], at[2]);
+        match error {
+            BooleanError::InvalidOperand { operand, .. } => Self::OperandInvalid {
+                operand: match operand {
+                    Operand::A => BooleanOperand::Left,
+                    Operand::B => BooleanOperand::Right,
+                },
+            },
+            BooleanError::AmbiguousGeometry { at, .. } => Self::AmbiguousGeometry { at: point(at) },
+            BooleanError::TangentContact { at, .. } => Self::TangentContact { at: point(at) },
+            BooleanError::NonRepresentableIntersection { at, .. } => {
+                Self::NonRepresentableIntersection { at: point(at) }
+            }
+            BooleanError::NonManifoldResult { at, .. } => Self::NonManifoldResult { at: point(at) },
+            BooleanError::DegenerateSliver { at } => Self::DegenerateSliver { at: point(at) },
+            BooleanError::InternalInconsistency { .. } => Self::EngineInconsistency,
+        }
+    }
+}
+
+fn refused(refusal: GeneralBooleanRefusal) -> BooleanOutcome {
+    BooleanOutcome::Refused(BooleanRefusal::General(refusal))
+}
+
+/// Validate identities, open one operation scope, and run the general
+/// engine under it.
+pub(crate) fn execute_general(
+    edit: &mut PartEdit<'_>,
+    operation: BooleanOperation,
+    left: BodyId,
+    right: BodyId,
+    settings: OperationSettings,
+) -> Result<OperationOutcome<BooleanOutcome>> {
+    validate_operand(edit, &left)?;
+    validate_operand(edit, &right)?;
+
+    let tolerances = settings.tolerances();
+    let context = settings
+        .context(edit.policy)?
+        .with_family_budget_defaults(super::BooleanBudgetProfile::v1_defaults());
+    let mut scope = OperationScope::new(&context);
+    let part = edit.id.clone();
+    let result = (|| -> Result<BooleanOutcome> {
+        let mut operands = Vec::with_capacity(2);
+        for (operand, body) in [
+            (BooleanOperand::Left, &left),
+            (BooleanOperand::Right, &right),
+        ] {
+            match kmodel::extract::extract_solid(&edit.state.store, body.raw()) {
+                Ok(brep) => operands.push(brep),
+                Err(_) => {
+                    return Ok(refused(GeneralBooleanRefusal::OperandOutsideDomain {
+                        operand,
+                    }));
+                }
+            }
+        }
+        let operation = match operation {
+            BooleanOperation::Unite => BoolOp::Unite,
+            BooleanOperation::Intersect => BoolOp::Intersect,
+            BooleanOperation::Subtract => BoolOp::Subtract,
+        };
+        let brep = match kmodel::boolean::boolean(&operands[0], &operands[1], operation) {
+            Ok(brep) => brep,
+            Err(error) => return Ok(refused(GeneralBooleanRefusal::from_engine(error))),
+        };
+        if brep.solids.is_empty() {
+            return Ok(BooleanOutcome::Success(BooleanResult::ProvenEmpty));
+        }
+
+        let mut transaction = edit.state.store.transaction()?;
+        let Ok(raw_bodies) = kmodel::materialize::materialize(&mut transaction, &brep, tolerances)
+        else {
+            transaction.rollback()?;
+            return Ok(refused(GeneralBooleanRefusal::LoweringRejected));
+        };
+        let decision = match transaction.commit_full_in_scope(
+            &raw_bodies,
+            FullCommitRequirement::AllowIndeterminate,
+            &mut scope,
+            0,
+        ) {
+            Ok(decision) => decision,
+            Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => {
+                return Ok(BooleanOutcome::Refused(
+                    BooleanRefusal::CandidateTopologyInvalid { fault_count },
+                ));
+            }
+            Err(source) => return Err(source.into()),
+        };
+        let (journal, checks) = decision.into_parts();
+        let reports = checks
+            .iter()
+            .map(|check| adapt_transaction_check(&part, check))
+            .collect::<Vec<_>>();
+        let Some(journal) = journal else {
+            return Ok(BooleanOutcome::Refused(
+                BooleanRefusal::FullValidationRejected { reports },
+            ));
+        };
+        Ok(BooleanOutcome::Success(BooleanResult::Created(
+            BooleanCreatedResult {
+                bodies: raw_bodies
+                    .into_iter()
+                    .map(|body| BodyId::new(part.clone(), body))
+                    .collect(),
+                journal: ChangeJournal::from_raw(part.clone(), journal),
+                reports,
+            },
+        )))
+    })();
+    Ok(scope.finish_typed(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        BlockRequest, BooleanBodiesRequest, CheckOutcome, CylinderRequest, DeleteBodyRequest,
+        Error, Frame, Kernel, MeasureBodyRequest, PartId, Session, Vec3,
+    };
+
+    const PI: f64 = core::f64::consts::PI;
+
+    fn frame(origin: [f64; 3], z: [f64; 3], x: [f64; 3]) -> Frame {
+        Frame::new(
+            Point3::new(origin[0], origin[1], origin[2]),
+            Vec3::new(z[0], z[1], z[2]),
+            Vec3::new(x[0], x[1], x[2]),
+        )
+        .unwrap()
+    }
+
+    fn at(origin: [f64; 3]) -> Frame {
+        frame(origin, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+    }
+
+    fn block(session: &mut Session, part: &PartId, frame: Frame, extents: [f64; 3]) -> BodyId {
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .create_block(BlockRequest::new(frame, extents))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body()
+    }
+
+    fn cylinder(session: &mut Session, part: &PartId, frame: Frame, r: f64, h: f64) -> BodyId {
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .create_cylinder(CylinderRequest::new(frame, r, h))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body()
+    }
+
+    fn run(
+        session: &mut Session,
+        part: &PartId,
+        strategy: BooleanStrategy,
+        operation: BooleanOperation,
+        left: &BodyId,
+        right: &BodyId,
+    ) -> BooleanOutcome {
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .boolean_bodies(
+                BooleanBodiesRequest::new(operation, left.clone(), right.clone())
+                    .with_strategy(strategy),
+            )
+            .unwrap()
+            .into_result()
+            .unwrap()
+    }
+
+    fn created(outcome: BooleanOutcome) -> BooleanCreatedResult {
+        match outcome {
+            BooleanOutcome::Success(BooleanResult::Created(created)) => created,
+            other => panic!("expected created bodies: {other:?}"),
+        }
+    }
+
+    fn volume(session: &Session, part: &PartId, body: &BodyId) -> f64 {
+        session
+            .part(part.clone())
+            .unwrap()
+            .measure_body(MeasureBodyRequest::new(body.clone()))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .measure()
+            .expect("measured")
+            .volume()
+    }
+
+    fn close(actual: f64, expected: f64) -> bool {
+        (actual - expected).abs() <= 1e-10 * expected.abs().max(1.0)
+    }
+
+    #[test]
+    fn general_strategy_builds_what_the_certified_pipelines_refuse() {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        // Two blocks sharing a face, and a cylinder bored through its axis.
+        let left = block(&mut session, &part, at([0.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        let right = block(&mut session, &part, at([2.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        let shaft = cylinder(&mut session, &part, at([0.0, 10.0, 0.0]), 2.0, 4.0);
+        let bore = cylinder(&mut session, &part, at([0.0, 10.0, -1.0]), 1.0, 6.0);
+        let cases = [
+            (BooleanOperation::Unite, &left, &right, 16.0, 6),
+            (BooleanOperation::Subtract, &shaft, &bore, 12.0 * PI, 4),
+        ];
+        for (operation, a, b, expected, faces) in cases {
+            let certified = run(
+                &mut session,
+                &part,
+                BooleanStrategy::Certified,
+                operation,
+                a,
+                b,
+            );
+            assert!(
+                matches!(certified, BooleanOutcome::Refused(_)),
+                "the certified pipelines now accept this case; pick another: {certified:?}"
+            );
+
+            let result = created(run(
+                &mut session,
+                &part,
+                BooleanStrategy::General,
+                operation,
+                a,
+                b,
+            ));
+            let [body] = result.bodies() else {
+                panic!("expected one body");
+            };
+            assert_eq!(result.reports().len(), 1);
+            assert_eq!(result.reports()[0].body(), *body);
+            // Committed results are never faulted; the proof may be incomplete.
+            assert_ne!(
+                result.reports()[0].report().outcome(),
+                CheckOutcome::Invalid
+            );
+            assert!(close(volume(&session, &part, body), expected));
+            let view = session.part(part.clone()).unwrap();
+            assert_eq!(
+                view.body(body.clone()).unwrap().faces().unwrap().count(),
+                faces
+            );
+            // Operands stay live.
+            assert!(view.body(a.clone()).is_ok() && view.body(b.clone()).is_ok());
+        }
+    }
+
+    #[test]
+    fn fallback_keeps_certified_results_and_reaches_the_general_engine_on_refusal() {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let left = block(&mut session, &part, at([0.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        let overlapping = block(&mut session, &part, at([1.0, 0.5, 0.25]), [2.0, 2.0, 2.0]);
+        let flush = block(&mut session, &part, at([-2.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+
+        let certified = created(run(
+            &mut session,
+            &part,
+            BooleanStrategy::CertifiedThenGeneral,
+            BooleanOperation::Unite,
+            &left,
+            &overlapping,
+        ));
+        assert_eq!(
+            certified.reports()[0].report().outcome(),
+            CheckOutcome::Valid
+        );
+        let overlap = 1.0 * 1.5 * 1.75;
+        assert!(close(
+            volume(&session, &part, &certified.bodies()[0]),
+            16.0 - overlap
+        ));
+
+        let refused = run(
+            &mut session,
+            &part,
+            BooleanStrategy::Certified,
+            BooleanOperation::Unite,
+            &left,
+            &flush,
+        );
+        assert!(matches!(refused, BooleanOutcome::Refused(_)), "{refused:?}");
+        let general = created(run(
+            &mut session,
+            &part,
+            BooleanStrategy::CertifiedThenGeneral,
+            BooleanOperation::Unite,
+            &left,
+            &flush,
+        ));
+        assert!(close(volume(&session, &part, &general.bodies()[0]), 16.0));
+    }
+
+    #[test]
+    fn general_refusals_are_typed_and_commit_nothing() {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let along_z = cylinder(&mut session, &part, at([0.0, 0.0, -3.0]), 1.0, 6.0);
+        let along_x = cylinder(
+            &mut session,
+            &part,
+            frame([-3.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            1.0,
+            6.0,
+        );
+        let corner = block(&mut session, &part, at([10.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        let diagonal = block(&mut session, &part, at([12.0, 2.0, 0.0]), [2.0, 2.0, 2.0]);
+        let before = session.part(part.clone()).unwrap().bodies().count();
+
+        let crossing = run(
+            &mut session,
+            &part,
+            BooleanStrategy::General,
+            BooleanOperation::Unite,
+            &along_z,
+            &along_x,
+        );
+        assert!(
+            matches!(
+                crossing,
+                BooleanOutcome::Refused(BooleanRefusal::General(
+                    GeneralBooleanRefusal::NonRepresentableIntersection { .. }
+                ))
+            ),
+            "{crossing:?}"
+        );
+        // Blocks meeting only along an edge unite to a non-manifold solid.
+        let edge_contact = run(
+            &mut session,
+            &part,
+            BooleanStrategy::General,
+            BooleanOperation::Unite,
+            &corner,
+            &diagonal,
+        );
+        assert!(
+            matches!(
+                edge_contact,
+                BooleanOutcome::Refused(BooleanRefusal::General(
+                    GeneralBooleanRefusal::NonManifoldResult { .. }
+                ))
+            ),
+            "{edge_contact:?}"
+        );
+        assert_eq!(session.part(part).unwrap().bodies().count(), before);
+    }
+
+    #[test]
+    fn general_strategy_reports_empty_results_and_rejects_stale_operands() {
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let left = block(&mut session, &part, at([0.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        let same = block(&mut session, &part, at([0.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        let far = block(&mut session, &part, at([9.0, 0.0, 0.0]), [2.0, 2.0, 2.0]);
+        for (operation, tool) in [
+            (BooleanOperation::Subtract, &same),
+            (BooleanOperation::Intersect, &far),
+        ] {
+            let outcome = run(
+                &mut session,
+                &part,
+                BooleanStrategy::General,
+                operation,
+                &left,
+                tool,
+            );
+            assert!(
+                matches!(outcome, BooleanOutcome::Success(BooleanResult::ProvenEmpty)),
+                "{outcome:?}"
+            );
+        }
+        // Disjoint operands unite to two bodies in one atomic commit.
+        let both = created(run(
+            &mut session,
+            &part,
+            BooleanStrategy::General,
+            BooleanOperation::Unite,
+            &left,
+            &far,
+        ));
+        assert_eq!(both.bodies().len(), 2);
+        assert_eq!(both.reports().len(), 2);
+
+        session
+            .edit_part(part.clone())
+            .unwrap()
+            .delete_body(DeleteBodyRequest::new(far.clone()))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let stale = session.edit_part(part.clone()).unwrap().boolean_bodies(
+            BooleanBodiesRequest::new(BooleanOperation::Unite, left, far)
+                .with_strategy(BooleanStrategy::General),
+        );
+        assert!(matches!(stale, Err(Error::StaleEntity { .. })), "{stale:?}");
+    }
+}

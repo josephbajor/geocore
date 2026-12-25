@@ -5,9 +5,18 @@
 //! with an independently computed reference table. A case either agrees,
 //! disagrees (a wrong answer), or is refused with a typed reason.
 //!
+//! Each result body is measured by the strongest available means: certified
+//! property enclosures, then closed-form boundary integrals (bodies without
+//! a Full proof), then the faceted volume. The first two are compared at
+//! `1e-7` relative, the faceted volume at `2e-3`.
+//!
 //! ```text
-//! csg_differential CASES REFERENCE [--verbose]
+//! csg_differential CASES REFERENCE [--strategy=certified|general|fallback] [--verbose]
 //! ```
+//!
+//! `--strategy` selects the facade's Boolean algorithm: the certified
+//! pipelines (the default), the general engine, or the certified pipelines
+//! with the general engine as fallback.
 //!
 //! The file formats are documented in `scripts/oracle/occt/csg_cases.py` and
 //! `crates/kmodel/tests/fixtures/csg/README.md`.
@@ -16,8 +25,8 @@ use std::collections::BTreeMap;
 
 use kernel::{
     BlockRequest, BodyId, BodyPropertiesRequest, BooleanBodiesRequest, BooleanOperation,
-    BooleanOutcome, BooleanResult, CylinderRequest, Frame, Kernel, PartId, Point3, Session,
-    TessOptions, TessellateBodyRequest, Vec3,
+    BooleanOutcome, BooleanResult, BooleanStrategy, CylinderRequest, Frame, Kernel,
+    MeasureBodyRequest, PartId, Point3, Session, TessOptions, TessellateBodyRequest, Vec3,
 };
 
 type AnyError = Box<dyn std::error::Error>;
@@ -45,7 +54,16 @@ struct Measured {
     volume: f64,
     area: Option<f64>,
     solids: usize,
-    certified: bool,
+    /// Weakest measurement used for any body of the result.
+    tier: Tier,
+}
+
+/// How a result body was measured, strongest first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tier {
+    Certified,
+    ClosedForm,
+    Faceted,
 }
 
 fn parse_frame(values: &[f64]) -> Result<Frame, AnyError> {
@@ -135,6 +153,13 @@ fn refusal_label(outcome: &BooleanOutcome) -> String {
         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
         .unwrap_or(text.len());
     let mut label = text[..end].to_owned();
+    if let Some(inner) = text.strip_prefix("General(") {
+        let end = inner
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(inner.len());
+        label.push(':');
+        label.push_str(&inner[..end]);
+    }
     if let Some(position) = text.find("reason: ") {
         let reason = &text[position + 8..];
         let end = reason
@@ -150,13 +175,14 @@ fn refusal_label(outcome: &BooleanOutcome) -> String {
 fn boolean(
     session: &mut Session,
     part: &PartId,
+    strategy: BooleanStrategy,
     operation: BooleanOperation,
     left: BodyId,
     right: BodyId,
 ) -> Result<Evaluated<Vec<BodyId>>, AnyError> {
     let outcome = session
         .edit_part(part.clone())?
-        .boolean_bodies(BooleanBodiesRequest::new(operation, left, right))?
+        .boolean_bodies(BooleanBodiesRequest::new(operation, left, right).with_strategy(strategy))?
         .into_result();
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -173,6 +199,7 @@ fn boolean(
 fn boolean_sets(
     session: &mut Session,
     part: &PartId,
+    strategy: BooleanStrategy,
     operation: BooleanOperation,
     left: Vec<BodyId>,
     right: Vec<BodyId>,
@@ -185,7 +212,14 @@ fn boolean_sets(
                 let mut grown = tool;
                 let mut untouched = Vec::new();
                 for body in settled {
-                    match boolean(session, part, operation, body.clone(), grown.clone())? {
+                    match boolean(
+                        session,
+                        part,
+                        strategy,
+                        operation,
+                        body.clone(),
+                        grown.clone(),
+                    )? {
                         Ok(result) if result.len() == 1 => grown = result[0].clone(),
                         Ok(_) => untouched.push(body),
                         Err(reason) => return Ok(Err(reason)),
@@ -201,7 +235,7 @@ fn boolean_sets(
             for tool in right {
                 let mut next = Vec::new();
                 for body in remaining {
-                    match boolean(session, part, operation, body, tool.clone())? {
+                    match boolean(session, part, strategy, operation, body, tool.clone())? {
                         Ok(result) => next.extend(result),
                         Err(reason) => return Ok(Err(reason)),
                     }
@@ -214,7 +248,14 @@ fn boolean_sets(
             let mut pieces = Vec::new();
             for body in &left {
                 for tool in &right {
-                    match boolean(session, part, operation, body.clone(), tool.clone())? {
+                    match boolean(
+                        session,
+                        part,
+                        strategy,
+                        operation,
+                        body.clone(),
+                        tool.clone(),
+                    )? {
                         Ok(result) => pieces.extend(result),
                         Err(reason) => return Ok(Err(reason)),
                     }
@@ -225,7 +266,11 @@ fn boolean_sets(
     }
 }
 
-fn evaluate(session: &mut Session, case: &Case) -> Result<Evaluated<Measured>, AnyError> {
+fn evaluate(
+    session: &mut Session,
+    case: &Case,
+    strategy: BooleanStrategy,
+) -> Result<Evaluated<Measured>, AnyError> {
     let part = session.create_part();
     let mut stack: Vec<Vec<BodyId>> = Vec::new();
     for step in &case.steps {
@@ -249,7 +294,7 @@ fn evaluate(session: &mut Session, case: &Case) -> Result<Evaluated<Measured>, A
             Step::Operation(operation) => {
                 let right = stack.pop().ok_or("stack underflow")?;
                 let left = stack.pop().ok_or("stack underflow")?;
-                match boolean_sets(session, &part, *operation, left, right)? {
+                match boolean_sets(session, &part, strategy, *operation, left, right)? {
                     Ok(result) => stack.push(result),
                     Err(reason) => return Ok(Err(reason)),
                 }
@@ -262,7 +307,7 @@ fn evaluate(session: &mut Session, case: &Case) -> Result<Evaluated<Measured>, A
         volume: 0.0,
         area: Some(0.0),
         solids: bodies.len(),
-        certified: true,
+        tier: Tier::Certified,
     };
     for body in bodies {
         let properties = part
@@ -277,7 +322,19 @@ fn evaluate(session: &mut Session, case: &Case) -> Result<Evaluated<Measured>, A
                 .map(|area| area + properties.surface_area().value());
             continue;
         }
-        // Without a Full-valid proof, fall back to the faceted volume.
+        // Without a Full-valid proof, evaluate the boundary integrals.
+        let closed_form = part
+            .measure_body(MeasureBodyRequest::new(body.clone()))?
+            .into_result()
+            .ok()
+            .and_then(|outcome| outcome.measure().cloned());
+        if let Some(closed_form) = closed_form {
+            measured.volume += closed_form.volume();
+            measured.area = measured.area.map(|area| area + closed_form.surface_area());
+            measured.tier = measured.tier.max(Tier::ClosedForm);
+            continue;
+        }
+        // Otherwise fall back to the faceted volume.
         let options = TessOptions {
             chord_tol: 2.0e-4,
             max_edge_len: None,
@@ -289,7 +346,7 @@ fn evaluate(session: &mut Session, case: &Case) -> Result<Evaluated<Measured>, A
             Ok(mesh) => {
                 measured.volume += mesh.enclosed_volume();
                 measured.area = None;
-                measured.certified = false;
+                measured.tier = Tier::Faceted;
             }
             Err(error) => return Ok(Err(format!("Unmeasurable:{error}"))),
         }
@@ -308,13 +365,26 @@ fn main() -> Result<(), AnyError> {
         .iter()
         .filter(|argument| !argument.starts_with("--"))
         .collect();
+    let usage = "usage: csg_differential CASES REFERENCE \
+                 [--strategy=certified|general|fallback] [--verbose]";
     let [cases_path, reference_path] = paths.as_slice() else {
-        return Err("usage: csg_differential CASES REFERENCE [--verbose]".into());
+        return Err(usage.into());
     };
+    let mut strategy = BooleanStrategy::Certified;
+    for argument in &arguments {
+        match argument.strip_prefix("--strategy=") {
+            Some("certified") => strategy = BooleanStrategy::Certified,
+            Some("general") => strategy = BooleanStrategy::General,
+            Some("fallback") => strategy = BooleanStrategy::CertifiedThenGeneral,
+            Some(_) => return Err(usage.into()),
+            None => {}
+        }
+    }
     let cases = parse_cases(&std::fs::read_to_string(cases_path)?)?;
     let reference = parse_reference(&std::fs::read_to_string(reference_path)?)?;
 
-    let (mut agree, mut approximate, mut wrong) = (0_usize, 0_usize, 0_usize);
+    let (mut agree, mut closed_form, mut approximate, mut wrong) =
+        (0_usize, 0_usize, 0_usize, 0_usize);
     let mut refusals: BTreeMap<String, usize> = BTreeMap::new();
     let mut refused = 0_usize;
     let mut worst = 0.0_f64;
@@ -323,7 +393,7 @@ fn main() -> Result<(), AnyError> {
             continue;
         };
         let mut session = Kernel::new().create_session();
-        match evaluate(&mut session, case)? {
+        match evaluate(&mut session, case, strategy)? {
             Err(reason) => {
                 refused += 1;
                 *refusals.entry(reason.clone()).or_default() += 1;
@@ -333,14 +403,20 @@ fn main() -> Result<(), AnyError> {
             }
             Ok(measured) => {
                 // A faceted fallback is only an estimate of the true volume.
-                let relative = if measured.certified { 1.0e-7 } else { 2.0e-3 };
+                let relative = match measured.tier {
+                    Tier::Faceted => 2.0e-3,
+                    _ => 1.0e-7,
+                };
                 let matches = measured.solids == expected.solids
                     && close(measured.volume, expected.volume, relative)
                     && measured
                         .area
                         .is_none_or(|area| close(area, expected.area, relative));
-                if matches && measured.certified {
-                    agree += 1;
+                if matches && measured.tier != Tier::Faceted {
+                    match measured.tier {
+                        Tier::Certified => agree += 1,
+                        _ => closed_form += 1,
+                    }
                     if expected.volume > 0.0 {
                         worst =
                             worst.max((measured.volume - expected.volume).abs() / expected.volume);
@@ -367,8 +443,8 @@ fn main() -> Result<(), AnyError> {
         }
     }
     println!(
-        "cases {}  agree {agree}  agree-faceted {approximate}  refused {refused}  WRONG {wrong}  \
-         max certified relative volume error {worst:.3e}",
+        "cases {}  agree {agree}  agree-closed-form {closed_form}  agree-faceted {approximate}  \
+         refused {refused}  WRONG {wrong}  max relative volume error {worst:.3e}",
         cases.len()
     );
     for (reason, count) in &refusals {
