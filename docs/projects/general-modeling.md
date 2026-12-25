@@ -78,29 +78,28 @@ Rungs 1 and 3 of the critical path: general operations over the neutral
 
 ### Status
 
-Implemented. World-aligned shapes keep the certified tier and the
-`build` table below. Under 40 seeded generic rigid frames
-(`Lcg(0x5eed_f00d)`), `[certified Valid, certified Indeterminate, general
-Valid, general Indeterminate]`:
+Implemented. World-aligned shapes keep the certified tier; under 40
+seeded generic rigid frames extruded line/arc shapes split between the
+certified and general tiers and their Full verdicts between Valid and
+Indeterminate (per-shape counts pinned in
+`materialize::tests_general::rotated_*` and `*_materialize`). Winding
+loops lower in the general tier; Fast,
+tessellation, extraction and X_T round trip pass; Full is Indeterminate
+and body properties are refused.
 
-| Shape | World frame Full | 40 rotated frames |
-| --- | --- | --- |
-| block, cylinder (`build`) | Valid | [40,0,0,0] |
-| slot | Valid | [8,2,25,5] |
-| rounded rectangle (four tangent fillets) | Valid | [0,0,13,27] |
-| D-shape; D-shape crossing the angular origin | Valid | [39,0,1,0] each |
-| plate with two circular holes | Valid | [0,40,0,0] |
-| plate with slot-shaped hole | Valid | [2,1,18,19] |
-| annulus (tube) | Indeterminate | [0,40,0,0] |
-| disk | Valid | [40,0,0,0] |
-| block with block cavity | Valid | — |
-
-World frame plus 15 rotated frames: S-curves [0,0,13,3] each; same-sign
-tangent arcs r=1/r=2 [0,0,9,7]. World plus 7: union of two overlapping
-disks [7,0,1,0]; slot plate with circular hole [1,0,0,7]. Winding loops
-(rim split into arcs, both rims split, rectangular rim notch) lower in the
-general tier; Fast, tessellation, extraction and X_T round trip pass; Full
-is Indeterminate and body properties are refused.
+Intersection-curve edges (rung 7): `BrepCurve::Intersection` carries one
+connected component of a surface/surface intersection that is not a
+conic, exactly (`ssi::SsiCurve`), in the curve's own period (2π or 4π) or
+open domain. Check: incidence by construction or by the certified bound
+`ssi::metric::surface_distance`, self-crossing edges refused, loop roles
+decided by the orientation gate. Measure: boundary integrals with
+certified angle lifts (1e-13 relative, 1e-12 inertia). Transform maps the
+definition; normalize rejoins arcs through `ssi::canon`. Evidence:
+`ssi::edge_tests::*` over the 13 solids of `ssi/solids.rs` (quadrature
+oracle, OpenCascade via `scripts/oracle/occt/section_solids.py`, 38
+corruptions). Booleans, lowering, meshes, queries, carrier substitution
+and STEP refuse these edges by type; no solid with a vertex at a tangency
+node has been tested.
 
 ### Evidence
 
