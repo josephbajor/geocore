@@ -1,6 +1,7 @@
 //! Geometry entities of the supported subset: points, directions,
 //! placements, `LINE`/`CIRCLE`/`ELLIPSE` (through `SURFACE_CURVE`,
-//! `SEAM_CURVE`, `INTERSECTION_CURVE`, and `TRIMMED_CURVE` wrappers), `PLANE`,
+//! `SEAM_CURVE`, `INTERSECTION_CURVE`, and `TRIMMED_CURVE` wrappers; a
+//! straight degree-1 `B_SPLINE_CURVE_WITH_KNOTS` as a `LINE`), `PLANE`,
 //! `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`, `SPHERICAL_SURFACE`, and
 //! `TOROIDAL_SURFACE`. Lengths are scaled to metres and plane angles to
 //! radians on the way in.
@@ -226,9 +227,51 @@ pub(crate) fn curve(
                     reversed,
                 });
             }
+            "B_SPLINE_CURVE_WITH_KNOTS" => {
+                let line = polyline_as_line(m, &rec, scale)?;
+                return Ok(ResolvedCurve {
+                    base: current,
+                    curve: BrepCurve::Line(line),
+                    reversed,
+                });
+            }
             _ => return Err(unsupported(&rec)),
         }
     }
+}
+
+/// Bound on the control points of a B-spline read as a straight line.
+pub(crate) const MAX_LINE_POLES: usize = 4096;
+
+/// A non-rational degree-1 `B_SPLINE_CURVE_WITH_KNOTS` whose control points
+/// lie, strictly advancing, on one straight line within the kernel's linear
+/// resolution is exactly a straight segment (systems write lines this way);
+/// any other B-spline is outside the subset.
+fn polyline_as_line(m: &Model<'_>, rec: &Rec<'_>, scale: f64) -> Result<Line, StepReadError> {
+    rec.arity(9)?;
+    if rec.real(1)? != 1.0 {
+        return Err(unsupported(rec));
+    }
+    let ids = rec.refs(2)?;
+    if ids.len() < 2 || ids.len() > MAX_LINE_POLES {
+        return Err(unsupported(rec));
+    }
+    let poles = ids
+        .iter()
+        .map(|&id| point(m, id, scale, rec.at))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (first, last) = (poles[0], poles[poles.len() - 1]);
+    let line = Line::new(first, last - first).map_err(|_| invalid(rec.at, "degenerate line"))?;
+    let mut along = f64::NEG_INFINITY;
+    for &p in &poles {
+        let t = (p - first).dot(line.dir());
+        let off = (p - first - line.dir() * t).norm();
+        if !(t > along && off <= kcore::tolerance::LINEAR_RESOLUTION) {
+            return Err(unsupported(rec));
+        }
+        along = t;
+    }
+    Ok(line)
 }
 
 /// Resolve a face geometry reference to a supported elementary surface.
@@ -384,11 +427,14 @@ pub(crate) fn surface_distance(s: &BrepSurface, p: Point3) -> f64 {
             ((l.x * l.x + l.y * l.y).sqrt() - c.radius()).abs()
         }
         BrepSurface::Cone(c) => {
-            // Distance to the ruling in the meridian half-plane through `p`.
+            // Distance to the nearer of the two rulings in the meridian
+            // plane through `p` (the carrier is the whole double cone: a
+            // point on the far nappe has signed radius `−ρ`).
             let l = c.frame().to_local(p);
             let rho = (l.x * l.x + l.y * l.y).sqrt();
             let (s, co) = math::sincos(c.half_angle());
-            ((rho - c.radius()) * co - l.z * s).abs()
+            let ruling = |rho: f64| ((rho - c.radius()) * co - l.z * s).abs();
+            ruling(rho).min(ruling(-rho))
         }
         BrepSurface::Sphere(s) => (p.dist(s.frame().origin()) - s.radius()).abs(),
         BrepSurface::Torus(t) => {

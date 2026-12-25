@@ -41,6 +41,7 @@
 //!   order and reals use shortest round-trip formatting, so output is
 //!   byte-identical for identical input.
 
+mod cut;
 mod plan;
 mod seam;
 

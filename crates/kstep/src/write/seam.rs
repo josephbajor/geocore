@@ -19,13 +19,18 @@
 //!   sphere containing both poles gets a pole-to-pole seam, a torus both
 //!   seams through one vertex; a whole sphere is one `VERTEX_LOOP` at a pole,
 //!   as OpenCascade writes it;
+//! * when windows of the face block every such seam, it runs through them
+//!   ([`super::cut`]);
 //! * otherwise the face is a disc (with holes) in the parameter rectangle and
 //!   needs no seam.
 //!
 //! The carrier is re-framed per face (rotated about its axis; a sphere's
-//! axis is chosen among candidates for the fewest seams, preferring a band
-//! or cap seam to a pole-to-pole seam, then the largest clearance between
-//! poles and boundary) so that the seam lies on its
+//! axis is chosen among candidates for the fewest boundary edges that are
+//! not parameter lines (parallels or meridians: their parameter curves are
+//! exact lines, so a consumer that builds parameter curves itself, as
+//! OpenCascade does, reads the face exactly), then the fewest seams,
+//! preferring a band or cap seam to a pole-to-pole seam, then the largest
+//! clearance between poles and boundary) so that the seam lies on its
 //! parameter seam `u = 0`. Seam ends on existing edges become vertices there:
 //! a ring gets its single vertex, any other edge is split (in every face that
 //! uses it). `u₀` is chosen among existing vertex angles first, so rings
@@ -39,26 +44,31 @@ use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{BrepCurve, BrepSurface};
 use ktopo::entity::Sense;
 
+use super::cut::{self, Chart};
 use super::plan::{PBound, PUse, Plan, SNAP, SurfaceRef, wrap};
 use crate::error::StepWriteError;
 
 const TAU: f64 = core::f64::consts::TAU;
 const PI: f64 = core::f64::consts::PI;
 
+/// Parameter distance (radians, or metres of height on an axial carrier
+/// once unwrapped) within which a sample lies on an iso-line.
+const ON_ISO: f64 = 1e-12;
+
 /// Carrier class for the parameter map.
 #[derive(Debug, Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Axial,
     Sphere { radius: f64 },
     Torus { major: f64 },
 }
 
-fn wrapped_diff(a: f64, b: f64) -> f64 {
+pub(super) fn wrapped_diff(a: f64, b: f64) -> f64 {
     let d = wrap(a - b + PI) - PI;
     if d.is_nan() { f64::INFINITY } else { d }
 }
 
-fn uv(kind: Kind, frame: &Frame, p: Point3) -> (f64, f64) {
+pub(super) fn uv(kind: Kind, frame: &Frame, p: Point3) -> (f64, f64) {
     let l = frame.to_local(p);
     let rho = (l.x * l.x + l.y * l.y).sqrt();
     let u = math::atan2(l.y, l.x);
@@ -86,7 +96,7 @@ struct Sample {
     t: f64,
 }
 
-struct Trace {
+pub(super) struct Trace {
     samples: Vec<Sample>,
     /// Effective windings (face sense applied).
     ku: i64,
@@ -189,7 +199,7 @@ fn trace(plan: &Plan<'_>, uses: &[PUse], kind: Kind, frame: &Frame, sign: f64) -
 
 /// An iso-line of the parameterization.
 #[derive(Debug, Clone, Copy)]
-enum Iso {
+pub(super) enum Iso {
     /// `u = u0`; position along it is `v`.
     U(f64),
     /// `v = v0` (torus); position along it is `u`.
@@ -197,17 +207,17 @@ enum Iso {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Crossing {
-    lp: usize,
-    edge: usize,
-    t: f64,
-    point: Point3,
-    along: f64,
+pub(super) struct Crossing {
+    pub lp: usize,
+    pub edge: usize,
+    pub t: f64,
+    pub point: Point3,
+    pub along: f64,
 }
 
 /// Where the loops cross an iso-line (one crossing per transversal pass,
 /// refined by bisection on the edge parameter).
-fn crossings(
+pub(super) fn crossings(
     plan: &Plan<'_>,
     traces: &[Trace],
     kind: Kind,
@@ -236,18 +246,25 @@ fn crossings(
                 Iso::U(_) => (s0.u, s1.u),
                 Iso::V(_) => (s0.v, s1.v),
             };
-            let (lo, hi) = (a.min(b), a.max(b));
+            // A crossing at a sample is found from either side however the
+            // unwrapped coordinate rounds there (a loop that starts on the
+            // iso-line ends on it a period away).
+            let (lo, hi) = (a.min(b) - ON_ISO, a.max(b) + ON_ISO);
             let x = x0 + TAU * ((lo - x0) / TAU).ceil();
             if x.is_nan() || x > hi {
+                continue;
+            }
+            if (a - x).abs() <= ON_ISO && (b - x).abs() <= ON_ISO {
+                // Along the iso-line: the neighbouring edges cross it.
                 continue;
             }
             // f(t) = coordinate - x, continuous on the segment.
             let f = |t: f64| wrapped_diff(coord(plan.eval(s0.edge, t)).0, x0);
             let (mut t0, mut t1) = (s0.t, s1.t);
             let mut f0 = a - x;
-            if f0 == 0.0 {
+            if f0.abs() <= ON_ISO {
                 t1 = t0;
-            } else if b - x == 0.0 {
+            } else if (b - x).abs() <= ON_ISO {
                 t0 = t1;
             } else {
                 for _ in 0..64 {
@@ -266,7 +283,11 @@ fn crossings(
                     }
                 }
             }
-            let t = 0.5 * (t0 + t1);
+            let mut t = 0.5 * (t0 + t1);
+            if t == TAU && plan.edges[s0.edge].ends.is_none() {
+                // The same point of a ring, evaluated without rounding.
+                t = 0.0;
+            }
             let point = plan.eval(s0.edge, t);
             if out
                 .iter()
@@ -344,7 +365,7 @@ fn fail(face: usize, reason: &'static str) -> StepWriteError {
     StepWriteError::PeriodicFace { face, reason }
 }
 
-fn edge_loops(plan: &Plan<'_>, fx: usize) -> Vec<Vec<PUse>> {
+pub(super) fn edge_loops(plan: &Plan<'_>, fx: usize) -> Vec<Vec<PUse>> {
     plan.faces[fx]
         .bounds
         .iter()
@@ -475,7 +496,36 @@ fn axial_face(
         plan.faces[fx].surface = SurfaceRef::Own(surface);
         return Ok(());
     }
-    Err(fail(fx, "no seam position avoids the other loops"))
+    // Every ruling meets a window: a seam through the windows.
+    let chart = Chart {
+        kind,
+        frame,
+        sign,
+        scale: extent(&traces),
+    };
+    let ruling = |plan: &mut Plan<'_>, _: Iso, ha: usize, hb: usize| {
+        let (pa, pb) = (plan.vertices[ha], plan.vertices[hb]);
+        let line = Line::new(pa, pb - pa).ok()?;
+        Some(plan.add_edge(BrepCurve::Line(line), [ha, hb], (0.0, pa.dist(pb))))
+    };
+    let ends = [loops[a][0].edge, loops[b][0].edge];
+    for u0 in u_candidates(plan, &[&loops[a], &loops[b]], kind, &frame) {
+        let mut trial = plan.clone();
+        let done = cut::band(&mut trial, fx, &chart, &traces, Iso::U(u0), ends, &ruling);
+        if let (Some(()), Some(surface)) = (done, turned(&frame, u0).and_then(make)) {
+            *plan = trial;
+            plan.faces[fx].surface = SurfaceRef::Own(surface);
+            return Ok(());
+        }
+    }
+    Err(fail(fx, "no seam joins the ends of the band"))
+}
+
+/// Extent of a face's boundary along `v` (positive).
+fn extent(traces: &[Trace]) -> f64 {
+    let v = || traces.iter().flat_map(|t| &t.samples).map(|s| s.v);
+    let span = v().fold(f64::NEG_INFINITY, f64::max) - v().fold(f64::INFINITY, f64::min);
+    if span > 0.0 { span } else { 1.0 }
 }
 
 /// Seam topology of a sphere face for one axis choice.
@@ -574,10 +624,16 @@ fn sphere_face(
             .iter()
             .map(|t| t.clearance)
             .fold(f64::INFINITY, f64::min);
-        options.push((seams, clearance, order, frame, case, traces));
+        let bent = off_parameter_lines(plan, &loops, &frame);
+        options.push((bent, seams, clearance, order, frame, case, traces));
     }
-    options.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
-    for (_, _, order, frame, case, traces) in options {
+    options.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(b.2.total_cmp(&a.2))
+            .then(a.3.cmp(&b.3))
+    });
+    for (_, _, _, order, frame, case, traces) in options {
         let reframed = |plan: &mut Plan<'_>, frame: Frame| -> Result<(), StepWriteError> {
             let sphere = Sphere::new(frame, r).map_err(|_| fail(fx, "degenerate carrier"))?;
             plan.faces[fx].surface = SurfaceRef::Own(BrepSurface::Sphere(sphere));
@@ -647,6 +703,31 @@ fn sphere_face(
     Err(fail(fx, "no seam position avoids the other loops"))
 }
 
+/// Boundary uses of a sphere face that are not parameter lines of the
+/// sphere framed by `frame`: anything but a parallel (a circle about the
+/// axis) or a meridian (a great circle through the poles). A consumer must
+/// approximate the parameter curve of such an edge, so its reading of the
+/// face is only as exact as that approximation.
+fn off_parameter_lines(plan: &Plan<'_>, loops: &[Vec<PUse>], frame: &Frame) -> usize {
+    const PARALLEL: f64 = 1e-12;
+    let (c, z) = (frame.origin(), frame.z());
+    loops
+        .iter()
+        .flatten()
+        .filter(|u| match plan.curve(plan.edges[u.edge].curve) {
+            BrepCurve::Circle(k) => {
+                let (o, n) = (k.frame().origin(), k.frame().z());
+                let scale = k.radius().max((o - c).norm());
+                let parallel =
+                    n.cross(z).norm() <= PARALLEL && (o - c).cross(z).norm() <= PARALLEL * scale;
+                let meridian = n.dot(z).abs() <= PARALLEL && (o - c).norm() <= PARALLEL * scale;
+                !(parallel || meridian)
+            }
+            _ => true,
+        })
+        .count()
+}
+
 /// A seam along the meridian `u = 0` of `frame` from vertex `from` to vertex
 /// `to` (latitude increasing or decreasing as they lie).
 fn meridian(
@@ -714,6 +795,29 @@ fn torus_face(plan: &mut Plan<'_>, fx: usize, sign: f64, t: &Torus) -> Result<()
             };
             Ok(plan.add_edge(BrepCurve::Circle(circle), [from, to], (va, va + span)))
         };
+    // A stretch of either seam between two vertices, for faces whose windows
+    // no uninterrupted seam avoids.
+    let stretch = |plan: &mut Plan<'_>, iso: Iso, from: usize, to: usize| match iso {
+        Iso::U(u0) => tube(plan, u0, from, to).ok(),
+        Iso::V(_) => {
+            let ring = Frame::new(frame.origin(), frame.z(), frame.x()).ok()?;
+            let circle = Circle::new(ring, big + small).ok()?;
+            let u_of = |v: usize| uv(kind, &frame, plan.vertices[v]).0;
+            let ua = u_of(from);
+            let span = if from == to { TAU } else { wrap(u_of(to) - ua) };
+            Some(plan.add_edge(BrepCurve::Circle(circle), [from, to], (ua, ua + span)))
+        }
+    };
+    let chart = Chart {
+        kind,
+        frame,
+        sign,
+        scale: 1.0,
+    };
+    let framed = |u0: f64| {
+        let torus = Torus::new(turned(&frame, u0)?, big, small).ok()?;
+        Some(SurfaceRef::Own(BrepSurface::Torus(torus)))
+    };
     if any_u && !any_v {
         let (a, b) = band_pair(&ku).ok_or(fail(fx, "loops do not form a band"))?;
         for u0 in u_candidates(plan, &[&loops[a], &loops[b]], kind, &frame) {
@@ -730,15 +834,30 @@ fn torus_face(plan: &mut Plan<'_>, fx: usize, sign: f64, t: &Torus) -> Result<()
             plan.faces[fx].surface = SurfaceRef::Own(BrepSurface::Torus(torus));
             return Ok(());
         }
-        return Err(fail(fx, "no seam position avoids the other loops"));
+        let ends = [loops[a][0].edge, loops[b][0].edge];
+        for u0 in u_candidates(plan, &[&loops[a], &loops[b]], kind, &frame) {
+            let mut trial = plan.clone();
+            let done = cut::band(&mut trial, fx, &chart, &traces, Iso::U(u0), ends, &stretch);
+            if let (Some(()), Some(surface)) = (done, framed(u0)) {
+                *plan = trial;
+                plan.faces[fx].surface = surface;
+                return Ok(());
+            }
+        }
+        return Err(fail(fx, "no seam joins the ends of the band"));
     }
     if any_v && !any_u {
         // Seam along the outer equator `v = 0`, from the loop the face lies
         // on the `−u` side of.
         let (a, b) = band_pair(&kv).ok_or(fail(fx, "loops do not form a tube band"))?;
         let cr = crossings(plan, &traces, kind, &frame, Iso::V(0.0));
-        let (ia, ib) = pick_band(&cr, a, b, -1.0, true)
-            .ok_or(fail(fx, "the outer equator crosses another loop"))?;
+        let Some((ia, ib)) = pick_band(&cr, a, b, -1.0, true) else {
+            let ends = [loops[a][0].edge, loops[b][0].edge];
+            return cut::band(plan, fx, &chart, &traces, Iso::V(0.0), ends, &stretch).ok_or(fail(
+                fx,
+                "the outer equator does not join the ends of the tube band",
+            ));
+        };
         let ha = plan.vertex_at(cr[ia].edge, cr[ia].t);
         let hb = plan.vertex_at(cr[ib].edge, cr[ib].t);
         let u_of = |p: Point3| uv(kind, &frame, p).0;
@@ -759,15 +878,9 @@ fn torus_face(plan: &mut Plan<'_>, fx: usize, sign: f64, t: &Torus) -> Result<()
     }
     // The whole torus, or the torus minus discs: both seams through one
     // vertex on the outer equator.
-    let none_on_equator = crossings(plan, &traces, kind, &frame, Iso::V(0.0)).is_empty();
-    if !none_on_equator {
-        return Err(fail(
-            fx,
-            "the outer equator crosses a hole of the torus face",
-        ));
-    }
+    let equator_free = crossings(plan, &traces, kind, &frame, Iso::V(0.0)).is_empty();
     for u0 in u_candidates(plan, &[], kind, &frame) {
-        if !crossings(plan, &traces, kind, &frame, Iso::U(u0)).is_empty() {
+        if !equator_free || !crossings(plan, &traces, kind, &frame, Iso::U(u0)).is_empty() {
             continue;
         }
         let f0 = turned(&frame, u0).ok_or(fail(fx, "degenerate frame"))?;
@@ -792,8 +905,18 @@ fn torus_face(plan: &mut Plan<'_>, fx: usize, sign: f64, t: &Torus) -> Result<()
         plan.faces[fx].surface = SurfaceRef::Own(BrepSurface::Torus(torus));
         return Ok(());
     }
-    Err(fail(
-        fx,
-        "no seam position avoids the holes of the torus face",
-    ))
+    for u0 in u_candidates(plan, &[], kind, &frame) {
+        let Some(f0) = turned(&frame, u0) else {
+            continue;
+        };
+        let x = f0.origin() + f0.x() * (big + small);
+        let mut trial = plan.clone();
+        let done = cut::whole_torus(&mut trial, fx, &chart, &traces, u0, x, &stretch);
+        if let (Some(()), Some(surface)) = (done, framed(u0)) {
+            *plan = trial;
+            plan.faces[fx].surface = surface;
+            return Ok(());
+        }
+    }
+    Err(fail(fx, "no pair of seams opens the torus face"))
 }

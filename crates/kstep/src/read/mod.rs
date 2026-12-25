@@ -9,23 +9,38 @@
 //! raw neutral form, verifies vertices on curves and curves on surfaces, and
 //! normalizes it with [`kmodel::normalize`]. Everything outside the subset
 //! that belongs to a returned solid is a typed refusal.
+//!
+//! # Resource budget
+//!
+//! Parsing takes time and memory linear in the input; the caller bounds the
+//! input's size. After it: nesting at most [`ReadOptions::max_nesting`]
+//! (capped at [`MAX_NESTING_CAP`]), at most [`ReadOptions::max_solids`]
+//! placed solids, at most [`ReadOptions::max_topology_reads`] face, bound and
+//! edge-use reads over the file, fixed bounds on wrapper chains (16),
+//! assembly depth (32), unit conversions (8) and the control points of a
+//! straight B-spline (4096), and no edge used more than twice in a solid.
 
 mod geom;
 mod model;
 mod orient;
 mod placement;
+mod repair;
+mod shells;
 mod topo;
 mod units;
 
 use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
 use kmodel::brep::Brep;
-use kmodel::normalize::normalize_traced;
+use kmodel::normalize::{NormalizeError, normalize_traced};
 
 use crate::error::StepReadError;
 use crate::part21::{self, Param};
 use model::Model;
 use placement::Rigid;
 use topo::SolidBuilder;
+
+/// Surface-model entities refused (by name) when a file holds no solid.
+const SURFACE_MODELS: [&str; 2] = ["SHELL_BASED_SURFACE_MODEL", "FACE_BASED_SURFACE_MODEL"];
 
 /// Largest accepted [`ReadOptions::max_nesting`].
 pub const MAX_NESTING_CAP: usize = 256;
@@ -41,6 +56,11 @@ pub struct ReadOptions {
     pub max_nesting: usize,
     /// Bound on the number of placed solids produced from one file.
     pub max_solids: usize,
+    /// Bound on topological instance reads (faces, bounds and edge uses,
+    /// counted once per solid that reaches them) over the whole file. Each
+    /// costs bounded work and memory, so this caps the reader's work after
+    /// parsing even when many solids share one large shell.
+    pub max_topology_reads: usize,
 }
 
 impl Default for ReadOptions {
@@ -49,6 +69,7 @@ impl Default for ReadOptions {
             min_tolerance: LINEAR_RESOLUTION,
             max_nesting: 64,
             max_solids: 4096,
+            max_topology_reads: 4_000_000,
         }
     }
 }
@@ -72,6 +93,15 @@ pub enum StepNote {
     AssumedUnits {
         /// The solid instance name.
         solid: u64,
+    },
+    /// Face bounds whose `orientation` flags contradicted edge sharing were
+    /// reversed (see the reader's bound repair: in a closed shell every edge
+    /// is used once in each direction).
+    ReversedBounds {
+        /// The solid instance name.
+        solid: u64,
+        /// Number of reversed bounds.
+        bounds: usize,
     },
     /// A solid is instanced more than once by assembly placements.
     Instanced {
@@ -121,6 +151,7 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
     }
     let index = placement::Index::build(&m)?;
     let mut out = Vec::new();
+    let mut reads_left = options.max_topology_reads;
     for (&solid, reps) in &index.solids {
         let at = m.at(solid);
         let (units, rep) = match reps.as_slice() {
@@ -150,7 +181,33 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
             .max(options.min_tolerance)
             .max(LINEAR_RESOLUTION);
         let mut builder = SolidBuilder::new(&m, units.length, units.angle, tolerance);
-        builder.solid(solid, at)?;
+        builder.reads_left = reads_left;
+        builder.solid(solid, at).map_err(|e| match e {
+            StepReadError::LimitExceeded { what, .. } if what == topo::TOPOLOGY_READS => {
+                StepReadError::LimitExceeded {
+                    what,
+                    limit: options.max_topology_reads,
+                }
+            }
+            e => e,
+        })?;
+        reads_left = builder.reads_left;
+        // An edge used more than twice is never manifold. Refusing it here
+        // keeps one edge listed very many times from reaching the
+        // normalizer, whose cost grows with the square of the uses per edge.
+        if let Some((edge, uses)) = shells::overused_edge(&builder.brep) {
+            return Err(StepReadError::Normalize {
+                solid: at,
+                error: NormalizeError::UseCount { edge, uses },
+            });
+        }
+        let reversed = repair::orient_bounds(&mut builder.brep);
+        if reversed > 0 {
+            notes.push(StepNote::ReversedBounds {
+                solid,
+                bounds: reversed,
+            });
+        }
         let tols = Tolerances::with_linear(tolerance).map_err(|_| StepReadError::Units {
             at,
             reason: "tolerance is not finite",
@@ -158,6 +215,14 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
         let normalized = normalize_traced(&builder.brep, tols)
             .map_err(|error| StepReadError::Normalize { solid: at, error })?;
         let local = normalized.brep;
+        for s in &local.solids {
+            for shell in core::iter::once(&s.outer).chain(&s.cavities) {
+                let pieces = shells::pieces(&local, shell);
+                if pieces > 1 {
+                    return Err(StepReadError::DisconnectedShell { solid: at, pieces });
+                }
+            }
+        }
         let face_id = |f: usize| {
             let origin = normalized.face_origin.get(f).map_or(0, |o| o.0);
             m.at(builder.face_ids.get(origin).copied().unwrap_or(solid))
@@ -222,6 +287,18 @@ pub fn read_step(text: &str, options: &ReadOptions) -> Result<StepImport, StepRe
         }
     }
     if out.is_empty() {
+        // A surface model is the nearest thing to a solid a file can hold
+        // without one; name it rather than report an empty file.
+        let surface_model =
+            m.ex.data
+                .iter()
+                .find(|(_, inst)| SURFACE_MODELS.iter().any(|name| inst.part(name).is_some()));
+        if let Some((&id, inst)) = surface_model {
+            return Err(StepReadError::Unsupported {
+                at: m.at(id),
+                entity: inst.type_name(),
+            });
+        }
         return Err(StepReadError::NoSolids);
     }
     for (entity, count) in m.unvisited() {

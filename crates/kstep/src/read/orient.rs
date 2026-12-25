@@ -90,6 +90,7 @@ pub(crate) fn face_area(b: &Brep, f: &BrepFace) -> Option<f64> {
             .map(|a| a * sigma)
         }
         BrepSurface::Cone(cone) => {
+            let cone = near_nappe(b, f, cone)?;
             let (s, c) = math::sincos(cone.half_angle());
             let r = cone.radius();
             // kgeom's cone `v` is arc length along the rulings.
@@ -100,6 +101,28 @@ pub(crate) fn face_area(b: &Brep, f: &BrepFace) -> Option<f64> {
         }
         _ => None,
     }
+}
+
+/// The cone framed so that face `f` lies on the nappe its chart covers.
+///
+/// A cone carrier is the whole double cone and a face may lie on either
+/// nappe. On the far one the frame is mirrored through the apex (origin
+/// reflected, axis reversed): the natural normal points away from the axis
+/// on both nappes, so the face sense is unchanged.
+fn near_nappe(b: &Brep, f: &BrepFace, cone: &kgeom::surface::Cone) -> Option<kgeom::surface::Cone> {
+    let u = f.loops.iter().flat_map(|l| &l.uses).next()?;
+    let e = b.edges.get(u.edge.0)?;
+    let p = eval(b.curves.get(e.curve.0)?, window(e.span, u.sense).0)?;
+    let (apex, frame) = (cone.apex(), cone.frame());
+    if (p - apex).dot(frame.z()) >= 0.0 {
+        return Some(*cone);
+    }
+    let mirrored = apex + (apex - frame.origin());
+    kgeom::frame::Frame::new(mirrored, -frame.z(), frame.x())
+        .ok()
+        .and_then(|flipped| {
+            kgeom::surface::Cone::new(flipped, cone.radius(), cone.half_angle()).ok()
+        })
 }
 
 /// `−∮ G(v) du` over every loop, `u` the angle about `frame.z` and `v` the

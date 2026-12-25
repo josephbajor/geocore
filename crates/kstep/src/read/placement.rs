@@ -159,6 +159,9 @@ pub(crate) struct Index {
     reps: BTreeMap<u64, u64>,
     link: BTreeMap<u64, u64>,
     transforms: Vec<Transform>,
+    /// Indices into `transforms` by the group of their child, filled once
+    /// the groups are final.
+    by_child: BTreeMap<u64, Vec<usize>>,
 }
 
 fn representation(rec: &Record) -> Option<(Vec<u64>, u64)> {
@@ -192,6 +195,7 @@ impl Index {
             reps: BTreeMap::new(),
             link: BTreeMap::new(),
             transforms: Vec::new(),
+            by_child: BTreeMap::new(),
         };
         let mut rep_items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         let mut mapped = Vec::new();
@@ -237,6 +241,10 @@ impl Index {
                     transformation,
                 });
             }
+        }
+        for (i, t) in index.transforms.iter().enumerate() {
+            let group = index.root(t.child);
+            index.by_child.entry(group).or_default().push(i);
         }
         for (&rep, items) in &rep_items {
             for item in items {
@@ -335,11 +343,8 @@ impl Index {
             });
         }
         let mut any = false;
-        for t in self
-            .transforms
-            .iter()
-            .filter(|t| self.group(t.child) == group)
-        {
+        let children = self.by_child.get(&group).map_or(&[][..], Vec::as_slice);
+        for t in children.iter().map(|&i| &self.transforms[i]) {
             any = true;
             let step = self.transform(m, t)?;
             self.walk(m, t.parent, step.then_after(&acc), stack, limit, out)?;

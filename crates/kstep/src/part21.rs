@@ -210,10 +210,13 @@ impl<'a> Lexer<'a> {
             b'*' => self.single(Tok::Star),
             b'#' => {
                 let digits = self.take_while(self.pos + 1, |b| b.is_ascii_digit());
+                if digits.is_empty() {
+                    return Err(self.syntax("instance name digits"));
+                }
                 Tok::Id(
                     digits
                         .parse()
-                        .map_err(|_| self.syntax("instance name digits"))?,
+                        .map_err(|_| StepReadError::NumberOutOfRange { line: self.line })?,
                 )
             }
             b'\'' => Tok::Str(self.string()?),

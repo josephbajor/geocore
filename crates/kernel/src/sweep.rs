@@ -739,15 +739,13 @@ mod tests {
         assert_eq!(session.part(part).unwrap().bodies().count(), 0);
     }
 
-    /// Pinned STEP writer gap, to flip: a ring shared by a torus band and
-    /// a cylinder band whose circle frame is turned over and has its
-    /// parameter origin off the torus's outer equator (an equally valid
-    /// neutral form; circle frames carry no topological meaning) is refused
-    /// by the writer. This is the frame `revolve_profile` gives its end
-    /// cap; the sweep re-frames every cross-section ring along the path, so
-    /// it never builds this. When fixed, assert the round-trip volume.
+    /// Circle frames carry no topological meaning: a ring shared by a torus
+    /// band and a cylinder band may have its frame turned over and its
+    /// parameter origin off the torus's outer equator (the frame
+    /// `revolve_profile` gives its end cap), and the STEP writer still
+    /// writes the solid, choosing its own seams.
     #[test]
-    fn a_turned_over_junction_ring_is_refused_by_the_step_writer() {
+    fn a_turned_over_junction_ring_is_written_to_step() {
         use kmodel::brep::{BrepCurve, EdgeSpan};
         let tube = Profile {
             outer: vec![ProfileSegment::Circle {
@@ -807,9 +805,9 @@ mod tests {
         assert_eq!(turned, 2);
         kmodel::check::check_brep(&brep, crate::Tolerances::default()).unwrap();
         assert!((kmodel::measure::volume(&brep).unwrap() - volume).abs() <= 1e-12 * volume);
-        assert!(matches!(
-            kstep::write_step(&brep, &options),
-            Err(kstep::StepWriteError::PeriodicFace { .. })
-        ));
+        let text = kstep::write_step(&brep, &options).unwrap();
+        let read = kstep::read_step(&text, &kstep::ReadOptions::default()).unwrap();
+        let back = kmodel::measure::volume(&read.solids[0].brep).unwrap();
+        assert!((back - volume).abs() <= 1e-9 * volume);
     }
 }

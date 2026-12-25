@@ -401,3 +401,290 @@ fn mutation_loop_on_curved_carriers_never_panics() {
         assert!(outcomes[0] > 0, "{name}: {outcomes:?}");
     }
 }
+
+/// One structured mutation of a Part 21 text: truncation, token swaps,
+/// number rewrites (huge, overflowing, negative, zero), entity deletion,
+/// dangling and enormous references, and huge repeated aggregates.
+fn structured(text: &str, rng: &mut Lcg) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let pick = |rng: &mut Lcg| rng.below(lines.len());
+    match rng.below(8) {
+        0 => text[..text.floor_char_boundary(rng.below(text.len()))].to_owned(),
+        1 => {
+            // Swap two tokens (split at separators) of one instance.
+            let i = pick(rng);
+            let mut tokens: Vec<&str> = lines[i].split_inclusive([',', '(', ')']).collect();
+            if tokens.len() > 1 {
+                let (a, b) = (rng.below(tokens.len()), rng.below(tokens.len()));
+                tokens.swap(a, b);
+            }
+            let mut out: Vec<String> = lines.iter().map(|l| (*l).to_owned()).collect();
+            out[i] = tokens.concat();
+            out.join("\n")
+        }
+        2 => {
+            const NUMBERS: [&str; 8] = [
+                "1.E308",
+                "-1.E308",
+                "1.E999",
+                "0.",
+                "-0.",
+                "-1.",
+                "1.E-320",
+                "123456789012.",
+            ];
+            let i = pick(rng);
+            let line = lines[i];
+            let digits: Vec<usize> = line
+                .match_indices(|c: char| c.is_ascii_digit())
+                .map(|(k, _)| k)
+                .collect();
+            if digits.is_empty() {
+                return text.to_owned();
+            }
+            let at = digits[rng.below(digits.len())];
+            let end = line[at..]
+                .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | 'E' | '-')))
+                .map_or(line.len(), |e| at + e);
+            let new = format!(
+                "{}{}{}",
+                &line[..at],
+                NUMBERS[rng.below(NUMBERS.len())],
+                &line[end..]
+            );
+            text.replacen(line, &new, 1)
+        }
+        3 => {
+            let i = pick(rng);
+            text.replacen(lines[i], "", 1)
+        }
+        4 => {
+            // A dangling, an enormous, or an overflowing reference.
+            let i = pick(rng);
+            let Some(k) = lines[i].rfind('#') else {
+                return text.to_owned();
+            };
+            let target = [
+                "#987654321",
+                "#18446744073709551615",
+                "#99999999999999999999999",
+            ][rng.below(3)];
+            let end = lines[i][k + 1..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(lines[i].len(), |e| k + 1 + e);
+            let new = format!("{}{}{}", &lines[i][..k], target, &lines[i][end..]);
+            text.replacen(lines[i], &new, 1)
+        }
+        5 => {
+            // One reference repeated many times in its aggregate.
+            let i = pick(rng);
+            let Some(k) = lines[i].find(",#") else {
+                return text.to_owned();
+            };
+            let rest = &lines[i][k + 1..];
+            let end = rest[1..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map_or(rest.len(), |e| e + 1);
+            let r = &rest[..end];
+            let repeated = vec![r; 2000 + rng.below(20_000)].join(",");
+            let new = format!("{},{}{}", &lines[i][..k], repeated, &rest[end..]);
+            text.replacen(lines[i], &new, 1)
+        }
+        6 => {
+            // A very long numeric aggregate in some instance.
+            let i = pick(rng);
+            let Some(k) = lines[i].find("((") else {
+                return text.to_owned();
+            };
+            let long = vec!["0."; 100_000].join(",");
+            let new = format!("{}(({},{}", &lines[i][..k], long, &lines[i][k + 2..]);
+            text.replacen(lines[i], &new, 1)
+        }
+        _ => {
+            // Two random lines exchanged.
+            let (a, b) = (pick(rng), pick(rng));
+            let mut out: Vec<&str> = lines.clone();
+            out.swap(a, b);
+            out.join("\n")
+        }
+    }
+}
+
+/// Structured mutations of plane, curved, cavity and multi-solid fixtures
+/// yield typed results: never a panic, and both entry points agree.
+#[test]
+fn structured_mutations_yield_typed_results() {
+    let fixtures = [
+        support::fixture("box"),
+        support::fixture("torus"),
+        support::fixture("revolve_profile"),
+        super::import::file("box_sphere_cavity"),
+        super::import::file("three_solids"),
+        super::import::file("cylinder_rims"),
+    ];
+    let mut rng = Lcg(0x0bad_5eed);
+    let mut outcomes = [0usize; 2];
+    for (k, text) in fixtures.iter().enumerate() {
+        for _ in 0..[60, 60, 60, 60, 40, 60][k] {
+            let mutated = structured(text, &mut rng);
+            let a = read(&mutated);
+            let b = read_step_bytes(mutated.as_bytes(), &ReadOptions::default());
+            assert_eq!(a, b);
+            outcomes[usize::from(a.is_ok())] += 1;
+        }
+    }
+    assert!(outcomes[0] > 0 && outcomes[1] > 0, "{outcomes:?}");
+}
+
+#[test]
+fn the_reader_budget_is_enforced_exactly() {
+    // A box costs 6 faces + 6 bounds + 24 edge uses = 36 topological reads.
+    let box_ = support::fixture("box");
+    let with = |reads: usize| ReadOptions {
+        max_topology_reads: reads,
+        ..ReadOptions::default()
+    };
+    assert!(read_step(box_, &with(36)).is_ok());
+    assert_eq!(
+        read_step(box_, &with(35)),
+        Err(StepReadError::LimitExceeded {
+            what: "topological instance reads",
+            limit: 35
+        })
+    );
+    // Many solids sharing one shell spend the budget once per solid.
+    let mut shared = String::new();
+    for i in 0..50 {
+        shared.push_str(&format!(
+            "#{} = MANIFOLD_SOLID_BREP('',#16);\n",
+            900_000 + i
+        ));
+    }
+    let text = box_.replacen("ENDSEC;\nEND-ISO", &format!("{shared}ENDSEC;\nEND-ISO"), 1);
+    assert_eq!(
+        read_step(&text, &with(36 * 51)).map(|i| i.solids.len()),
+        Ok(51)
+    );
+    assert!(matches!(
+        read_step(&text, &with(36 * 51 - 1)),
+        Err(StepReadError::LimitExceeded { limit, .. }) if limit == 36 * 51 - 1
+    ));
+    // One face listed 100 000 times in its shell: refused, within budget.
+    let refs = vec!["#17"; 100_000].join(",");
+    let dup = box_.replacen(
+        "#16 = CLOSED_SHELL('',(#17,",
+        &format!("#16 = CLOSED_SHELL('',({refs},#17,"),
+        1,
+    );
+    assert!(matches!(
+        read(&dup),
+        Err(StepReadError::Normalize {
+            error: NormalizeError::UseCount { .. },
+            ..
+        })
+    ));
+    assert!(matches!(
+        read_step(&dup, &with(10_000)),
+        Err(StepReadError::LimitExceeded { .. })
+    ));
+    // A placed-solid count over `max_solids` is refused before any copy.
+    let few = ReadOptions {
+        max_solids: 10,
+        ..ReadOptions::default()
+    };
+    assert_eq!(
+        read_step(&text, &few),
+        Err(StepReadError::LimitExceeded {
+            what: "placed solids",
+            limit: 10
+        })
+    );
+}
+
+#[test]
+fn many_placements_and_relationships_stay_linear() {
+    // 1000 identity placements of the box among 20 000 unrelated
+    // transformation relationships: each placement walk visits only the
+    // relationships of its own representation.
+    let mut extra = String::from("#800000 = ITEM_DEFINED_TRANSFORMATION('','',#11,#11);\n");
+    for i in 0..1000 {
+        let (rep, rel) = (800_001 + 2 * i, 800_002 + 2 * i);
+        extra.push_str(&format!(
+            "#{rep} = SHAPE_REPRESENTATION('',(#11),#165);\n#{rel} = ( REPRESENTATION_RELATIONSHIP('','',#10,#{rep}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#800000) SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        ));
+    }
+    for i in 0..10_000 {
+        let (a, b, rel) = (850_000 + 3 * i, 850_001 + 3 * i, 850_002 + 3 * i);
+        extra.push_str(&format!(
+            "#{a} = SHAPE_REPRESENTATION('',(#11),#165);\n#{b} = SHAPE_REPRESENTATION('',(#11),#165);\n#{rel} = ( REPRESENTATION_RELATIONSHIP('','',#{a},#{b}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#800000) SHAPE_REPRESENTATION_RELATIONSHIP() );\n"
+        ));
+    }
+    let text = support::fixture("box").replacen(
+        "ENDSEC;\nEND-ISO",
+        &format!("{extra}ENDSEC;\nEND-ISO"),
+        1,
+    );
+    let import = read(&text).expect("read");
+    assert_eq!(import.solids.len(), 1000);
+    assert!(import.notes.iter().any(|n| matches!(
+        n,
+        crate::StepNote::Instanced {
+            placements: 1000,
+            ..
+        }
+    )));
+    // Huge aggregates and instance names parse without trouble.
+    let long = vec!["0."; 1_000_000].join(",");
+    let text = support::fixture("box").replacen(
+        "ENDSEC;\nEND-ISO",
+        &format!("#18446744073709551615 = NOTE(({long}));\nENDSEC;\nEND-ISO"),
+        1,
+    );
+    assert_eq!(read(&text).map(|i| i.solids.len()), Ok(1));
+    let text = support::fixture("box").replacen("#17,", "#99999999999999999999999,", 1);
+    let e = read(&text);
+    assert!(
+        matches!(e, Err(StepReadError::NumberOutOfRange { .. })),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn shells_in_several_pieces_are_refused() {
+    // One whole-sphere face listed twice: no edge betrays the repetition,
+    // and reading it would count the ball twice.
+    let sphere = support::fixture("sphere");
+    let at = sphere.find("CLOSED_SHELL('',(").expect("shell") + "CLOSED_SHELL('',(".len();
+    let end = at + sphere[at..].find(')').expect("end");
+    let face = &sphere[at..end];
+    let twice = format!("{}{face},{face}{}", &sphere[..at], &sphere[end..]);
+    let e = read(&twice);
+    assert!(
+        matches!(&e, Err(StepReadError::DisconnectedShell { pieces: 2, .. })),
+        "{e:?}"
+    );
+    // Two separate closed boundaries in one shell.
+    let two = support::fixture("two_solids");
+    let shells: Vec<(usize, usize)> = two
+        .match_indices("CLOSED_SHELL('',(")
+        .map(|(i, head)| {
+            let at = i + head.len();
+            (at, at + two[at..].find(')').expect("end"))
+        })
+        .collect();
+    let [(a0, a1), (b0, b1)] = shells[..] else {
+        panic!("{shells:?}");
+    };
+    let joined = format!(
+        "{}{},{}{}",
+        &two[..a0],
+        &two[a0..a1],
+        &two[b0..b1],
+        &two[a1..]
+    );
+    let e = read(&joined);
+    assert!(
+        matches!(&e, Err(StepReadError::DisconnectedShell { pieces: 2, .. })),
+        "{e:?}"
+    );
+}

@@ -81,6 +81,7 @@ pub(super) struct PFace {
 }
 
 /// The mutable STEP topology.
+#[derive(Clone)]
 pub(super) struct Plan<'a> {
     pub brep: &'a Brep,
     pub vertices: Vec<Point3>,

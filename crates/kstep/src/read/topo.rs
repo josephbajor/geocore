@@ -30,6 +30,9 @@ use super::geom;
 use super::model::{Model, Rec};
 use crate::error::{At, StepReadError};
 
+/// What [`crate::ReadOptions::max_topology_reads`] bounds.
+pub(crate) const TOPOLOGY_READS: &str = "topological instance reads";
+
 /// Bound on `ORIENTED_*` wrapper chains.
 const MAX_ORIENTED: usize = 16;
 const TAU: f64 = core::f64::consts::TAU;
@@ -48,6 +51,8 @@ pub(crate) struct SolidBuilder<'m, 'a> {
     edge_ids: Vec<u64>,
     /// STEP instance of each raw face, in face order.
     pub face_ids: Vec<u64>,
+    /// Remaining topological reads (see [`TOPOLOGY_READS`]).
+    pub reads_left: usize,
 }
 
 fn unexpected(rec: &Rec<'_>, expected: &'static str) -> StepReadError {
@@ -95,7 +100,20 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
             edges: BTreeMap::new(),
             edge_ids: Vec::new(),
             face_ids: Vec::new(),
+            reads_left: 0,
         }
+    }
+
+    /// Spend one topological read.
+    fn spend(&mut self) -> Result<(), StepReadError> {
+        self.reads_left = self
+            .reads_left
+            .checked_sub(1)
+            .ok_or(StepReadError::LimitExceeded {
+                what: TOPOLOGY_READS,
+                limit: 0,
+            })?;
+        Ok(())
     }
 
     /// Read the solid `id` (a `MANIFOLD_SOLID_BREP` or `BREP_WITH_VOIDS`).
@@ -174,6 +192,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
     }
 
     fn face(&mut self, id: u64, flip: bool, from: At) -> Result<FaceIx, StepReadError> {
+        self.spend()?;
         let (rec, flip) = self.unwrap_oriented(id, flip, from, "ORIENTED_FACE")?;
         if !matches!(rec.name(), "ADVANCED_FACE" | "FACE_SURFACE") {
             return Err(unsupported(&rec));
@@ -202,6 +221,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
     }
 
     fn bound(&mut self, id: u64, flip: bool, from: At) -> Result<BrepLoop, StepReadError> {
+        self.spend()?;
         let rec = self.m.simple(id, from)?;
         if !matches!(rec.name(), "FACE_BOUND" | "FACE_OUTER_BOUND") {
             return Err(unexpected(&rec, "FACE_BOUND"));
@@ -263,6 +283,7 @@ impl<'m, 'a> SolidBuilder<'m, 'a> {
     }
 
     fn oriented_edge(&mut self, id: u64, from: At) -> Result<EdgeUse, StepReadError> {
+        self.spend()?;
         let mut rec = self.m.simple(id, from)?;
         if rec.name() != "ORIENTED_EDGE" {
             return Err(unexpected(&rec, "ORIENTED_EDGE"));

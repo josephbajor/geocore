@@ -150,6 +150,14 @@ pub enum StepReadError {
         /// Signed area in square metres.
         area: f64,
     },
+    /// The faces of one shell are not connected through shared edges: the
+    /// shell bounds several pieces, or lists a closed face more than once.
+    DisconnectedShell {
+        /// The solid.
+        solid: At,
+        /// Number of connected pieces found.
+        pieces: usize,
+    },
     /// Units or the geometric context cannot be interpreted.
     Units {
         /// The instance.
@@ -234,6 +242,9 @@ impl fmt::Display for StepReadError {
             Self::InconsistentEdge { edge, reason } => write!(f, "{edge}: {reason}"),
             Self::InconsistentOrientation { face, area } => {
                 write!(f, "{face}: face boundary encloses signed area {area:e} m^2")
+            }
+            Self::DisconnectedShell { solid, pieces } => {
+                write!(f, "{solid}: a shell is in {pieces} separate pieces")
             }
             Self::Units { at, reason } => write!(f, "{at}: {reason}"),
             Self::Placement { at, reason } => write!(f, "{at}: {reason}"),

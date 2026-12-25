@@ -117,8 +117,8 @@ impl ExportStepResult {
 pub enum StepExportRefusal {
     /// The request names no body.
     NoBodies,
-    /// A body is not a solid bounded by planes and cylinders with line and
-    /// circle edges.
+    /// A body is not a solid bounded by planes, cylinders, cones, spheres and
+    /// tori with line, circle and ellipse edges.
     OutsideDomain {
         /// Offending body.
         body: BodyId,
@@ -259,8 +259,8 @@ pub enum StepImportRefusal {
         /// Reader diagnostic naming the instance and line.
         detail: String,
     },
-    /// A solid uses an entity class outside planes, cylinders, lines, and
-    /// circles.
+    /// A solid uses an entity class outside planes, cylinders, cones,
+    /// spheres, tori, lines, circles and ellipses, or reaches a cone's apex.
     OutsideDomain {
         /// Reader diagnostic naming the instance and line.
         detail: String,
@@ -318,6 +318,7 @@ impl StepImportRefusal {
             | StepReadError::CurveOffSurface { .. }
             | StepReadError::InconsistentEdge { .. }
             | StepReadError::InconsistentOrientation { .. }
+            | StepReadError::DisconnectedShell { .. }
             | StepReadError::Normalize { .. } => Self::InconsistentModel { detail },
             StepReadError::Units { .. } | StepReadError::Placement { .. } => {
                 Self::ContextRejected { detail }
@@ -648,6 +649,170 @@ mod tests {
         assert_eq!(again.written().unwrap().text(), texts[0]);
     }
 
+    /// A block with every edge rounded, a plate with rounded corners, a tray
+    /// (a box shelled through its top), a box with a closed cavity, a swept
+    /// pipe elbow and its mirror image: closed-form volumes, and equal
+    /// measures after export and re-import.
+    #[test]
+    fn bodies_of_every_modeling_class_export_and_reimport() {
+        use crate::{
+            BlendEdgesRequest, EdgeBlendShape, EdgeId, FaceId, MirrorBodyRequest, PlanarRegion,
+            Point2, ShellBodyRequest, SweepPathSegment, SweepRegionRequest,
+        };
+        const PI: f64 = core::f64::consts::PI;
+        let frame = Frame::new(
+            Point3::new(0.3, -1.2, 2.5),
+            Vec3::new(0.36, 0.48, 0.8),
+            Vec3::new(0.8, -0.6, 0.0),
+        )
+        .unwrap();
+        let mut session = Kernel::new().create_session();
+        let part = session.create_part();
+        let (x, y, z) = (4.0, 3.0, 2.0);
+        let block = |session: &mut Session, frame: Frame| {
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let request = BlockRequest::new(frame, [x, y, z]);
+            let made = edit.create_block(request).unwrap().into_result().unwrap();
+            made.body()
+        };
+        let edges = |session: &Session, body: &BodyId, upright: bool| -> Vec<EdgeId> {
+            let part = session.part(part.clone()).unwrap();
+            let height = |vertex| {
+                let point = part.vertex(vertex).unwrap().position().unwrap();
+                frame.to_local(point).z
+            };
+            let view = part.body(body.clone()).unwrap();
+            let all = view.edges().unwrap();
+            all.into_iter()
+                .filter(|edge| {
+                    let ends = part.edge(edge.clone()).unwrap().vertices();
+                    let ends: Vec<f64> = ends.into_iter().flatten().map(height).collect();
+                    !upright || (ends[0] - ends[1]).abs() > 1.0
+                })
+                .collect()
+        };
+        let fillet = |session: &mut Session, body: BodyId, edges, radius| {
+            let request = BlendEdgesRequest::new(body, edges, EdgeBlendShape::Fillet { radius });
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let outcome = edit.blend_edges(request).unwrap().into_result().unwrap();
+            outcome.body().unwrap_or_else(|| panic!("{outcome:?}"))
+        };
+        let mut bodies = Vec::new();
+
+        // The rounded block is a box grown by a ball.
+        let r = 0.4;
+        let body = block(&mut session, Frame::world());
+        let all = edges(&session, &body, false);
+        assert_eq!(all.len(), 12);
+        let (a, b, c) = (x - 2.0 * r, y - 2.0 * r, z - 2.0 * r);
+        let volume = a * b * c
+            + 2.0 * r * (a * b + b * c + c * a)
+            + PI * r * r * (a + b + c)
+            + 4.0 * PI * r * r * r / 3.0;
+        bodies.push((fillet(&mut session, body, all, r), volume));
+
+        let body = block(&mut session, frame);
+        let upright = edges(&session, &body, true);
+        assert_eq!(upright.len(), 4);
+        let volume = (x * y - (4.0 - PI) * r * r) * z;
+        bodies.push((fillet(&mut session, body, upright, r), volume));
+
+        let wall = 0.25;
+        for open_top in [true, false] {
+            let body = block(&mut session, frame);
+            let open: Vec<FaceId> = {
+                let view = session.part(part.clone()).unwrap();
+                let solid = view.body(body.clone()).unwrap();
+                let faces = solid.faces().unwrap();
+                let top = |face: &FaceId| {
+                    let surface = view.face(face.clone()).unwrap().surface();
+                    let Some(crate::AnalyticSurface::Plane { frame: plane }) =
+                        view.surface(surface).unwrap().analytic()
+                    else {
+                        return false;
+                    };
+                    // Any point of the top face's plane is at height z / 2.
+                    plane.z().cross(frame.z()).norm() < 1e-9
+                        && frame.to_local(plane.origin()).z > 0.0
+                };
+                faces.into_iter().filter(|f| open_top && top(f)).collect()
+            };
+            assert_eq!(open.len(), usize::from(open_top));
+            let depth = if open_top { z - wall } else { z - 2.0 * wall };
+            let volume = x * y * z - (x - 2.0 * wall) * (y - 2.0 * wall) * depth;
+            let mut edit = session.edit_part(part.clone()).unwrap();
+            let outcome = edit
+                .shell_body(ShellBodyRequest::new(body, open, wall))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let crate::ShellOutcome::Created(created) = outcome else {
+                panic!("{outcome:?}");
+            };
+            bodies.push((created.bodies()[0].clone(), volume));
+        }
+
+        let (outer, inner) = (0.4, 0.25);
+        let centre = Point2::new(0.0, 0.0);
+        let pipe = PlanarRegion::circle(centre, outer).with_circle_hole(centre, inner);
+        let path = vec![
+            SweepPathSegment::Line { length: 1.0 },
+            SweepPathSegment::Arc {
+                radius: 1.0,
+                angle: 0.5 * PI,
+                toward: Point2::new(0.0, 1.0),
+            },
+            SweepPathSegment::Line { length: 0.6 },
+        ];
+        let volume = PI * (outer * outer - inner * inner) * (1.6 + 0.5 * PI);
+        let mut edit = session.edit_part(part.clone()).unwrap();
+        let outcome = edit
+            .sweep_region(SweepRegionRequest::new(frame, pipe, path))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let elbow = outcome.body().unwrap_or_else(|| panic!("{outcome:?}"));
+        bodies.push((elbow.clone(), volume));
+        let plane = Vec3::new(1.0, 0.2, -0.5);
+        let outcome = edit
+            .mirror_body(MirrorBodyRequest::new(
+                elbow,
+                Point3::new(5.0, 0.0, 0.0),
+                plane,
+            ))
+            .unwrap()
+            .into_result()
+            .unwrap();
+        let mirrored = outcome.body().unwrap_or_else(|| panic!("{outcome:?}"));
+        bodies.push((mirrored, volume));
+
+        for (index, (body, volume)) in bodies.into_iter().enumerate() {
+            let written = session
+                .part(part.clone())
+                .unwrap()
+                .export_step(ExportStepRequest::new(vec![body.clone()]))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let text = written
+                .written()
+                .unwrap_or_else(|| panic!("{index}: {:?}", written.refusal()))
+                .text();
+            let target = session.create_part();
+            let outcome = import(&mut session, &target, text.as_bytes());
+            let imported = outcome
+                .imported()
+                .unwrap_or_else(|| panic!("{index}: {:?}", outcome.refusal()));
+            let before = measures(&session, &part, &[body])[0];
+            let after = measures(&session, &target, imported.bodies());
+            assert_eq!(after.len(), 1, "{index}");
+            assert!(close(before.0, volume), "{index}: {} vs {volume}", before.0);
+            assert!(close(after[0].0, volume), "{index}: {}", after[0].0);
+            assert!(close(after[0].1, before.1), "{index}: area");
+            assert!((after[0].2 - before.2).norm() <= 1e-10, "{index}: centroid");
+        }
+    }
+
     #[test]
     fn opencascade_files_import_with_their_reference_measures() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/../kstep/tests/fixtures/occt");
@@ -746,6 +911,97 @@ mod tests {
             }
         }
         assert_eq!(read, 13 + 14);
+    }
+
+    /// OpenCascade files of the wider classes (its own fillets, thick solids,
+    /// cavities, several solids, mirrored copies, schemas, units, reversed
+    /// flags) import with their reference measures and export again; the
+    /// three outside the subset are refused by class.
+    #[test]
+    fn opencascade_breadth_files_import_or_refuse_by_class() {
+        let directory = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../kstep/tests/fixtures/import"
+        );
+        let manifest = std::fs::read_to_string(format!("{directory}/manifest.tsv")).unwrap();
+        let mut rows = manifest.lines();
+        let header: Vec<&str> = rows.next().unwrap().split('\t').collect();
+        let column = |name: &str| header.iter().position(|field| *field == name).unwrap();
+        let (name, solids) = (column("fixture"), column("solids"));
+        let (volume, area) = (column("volume_m3"), column("area_m2"));
+        let mut session = Kernel::new().create_session();
+        let (mut read, mut refused) = (0, 0);
+        for row in rows.filter(|row| !row.trim().is_empty()) {
+            let fields: Vec<&str> = row.split('\t').collect();
+            let fixture = fields[name];
+            let bytes = std::fs::read(format!("{directory}/{fixture}.step")).unwrap();
+            let part = session.create_part();
+            let outcome = import(&mut session, &part, &bytes);
+            let expected = match fixture {
+                "split_sphere_zone" | "open_box_shell" => {
+                    matches!(
+                        outcome.refusal(),
+                        Some(StepImportRefusal::OutsideDomain { .. })
+                    )
+                }
+                "rims_split_seams" => {
+                    matches!(
+                        outcome.refusal(),
+                        Some(StepImportRefusal::InconsistentModel { .. })
+                    )
+                }
+                _ => outcome.imported().is_some(),
+            };
+            assert!(expected, "{fixture}: {:?}", outcome.refusal());
+            let Some(imported) = outcome.imported() else {
+                assert_eq!(session.part(part).unwrap().bodies().count(), 0);
+                refused += 1;
+                continue;
+            };
+            let total = |session: &Session, part: &PartId, bodies: &[BodyId]| {
+                let all = measures(session, part, bodies);
+                all.iter().fold((0.0, 0.0), |t, m| (t.0 + m.0, t.1 + m.1))
+            };
+            let count: usize = fields[solids].parse().unwrap();
+            assert_eq!(imported.bodies().len(), count, "{fixture}");
+            let got = total(&session, &part, imported.bodies());
+            // OpenCascade's own integration of sphere octants (see kstep).
+            let tolerance = if fixture == "thick_box_arc" {
+                3e-9
+            } else {
+                1e-9
+            };
+            for (actual, field) in [(got.0, volume), (got.1, area)] {
+                let expected: f64 = fields[field].parse().unwrap();
+                assert!(
+                    (actual - expected).abs() <= tolerance * expected,
+                    "{fixture}: {actual} vs {expected}"
+                );
+            }
+            let written = session
+                .part(part.clone())
+                .unwrap()
+                .export_step(ExportStepRequest::new(imported.bodies().to_vec()))
+                .unwrap()
+                .into_result()
+                .unwrap();
+            let text = written
+                .written()
+                .unwrap_or_else(|| panic!("{fixture}: {:?}", written.refusal()))
+                .text();
+            let again = session.create_part();
+            let outcome = import(&mut session, &again, text.as_bytes());
+            let back = outcome
+                .imported()
+                .unwrap_or_else(|| panic!("{fixture}: {:?}", outcome.refusal()));
+            let back = total(&session, &again, back.bodies());
+            assert!(
+                (back.0 - got.0).abs() <= 1e-10 * got.0 && (back.1 - got.1).abs() <= 1e-10 * got.1,
+                "{fixture}: round trip"
+            );
+            read += 1;
+        }
+        assert_eq!((read, refused), (30, 3));
     }
 
     #[test]

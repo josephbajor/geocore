@@ -76,10 +76,12 @@ fn output_is_byte_identical_and_matches_golden_hashes() {
     // external STEP evidence stale and re-run check_step.py). The cylinder
     // hashes changed when the writer began emitting seam edges on periodic
     // faces (OCCT-checked: see docs/projects/step-interchange.md).
+    // The tilted tube changed when crossings at a loop's own start became
+    // reliable, so the first seam candidate is used (OCCT-checked).
     let golden = [
         ("block", 0xf62ab8caa84fafc6),
         ("cylinder", 0x77ab_cefc_e518_a3f2),
-        ("tilted_tube", 0xacf5_efd2_e62e_670a),
+        ("tilted_tube", 0x63d7_e52c_cbd7_8a32),
         ("cavity", 0xc46e06a118989b13),
     ];
     for ((name, h), (gname, g)) in hashes.iter().zip(golden) {
@@ -306,7 +308,7 @@ fn curved_hand_built_solids_round_trip_with_golden_hashes() {
     let golden = [
         ("hollow_sphere", 0x3cd4_e94f_d113_eb95),
         ("torus", 0x9478_259b_d9c0_2255),
-        ("frustum", 0x2162_a548_7eec_6a2e),
+        ("frustum", 0x6d0a_a1e5_4b58_4928),
     ];
     for ((name, h), (gname, g)) in hashes.iter().zip(golden) {
         assert_eq!(*name, gname);
