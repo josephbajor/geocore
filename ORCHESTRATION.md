@@ -58,12 +58,16 @@ Status 2026-12-25: rungs 1-5 cover planes, cylinders, cones, spheres and
 tori with line, circle and ellipse edges end to end (generators, revolve,
 sweep, Booleans, measurement, store boundary, STEP, feature history).
 Rung 6 has landed as slices recorded in `docs/projects/local-features.md`:
-edge blends (with spherical corners and smooth chains, as features too),
-face offsets and shell, mirror, scale and patterns, inquiry. Its open
-items and rung 7 are the queue head; `examples/parametric-part` is the
-end-to-end check. A Full proof for whole-turn solids of revolution is held
-on branch `held/revolution-shell-proof`: it adds a shell certifier, which
-the spine freeze reserves for operator review.
+edge blends (spherical corners, smooth chains), face offsets and shell,
+draft, face moves and replacement, mirror, scale and patterns, inquiry,
+chord-bounded meshes. Rung 7 has its curve class (`kmodel::ssi`, certified
+surface/surface intersection branches) but no consumer yet; the order is
+neutral form (check, measure, transform), engine, store boundary, mesh,
+STEP. Rung 6's open items and rung 7 are the queue head;
+`examples/parametric-part` is the end-to-end check. A Full proof for
+whole-turn solids of revolution is held on branch
+`held/revolution-shell-proof`: it adds a shell certifier, which the spine
+freeze reserves for operator review.
 
 The **first boolean ladder** (roadmap tranche 3) is paused at rung 4
 (block/cylinder). Its landed slices, evidence, and open strata are recorded in

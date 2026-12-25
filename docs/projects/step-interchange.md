@@ -170,8 +170,31 @@ more than `max_solids` placements.
   ≤ 6e-14. Hand-built hollow sphere, torus and frustum match the closed
   forms to 1e-15.
 
+- Export corpus (`tests::export::*`, `tests/corpus.rs`): 252 solids from
+  every generator and operation (primitives, Booleans, blends, revolves,
+  sweeps, offsets and shells, transforms, windowed periodic faces, several
+  solids per file), each with a twin whose curves and surfaces are
+  re-framed, re-originated and reversed. OpenCascade reads all 504 files as
+  valid solids with no flipped face and measures within 1e-7 of the kernel
+  (5e-6 on two oblique-ellipse shapes, its pcurve approximation), entity
+  counts equal, and all 504 re-import with equal measures; reference in
+  `tests/fixtures/export/reference.tsv` (`step_export_reference.py`). The
+  pin list `KNOWN` is empty.
+- Import breadth (`tests::import::*`, fixtures from
+  `step_import_fixtures.py`): 33 OpenCascade-written files (its own
+  fillets, chamfers and thick solids, cavities, several solids, mirrors,
+  AP203/214/242, mm/inch, degree angles, reversed bound and edge flags);
+  30 import within 1e-9, 3 are refused by type (B-spline curves, surface
+  models, split seams). The reader enforces a stated work budget
+  (`ReadOptions::max_topology_reads`); 340 structured mutations give typed
+  errors only.
+
 ## Open items
 
+- B-spline curves and surfaces, surface models and faces split along
+  seams are refused on read; intersection edges (rung 7) are not written.
+- Nesting depth is bounded by `MAX_NESTING_CAP` but the parser recurses
+  (768 KiB of stack in debug at depth 250).
 - R5 licensed-host replay of written files (SolidWorks/Onshape/NX import).
 - Assembly direction follows OCCT (`rep_1` = component); files using the
   opposite convention place components wrongly. Not yet cross-checked with

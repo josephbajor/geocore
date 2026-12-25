@@ -240,9 +240,11 @@ Line/Circle/Ellipse edges. Pairs handled: plane×plane; plane×cylinder
 (circle, rulings, oblique ellipse); parallel cylinders; plane×sphere;
 sphere×sphere; plane×cone (circle, apex rulings, closed ellipse);
 plane×torus normal to or through the axis; coaxial revolution pairs; cones
-sharing an apex; coincident supports of every class. Engine-level
-OpenCascade differential, 0 disagree: v1 set 315/319 agree (1e-7), 4
-refuse; revolved set 404/413 agree (1e-6), 9 refuse.
+sharing an apex; quadrics of revolution about one inscribed sphere (two
+plane conics); contact along a circle; coincident supports of every class.
+Decisions do not depend on placement. Engine-level OpenCascade
+differential, 0 disagree: v1 set 315/319 agree (1e-7), 4 refuse; revolved
+set 406/413 agree (1e-6), 7 refuse; blend set 330 agree, 24 refuse.
 
 Facade: `BooleanBodiesRequest::with_strategy(BooleanStrategy::{Certified,
 General, CertifiedThenGeneral})` in `crates/kernel/src/boolean/general.rs`.
@@ -259,42 +261,40 @@ agreement at 1e-7 relative, 0 disagree under every strategy):
 | Strategy | Agree, certified | Agree, closed form | Refused |
 | --- | --- | --- | --- |
 | `certified` | 173 | 0 | 146 |
-| `general` | 222 | 91 | 6 |
+| `general` | 222 | 93 | 4 |
 | `fallback` | 244 | 67 | 8 |
 
-`general` refuses exactly the engine's ratcheted six (5 non-representable,
-1 non-manifold). `fallback` adds two `AmbiguousGeometry` refusals on
-operands produced by the certified planar pipeline. A Full proof that
-exhausts its work budget (one case, `plate_features_21`) no longer fails
-the operation: `crates/kernel/src/lower.rs` commits on the Fast check and
-returns no report.
+`general` refuses exactly the engine's ratcheted four (3 non-representable,
+1 non-manifold). A Full proof that exhausts its work budget no longer
+fails the operation: `crates/kernel/src/lower.rs` commits on the Fast
+check and returns no report, and neutral-path operations raise the graph
+visit ceiling (`general_budget_defaults`) so solids of hundreds of faces
+commit (`a_solid_with_many_faces_takes_holes_one_at_a_time`).
 
 ### Evidence
 
 `crates/kmodel/src/boolean/tests/`: `occt::{occt_differential_ratchet,
 occt_revolved_differential_ratchet}` (fixtures
-`crates/kmodel/tests/fixtures/csg/`), `revolved::*` (closed forms in world
-and tilted frames), `matrix::{capability_matrix, set_algebra_identities}`,
+`crates/kmodel/tests/fixtures/csg/`), `revolved::*`, `monge::*`,
+`touching::*`, `general_position::*` (closed forms in world and tilted
+frames), `matrix::{capability_matrix, set_algebra_identities}`,
 `oracles::*` (membership oracle, random grid pairs, twelve-operation chain,
 general frames, bit-identical reruns, near-degenerate offsets, corrupted
 operands), `smoke::fixtures_are_valid_with_closed_form_measures`.
 
 ### Open items
 
-- Ratcheted refusals: crossing cylinders (3) and `grid_blocks_chain_25`
-  (non-manifold); revolved: hyperbolic plane/cone, sphere off a revolution
-  axis, oblique plane/torus, `tilted_hole_10` (non-representable), tangent
-  sphere/plane.
+- Ratcheted refusals: crossing cylinders of unequal radii (3) and
+  `grid_blocks_chain_25` (non-manifold); revolved: hyperbolic plane/cone,
+  sphere off a revolution axis, oblique plane/torus, `tilted_hole_10`
+  (all rung 7: `kmodel::ssi` has the curves, nothing consumes them yet).
+- Cost grows faster than linearly in the larger operand (512 holes one at
+  a time: 108 s release); no engine work is charged to the budget.
 - Smooth (G1) junctions: a cap edge ending tangent to a coincident support
   is refused as `AmbiguousGeometry` (pinned in
   `build::tests_revolve::two_half_turns_unite_into_the_whole_turn`).
-- Not certified: tangents, areas and lengths of generic chart curves
-  (ellipses, circles on sphere charts) are finite-difference and polygon
-  estimates that order departures and orient loops; their crossing parity
-  is interval-certified.
-- Tangent-ruling and non-representable relevance use face bounding boxes
-  (may over-refuse); rotation-system tie/distinct thresholds
-  (`ANGLE_TIE`, `ANGLE_DISTINCT`) are float comparisons, not intervals.
-- Lineage (`sources`) is filled but not yet exercised by tests (needs store
-  handles; cover once extraction feeds the engine).
-- The facade path charges no engine work to the operation budget.
+- Not certified: tangents, areas and lengths of generic chart curves are
+  finite-difference and polygon estimates that order departures and orient
+  loops (crossing parity is interval-certified); rotation-system
+  thresholds (`ANGLE_TIE`, `ANGLE_DISTINCT`) are float comparisons.
+- Tangent-ruling and non-representable relevance use face boxes (over-refuse).

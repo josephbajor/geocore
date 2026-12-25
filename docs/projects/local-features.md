@@ -110,11 +110,11 @@ the facade's lowering path, like the general Boolean.
 - Contract: `kmodel::offset::{offset_faces, shell, shell_outward}` move
   chosen faces along their normals and keep the topology. A plane shifts, a
   cylinder, sphere or torus tube changes radius, a cone keeps its angle.
-  Each edge is recomputed as the meeting curve of its moved faces (coaxial
-  surfaces of revolution: circles; prismatic: lines; plane and oblique
-  cylinder: an ellipse) or, across a tangent junction, as the offset of the
-  old curve (equal distances required). Vertices are solved on a third face
-  and certified on every carrier around them. Decisions use the engine's
+  They run on the carrier-substitution core below: each edge is recomputed
+  as the meeting curve of its moved faces (lines, circles, ellipses on
+  cylinders and cones, tube circles of partial tori) or, across a tangent
+  junction, as the contact curve (equal distances required). Vertices are
+  certified on every carrier around them. Decisions use the engine's
   guard band; collapse, reversal, unrepresentable meetings and faces that
   stop meeting are typed `OffsetError`s. `shell` subtracts the solid with
   kept faces moved in by the wall and open faces moved out. Facade:
@@ -128,11 +128,35 @@ the facade's lowering path, like the general Boolean.
   closed forms in world and tilted frames; kernel `shell::tests::*` with
   Fast check and STEP round trip.
 - Open: faces sharing no edge passing through each other are not detected
-  (thin walls crossing, a boss grown into a remote feature); a moved
-  vertex is certified on its carriers but not as the nearest root;
-  topology-changing offsets, unequal offsets across tangent edges, and
-  meeting curves beyond conics (partial-revolve caps on cones and tori) are
-  refused.
+  (thin walls crossing, a boss grown into a remote feature; planar loops
+  that cross or leave each other are refused); a moved vertex is certified
+  on its carriers but not as the nearest root; topology-changing offsets
+  (a wall thicker than a fillet's radius, pinned in
+  `kfeature::tests::refusals`), unequal offsets across tangent edges, and
+  meeting curves beyond conics are refused.
+
+## Carrier substitution: draft, move, replace
+
+- Contract: `kmodel::resurface::resurface(&Brep, &[(FaceIx, BrepSurface)])`
+  replaces the carriers of chosen faces, keeps topology and sense, and
+  re-solves every affected edge and vertex from the new carriers alone
+  (transversal meetings and tangential contacts; the candidate nearest the
+  old entity is certified nearer than the rest). `draft_faces` tilts walls
+  about their line on a neutral plane (planes stay planes, cylinders along
+  the pull become cones, corner fillets stay tangent); `move_faces` applies
+  one rigid motion to holes, bosses and pockets; `replace_face` takes any
+  surface of the five classes (a tilted plane, a dome, another cylinder).
+  Guarded three-way decisions; typed `ResurfaceError` for tangency gained
+  or lost, a cone face reaching its apex, inverted faces, collapse, and
+  planar loops that cross. Facade: `PartEdit::{draft_faces, move_faces,
+  replace_face}`, new body, source live, typed `LocalOpRefusal`.
+- Evidence: `resurface::tests*::*` (prismatoids, frusta, rounded prisms
+  with quarter-cone corners, wedges, domes against closed forms in world
+  and tilted frames, Boolean identities, a 26-pair carrier table, STEP
+  round trips); kernel `localop::tests::*`.
+- Open: topology never changes (a face or edge that would vanish is
+  refused); global self-intersection as for offsets; no draft of faces on
+  spheres or tori; no parting-line draft.
 
 ## Sweep along a line and arc path
 
@@ -151,10 +175,8 @@ the facade's lowering path, like the general Boolean.
   `sweep::tests::*` (Fast valid, STEP round trip, refusals).
 - Open: self-intersection is certified only by interior points carried
   along the path (thin or grazing overlaps, touching, and an end cap
-  meeting the start outside the closure window are not detected); the STEP
-  writer refuses a junction ring whose frame is turned over
-  (`a_turned_over_junction_ring_is_refused_by_the_step_writer`); no twist,
-  scale or free-form path.
+  meeting the start outside the closure window are not detected); no
+  twist, scale or free-form path.
 
 ## Inquiry: inertia, bounding boxes, plane sections
 
@@ -176,3 +198,24 @@ the facade's lowering path, like the general Boolean.
   tangent planes and oblique torus sections (rung 7); an extreme inside the
   point-location guard band is refused unless an edge attains it. Values
   are floating-point with tested error, not enclosures.
+
+## Meshes of solids
+
+- Contract: `kmodel::tess::tessellate(&Brep, &TessOptions)` and
+  `Part::mesh_body` give a closed, outward, deterministic triangle mesh of
+  any `check_brep`-valid solid. Each edge is discretised once and shared by
+  its two faces; every facet and edge segment lies within `chord_tol` by
+  closed-form bounds per carrier class (derived in `tess/surface.rs` and
+  `tess/edges.rs`); optional angle and length limits; a triangle budget;
+  face, edge and vertex attribution; STL and OBJ writers; typed
+  `TessError`/`MeshRefusal`. `tessellate_body` (store tessellator) is
+  unchanged.
+- Evidence: `tess::tests*::*` (26 shapes in world and tilted frames at
+  three tolerances: closedness, Euler characteristic, bounds, second-order
+  convergence of volume and area), kernel `tessellation::mesh_tests::*`.
+  Counts at equal tolerance: cylinder at the theoretical minimum, cone
+  about 1.3x, sphere about 1.4x, torus 1.7-2.5x a density estimate.
+- Open: facets of different faces are not proved disjoint (a wall thinner
+  than the chord tolerance); orientation is certified at facet corners
+  only; some bound arithmetic is guarded floating point, not intervals;
+  `mesh_body` is not charged to the operation budget; coarse torus counts.
