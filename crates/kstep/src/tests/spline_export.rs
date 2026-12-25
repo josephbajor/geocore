@@ -39,7 +39,7 @@ pub(super) struct Case {
 }
 
 /// OpenCascade files written again.
-const IMPORTED: [&str; 10] = [
+const IMPORTED: [&str; 11] = [
     "pipe_spline",
     "loft_smooth",
     "cut_spline",
@@ -50,6 +50,7 @@ const IMPORTED: [&str; 10] = [
     "nurbs_frustum",
     "revolve_slice",
     "turned_elbow",
+    "windows_staggered",
 ];
 
 const REFERENCE: &str = include_str!("../../tests/fixtures/spline/export.tsv");

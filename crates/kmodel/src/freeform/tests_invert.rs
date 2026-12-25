@@ -143,3 +143,93 @@ fn points_of_a_curve_invert_and_crossings_give_both_passes() {
     let round = make::conic(O, X, Z, (0.0, TAU)).unwrap();
     assert_eq!(on_curve(&round, O + X, 1e-8).unwrap().len(), 1);
 }
+
+/// Closed surfaces with the seam at `u = 0`: a full-turn spline, and a loft
+/// between two closed sections; `m` scales both.
+fn closed_surfaces(f: &kgeom::frame::Frame, m: f64) -> [SplineSurface; 2] {
+    let at = |x: f64, z: f64| f.point_at(m * x, 0.0, m * z);
+    let profile = kgeom::nurbs::NurbsCurve::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0],
+        vec![
+            at(0.013, 0.0),
+            at(0.02, 0.012),
+            at(0.008, 0.02),
+            at(0.017, 0.031),
+            at(0.012, 0.045),
+        ],
+        None,
+    )
+    .unwrap();
+    let profile = SplineCurve::new(profile).unwrap();
+    let section = |r: f64, q: f64, z: f64| {
+        let at = |x: f64, y: f64| f.point_at(m * r * x, m * q * y, m * z);
+        let points = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (-1.4, 1.4),
+            (-1.4, -1.4),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let points = points.iter().map(|&(x, y)| at(x, y)).collect();
+        let knots = [vec![0.0; 6], vec![1.0; 6]].concat();
+        let curve = kgeom::nurbs::NurbsCurve::new(5, knots, points, None).unwrap();
+        SplineCurve::new(curve).unwrap()
+    };
+    [
+        make::revolution(&profile, f.origin(), f.z(), (0.0, TAU), 1e-12).unwrap(),
+        make::ruled(&section(0.013, 0.013, 0.0), &section(0.02, 0.011, 0.04)).unwrap(),
+    ]
+}
+
+/// A point at a seam or within rounding of it has one foot. Just beside the
+/// seam the far side's box ends before the foot: its own least distance is
+/// at its border and truly larger, so the two distances need not meet.
+#[test]
+fn a_foot_by_a_seam_is_found_once() {
+    use kgeom::frame::Frame;
+    let tilt = (Vec3::new(0.36, 0.48, 0.8), Vec3::new(0.8, -0.6, 0.0));
+    let far = Point3::new(1e4, -1e4, 1e4);
+    let frames = [
+        Frame::world(),
+        Frame::new(O, tilt.0, tilt.1).unwrap(),
+        Frame::new(far, Z, X).unwrap(),
+        Frame::new(far, tilt.0, tilt.1).unwrap(),
+    ];
+    let mut r = Seeded::new(31);
+    let mut several = Vec::new();
+    for (k, frame) in frames.iter().enumerate() {
+        // Far away the joins of a small rational surface round to creases.
+        let m = if k < 2 { 1.0 } else { 1000.0 };
+        for (j, s) in closed_surfaces(frame, m).iter().enumerate() {
+            let turn = s.period(0).unwrap();
+            let rounding = 1e-15 * (1.0 + frame.origin().norm());
+            for beside in [0.0, 1e-14, 5e-13, 1e-10, 1e-6] {
+                for side in [-1.0, 1.0] {
+                    let v = r.within(0.0, 1.0);
+                    let u = (side * beside + turn) % turn;
+                    let on = s.eval([u, v]);
+                    let n = s.normal([u, v]).unwrap();
+                    for off in [0.0, 1e-14, 3e-9] {
+                        let p = on + n * off;
+                        let feet = on_surface(s, p, 1e-8).unwrap();
+                        let [foot] = feet[..] else {
+                            several.push((k, j, side * beside, off, feet));
+                            continue;
+                        };
+                        let d = (s.eval(foot.uv) - p).norm();
+                        assert!((d - off).abs() <= 8.0 * rounding, "{k} {j}: {d:e} {off:e}");
+                        assert!(foot.distance.lo() <= off + 8.0 * rounding);
+                        assert!(off <= foot.distance.hi() + 8.0 * rounding);
+                    }
+                }
+            }
+        }
+    }
+    let said: Vec<_> = several
+        .iter()
+        .map(|s| (s.0, s.1, s.2, s.3, s.4.len()))
+        .collect();
+    assert!(several.is_empty(), "{} {said:?}", said.len());
+}

@@ -73,14 +73,13 @@ fn accepted(distances: &[f64]) {
 /// One distance of each kind the trace once refused: below its shortest
 /// step, below the tolerance of the form check, below that of the measures.
 #[test]
-#[ignore = "needs the fix of freeform::{invert, trace} reported with this test"]
 fn edges_may_end_next_to_a_seam() {
     accepted(&[8e-12, 5e-10, 5e-8]);
 }
 
 /// `cargo test --release -p kmodel --lib check::tests_seam -- --ignored`
 #[test]
-#[ignore = "needs the same fix; a sweep over fifteen decades"]
+#[ignore = "a sweep over fifteen decades"]
 fn edges_may_end_at_any_distance_from_a_seam() {
     let decades = (-16..=-2).map(|k| 10.0_f64.powi(k));
     let distances: Vec<f64> = decades

@@ -20,7 +20,7 @@ use super::{MaterializeError, materialize};
 use crate::brep::{Brep, BrepCurve, EdgeSpan, EdgeUse, FaceIx};
 use crate::build::curved_solids::{Mass, Solid, fixture, frames, p};
 use crate::build::{CurveProfile, CurveSegment, RevolveAxis, RevolveSweep, revolve_curves};
-use crate::check::{BrepCheckError, check_orientation};
+use crate::check::check_orientation;
 use crate::extract::extract_solid;
 use crate::measure::mass_properties;
 
@@ -442,36 +442,28 @@ fn vase_with_vertices_before_the_seam(ahead: f64) -> Brep {
     brep
 }
 
-/// An edge that ends just beyond a seam is cut there and joined again. When
-/// it ends within about `1e-7` m, the checks of the form refuse it already.
+/// An edge that ends beyond a seam is cut there and joined again, however
+/// close to the seam it ends; within the resolution it ends on it.
 #[test]
-fn an_edge_ending_next_to_a_seam_is_cut_or_refused_by_the_checks() {
-    let brep = vase_with_vertices_before_the_seam(1e-6);
-    let mut store = Store::new();
-    let (bodies, _) = commit(&mut store, &brep, FullCommitRequirement::AllowIndeterminate);
-    assert_eq!(counts(&store, bodies[0]), (3, 6, 6));
-    let back = extract_solid(&store, bodies[0]).unwrap();
-    assert_eq!((back.edges.len(), back.vertices.len()), (4, 4));
-    let refusal = |ahead| {
+fn an_edge_ending_next_to_a_seam_is_cut() {
+    let whole = mass_properties(&fixture(3, &frames()[0]).brep).unwrap();
+    for (ahead, size) in [
+        (1e-6, (3, 6, 6)),
+        (2e-8, (3, 6, 6)),
+        (5e-10, (3, 6, 6)),
+        (1e-11, (3, 4, 4)),
+    ] {
         let brep = vase_with_vertices_before_the_seam(ahead);
         let mut store = Store::new();
-        let mut transaction = store.transaction().unwrap();
-        materialize(&mut transaction, &brep, Tolerances::default()).unwrap_err()
-    };
-    let near = refusal(5e-10);
-    assert!(
-        matches!(
-            near,
-            MaterializeError::Check(BrepCheckError::EdgeOffSurface { .. })
-        ),
-        "{near:?}"
-    );
-    let next = refusal(2e-8);
-    assert!(
-        matches!(
-            next,
-            MaterializeError::Check(BrepCheckError::FaceNotMeasurable(_))
-        ),
-        "{next:?}"
-    );
+        let (bodies, _) = commit(&mut store, &brep, FullCommitRequirement::AllowIndeterminate);
+        assert_eq!(counts(&store, bodies[0]), size, "{ahead}");
+        let back = extract_solid(&store, bodies[0]).unwrap();
+        assert_eq!((back.edges.len(), back.vertices.len()), (4, 4), "{ahead}");
+        let found = mass_properties(&back).unwrap();
+        let off = [
+            found.volume / whole.volume - 1.0,
+            found.area / whole.area - 1.0,
+        ];
+        assert!(off.iter().all(|d| d.abs() < 1e-11), "{ahead}: {off:?}");
+    }
 }

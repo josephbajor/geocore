@@ -216,17 +216,18 @@ Fixtures are under `crates/kstep/tests/fixtures`, their generators
   by type.
 - Spline import (`tests::spline::*`, `spline/`, `step_spline_fixtures.py`):
   25 OpenCascade solids (prisms, revolutions, lofts, a pipe, cut and filleted
-  walls, `BRepBuilderAPI_NurbsConvert`). 22 import: within 1e-9, or 3e-8
+  walls, `BRepBuilderAPI_NurbsConvert`). 23 import: within 1e-9, or 3e-8
   where the file's own edges are approximate; converted quadrics are within
   1e-11 of their closed forms. Refused: `loft_high_degree`, `fillet_spline`
-  (degrees 12, 13), `windows_staggered` (`NotOriented`). Five of six files
-  of separately copied faces are sewn to the same measures.
-  `windows_staggered` is written validly but OpenCascade rejects its own
-  re-read; it misreads its own `revolve_dome_slice` and `turned_rims`, so
-  the manifest measures the solids before writing.
+  (degrees 12, 13). All six files of separately copied faces are sewn to the
+  same measures. `windows_staggered` has 15 faces here and 18 in the file:
+  OpenCascade cuts three pocket walls along their cylinder's seam line. It
+  rejects its own re-read of that file, but not ours; it misreads its own
+  `revolve_dome_slice` and `turned_rims`, so the manifest measures the solids
+  before writing.
 - Spline export (`tests::spline_export::*`): the curved solids of `kmodel` in
   two placements and two units come back within 2e-11; OpenCascade reads all
-  26 files as one valid solid each, within 1e-9 (6e-8 on approximate edges),
+  27 files as one valid solid each, within 1e-9 (6e-8 on approximate edges),
   integrating on small pieces (`spline/export.tsv`,
   `step_spline_reference.py`): its default `BRepGProp` is up to 1% off.
 - Loose faces (`tests::sewing::*`, `sew/`): 11 files give the solids
@@ -241,7 +242,7 @@ Fixtures are under `crates/kstep/tests/fixtures`, their generators
 - Facade (`kernel` `step::tests*`): the files above into parts and out again;
   the 4 assemblies become 1 or 3 parts and the tree of the manifest; written
   from the session with a spline cam, OpenCascade reads the same 27 placed
-  solids (`assembly/facade.tsv`); all 22 spline files round trip (1e-10), and
+  solids (`assembly/facade.tsv`); all 23 spline files round trip (1e-10), and
   OpenCascade measures the example part `cam` as the kernel does.
 - Rims touching an outline (`tests::touching::*`): 7 kernel bodies in 2
   frames read back within 1e-10, OpenCascade agreeing.
@@ -250,9 +251,6 @@ Fixtures are under `crates/kstep/tests/fixtures`, their generators
 
 ## Open items
 
-- A face with an edge along the seam of its closed spline surface may not be
-  certified (`windows_staggered`, `loose_revolve_slice`): `freeform::invert`
-  keeps both copies of a seam point when their distances round differently.
 - Splines above degree 9 are refused, not reduced.
 - Sewing: nested closed bodies on spline surfaces are refused (`Nesting`)
   and results with splines are not certified free of meeting themselves
@@ -262,7 +260,9 @@ Fixtures are under `crates/kstep/tests/fixtures`, their generators
   is refused (in a solid the file's curve is kept).
 - An edge between two distinct vertices at one point is refused (OpenCascade
   writes one where a seam starts at a contact: `seam_at_contact`).
-- Colours on an occurrence and `MAPPED_ITEM`s are not read.
+- `MAPPED_ITEM`s and predefined colours (`DRAUGHTING_PRE_DEFINED_COLOUR`) are
+  not read, and a colour of one occurrence (`PRESENTATION_STYLE_BY_CONTEXT`)
+  is taken for the shared solid's.
 - R5 licensed-host replay of written files (SolidWorks/Onshape/NX import).
 - Cone apices: the neutral form has no apex vertex, so a full cone (or any
   face through an apex) is refused on read.

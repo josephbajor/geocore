@@ -10,10 +10,9 @@ use kcore::tolerance::Tolerances;
 use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 use kmodel::brep::{Brep, BrepSurface};
-use kmodel::check::{BrepCheckError, check_brep};
+use kmodel::check::check_brep;
 use kmodel::freeform::FreeformError;
 use kmodel::measure::{MassProperties, mass_properties};
-use kmodel::sew::SewError;
 
 use super::support::rel;
 use crate::part21::{Param, parse};
@@ -90,7 +89,12 @@ fn rows() -> Vec<Row> {
 /// curves: the boundary of a face, not a rounding, is what differs. An edge
 /// off by the file's 1e-7 m moves the measures by up to `area × 1e-7`, some
 /// 1e-5 of them here; what is observed is below 2.2e-8.
-pub(super) const APPROXIMATE: [&str; 3] = ["cut_spline", "windows_vase", "windows_torus"];
+pub(super) const APPROXIMATE: [&str; 4] = [
+    "cut_spline",
+    "windows_vase",
+    "windows_torus",
+    "windows_staggered",
+];
 
 /// Relative agreement elsewhere: the files give twelve decimals of
 /// millimetres and OpenCascade's converted knots as many; the largest
@@ -99,8 +103,19 @@ pub(super) const APPROXIMATE: [&str; 3] = ["cut_spline", "windows_vase", "window
 /// [`converted_quadrics_measure_as_their_closed_forms`]).
 const REL: f64 = 1e-9;
 
+/// Faces of the solid: those of the file, but OpenCascade cuts three of the
+/// pocket walls of `windows_staggered` along the seam line of their cylinder
+/// (each pair of faces has equal cylinders and shares one `LINE` edge), and
+/// one wall is one face here.
+fn faces(row: &Row) -> usize {
+    match row.name {
+        "windows_staggered" => row.faces - 3,
+        _ => row.faces,
+    }
+}
+
 /// Files outside the subset, with the refusal.
-const REFUSED: [&str; 3] = ["loft_high_degree", "fillet_spline", "windows_staggered"];
+const REFUSED: [&str; 2] = ["loft_high_degree", "fillet_spline"];
 
 pub(super) fn text(name: &str) -> &'static str {
     let found = FILES.iter().find(|f| f.0 == name);
@@ -138,7 +153,7 @@ pub(super) fn agree(
 fn import(names: &[&str]) {
     for row in rows().iter().filter(|r| names.contains(&r.name)) {
         let solid = read(row.name, text(row.name));
-        assert_eq!(solid.brep.faces.len(), row.faces, "{}", row.name);
+        assert_eq!(solid.brep.faces.len(), faces(row), "{}", row.name);
         let m = mass_properties(&solid.brep).expect("measured");
         let tol = if APPROXIMATE.contains(&row.name) {
             3e-8
@@ -207,6 +222,7 @@ fn converted_and_turned_solids_import() {
 fn loose_spline_faces_are_sewn() {
     let loose = files![
         "loose_prism_drilled",
+        "loose_revolve_slice",
         "loose_loft_smooth",
         "loose_loft_twisted",
         "loose_cut_spline",
@@ -304,47 +320,15 @@ fn surfaces_with_an_exact_class_are_read_as_it() {
 fn files_outside_the_subset_are_refused_by_type() {
     for name in REFUSED {
         let e = read_step(text(name), &ReadOptions::default()).expect_err(name);
-        let pinned = match name {
-            // OpenCascade approximates rational sections and rolling balls
-            // in degrees 12 and 13.
-            "loft_high_degree" | "fillet_spline" => matches!(
-                &e,
-                StepReadError::Spline { entity, error: FreeformError::Invalid(why), .. }
-                    if entity.starts_with("B_SPLINE_SURFACE") && why.contains("degree")
-            ),
-            // The measure of a face whose edges cross the surface's origin
-            // cannot tell the two copies of a point there apart.
-            _ => matches!(
-                &e,
-                StepReadError::NotOriented {
-                    error: BrepCheckError::FaceNotMeasurable(_),
-                    ..
-                }
-            ),
-        };
+        // OpenCascade approximates rational sections and rolling balls in
+        // degrees 12 and 13.
+        let pinned = matches!(
+            &e,
+            StepReadError::Spline { entity, error: FreeformError::Invalid(why), .. }
+                if entity.starts_with("B_SPLINE_SURFACE") && why.contains("degree")
+        );
         assert!(pinned, "{name}: {e:?}");
     }
-}
-
-/// The same limit met in sewing: this wedge's walls end on the seam of the
-/// full turn its surface is made as.
-#[test]
-fn loose_faces_ending_on_a_seam_are_refused_by_type() {
-    let text = include_str!("../../tests/fixtures/spline/loose_revolve_slice.step");
-    let e = read_step(text, &ReadOptions::default()).expect_err("refused");
-    let StepReadError::Sewing { error, .. } = &e else {
-        panic!("{e:?}");
-    };
-    assert!(
-        matches!(
-            &**error,
-            SewError::Form {
-                error: BrepCheckError::FaceNotMeasurable(_),
-                ..
-            }
-        ),
-        "{e}"
-    );
 }
 
 /// `text` with every `name(...)` instance of a simple entity rewritten.

@@ -88,10 +88,7 @@ fn opencascade_spline_solids_come_in_and_go_out() {
             .collect()
     });
     let names: Vec<&str> = refused.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(
-        names,
-        ["loft_high_degree", "fillet_spline", "windows_staggered"]
-    );
+    assert_eq!(names, ["loft_high_degree", "fillet_spline"]);
     assert!(
         refused
             .iter()

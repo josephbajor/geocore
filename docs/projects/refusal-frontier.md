@@ -216,7 +216,7 @@ Pin: `crates/kernel/src/solid.rs` owner tests. Missing: lowering of every valid 
 
 ### STEP
 
-Pin: `crates/kernel/src/step.rs` owner tests. Missing: spline edges on the seam of a closed surface, spline degree above 9, cone apexes, `MAPPED_ITEM`, periodic faces no pair of seams opens, and lowering of every valid neutral solid. Dependencies: critical-path rung 6 carrier breadth; `crates/kstep`.
+Pin: `crates/kernel/src/step.rs` owner tests. Missing: spline degree above 9, cone apexes, `MAPPED_ITEM`, periodic faces no pair of seams opens, and lowering of every valid neutral solid. Dependencies: critical-path rung 6 carrier breadth; `crates/kstep`.
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepExportRefusal::ForeignFace --> `variant::StepExportRefusal::ForeignFace` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepExportRefusal::InvalidAssembly --> `variant::StepExportRefusal::InvalidAssembly` @ `crates/kernel/src/step.rs`
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepExportRefusal::NoBodies --> `variant::StepExportRefusal::NoBodies` @ `crates/kernel/src/step.rs`; [open] <!-- frontier-key: variant::StepExportRefusal::OutsideDomain --> `variant::StepExportRefusal::OutsideDomain` @ `crates/kernel/src/step.rs`
 - [open] <!-- frontier-key: variant::StepExportRefusal::WriterRejected --> `variant::StepExportRefusal::WriterRejected` @ `crates/kernel/src/step.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::StepImportRefusal::CandidateTopologyInvalid --> `variant::StepImportRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/step.rs`

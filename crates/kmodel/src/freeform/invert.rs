@@ -26,15 +26,16 @@ pub struct Foot {
     pub uv: [f64; 2],
     /// The box in which it is the only nearest point.
     pub cell: [Iv; 2],
-    /// Enclosure of the least distance over the box.
+    /// Enclosure of the least distance over the box, which ends at the seam
+    /// of a closed direction.
     pub distance: Iv,
     /// The pole the point lies at: direction and side.
     pub pole: Option<(usize, bool)>,
 }
 
 /// Every place where the surface comes within `reach` of `p`: any surface
-/// point that near lies in the `cell` of one returned foot (up to whole
-/// periods). An empty list certifies a distance above `reach`.
+/// point that near lies in the `cell` of one returned foot, or in a box
+/// across a seam from it whose nearest point is that same foot. An empty list certifies a distance above `reach`.
 pub fn on_surface(
     surface: &SplineSurface,
     p: Point3,
@@ -118,8 +119,42 @@ pub fn on_surface(
             });
         }
     }
+    drop_held_at_seam(surface, &mut feet);
     drop_seam_copies(surface, &mut feet);
     Ok(feet)
+}
+
+/// Drop the feet of a box that ends at the seam of a closed direction where
+/// the nearest point lies across it. Such a foot is held at the seam by the
+/// domain's border only: its distance is the least one of its own box and
+/// truly larger than that of the foot beyond, however exactly both are
+/// enclosed, so comparing distances does not tell. But the seam point is
+/// also a point of the box beyond, which holds exactly one nearest point.
+fn drop_held_at_seam(surface: &SplineSurface, feet: &mut Vec<Foot>) {
+    let domain = surface.domain();
+    // The other parameter of a point at the seam.
+    let across = |k: usize, x: f64| match surface.period(k) {
+        Some(_) if x == domain[k].0 => Some(domain[k].1),
+        Some(_) if x == domain[k].1 => Some(domain[k].0),
+        _ => None,
+    };
+    let holds = |cell: Iv, x: f64| cell.lo() <= x && x <= cell.hi();
+    // From the last: of two feet at the seam itself the first stays.
+    for i in (0..feet.len()).rev() {
+        let foot = feet[i];
+        let beyond = |other: &Foot| {
+            let other_side =
+                |k: usize| across(k, foot.uv[k]).is_some_and(|x| holds(other.cell[k], x));
+            other.pole.is_none()
+                && (0..2).any(other_side)
+                && (0..2).all(|k| other_side(k) || holds(other.cell[k], foot.uv[k]))
+        };
+        let held = foot.pole.is_none()
+            && (feet.iter().enumerate()).any(|(j, other)| j != i && beyond(other));
+        if held {
+            feet.remove(i);
+        }
+    }
 }
 
 /// A foot on the seam of a closed direction is found from both sides.

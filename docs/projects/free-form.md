@@ -109,9 +109,12 @@ listed below.
   (about `4e-13` relative observed); `measure::enclosed` certifies volume,
   area, centroid and inertia about a point near the solid, at seconds per
   solid (86 s for the hollow ring).
-- A valid form is refused when an edge ends within about `1e-7` m of the
-  seam of a closed spline surface; at `1e4` from the origin two fixtures
-  are undecided by the embedding check and one is refused by `check_brep`.
+- At `1e4` from the origin two fixtures are undecided by the embedding
+  check and one is refused by `check_brep`; small rational surfaces placed
+  there can be refused as `Crease` (the join test in `freeform/curve.rs`).
+- The degree limit of 9 sets array sizes (`ORDER` in `bern.rs`); with it at
+  15 the `freeform` tests pass at the same cost and two more STEP fixtures
+  import (measured, not landed).
 - A fitted section curve is certified close to both surfaces but not
   proven to stay within its own component's tube.
 - Spline × spline surface intersection is not implemented.

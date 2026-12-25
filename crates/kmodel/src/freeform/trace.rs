@@ -311,7 +311,8 @@ impl Walker<'_> {
             )?;
             match step {
                 Step::Panel(panel, next) => {
-                    h = 1.5 * (b - a);
+                    // A short panel ends at a border, not for want of accuracy.
+                    h = (1.5 * (b - a)).max(2.0 * self.least);
                     panels.push(*panel);
                     state = Some(next);
                     a = b;
