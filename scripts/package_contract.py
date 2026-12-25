@@ -94,6 +94,7 @@ KERNEL_PACKAGE_FILES = {
     "src/section/tests.rs",
     "src/section/tests/ruling.rs",
     "src/session.rs",
+    "src/solid.rs",
     "src/tessellation.rs",
     "src/view/body.rs",
     "src/view/boundary.rs",

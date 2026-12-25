@@ -251,6 +251,12 @@ Pin: Section owner tests and `crates/kernel/tests/lifecycle/*`. Missing: public 
 - [open] <!-- frontier-key: variant::SectionPeriodicEmbeddingGap::SelfIntersectionProofRequired --> `variant::SectionPeriodicEmbeddingGap::SelfIntersectionProofRequired` @ `crates/kernel/src/section/periodic_embedding.rs`; [open] <!-- frontier-key: variant::SectionPeriodicEmbeddingGap::SourceFaceTopology --> `variant::SectionPeriodicEmbeddingGap::SourceFaceTopology` @ `crates/kernel/src/section/periodic_embedding.rs`
 - [open] <!-- frontier-key: variant::SectionPeriodicEmbeddingGap::UnstitchedFragmentPath --> `variant::SectionPeriodicEmbeddingGap::UnstitchedFragmentPath` @ `crates/kernel/src/section/periodic_embedding.rs`; [open] <!-- frontier-key: variant::SectionPeriodicFaceEmbeddingEvidence::Indeterminate --> `variant::SectionPeriodicFaceEmbeddingEvidence::Indeterminate` @ `crates/kernel/src/section/periodic_embedding.rs`
 
+### SOLID
+
+Pin: `crates/kernel/src/solid.rs` owner tests. Missing: lowering of every valid neutral solid (rotated frames, tangent arc joins, loops winding a cylinder). Dependencies: the general materialization path in `crates/kmodel`.
+- [open] <!-- frontier-key: variant::SolidRefusal::AssemblyRejected --> `variant::SolidRefusal::AssemblyRejected` @ `crates/kernel/src/solid.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::CandidateTopologyInvalid --> `variant::SolidRefusal::CandidateTopologyInvalid` @ `crates/kernel/src/solid.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::SolidRefusal::InvalidRegion --> `variant::SolidRefusal::InvalidRegion` @ `crates/kernel/src/solid.rs`
+
 ## Audited exclusions
 
 These are generic status/cause/error wrappers whose concrete producers are entries above, or ledger rows outside the implemented-path campaign. They are inventoried so a concrete boundary cannot hide behind them.

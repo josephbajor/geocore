@@ -275,6 +275,7 @@ mod primitive;
 mod properties;
 mod section;
 mod session;
+mod solid;
 mod tessellation;
 mod view;
 
@@ -363,6 +364,10 @@ pub use section::{
     SectionUvCircle, SectionUvCurve, SectionUvLine, SectionUvParameterInterval, SectionVertex,
 };
 pub use session::{Kernel, Part, PartEdit, Session};
+pub use solid::{
+    ExtrudeRegionRequest, PlanarRegion, RegionFault, RegionFaultKind, RegionSegment, SolidOutcome,
+    SolidRefusal,
+};
 pub use tessellation::{BodyMesh, EdgePolyline, FaceTriangleRange, TessellateBodyRequest};
 pub use view::{
     AnalyticCurve, AnalyticSurface, BodyView, CurveView, EdgeView, FaceDomain, FaceView, FinView,

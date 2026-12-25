@@ -13,6 +13,7 @@ dependencies = [
  "kcore",
  "kgeom",
  "kgraph",
+ "kmodel",
  "kops",
  "ktopo",
  "kxt",
