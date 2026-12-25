@@ -22,7 +22,7 @@ use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 
 use super::num::{Iv, JV, Jet, Num, jcross, jdot, jvec};
-use super::trig::Trig;
+use super::trig::{Harmonics, Trig};
 use crate::brep::BrepSurface;
 
 /// One analytic surface in world coordinates, in implicit form.
@@ -563,9 +563,20 @@ impl Fibers {
         u: Jet<T, N>,
         sigma: Jet<T, N>,
     ) -> JV<T, N> {
-        let p = cf.p.at(u);
-        let q = cf.q.at(u);
-        let w = cf.w.at(u);
+        self.point_on(cf, u, &Harmonics::of(u), sigma)
+    }
+
+    /// [`Self::point`] where the harmonics `h` of `u` are known.
+    pub fn point_on<T: Num, const N: usize>(
+        &self,
+        cf: &Coeffs<T>,
+        u: Jet<T, N>,
+        h: &Harmonics<T, N>,
+        sigma: Jet<T, N>,
+    ) -> JV<T, N> {
+        let p = cf.p.on(h);
+        let q = cf.q.on(h);
+        let w = cf.w.on(h);
         let nc = p * w - sigma * q;
         let ns = q * w + sigma * p;
         let (su, cu) = u.sincos();

@@ -8,13 +8,15 @@ use super::{
     AnalyticFaceKey, AnalyticPcurveUse, AnalyticShellCurve, AnalyticShellInput,
     AnalyticShellPcurve, AnalyticShellPlanError, AnalyticShellSurface, AnalyticVertexKey,
     PreparedAnalyticBatchFaceRef, PreparedAnalyticBatchFaceSplit, PreparedAnalyticShell,
-    prepare_analytic_face_splits, prepare_analytic_shell, prepare_analytic_shell_component,
+    lineage_is_live, prepare_analytic_face_splits, prepare_analytic_shell,
+    prepare_analytic_shell_component,
 };
 use crate::entity::{
     BodyId, Edge, EdgeId, EntityRef, Face, FaceId, Fin, FinPcurve, Loop, ParamMap1d, Region,
     RegionKind, Shell, ShellId, Vertex, VertexId,
 };
 use crate::geom::{Curve2dGeom, CurveGeom, SurfaceGeom};
+use crate::store::Store;
 use crate::transaction::Transaction;
 use kcore::error::Error;
 use kcore::tolerance::LINEAR_RESOLUTION;
@@ -102,6 +104,76 @@ impl From<Error> for AnalyticShellAssemblyError {
     }
 }
 
+/// Independent analytic-shell components that passed the complete preflight
+/// as one lineage batch, ready to be assembled (again and again, for a caller
+/// that rolls back and retries) without repeating it.
+///
+/// The preflight reads the store only to verify that lineage sources are
+/// live. Assembly verifies that again, so a plan outliving its sources is
+/// refused, not misapplied.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreparedAnalyticShellBatch {
+    components: Vec<PreparedAnalyticShell>,
+    face_splits: Vec<PreparedAnalyticBatchFaceSplit>,
+}
+
+impl PreparedAnalyticShellBatch {
+    /// Preflight `inputs` as [`super::validate_analytic_shell_batch`] does,
+    /// keeping the result.
+    pub fn new(
+        inputs: &[AnalyticShellInput],
+        store: &Store,
+        tolerance: f64,
+    ) -> Result<Self, AnalyticShellPlanError> {
+        let components = inputs
+            .iter()
+            .map(|input| prepare_analytic_shell_component(input, store, tolerance))
+            .collect::<Result<Vec<_>, _>>()?;
+        let face_splits = prepare_analytic_face_splits(&components)?;
+        Ok(Self {
+            components,
+            face_splits,
+        })
+    }
+
+    /// The first lineage source that is not live in `store`.
+    fn stale_source(&self, store: &Store) -> Option<EntityRef> {
+        let faces = self
+            .components
+            .iter()
+            .flat_map(|c| c.faces())
+            .flat_map(|f| {
+                f.source()
+                    .into_iter()
+                    .chain(f.merge_sources().into_iter().flatten())
+            });
+        let splits = self.face_splits.iter().map(|split| split.source());
+        let edges = self.components.iter().flat_map(|component| {
+            let pieces = component.edge_splits().iter().map(|split| split.source);
+            let declared = component.edge_order().iter().flat_map(|&key| {
+                let sources: [Option<EntityRef>; 5] = match component.declaration(key) {
+                    Some(AnalyticEdgeDeclaration::Bounded(edge)) => {
+                        let [a, b] = edge.derived_sources().map_or([None; 2], |s| s.map(Some));
+                        [edge.source(), a, b, None, None]
+                    }
+                    Some(AnalyticEdgeDeclaration::Closed(edge)) => {
+                        let [a, b] = edge.derived_sources().map_or([None; 2], |s| s.map(Some));
+                        let [c, d] = edge.merge_sources().map_or([None; 2], |s| s.map(Some));
+                        [edge.source(), a, b, c, d]
+                    }
+                    None => [None; 5],
+                };
+                sources.into_iter().flatten()
+            });
+            pieces.chain(declared)
+        });
+        faces
+            .chain(splits)
+            .chain(edges)
+            .find(|&source| !lineage_is_live(store, source))
+    }
+}
+
 type UseKey = (AnalyticFaceKey, usize, usize);
 type FaceHandles = BTreeMap<AnalyticFaceKey, FaceId>;
 type SurfaceHandles = BTreeMap<AnalyticFaceKey, crate::entity::SurfaceId>;
@@ -146,16 +218,50 @@ impl Transaction<'_> {
         inputs: &[AnalyticShellInput],
         tolerance: f64,
     ) -> Result<Vec<AnalyticShellOutput>, AnalyticShellAssemblyError> {
-        let prepared = inputs
-            .iter()
-            .map(|input| prepare_analytic_shell_component(input, self.store(), tolerance))
-            .collect::<Result<Vec<_>, _>>()?;
-        let face_splits = prepare_analytic_face_splits(&prepared)?;
-        let outputs = prepared
+        let batch = PreparedAnalyticShellBatch::new(inputs, self.store(), tolerance)?;
+        self.realize_analytic_shell_batch(&batch)
+    }
+
+    /// Assemble a preflighted batch, one body per component, as
+    /// [`Transaction::assemble_analytic_shell_batch`] does.
+    pub fn assemble_prepared_analytic_shell_batch(
+        &mut self,
+        batch: &PreparedAnalyticShellBatch,
+    ) -> Result<Vec<AnalyticShellOutput>, AnalyticShellAssemblyError> {
+        self.require_live_sources(batch)?;
+        self.realize_analytic_shell_batch(batch)
+    }
+
+    /// Assemble a preflighted batch as the shells of one solid region, as
+    /// [`Transaction::assemble_analytic_shell_region`] does.
+    pub fn assemble_prepared_analytic_shell_region(
+        &mut self,
+        batch: &PreparedAnalyticShellBatch,
+    ) -> Result<Vec<AnalyticShellOutput>, AnalyticShellAssemblyError> {
+        self.require_live_sources(batch)?;
+        self.realize_analytic_shell_region(batch)
+    }
+
+    fn require_live_sources(
+        &self,
+        batch: &PreparedAnalyticShellBatch,
+    ) -> Result<(), AnalyticShellAssemblyError> {
+        match batch.stale_source(self.store()) {
+            None => Ok(()),
+            Some(_) => Err(AnalyticShellAssemblyError::Store(Error::StaleHandle)),
+        }
+    }
+
+    fn realize_analytic_shell_batch(
+        &mut self,
+        batch: &PreparedAnalyticShellBatch,
+    ) -> Result<Vec<AnalyticShellOutput>, AnalyticShellAssemblyError> {
+        let outputs = batch
+            .components
             .iter()
             .map(|component| self.allocate_prepared_analytic_shell(component))
             .collect::<Result<Vec<_>, _>>()?;
-        self.record_analytic_batch_face_splits(&face_splits, &outputs)?;
+        self.record_analytic_batch_face_splits(&batch.face_splits, &outputs)?;
         Ok(outputs)
     }
 
@@ -171,14 +277,18 @@ impl Transaction<'_> {
         inputs: &[AnalyticShellInput],
         tolerance: f64,
     ) -> Result<Vec<AnalyticShellOutput>, AnalyticShellAssemblyError> {
-        let prepared = inputs
-            .iter()
-            .map(|input| prepare_analytic_shell_component(input, self.store(), tolerance))
-            .collect::<Result<Vec<_>, _>>()?;
+        let batch = PreparedAnalyticShellBatch::new(inputs, self.store(), tolerance)?;
+        self.realize_analytic_shell_region(&batch)
+    }
+
+    fn realize_analytic_shell_region(
+        &mut self,
+        batch: &PreparedAnalyticShellBatch,
+    ) -> Result<Vec<AnalyticShellOutput>, AnalyticShellAssemblyError> {
+        let prepared = &batch.components;
         if prepared.is_empty() {
             return Ok(Vec::new());
         }
-        let face_splits = prepare_analytic_face_splits(&prepared)?;
         let (body, first_shell) = crate::make::solid_body_scaffold(self.store_mut());
         let region = self
             .store()
@@ -215,7 +325,7 @@ impl Transaction<'_> {
             };
             outputs.push(self.allocate_prepared_analytic_shell_into(component, body, shell)?);
         }
-        self.record_analytic_batch_face_splits(&face_splits, &outputs)?;
+        self.record_analytic_batch_face_splits(&batch.face_splits, &outputs)?;
         Ok(outputs)
     }
 

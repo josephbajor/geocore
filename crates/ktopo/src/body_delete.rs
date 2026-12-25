@@ -6,8 +6,12 @@
 //! then collected when nothing else uses it: no live topology of another body
 //! references it and no remaining geometry node depends on it. Shared and
 //! depended-upon geometry is retained.
+//!
+//! Finding the users of that geometry reads the whole store once, however
+//! many bodies go: a caller with several bodies to remove removes them
+//! together.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use kcore::error::{Error, Result};
 use kgraph::GeometryRef;
@@ -195,33 +199,132 @@ impl Closure {
     }
 }
 
-/// Geometry still attached to live topology anywhere in the store.
+/// How often live topology anywhere in the store uses each geometry.
+#[derive(Default)]
 struct LiveUses {
-    geometry: HashSet<GeometryRef>,
-    points: HashSet<PointId>,
+    geometry: HashMap<GeometryRef, isize>,
+    points: HashMap<PointId, isize>,
 }
 
 impl LiveUses {
     fn scan(store: &Store) -> Self {
-        let mut geometry = HashSet::new();
+        let mut live = Self::default();
         for (_, face) in store.iter::<Face>() {
-            geometry.insert(GeometryRef::Surface(face.surface));
+            live.count(GeometryRef::Surface(face.surface), 1);
         }
         for (_, edge) in store.iter::<Edge>() {
             if let Some(curve) = edge.curve {
-                geometry.insert(GeometryRef::Curve(curve));
+                live.count(GeometryRef::Curve(curve), 1);
             }
         }
         for (_, fin) in store.iter::<Fin>() {
             if let Some(pcurve) = fin.pcurve {
-                geometry.insert(GeometryRef::Curve2d(pcurve.curve()));
+                live.count(GeometryRef::Curve2d(pcurve.curve()), 1);
             }
         }
-        let points = store
-            .iter::<Vertex>()
-            .map(|(_, vertex)| vertex.point)
+        for (_, vertex) in store.iter::<Vertex>() {
+            live.count_point(vertex.point, 1);
+        }
+        live
+    }
+
+    fn count(&mut self, geometry: GeometryRef, by: isize) {
+        *self.geometry.entry(geometry).or_default() += by;
+    }
+
+    fn count_point(&mut self, point: PointId, by: isize) {
+        *self.points.entry(point).or_default() += by;
+    }
+
+    fn uses(&self, geometry: &GeometryRef) -> bool {
+        self.geometry.get(geometry).is_some_and(|&n| n > 0)
+    }
+
+    fn uses_point(&self, point: &PointId) -> bool {
+        self.points.get(point).is_some_and(|&n| n > 0)
+    }
+}
+
+impl Closure {
+    /// Add `by` to the uses of each geometry this body is attached to.
+    fn count_uses(&self, live: &mut LiveUses, by: isize) {
+        for &curve in &self.curves.order {
+            live.count(GeometryRef::Curve(curve), by);
+        }
+        for &pcurve in &self.pcurves.order {
+            live.count(GeometryRef::Curve2d(pcurve), by);
+        }
+        for &surface in &self.surfaces.order {
+            live.count(GeometryRef::Surface(surface), by);
+        }
+        for &point in &self.points.order {
+            live.count_point(point, by);
+        }
+    }
+
+    /// Collect the geometry of the removed topology that nothing `live`
+    /// uses, and report everything removed.
+    fn remove_geometry(self, store: &mut Store, live: &LiveUses) -> Result<DeletedBody> {
+        let mut deleted = DeletedBody {
+            faces: self.faces,
+            edges: self.edges.order,
+            vertices: self.vertices.order,
+            ..DeletedBody::default()
+        };
+        // Dependents are removed before what they depend on; repeat until a pass
+        // frees nothing so chains of any depth are collected.
+        let mut candidates: Vec<GeometryRef> = self
+            .curves
+            .order
+            .into_iter()
+            .map(GeometryRef::Curve)
+            .chain(self.pcurves.order.into_iter().map(GeometryRef::Curve2d))
+            .chain(self.surfaces.order.into_iter().map(GeometryRef::Surface))
+            .filter(|geometry| !live.uses(geometry))
             .collect();
-        Self { geometry, points }
+        loop {
+            let mut retained = Vec::with_capacity(candidates.len());
+            let before = candidates.len();
+            for geometry in candidates {
+                if !store.geometry().contains(geometry) {
+                    continue;
+                }
+                let free = store
+                    .geometry()
+                    .dependents(geometry)
+                    .map(|dependents| dependents.is_empty())
+                    .unwrap_or(false);
+                if !free {
+                    retained.push(geometry);
+                    continue;
+                }
+                match geometry {
+                    GeometryRef::Curve(curve) => {
+                        store.remove_curve(curve)?;
+                        deleted.curves.push(curve);
+                    }
+                    GeometryRef::Curve2d(pcurve) => {
+                        store.remove_pcurve(pcurve)?;
+                        deleted.pcurves.push(pcurve);
+                    }
+                    GeometryRef::Surface(surface) => {
+                        store.remove_surface(surface)?;
+                        deleted.surfaces.push(surface);
+                    }
+                }
+            }
+            candidates = retained;
+            if candidates.len() == before {
+                break;
+            }
+        }
+        for point in self.points.order {
+            if !live.uses_point(&point) {
+                store.remove(point)?;
+                deleted.points.push(point);
+            }
+        }
+        Ok(deleted)
     }
 }
 
@@ -231,68 +334,34 @@ impl LiveUses {
 /// reaches a stale entity, or topology shared with another body is refused
 /// before any mutation.
 pub(crate) fn delete_body(store: &mut Store, body: BodyId) -> Result<DeletedBody> {
-    let closure = Closure::collect(store, body)?;
-    closure.remove_topology(store, body)?;
+    let mut deleted = delete_bodies(store, &[body])?;
+    Ok(deleted.swap_remove(0))
+}
 
-    let live = LiveUses::scan(store);
-    let mut deleted = DeletedBody {
-        faces: closure.faces,
-        edges: closure.edges.order,
-        vertices: closure.vertices.order,
-        ..DeletedBody::default()
-    };
-    // Dependents are removed before what they depend on; repeat until a pass
-    // frees nothing so chains of any depth are collected.
-    let mut candidates: Vec<GeometryRef> = closure
-        .curves
-        .order
-        .into_iter()
-        .map(GeometryRef::Curve)
-        .chain(closure.pcurves.order.into_iter().map(GeometryRef::Curve2d))
-        .chain(closure.surfaces.order.into_iter().map(GeometryRef::Surface))
-        .filter(|geometry| !live.geometry.contains(geometry))
-        .collect();
-    loop {
-        let mut retained = Vec::with_capacity(candidates.len());
-        let before = candidates.len();
-        for geometry in candidates {
-            if !store.geometry().contains(geometry) {
-                continue;
-            }
-            let free = store
-                .geometry()
-                .dependents(geometry)
-                .map(|dependents| dependents.is_empty())
-                .unwrap_or(false);
-            if !free {
-                retained.push(geometry);
-                continue;
-            }
-            match geometry {
-                GeometryRef::Curve(curve) => {
-                    store.remove_curve(curve)?;
-                    deleted.curves.push(curve);
-                }
-                GeometryRef::Curve2d(pcurve) => {
-                    store.remove_pcurve(pcurve)?;
-                    deleted.pcurves.push(pcurve);
-                }
-                GeometryRef::Surface(surface) => {
-                    store.remove_surface(surface)?;
-                    deleted.surfaces.push(surface);
-                }
-            }
+/// [`delete_body`] for every one of `bodies`, in order, with the same result
+/// as one call each. One refusal, or a body named twice, refuses them all
+/// before any mutation.
+pub(crate) fn delete_bodies(store: &mut Store, bodies: &[BodyId]) -> Result<Vec<DeletedBody>> {
+    let mut named = HashSet::new();
+    let mut closures = Vec::with_capacity(bodies.len());
+    for &body in bodies {
+        if !named.insert(body) {
+            return Err(Error::StaleHandle);
         }
-        candidates = retained;
-        if candidates.len() == before {
-            break;
-        }
+        closures.push(Closure::collect(store, body)?);
     }
-    for point in closure.points.order {
-        if !live.points.contains(&point) {
-            store.remove(point)?;
-            deleted.points.push(point);
-        }
+    for (closure, &body) in closures.iter().zip(bodies) {
+        closure.remove_topology(store, body)?;
+    }
+    // What a later body of the batch uses is live until its turn.
+    let mut live = LiveUses::scan(store);
+    for closure in &closures {
+        closure.count_uses(&mut live, 1);
+    }
+    let mut deleted = Vec::with_capacity(closures.len());
+    for closure in closures {
+        closure.count_uses(&mut live, -1);
+        deleted.push(closure.remove_geometry(store, &live)?);
     }
     Ok(deleted)
 }

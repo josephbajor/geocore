@@ -30,9 +30,10 @@
 //! face domain is one full period `[a, a + P]`; `a` is chosen so that no
 //! bounded use or hole straddles it (and, for a cap, so that the opposite
 //! meridian `a + π` also avoids the holes, which is where the tessellator
-//! splits a cap); winding rings are re-ranged to start at `a`. When no such
-//! `a` exists the face declares no domain, as the plane/cylinder planner
-//! does. Other directions get the padded box of the aligned loops.
+//! splits a cap), or is where the
+//! first winding ring starts, as a ring's image is fixed by its carrier.
+//! When some use leaves the window, a second ring starting elsewhere for
+//! one, the face declares no domain, as the plane/cylinder planner does. Other directions get the padded box of the aligned loops.
 
 use kgeom::curve::{Circle, Curve};
 use kgeom::curve2d::Line2d;
@@ -282,6 +283,7 @@ fn pieces_of(
     face: FaceIx,
     chart: &Chart,
     tolerance: f64,
+    arcs: &section::SharedArcs,
 ) -> Result<Vec<Vec<Piece>>, MaterializeError> {
     let record = &brep.faces[face.0];
     // A section image is always declared; the circles beside it on a cylinder
@@ -315,7 +317,7 @@ fn pieces_of(
             let bounded = (!ring).then_some(range);
             let exact = match (chart, &curve) {
                 (_, BrepCurve::Intersection(curve)) => Some(
-                    section::pcurve(chart, curve, range, ends)
+                    section::pcurve(chart, &arcs.of(use_.edge, curve), range, ends)
                         .map_err(|reason| geometry(face, Some(use_.edge), reason))?,
                 ),
                 (Chart::Cylinder(cylinder), BrepCurve::Circle(circle)) if sectioned => {
@@ -691,6 +693,7 @@ pub(super) fn plan_face(
     brep: &Brep,
     face: FaceIx,
     tolerance: f64,
+    arcs: &section::SharedArcs,
 ) -> Result<FacePlan, MaterializeError> {
     let record = brep
         .faces
@@ -709,7 +712,7 @@ pub(super) fn plan_face(
             surface: Some(chart.geometry()),
         });
     }
-    let mut loops = pieces_of(brep, face, &chart, tolerance)?;
+    let mut loops = pieces_of(brep, face, &chart, tolerance, arcs)?;
     let mut windings = Vec::with_capacity(loops.len());
     for pieces in loops.iter_mut() {
         windings.push(chain(face, pieces, periods)?);

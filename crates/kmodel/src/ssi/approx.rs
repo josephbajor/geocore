@@ -12,6 +12,9 @@
 //! * cubic Hermite pieces: deviation `h⁴/384 · max|P⁗|` per coordinate;
 //! * quintic Hermite pieces: deviation `h⁶/46080 · max|P⁽⁶⁾|` per coordinate.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use kgeom::vec::{Point3, Vec3};
 
 use super::SsiError;
@@ -173,14 +176,58 @@ impl CubicSpline {
     }
 }
 
+/// A curve prepared for several splines over one arc. The spline of the
+/// curve and those of its chart images bisect the same cells, and the
+/// enclosure of the curve over a cell is most of the cost of each: it is
+/// computed once.
+#[derive(Debug)]
+pub struct SharedCells {
+    prep: Prepared,
+    cells: RefCell<HashMap<[u64; 2], JV<Iv, 5>>>,
+}
+
+impl SharedCells {
+    /// Nothing enclosed yet.
+    pub fn new(c: &SsiCurve) -> Self {
+        Self {
+            prep: c.prepare(),
+            cells: RefCell::default(),
+        }
+    }
+
+    /// Number of cells enclosed so far.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.cells.borrow().len()
+    }
+
+    fn enclose(&self, a: f64, b: f64) -> JV<Iv, 5> {
+        *self
+            .cells
+            .borrow_mut()
+            .entry([a.to_bits(), b.to_bits()])
+            .or_insert_with(|| self.prep.enclose::<5>(Iv::new(a, b)))
+    }
+}
+
 /// Cubic B-spline approximation of the arc `[t0, t1]` within `tol`
 /// (proven), parametrized by the curve parameter.
 pub fn cubic_spline(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<CubicSpline, SsiError> {
-    check_arc(c, t0, t1)?;
+    cubic_spline_shared(&SharedCells::new(c), t0, t1, tol)
+}
+
+/// [`cubic_spline`] of the curve of `shared`.
+pub fn cubic_spline_shared(
+    shared: &SharedCells,
+    t0: f64,
+    t1: f64,
+    tol: f64,
+) -> Result<CubicSpline, SsiError> {
+    let prep = &shared.prep;
+    check_arc(prep.curve(), t0, t1)?;
     if tol.is_nan() || tol <= 0.0 {
         return Err(SsiError::InvalidInput("spline tolerance must be positive"));
     }
-    let prep = c.prepare();
     let mut cells: Vec<(f64, f64, f64)> = Vec::new();
     let mut stack: Vec<(f64, f64)> = (0..4)
         .rev()
@@ -197,7 +244,7 @@ pub fn cubic_spline(c: &SsiCurve, t0: f64, t1: f64, tol: f64) -> Result<CubicSpl
             .checked_sub(1)
             .ok_or(SsiError::Limit("spline budget"))?;
         let h = b - a;
-        let j: JV<Iv, 5> = prep.enclose::<5>(Iv::new(a, b));
+        let j = shared.enclose(a, b);
         let d4 = norm_hi([j[0].c[4], j[1].c[4], j[2].c[4]]) * 24.0;
         let dev = h.powi(4) / 384.0 * d4;
         if dev <= tol || h <= 1e-10 * (t1 - t0).max(1.0) {
@@ -511,7 +558,19 @@ pub fn chart_spline(
     surface: &BrepSurface,
     tol: f64,
 ) -> Result<ChartSpline, SsiError> {
-    check_arc(c, t0, t1)?;
+    chart_spline_shared(&SharedCells::new(c), t0, t1, surface, tol)
+}
+
+/// [`chart_spline`] of the curve of `shared`.
+pub fn chart_spline_shared(
+    shared: &SharedCells,
+    t0: f64,
+    t1: f64,
+    surface: &BrepSurface,
+    tol: f64,
+) -> Result<ChartSpline, SsiError> {
+    let prep = &shared.prep;
+    check_arc(prep.curve(), t0, t1)?;
     if tol.is_nan() || tol <= 0.0 {
         return Err(SsiError::InvalidInput("spline tolerance must be positive"));
     }
@@ -520,7 +579,6 @@ pub fn chart_spline(
         BrepSurface::Torus(_) => [true, true],
         _ => [true, false],
     };
-    let prep = c.prepare();
     let at = |t: f64| (t0 + (t1 - t0) * t).clamp(t0, t1);
     let mut stack: Vec<(f64, f64)> = (0..4)
         .rev()
@@ -536,7 +594,7 @@ pub fn chart_spline(
             .checked_sub(1)
             .ok_or(SsiError::Limit("chart spline budget"))?;
         let h = b - a;
-        let (uv, metric) = chart_jet(surface, &prep.enclose::<5>(Iv::new(a, b)));
+        let (uv, metric) = chart_jet(surface, &shared.enclose(a, b));
         // Hermite remainder h⁴/384 · max|f⁗|, with f⁗ = 24 c₄.
         let off = |k: usize| h.powi(4) / 16.0 * uv[k].c[4].mag() * metric[k].c[0].mag();
         let deviation = off(0) + off(1);

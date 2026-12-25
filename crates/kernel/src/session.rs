@@ -118,6 +118,8 @@ impl Session {
 #[derive(Clone, Default)]
 pub(crate) struct PartState {
     pub(crate) store: Store,
+    /// Why the last result boundary was not committed.
+    pub(crate) lowering_failure: Option<crate::LoweringFailure>,
 }
 
 /// Immutable borrowed capability for one part.

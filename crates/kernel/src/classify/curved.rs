@@ -1556,6 +1556,7 @@ mod tests {
             .retain(|&face| face != cap);
         let malformed_state = crate::session::PartState {
             store: transaction.store().clone(),
+            ..Default::default()
         };
         let malformed_part = crate::session::Part {
             policy: session.policy(),

@@ -4,16 +4,26 @@
 //! layer. Candidates are committed atomically: Full-checked when the proofs
 //! finish within the operation's work budget, and on the Fast check alone
 //! when a Full proof exhausts it. A proven fault always rolls back.
+//!
+//! Each solid is planned once ([`kmodel::materialize::plan_lowering`]) and
+//! assembled in each of the two attempts. The commits run the Fast check;
+//! only when one fails are the solids checked one by one, for the culprit
+//! and its faults ([`LoweringFailure`]).
 
 use kcore::error::ErrorClass;
 use kcore::operation::{BudgetPlan, OperationScope};
 use kcore::tolerance::Tolerances;
 use kmodel::brep::Brep;
+use kmodel::materialize::{Lowering, MaterializeError};
 use ktopo::entity::BodyId as RawBodyId;
-use ktopo::transaction::{FullBodyCheck, FullCommitRequirement, Journal};
+use ktopo::transaction::{FullBodyCheck, FullCommitRequirement, Journal, Transaction};
 
 use crate::error::Result;
 use crate::session::PartEdit;
+
+mod failure;
+
+pub use failure::{LoweringFailure, LoweringReason};
 
 /// Graph node visits an operation on general solids may spend by default.
 ///
@@ -54,66 +64,125 @@ pub(crate) enum Lowered {
     FullFaults(Vec<FullBodyCheck>),
 }
 
-/// Lower `breps` into the part and commit them atomically.
+/// Lower `breps` into the part and commit them atomically. A failure leaves
+/// its reason in [`PartEdit::lowering_failure`].
 pub(crate) fn commit_lowered(
     edit: &mut PartEdit<'_>,
     breps: &[&Brep],
     tolerances: Tolerances,
     scope: &mut OperationScope<'_, '_>,
 ) -> Result<Lowered> {
-    // Lowering is deterministic, so the second pass rebuilds the same bodies.
+    edit.state.lowering_failure = None;
+    let lowered = plan_and_commit(edit, breps, tolerances, scope)?;
+    match &lowered {
+        // `LoweringRejected` recorded its error where it was raised.
+        Lowered::Committed { .. } | Lowered::LoweringRejected(_) => {}
+        Lowered::FastFaults(count) => {
+            edit.state.lowering_failure = Some(LoweringFailure::of_fast_check(*count));
+        }
+        Lowered::FullFaults(checks) => {
+            edit.state.lowering_failure = Some(LoweringFailure::of_full_check(checks));
+        }
+    }
+    Ok(lowered)
+}
+
+fn plan_and_commit(
+    edit: &mut PartEdit<'_>,
+    breps: &[&Brep],
+    tolerances: Tolerances,
+    scope: &mut OperationScope<'_, '_>,
+) -> Result<Lowered> {
+    let mut plans = Vec::with_capacity(breps.len());
+    for (index, brep) in breps.iter().enumerate() {
+        match kmodel::materialize::plan_lowering(&edit.state.store, brep, tolerances) {
+            Ok(plan) => plans.push(plan),
+            Err(error) => return Ok(rejected(edit, index, brep, &error)),
+        }
+    }
+    // Assembly is deterministic, so the second pass rebuilds the same bodies.
     let mut full = true;
     loop {
         let mut transaction = edit.state.store.transaction()?;
-        let mut bodies = Vec::new();
-        for (index, brep) in breps.iter().enumerate() {
-            match kmodel::materialize::materialize(&mut transaction, brep, tolerances) {
-                Ok(lowered) => bodies.extend(lowered),
-                Err(_) => {
-                    transaction.rollback()?;
-                    return Ok(Lowered::LoweringRejected(index));
-                }
+        let bodies = match assemble(&plans, &mut transaction) {
+            Ok(bodies) => bodies,
+            Err((index, error)) => {
+                transaction.rollback()?;
+                return Ok(rejected(edit, index, breps[index], &error));
             }
-        }
-        if !full {
-            return match transaction.commit_checked_in_scope(&bodies, scope, 1) {
-                Ok(journal) => Ok(Lowered::Committed {
-                    bodies,
-                    journal,
-                    checks: Vec::new(),
-                }),
-                Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => {
-                    Ok(Lowered::FastFaults(fault_count))
-                }
-                Err(source) => Err(source.into()),
-            };
-        }
-        match transaction.commit_full_in_scope(
-            &bodies,
-            FullCommitRequirement::AllowIndeterminate,
-            scope,
-            0,
-        ) {
-            Ok(decision) => {
-                let (journal, checks) = decision.into_parts();
-                return Ok(match journal {
-                    Some(journal) => Lowered::Committed {
-                        bodies,
-                        journal,
-                        checks,
-                    },
-                    None => Lowered::FullFaults(checks),
-                });
-            }
+        };
+        let committed = if full {
+            transaction
+                .commit_full_in_scope(&bodies, FullCommitRequirement::AllowIndeterminate, scope, 0)
+                .map(|decision| decision.into_parts())
+        } else {
+            transaction
+                .commit_checked_in_scope(&bodies, scope, 1)
+                .map(|journal| (Some(journal), Vec::new()))
+        };
+        return Ok(match committed {
+            Ok((Some(journal), checks)) => Lowered::Committed {
+                bodies,
+                journal,
+                checks,
+            },
+            Ok((None, checks)) => Lowered::FullFaults(checks),
             Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => {
-                return Ok(Lowered::FastFaults(fault_count));
+                match faulty(edit, breps, tolerances)? {
+                    Some((index, error)) => rejected(edit, index, breps[index], &error),
+                    None => Lowered::FastFaults(fault_count),
+                }
             }
             // A Full proof ran out of work budget: the proof is incomplete,
             // not failed. Retry on the Fast check.
-            Err(source) if source.class() == ErrorClass::ResourceLimit => full = false,
+            Err(source) if full && source.class() == ErrorClass::ResourceLimit => {
+                full = false;
+                continue;
+            }
             Err(source) => return Err(source.into()),
-        }
+        });
     }
+}
+
+/// Assemble every plan in order, or name the input that failed.
+fn assemble(
+    plans: &[Lowering<'_>],
+    transaction: &mut Transaction<'_>,
+) -> core::result::Result<Vec<RawBodyId>, (usize, MaterializeError)> {
+    let mut bodies = Vec::new();
+    for (index, plan) in plans.iter().enumerate() {
+        let lowered = plan.assemble(transaction).map_err(|error| (index, error))?;
+        bodies.extend(lowered.into_iter().map(|lowered| lowered.body));
+    }
+    Ok(bodies)
+}
+
+/// The first input whose own bodies fail the Fast check, found by lowering
+/// them again one after another. The commit reports a count only, and it
+/// checks the bodies anyway, so they are told apart only once it has failed.
+fn faulty(
+    edit: &mut PartEdit<'_>,
+    breps: &[&Brep],
+    tolerances: Tolerances,
+) -> Result<Option<(usize, MaterializeError)>> {
+    let mut transaction = edit.state.store.transaction()?;
+    let found = breps.iter().enumerate().find_map(|(index, brep)| {
+        kmodel::materialize::materialize(&mut transaction, brep, tolerances)
+            .err()
+            .map(|error| (index, error))
+    });
+    transaction.rollback()?;
+    Ok(found)
+}
+
+fn rejected(
+    edit: &mut PartEdit<'_>,
+    index: usize,
+    brep: &Brep,
+    error: &MaterializeError,
+) -> Lowered {
+    edit.state.lowering_failure = Some(LoweringFailure::of_form(index, brep, error));
+    Lowered::LoweringRejected(index)
 }
 
 /// Test entry: commit one neutral solid as a body of `part`, under the
@@ -143,3 +212,5 @@ pub(crate) fn commit_neutral(
 #[cfg(test)]
 #[path = "lower_tests.rs"]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_seams;

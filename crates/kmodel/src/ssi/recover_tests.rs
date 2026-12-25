@@ -577,3 +577,28 @@ fn malformed_splines_are_refused() {
     assert_eq!(line.ends(), [p[0], p[4]]);
     assert!(line.eval(3, 0.0).is_none() && Frame::world().origin() == Point3::default());
 }
+
+/// Splines that share their enclosures are the ones made alone, bit for bit.
+#[test]
+fn shared_enclosures_change_no_spline() {
+    use super::super::approx::{
+        SharedCells, chart_spline, chart_spline_shared, cubic_spline_shared,
+    };
+    let solids = crate::ssi::solids::all(&crate::ssi::solids::placements()[1]);
+    let mut seen = 0;
+    for curve in solids.iter().flat_map(|solid| &solid.brep.curves) {
+        let crate::brep::BrepCurve::Intersection(c) = curve else {
+            continue;
+        };
+        let Some(p) = c.period() else { continue };
+        let shared = SharedCells::new(c);
+        for surface in [c.host(), c.cutter()] {
+            let together = chart_spline_shared(&shared, 0.0, p, &surface, 1e-7).unwrap();
+            assert_eq!(together, chart_spline(c, 0.0, p, &surface, 1e-7).unwrap());
+        }
+        let together = cubic_spline_shared(&shared, 0.0, p, 1e-7).unwrap();
+        assert_eq!(together, cubic_spline(c, 0.0, p, 1e-7).unwrap());
+        seen += 1;
+    }
+    assert!(seen >= 8, "{seen}");
+}

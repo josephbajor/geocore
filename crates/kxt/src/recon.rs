@@ -3528,6 +3528,9 @@ fn edge_bounds(
         }
         CurveGeom::Nurbs(n) => {
             let range = n.param_range();
+            if start == end {
+                return Ok(whole_closed_range(n, start));
+            }
             let t0 = kgeom::project::project_to_curve_in_scope(n, start, range, scope)?.t;
             let t1 = kgeom::project::project_to_curve_in_scope(n, end, range, scope)?.t;
             Ok((t1 > t0).then_some((t0, t1)))
@@ -3542,6 +3545,20 @@ fn edge_bounds(
         }
         _ => Ok(None),
     }
+}
+
+/// The range of an edge from a vertex at `at` back to it along `curve`: all
+/// of the curve, when that starts and ends at the vertex.
+///
+/// Projection cannot tell the two ends apart. A spline here is not periodic,
+/// so a closed one whose seam is away from the vertex has no single range
+/// for the edge (`None`), and neither has a curve that stays at the vertex.
+fn whole_closed_range(curve: &NurbsCurve, at: Point3) -> Option<(f64, f64)> {
+    let resolution = kcore::tolerance::LINEAR_RESOLUTION;
+    let range = curve.param_range();
+    let meets = |t: f64| (curve.eval(t) - at).norm() <= resolution;
+    let leaves = || (curve.points().iter()).any(|&pole| (pole - at).norm() > resolution);
+    (meets(range.lo) && meets(range.hi) && leaves()).then_some((range.lo, range.hi))
 }
 
 fn infer_pcurve_endpoint_kinds(
@@ -3604,6 +3621,33 @@ mod tests {
         let (a, b) = unwrap_interval(0.5, 0.5, tau);
         assert_eq!(a, 0.5);
         assert!((b - (0.5 + tau)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn a_closed_spline_edge_is_the_whole_curve_from_its_seam_only() {
+        let at = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let square = [at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0), at(0.0, 1.0)];
+        // The closed polygon from corner `first`, over `[2, 6]`.
+        let from = |first: usize| {
+            let poles = (0..5).map(|i| square[(first + i) % 4]).collect();
+            let knots = vec![2.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0];
+            NurbsCurve::new(1, knots, poles, None).unwrap()
+        };
+        let whole = |curve: &NurbsCurve, vertex| whole_closed_range(curve, vertex);
+        assert_eq!(whole(&from(0), square[0]), Some((2.0, 6.0)));
+        assert_eq!(whole(&from(1), square[1]), Some((2.0, 6.0)));
+        // Within the resolution, and beyond it.
+        assert!(whole(&from(0), at(5e-9, 0.0)).is_some());
+        assert_eq!(whole(&from(0), at(5e-8, 0.0)), None);
+        // The vertex is on the curve but not at its seam.
+        assert_eq!(whole(&from(1), square[0]), None);
+        // An open curve that starts at the vertex, and one that never leaves.
+        let open = |end| {
+            let knots = vec![0.0, 0.0, 1.0, 1.0];
+            NurbsCurve::new(1, knots, vec![square[0], end], None).unwrap()
+        };
+        assert_eq!(whole(&open(square[2]), square[0]), None);
+        assert_eq!(whole(&open(at(1e-9, 0.0)), square[0]), None);
     }
 
     #[test]

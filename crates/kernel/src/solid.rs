@@ -789,11 +789,17 @@ impl PartEdit<'_> {
                 Ok(generated) => generated,
                 Err(refusal) => return Ok(Err(NotBuilt::Refused(refusal))),
             };
+            self.state.lowering_failure = None;
             let mut transaction = self.state.store.transaction()?;
-            let Ok(bodies) = kmodel::materialize::materialize(&mut transaction, &brep, tolerances)
-            else {
-                transaction.rollback()?;
-                return Ok(Err(NotBuilt::Assembly));
+            let bodies = match kmodel::materialize::materialize(&mut transaction, &brep, tolerances)
+            {
+                Ok(bodies) => bodies,
+                Err(error) => {
+                    transaction.rollback()?;
+                    let failure = crate::LoweringFailure::of_form(0, &brep, &error);
+                    self.state.lowering_failure = Some(failure);
+                    return Ok(Err(NotBuilt::Assembly));
+                }
             };
             let [body] = bodies[..] else {
                 transaction.rollback()?;

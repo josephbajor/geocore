@@ -260,3 +260,60 @@ fn deletion_order_and_report_are_deterministic() {
     assert_eq!(first, second);
     assert_eq!(first_journal, second_journal);
 }
+
+/// Two blocks whose bottom faces lie on one shared surface node.
+fn sharing_blocks(store: &mut Store) -> [BodyId; 2] {
+    let first = make::block(store, &Frame::world(), [2.0, 2.0, 2.0]).unwrap();
+    let second = make::block(store, &Frame::world(), [2.0, 2.0, 2.0]).unwrap();
+    let faces = |body| store.faces_of_body(body).unwrap()[0];
+    let (from, onto) = (faces(first), faces(second));
+    let shared = store.get(from).unwrap().surface;
+    let mut transaction = store.transaction().unwrap();
+    let mut assembly = transaction.assembly();
+    let own = core::mem::replace(&mut assembly.get_mut(onto).unwrap().surface, shared);
+    assembly.remove_surface(own).unwrap();
+    transaction.commit_checked(&[first, second]).unwrap();
+    [first, second]
+}
+
+#[test]
+fn a_batch_deletes_what_one_deletion_after_another_does() {
+    let build = || {
+        let mut store = Store::new();
+        let plate = plate_with_holes(&mut store);
+        let keep = make::block(&mut store, &Frame::world(), [1.0, 2.0, 3.0]).unwrap();
+        let [first, second] = sharing_blocks(&mut store);
+        (store, keep, [second, plate, first])
+    };
+    let (mut turns, _, doomed) = build();
+    let mut one_by_one = Vec::new();
+    for body in doomed {
+        let mut transaction = turns.transaction().unwrap();
+        one_by_one.push(transaction.delete_body(body).unwrap());
+        transaction.commit_checked(&[]).unwrap();
+    }
+    // The shared surface went with the second of its two bodies.
+    assert_eq!(one_by_one[0].surfaces.len(), 5);
+    assert_eq!(one_by_one[2].surfaces.len(), 6);
+
+    let (mut store, keep, doomed) = build();
+    let mut transaction = store.transaction().unwrap();
+    let gone = transaction.copy_body_rigid(keep, Frame::world()).unwrap();
+    transaction.delete_body(gone).unwrap();
+    let before = census(transaction.store());
+    for refused in [[doomed[0], doomed[0]], [doomed[0], gone]] {
+        assert!(matches!(
+            transaction.delete_bodies(&refused),
+            Err(Error::StaleHandle)
+        ));
+        assert_eq!(census(transaction.store()), before);
+    }
+    assert_eq!(transaction.delete_bodies(&doomed).unwrap(), one_by_one);
+    let journal = transaction.commit_checked(&[]).unwrap();
+    let gone = doomed.map(|body| LineageEvent::Deleted {
+        entity: EntityRef::Body(body),
+    });
+    assert!(journal.lineage().ends_with(&gone));
+    assert_eq!(census(&store), census(&turns));
+    assert!(full_valid(&store, keep));
+}

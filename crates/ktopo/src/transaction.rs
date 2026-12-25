@@ -769,6 +769,18 @@ impl<'a> Transaction<'a> {
         Ok(deleted)
     }
 
+    /// [`Self::delete_body`] for every one of `bodies`, in order. The store
+    /// is searched once for other users of their geometry, not once per
+    /// body. One refusal, or a body named twice, refuses them all.
+    pub fn delete_bodies(&mut self, bodies: &[BodyId]) -> Result<Vec<crate::DeletedBody>> {
+        let deleted = crate::body_delete::delete_bodies(self.store, bodies)?;
+        self.lineage
+            .extend(bodies.iter().map(|&body| LineageEvent::Deleted {
+                entity: EntityRef::Body(body),
+            }));
+        Ok(deleted)
+    }
+
     /// Declare the aggregate tolerance growth available to one operation.
     ///
     /// The budget is transaction-owned: rollback discards both its usage and

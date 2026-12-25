@@ -15,7 +15,7 @@
 //! its own point and each fin with a pcurve its own pcurve node. Lineage is recorded after allocation through
 //! [`Transaction::record_assembly_lineage`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use kcore::error::Error;
 use ktopo::entity::{
@@ -41,86 +41,112 @@ pub(super) struct Handles {
     pub(super) vertices: Vec<Option<VertexId>>,
 }
 
-/// Certify, plan, allocate, and record lineage for every solid of `brep`.
-/// The form has already passed [`crate::check::check_brep`].
+/// A form certified and planned for this tier, before any allocation.
+#[derive(Debug)]
+pub(super) struct Plan<'a> {
+    /// The form as given; lineage is recorded for its entities.
+    neutral: &'a Brep,
+    /// The form with its section rings cut, when it has any.
+    cut: Option<Brep>,
+    faces: Vec<FacePlan>,
+    carriers: Vec<Option<CurveGeom>>,
+}
+
+impl<'a> Plan<'a> {
+    /// Certify and plan every solid of `brep`, which has already passed
+    /// [`crate::check::check_brep`].
+    pub(super) fn new(neutral: &'a Brep, tolerance: f64) -> Result<Self, MaterializeError> {
+        let cut = section::cut_rings(neutral);
+        let brep = cut.as_ref().unwrap_or(neutral);
+        certify(brep, tolerance)?;
+        closed_face_senses(brep)?;
+        let arcs = section::SharedArcs::default();
+        let faces = (0..brep.faces.len())
+            .map(|face| plan_face(brep, FaceIx(face), tolerance, &arcs))
+            .collect::<Result<Vec<_>, _>>()?;
+        let carriers = section_carriers(brep, &arcs)?;
+        Ok(Self {
+            neutral,
+            cut,
+            faces,
+            carriers,
+        })
+    }
+
+    /// Allocate every solid and record its lineage.
+    pub(super) fn assemble(
+        &self,
+        transaction: &mut Transaction<'_>,
+    ) -> Result<Vec<BodyId>, MaterializeError> {
+        let (bodies, handles) = self.allocate(transaction)?;
+        for event in super::lineage::general_events(self.neutral, &handles) {
+            transaction
+                .record_assembly_lineage(event)
+                .map_err(MaterializeError::Store)?;
+        }
+        Ok(bodies)
+    }
+
+    fn allocate(
+        &self,
+        transaction: &mut Transaction<'_>,
+    ) -> Result<(Vec<BodyId>, Handles), MaterializeError> {
+        let brep = self.cut.as_ref().unwrap_or(self.neutral);
+        let mut handles = Handles {
+            faces: vec![None; brep.faces.len()],
+            edges: vec![None; brep.edges.len()],
+            vertices: vec![None; brep.vertices.len()],
+        };
+        let mut store = transaction.assembly();
+        let bodies = brep
+            .solids
+            .iter()
+            .map(|solid| {
+                let plans = (&self.faces[..], &self.carriers[..]);
+                allocate_solid(&mut store, brep, solid, plans, &mut handles)
+                    .map_err(MaterializeError::Store)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((bodies, handles))
+    }
+
+    /// Allocate every solid into a scratch store and Fast-check the bodies,
+    /// so a form the checker would fault is refused before the caller's
+    /// transaction is touched (the general tier fails closed). Lineage is
+    /// not rehearsed: its sources live only in the caller's store, and the
+    /// seam validates them there.
+    pub(super) fn rehearse(&self) -> Result<(), MaterializeError> {
+        let mut scratch = ktopo::store::Store::new();
+        let mut transaction = scratch.transaction().map_err(MaterializeError::Store)?;
+        let (bodies, _) = self.allocate(&mut transaction)?;
+        for (solid, body) in bodies.into_iter().enumerate() {
+            let report = ktopo::check::check_body_report(
+                transaction.store(),
+                body,
+                ktopo::check::CheckLevel::Fast,
+            )
+            .map_err(MaterializeError::Store)?;
+            if !report.faults.is_empty() {
+                return Err(MaterializeError::FastFaults {
+                    solid,
+                    faults: report.faults,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Plan, rehearse and assemble `brep` in this tier, whatever its class.
+#[cfg(test)]
 pub(super) fn assemble(
     transaction: &mut Transaction<'_>,
     brep: &Brep,
     tolerance: f64,
 ) -> Result<Vec<BodyId>, MaterializeError> {
-    let neutral = brep;
-    let cut = section::cut_rings(brep);
-    let brep = cut.as_ref().unwrap_or(neutral);
-    certify(brep, tolerance)?;
-    closed_face_senses(brep)?;
-    let plans = (0..brep.faces.len())
-        .map(|face| plan_face(brep, FaceIx(face), tolerance))
-        .collect::<Result<Vec<_>, _>>()?;
-    let carriers = section_carriers(brep)?;
-    rehearse(brep, &plans, &carriers)?;
-    let mut handles = Handles {
-        faces: vec![None; brep.faces.len()],
-        edges: vec![None; brep.edges.len()],
-        vertices: vec![None; brep.vertices.len()],
-    };
-    let mut bodies = Vec::with_capacity(brep.solids.len());
-    {
-        let mut store = transaction.assembly();
-        for solid in &brep.solids {
-            let body = allocate_solid(&mut store, brep, solid, &plans, &carriers, &mut handles)
-                .map_err(MaterializeError::Store)?;
-            bodies.push(body);
-        }
-    }
-    for event in super::lineage::general_events(neutral, &handles) {
-        transaction
-            .record_assembly_lineage(event)
-            .map_err(MaterializeError::Store)?;
-    }
-    Ok(bodies)
-}
-
-/// Allocate every solid into a scratch store and Fast-check the bodies, so
-/// a form the checker would fault is refused before the caller's
-/// transaction is touched (the general tier fails closed). Lineage is not
-/// rehearsed: its sources live only in the caller's store, and the seam
-/// validates them there.
-fn rehearse(
-    brep: &Brep,
-    plans: &[FacePlan],
-    carriers: &[Option<CurveGeom>],
-) -> Result<(), MaterializeError> {
-    let mut scratch = ktopo::store::Store::new();
-    let mut transaction = scratch.transaction().map_err(MaterializeError::Store)?;
-    let mut handles = Handles {
-        faces: vec![None; brep.faces.len()],
-        edges: vec![None; brep.edges.len()],
-        vertices: vec![None; brep.vertices.len()],
-    };
-    let mut bodies = Vec::with_capacity(brep.solids.len());
-    {
-        let mut store = transaction.assembly();
-        for solid in &brep.solids {
-            let body = allocate_solid(&mut store, brep, solid, plans, carriers, &mut handles)
-                .map_err(MaterializeError::Store)?;
-            bodies.push(body);
-        }
-    }
-    for (solid, body) in bodies.into_iter().enumerate() {
-        let report = ktopo::check::check_body_report(
-            transaction.store(),
-            body,
-            ktopo::check::CheckLevel::Fast,
-        )
-        .map_err(MaterializeError::Store)?;
-        if !report.faults.is_empty() {
-            return Err(MaterializeError::FastFaults {
-                solid,
-                faults: report.faults,
-            });
-        }
-    }
-    Ok(())
+    let plan = Plan::new(brep, tolerance)?;
+    plan.rehearse()?;
+    plan.assemble(transaction)
 }
 
 /// A face without loops is its whole closed surface (sphere or torus),
@@ -154,7 +180,10 @@ fn closed_face_senses(brep: &Brep) -> Result<(), MaterializeError> {
 
 /// Stored carriers of the edges on intersection curves, by edge: one spline
 /// per edge, over the edge's own range.
-pub(super) fn section_carriers(brep: &Brep) -> Result<Vec<Option<CurveGeom>>, MaterializeError> {
+pub(super) fn section_carriers(
+    brep: &Brep,
+    arcs: &section::SharedArcs,
+) -> Result<Vec<Option<CurveGeom>>, MaterializeError> {
     let user = |edge: usize| {
         brep.faces.iter().position(|face| {
             let mut uses = face.loops.iter().flat_map(|loop_| &loop_.uses);
@@ -164,15 +193,16 @@ pub(super) fn section_carriers(brep: &Brep) -> Result<Vec<Option<CurveGeom>>, Ma
     let mut carriers = Vec::with_capacity(brep.edges.len());
     for (index, edge) in brep.edges.iter().enumerate() {
         carriers.push(match (brep.curves.get(edge.curve.0), edge.span) {
-            (Some(BrepCurve::Intersection(curve)), EdgeSpan::Bounded { range, vertices }) => Some(
-                section::carrier(curve, range, Some(vertices)).map_err(|reason| {
-                    MaterializeError::Geometry {
-                        face: FaceIx(user(index).unwrap_or(0)),
-                        edge: Some(EdgeIx(index)),
-                        reason,
-                    }
-                })?,
-            ),
+            (Some(BrepCurve::Intersection(curve)), EdgeSpan::Bounded { range, vertices }) => {
+                let cells = arcs.of(EdgeIx(index), curve);
+                let carrier = section::carrier(&cells, range, Some(vertices));
+                arcs.finish(EdgeIx(index));
+                Some(carrier.map_err(|reason| MaterializeError::Geometry {
+                    face: FaceIx(user(index).unwrap_or(0)),
+                    edge: Some(EdgeIx(index)),
+                    reason,
+                })?)
+            }
             _ => None,
         });
     }
@@ -234,8 +264,9 @@ pub(super) fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeErro
 /// Geometry nodes shared within one body.
 #[derive(Default)]
 struct BodyGeometry {
-    /// Surface nodes by exact descriptor, in insertion order.
-    surfaces: Vec<(SurfaceGeom, SurfaceId)>,
+    /// Surface nodes by exact descriptor: equal descriptors share a key (see
+    /// [`surface_key`]), and a key's few descriptors are compared in full.
+    surfaces: HashMap<[u64; 8], Vec<(SurfaceGeom, SurfaceId)>>,
     curves: BTreeMap<CurveIx, CurveId>,
 }
 
@@ -252,8 +283,7 @@ fn allocate_solid(
     store: &mut AssemblyStore<'_>,
     brep: &Brep,
     solid: &BrepSolid,
-    plans: &[FacePlan],
-    carriers: &[Option<CurveGeom>],
+    plans: (&[FacePlan], &[Option<CurveGeom>]),
     handles: &mut Handles,
 ) -> Result<BodyId, Error> {
     let body = store.add(Body {
@@ -291,15 +321,7 @@ fn allocate_solid(
             });
             store.get_mut(body)?.regions.push(cavity);
         }
-        allocate_shell(
-            store,
-            brep,
-            shell,
-            shell_id,
-            (plans, carriers),
-            &mut geometry,
-            handles,
-        )?;
+        allocate_shell(store, brep, shell, shell_id, plans, &mut geometry, handles)?;
     }
     Ok(body)
 }
@@ -482,16 +504,41 @@ fn surface_node(
         None => return Err(missing("surface index")),
     };
     let descriptor = plan.surface.clone().unwrap_or(natural);
-    if let Some((_, handle)) = geometry
+    let known = geometry
         .surfaces
-        .iter()
-        .find(|(known, _)| *known == descriptor)
-    {
+        .entry(surface_key(&descriptor))
+        .or_default();
+    if let Some((_, handle)) = known.iter().find(|(known, _)| *known == descriptor) {
         return Ok(*handle);
     }
     let handle = store.insert_surface(descriptor.clone())?;
-    geometry.surfaces.push((descriptor, handle));
+    known.push((descriptor, handle));
     Ok(handle)
+}
+
+/// A lookup key equal for equal descriptors (`-0` and `0` compare equal, so
+/// both give `0`). It is only a filter; the map is never iterated.
+fn surface_key(surface: &SurfaceGeom) -> [u64; 8] {
+    let (class, frame, size) = match surface {
+        SurfaceGeom::Plane(s) => (1, s.frame(), 0.0),
+        SurfaceGeom::Cylinder(s) => (2, s.frame(), s.radius()),
+        SurfaceGeom::Cone(s) => (3, s.frame(), s.radius()),
+        SurfaceGeom::Sphere(s) => (4, s.frame(), s.radius()),
+        SurfaceGeom::Torus(s) => (5, s.frame(), s.major_radius()),
+        _ => return [0; 8],
+    };
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+    let (o, z) = (frame.origin(), frame.z());
+    [
+        class,
+        bits(o.x),
+        bits(o.y),
+        bits(o.z),
+        bits(z.x),
+        bits(z.y),
+        bits(z.z),
+        bits(size),
+    ]
 }
 
 fn curve_node(

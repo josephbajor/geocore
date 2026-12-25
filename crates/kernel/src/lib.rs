@@ -310,7 +310,7 @@ pub use classify::{
     PointClassificationBudgetProfile, PointFaceClassification, PointFaceSite, PointFaceVerdict,
     RayParityWitness,
 };
-pub use delete::{BodyDeleted, DeleteBodyRequest};
+pub use delete::{BodiesDeleted, BodyDeleted, DeleteBodiesRequest, DeleteBodyRequest};
 pub use distance::{
     BodyClashAssessment, BodyClashOutcome, BodyClashRequest, BodyClashVerdict,
     BodyDistanceBoundaryWitness, BodyDistanceOperand, BodyDistanceOutcome, BodyDistanceRefusal,
@@ -360,6 +360,7 @@ pub use localop::{
     DraftFacesRequest, LocalOpCreated, LocalOpOutcome, LocalOpRefusal, MoveFacesRequest,
     ReplaceFaceRequest,
 };
+pub use lower::{LoweringFailure, LoweringReason};
 pub use measure::{
     BodyInertia, BodyMeasure, BodyMeasureOutcome, BodyMeasureRefusal, MeasureBodyRequest,
 };

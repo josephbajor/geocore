@@ -33,7 +33,7 @@ use kgeom::vec::{Point3, Vec3};
 
 use super::fiber::{Coeffs, Fibers, Quad};
 use super::num::{Iv, JV, Jet, Num};
-use super::trig::{Trig, deflate_roots};
+use super::trig::{Harmonics, Trig, deflate_roots};
 use crate::brep::BrepSurface;
 
 /// Up to four tangency nodes (parameters `u_j` of double roots of `D`).
@@ -343,12 +343,13 @@ impl Prepared {
             Branch::Root { sign, nodes } => {
                 let cf = lift_cf::<T>(&self.cf);
                 let g: Trig<T> = lift(&self.g);
-                let mut sig = g.at(zeta).sqrt().scale(sign);
+                let h = Harmonics::of(zeta);
+                let mut sig = g.on(&h).sqrt().scale(sign);
                 for &uj in nodes.list() {
                     let (s, _) = zeta.add_s(T::cst(-uj)).scale(0.5).sincos();
                     sig = sig * s.scale(2.0);
                 }
-                c.fibers.point(&cf, zeta, sig)
+                c.fibers.point_on(&cf, zeta, &h, sig)
             }
             Branch::Loop { u0, u1, nodes } => {
                 let cf = lift_cf::<T>(&self.cf);
@@ -364,7 +365,8 @@ impl Prepared {
                     let zm = (-s).add_s(one);
                     (co.sq().div(zm), zm)
                 };
-                let k = h_poly.at(u).scale(0.5 * h * h)
+                let harmonics = Harmonics::of(u);
+                let k = h_poly.on(&harmonics).scale(0.5 * h * h)
                     * sinc(zp.scale(0.5 * h))
                     * sinc(zm.scale(0.5 * h));
                 let mut sig = co * k.sqrt();
@@ -373,12 +375,13 @@ impl Prepared {
                     let (sn, _) = s.add_s(T::cst(-zj)).scale(0.5 * h).sincos();
                     sig = sig * sn.scale(2.0);
                 }
-                c.fibers.point(&cf, u, sig)
+                c.fibers.point_on(&cf, u, &harmonics, sig)
             }
             Branch::Graph { .. } => {
                 let num: Trig<T> = lift(&self.g);
                 let den: Trig<T> = lift(&self.den);
-                let s = num.at(zeta).div(den.at(zeta));
+                let h = Harmonics::of(zeta);
+                let s = num.on(&h).div(den.on(&h));
                 c.fibers.line_point(zeta, s)
             }
         }

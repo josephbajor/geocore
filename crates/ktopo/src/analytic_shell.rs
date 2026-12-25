@@ -39,7 +39,7 @@ use kgraph::{
 };
 
 mod assemble;
-pub use assemble::{AnalyticShellAssemblyError, AnalyticShellOutput};
+pub use assemble::{AnalyticShellAssemblyError, AnalyticShellOutput, PreparedAnalyticShellBatch};
 mod lineage_ruling;
 pub use lineage_ruling::{
     SourceLineagePlaneCylinderRulingFamilyWitness,

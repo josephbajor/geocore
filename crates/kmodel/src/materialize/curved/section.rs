@@ -9,12 +9,17 @@
 //! of the exact curve at every parameter (proven by interval Taylor jets,
 //! [`crate::ssi::approx`]), a tenth of the session resolution, so the edge
 //! is exact in the store's sense (it lies on both faces to resolution) and
-//! carries no entity tolerance. [`crate::extract`] recovers the exact curve
+//! carries no entity tolerance. The three share their enclosures of the
+//! curve ([`SharedArcs`]). [`crate::extract`] recovers the exact curve
 //! from the two face surfaces.
 //!
 //! The store's splines are not periodic, and a ring edge needs a periodic
 //! carrier, so a ring on an intersection curve is stored as a closed edge
 //! through one vertex ([`cut_rings`]); extraction removes that vertex.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use kgeom::curve2d::NurbsCurve2d;
 use kgeom::frame::Frame;
@@ -25,12 +30,16 @@ use ktopo::geom::{Curve2dGeom, CurveGeom};
 use super::pcurves::{self, Chart, Exact};
 use crate::brep::{Brep, BrepCurve, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::check::FULL_TURN;
+use crate::ssi::SsiCurve;
+use crate::ssi::approx::{self, SharedCells};
 use crate::ssi::metric::{Angle, turning};
-use crate::ssi::{SsiCurve, approx};
 
 /// Proven bound, in metres, on the distance of a stored spline (or a lifted
 /// pcurve) from the exact curve at the same parameter.
 pub(in crate::materialize) const ACCURACY: f64 = 1.0e-9;
+
+/// Enclosures (a quarter kilobyte each) kept at a time.
+const MAX_SHARED_CELLS: usize = 100_000;
 
 /// Samples per period used to propose where a ring starts.
 const START_SAMPLES: usize = 256;
@@ -50,14 +59,36 @@ fn closed(ends: Option<[VertexIx; 2]>) -> bool {
     ends.is_none_or(|[a, b]| a == b)
 }
 
+/// The curve enclosures the splines of one edge share, by edge: its carrier
+/// and the pcurve of each of its uses bisect the same arc.
+#[derive(Default)]
+pub(in crate::materialize) struct SharedArcs(RefCell<HashMap<EdgeIx, Rc<SharedCells>>>);
+
+impl SharedArcs {
+    pub(in crate::materialize) fn of(&self, edge: EdgeIx, curve: &SsiCurve) -> Rc<SharedCells> {
+        let mut arcs = self.0.borrow_mut();
+        // Forgetting costs time only.
+        if arcs.values().map(|arc| arc.len()).sum::<usize>() > MAX_SHARED_CELLS {
+            arcs.clear();
+        }
+        let cells = || Rc::new(SharedCells::new(curve));
+        Rc::clone(arcs.entry(edge).or_insert_with(cells))
+    }
+
+    /// Drop the enclosures of an edge whose last spline is made.
+    pub(in crate::materialize) fn finish(&self, edge: EdgeIx) {
+        self.0.borrow_mut().remove(&edge);
+    }
+}
+
 /// The stored carrier of the arc over `range`; a closed edge (equal ends, or
 /// none) closes exactly.
 pub(in crate::materialize) fn carrier(
-    curve: &SsiCurve,
+    curve: &SharedCells,
     range: (f64, f64),
     ends: Option<[VertexIx; 2]>,
 ) -> Result<CurveGeom, &'static str> {
-    let spline = approx::cubic_spline(curve, range.0, range.1, ACCURACY)
+    let spline = approx::cubic_spline_shared(curve, range.0, range.1, ACCURACY)
         .map_err(|_| "no spline of the intersection curve within the store's accuracy")?;
     if spline.error_bound.is_nan() || spline.error_bound > ACCURACY {
         return Err("no spline of the intersection curve within the store's accuracy");
@@ -90,11 +121,11 @@ pub(in crate::materialize) fn carrier(
 /// The pcurve of the arc over `range` on `chart`.
 pub(super) fn pcurve(
     chart: &Chart,
-    curve: &SsiCurve,
+    curve: &SharedCells,
     range: (f64, f64),
     ends: Option<[VertexIx; 2]>,
 ) -> Result<Exact, &'static str> {
-    let image = approx::chart_spline(curve, range.0, range.1, &neutral(chart), ACCURACY)
+    let image = approx::chart_spline_shared(curve, range.0, range.1, &neutral(chart), ACCURACY)
         .map_err(|_| "no spline image of the intersection curve in the surface chart")?;
     let mut poles: Vec<Point2> = image
         .poles

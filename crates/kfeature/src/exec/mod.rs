@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 
 use kernel::{
     BodyId, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanRefusal, BooleanResult,
-    CopyBodyRequest, DeleteBodyRequest, MeasureBodyRequest, Part, PartId, Session,
+    CopyBodyRequest, DeleteBodiesRequest, MeasureBodyRequest, Part, PartId, Session,
 };
 
 pub use placement::MAX_PATTERN_COUNT;
@@ -366,12 +366,11 @@ pub(crate) fn delete_bodies(
     let mut edit = session
         .edit_part(part.clone())
         .map_err(kernel("edit_part"))?;
-    for body in bodies {
-        edit.delete_body(DeleteBodyRequest::new((*body).clone()))
-            .map_err(kernel("delete_body"))?
-            .into_result()
-            .map_err(kernel("delete_body"))?;
-    }
+    let doomed = bodies.iter().map(|&body| body.clone());
+    edit.delete_bodies(DeleteBodiesRequest::new(doomed))
+        .map_err(kernel("delete_bodies"))?
+        .into_result()
+        .map_err(kernel("delete_bodies"))?;
     Ok(())
 }
 
@@ -386,6 +385,10 @@ pub(crate) fn sweep_part(
         Ok(view) => view.bodies().filter(|body| !keep(body)).collect(),
         Err(error) => return (0, Some(error)),
     };
+    if delete_bodies(session, part, &doomed.iter().collect::<Vec<_>>()).is_ok() {
+        return (doomed.len(), None);
+    }
+    // One of them cannot go: delete the others one by one.
     let mut deleted = 0;
     let mut first_error = None;
     for body in &doomed {

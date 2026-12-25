@@ -11,9 +11,10 @@
 //!   inside one period, the domain is their padded union box (this is the
 //!   chart the certified tier uses);
 //! * otherwise (a ring or a winding loop) the domain is one full period
-//!   `[a, a + 2π]`, with `a` the first candidate among `0` and every use's
-//!   chained start angle for which each use fits the window after a
-//!   per-use whole-period shift. A winding loop's closure after one turn is
+//!   `[a, a + 2π]`, with `a` the first candidate among the starts of the
+//!   rings, `0`, every use's chained start angle and the middles of the gaps
+//!   between holes for which each use fits the window after a per-use
+//!   whole-period shift; one clear of every hole is preferred. A winding loop's closure after one turn is
 //!   thus carried by the chart shifts alone: its last use ends one period
 //!   from where its first use starts, and the Fast checker, tessellator, and
 //!   extraction measure that displacement from the charted pcurves. Bounded
@@ -24,7 +25,9 @@
 //!   chained pcurves and has no declared domain (`None`, "not yet known"),
 //!   the same answer `ktopo::domain` gives when uses do not fit one chart.
 
-use kgeom::curve2d::{Curve2d, Line2d};
+use std::collections::HashMap;
+
+use kgeom::curve2d::{Circle2d, Curve2d, Line2d};
 use kgeom::param::ParamRange;
 use kgeom::vec::{Point2, Vec2};
 use kgraph::AffineParamMap1d;
@@ -94,9 +97,10 @@ pub(super) fn plan_face(
     brep: &Brep,
     face: FaceIx,
     tolerance: f64,
+    arcs: &super::curved::section::SharedArcs,
 ) -> Result<FacePlan, MaterializeError> {
     if super::curved::applies(brep, face) {
-        return super::curved::plan_face(brep, face, tolerance);
+        return super::curved::plan_face(brep, face, tolerance, arcs);
     }
     let record =
         brep.faces
@@ -313,6 +317,13 @@ pub(super) fn snap_rulings(face: FaceIx, uses: &mut [Snap<'_>]) -> Result<(), Ma
     Ok(())
 }
 
+/// A lookup key equal for equal circles.
+fn circle_key(circle: &Circle2d) -> [u64; 3] {
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+    let center = circle.center();
+    [bits(center.x), bits(center.y), bits(circle.radius())]
+}
+
 /// Give repeated uses of one planar circle within a loop distinct but
 /// geometrically identical `Circle2d` parameterizations.
 ///
@@ -334,19 +345,31 @@ pub(super) fn decorrelate_circles(
         core::f64::consts::FRAC_PI_2,
         3.0 * core::f64::consts::FRAC_PI_2,
     ];
-    let circles: Vec<Option<kgeom::curve2d::Circle2d>> = fins
+    let circles: Vec<Option<Circle2d>> = fins
         .iter()
         .map(|fin| match fin.curve {
             Some(Curve2dGeom::Circle(circle)) => Some(circle),
             _ => None,
         })
         .collect();
+    // Uses of every circle in fin order. The key only filters (equal circles
+    // share one); the map is never iterated.
+    let mut groups: HashMap<[u64; 3], Vec<(Circle2d, Vec<usize>)>> = HashMap::new();
     for (index, circle) in circles.iter().enumerate() {
         let Some(circle) = circle else { continue };
-        let same: Vec<usize> = (0..fins.len())
-            .filter(|&other| circles[other] == Some(*circle))
-            .collect();
-        let Some(occurrence) = same.iter().position(|&other| other == index) else {
+        let group = groups.entry(circle_key(circle)).or_default();
+        match group.iter_mut().find(|(known, _)| known == circle) {
+            Some((_, uses)) => uses.push(index),
+            None => group.push((*circle, vec![index])),
+        }
+    }
+    for (index, circle) in circles.iter().enumerate() {
+        let Some(circle) = circle else { continue };
+        let same = groups
+            .get(&circle_key(circle))
+            .and_then(|group| group.iter().find(|(known, _)| known == circle))
+            .map_or(&[][..], |(_, uses)| uses.as_slice());
+        let Ok(occurrence) = same.binary_search(&index) else {
             continue;
         };
         if same.len() < 2 || occurrence == 0 {
@@ -364,7 +387,7 @@ pub(super) fn decorrelate_circles(
         };
         let turn = TURNS[variant];
         let fin = &mut fins[index];
-        let repeated = kgeom::curve2d::Circle2d::new(circle.center(), circle.radius(), rotated)
+        let repeated = Circle2d::new(circle.center(), circle.radius(), rotated)
             .map_err(|_| geometry(face, Some(fin.edge), "repeated circle pcurve is degenerate"))?;
         fin.curve = Some(Curve2dGeom::Circle(repeated));
         fin.map.1 -= turn;
@@ -440,12 +463,13 @@ type Chart = (Vec<Vec<i32>>, Option<FaceDomain>);
 
 fn cylinder_chart(face: FaceIx, loops: &mut [Vec<Use>]) -> Result<Chart, MaterializeError> {
     let mut shifts = Vec::with_capacity(loops.len());
-    let mut winds = false;
+    let mut windings = Vec::with_capacity(loops.len());
     for uses in loops.iter() {
         let (chain, winding) = chain_loop(face, uses)?;
-        winds |= winding != 0;
+        windings.push(winding);
         shifts.push(chain);
     }
+    let winds = windings.iter().any(|&winding| winding != 0);
     // Align later loops to the first loop's angular middle.
     let mut reference: Option<f64> = None;
     for (uses, chain) in loops.iter().zip(shifts.iter_mut()) {
@@ -474,7 +498,7 @@ fn cylinder_chart(face: FaceIx, loops: &mut [Vec<Use>]) -> Result<Chart, Materia
             return Ok((shifts, Some(domain)));
         }
     }
-    if let Some((window, fitted)) = full_period_window(loops, &shifts) {
+    if let Some((window, fitted)) = full_period_window(loops, &shifts, &windings) {
         for use_ in loops.iter_mut().flatten() {
             if is_ring(use_) {
                 rerange_ring(face, use_, window)?;
@@ -497,8 +521,17 @@ fn is_ring(use_: &Use) -> bool {
 /// The first full-period window holding every bounded use after a per-use
 /// shift. Ring uses fit any window: their pcurve range is re-chosen to
 /// start at the window ([`rerange_ring`]). Candidates are the ring phases,
-/// then `0`, then every use's chained start angle.
-fn full_period_window(loops: &[Vec<Use>], chained: &[Vec<i32>]) -> Option<(f64, Vec<Vec<i32>>)> {
+/// then `0`, then every use's chained start angle, then the middles of the
+/// gaps between the loops that do not wind.
+///
+/// Windows whose ends stay [`HOLE_CLEARANCE`] away from every loop that does
+/// not wind are taken first: the face is cut open along the window's ends,
+/// and a cut through or along a hole leaves no simply connected chart.
+fn full_period_window(
+    loops: &[Vec<Use>],
+    chained: &[Vec<i32>],
+    windings: &[i32],
+) -> Option<(f64, Vec<Vec<i32>>)> {
     let mut candidates: Vec<f64> = loops
         .iter()
         .flatten()
@@ -511,7 +544,47 @@ fn full_period_window(loops: &[Vec<Use>], chained: &[Vec<i32>]) -> Option<(f64, 
             candidates.push(shifted(use_.pcurve.min.x, shift));
         }
     }
-    'candidates: for window in candidates {
+    let mut holes: Vec<(f64, f64)> = loops
+        .iter()
+        .zip(chained)
+        .zip(windings)
+        .filter(|&(_, &winding)| winding == 0)
+        .filter_map(|((uses, shifts), _)| loop_box(uses, shifts))
+        .map(|(lo, hi)| {
+            let turns = (lo.x / FULL_TURN).floor() * FULL_TURN;
+            (lo.x - turns, hi.x - turns)
+        })
+        .collect();
+    // Disjoint ascending arcs: overlapping holes share their gaps.
+    holes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut blocked: Vec<(f64, f64)> = Vec::with_capacity(holes.len());
+    for hole in holes {
+        match blocked.last_mut() {
+            Some(last) if hole.0 <= last.1 => last.1 = last.1.max(hole.1),
+            _ => blocked.push(hole),
+        }
+    }
+    let gaps = blocked.iter().enumerate().map(|(index, &(_, hi))| {
+        let next = match blocked.get(index + 1) {
+            Some(next) => next.0,
+            None => blocked[0].0 + FULL_TURN,
+        };
+        0.5 * (hi + next)
+    });
+    candidates.extend(gaps);
+    // Blocked arcs are disjoint and start in one turn, so only the last one
+    // starting below an angle, and the outermost ones a turn away, matter.
+    let clear = |window: f64| {
+        let x = window - (window / FULL_TURN).floor() * FULL_TURN;
+        let free = |arc: Option<&(f64, f64)>, x: f64| {
+            arc.is_none_or(|arc| x + HOLE_CLEARANCE < arc.0 || x > arc.1 + HOLE_CLEARANCE)
+        };
+        let below = blocked.partition_point(|arc| arc.0 <= x + HOLE_CLEARANCE);
+        free(blocked[..below].last(), x)
+            && free(blocked.last(), x + FULL_TURN)
+            && free(blocked.first(), x - FULL_TURN)
+    };
+    let fit = |window: f64| {
         let slack = 32.0 * f64::EPSILON * (1.0 + window.abs() + FULL_TURN);
         let mut fitted = Vec::with_capacity(loops.len());
         for uses in loops {
@@ -523,20 +596,29 @@ fn full_period_window(loops: &[Vec<Use>], chained: &[Vec<i32>]) -> Option<(f64, 
                 }
                 let turns = ((window - slack - use_.pcurve.min.x) / FULL_TURN).ceil();
                 if !turns.is_finite() || turns.abs() >= f64::from(i32::MAX / 2) {
-                    continue 'candidates;
+                    return None;
                 }
                 let shift = turns as i32;
                 if shifted(use_.pcurve.max.x, shift) > window + FULL_TURN + slack {
-                    continue 'candidates;
+                    return None;
                 }
                 shifts.push(shift);
             }
             fitted.push(shifts);
         }
-        return Some((window, fitted));
-    }
-    None
+        Some((window, fitted))
+    };
+    let first = |clear_only: bool| {
+        candidates
+            .iter()
+            .filter(|&&window| clear(window) == clear_only)
+            .find_map(|&window| fit(window))
+    };
+    first(true).or_else(|| first(false))
 }
+
+/// How far, in radians, a face's cut keeps from its holes when it can.
+const HOLE_CLEARANCE: f64 = 1.0e-6;
 
 /// Re-choose a ring use's full-period pcurve range so its angular image is
 /// `[window, window + 2π]` on the identity chart. The store lets every

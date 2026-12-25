@@ -22,6 +22,18 @@ pub struct Trig<T> {
     pub c: [T; NC],
 }
 
+/// `(sin ku, cos ku)`, `k = 1..=4`, at one argument: what several
+/// polynomials evaluated there have in common, and most of their cost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Harmonics<T, const N: usize>([(Jet<T, N>, Jet<T, N>); 4]);
+
+impl<T: Num, const N: usize> Harmonics<T, N> {
+    /// The harmonics of `u`.
+    pub fn of(u: Jet<T, N>) -> Self {
+        Self([1.0, 2.0, 3.0, 4.0].map(|k| u.scale(k).sincos()))
+    }
+}
+
 impl<T: Num> Trig<T> {
     /// The zero polynomial.
     pub fn zero() -> Self {
@@ -70,10 +82,14 @@ impl<T: Num> Trig<T> {
 
     /// Value and derivatives at a jet argument.
     pub fn at<const N: usize>(&self, u: Jet<T, N>) -> Jet<T, N> {
+        self.on(&Harmonics::of(u))
+    }
+
+    /// [`Self::at`] the argument `h` was made of.
+    pub fn on<const N: usize>(&self, h: &Harmonics<T, N>) -> Jet<T, N> {
         let mut r = Jet::cst(self.c[0]);
-        for k in 1..=4 {
-            let (a, b) = (self.c[2 * k - 1], self.c[2 * k]);
-            let (s, c) = u.scale(k as f64).sincos();
+        for (k, (s, c)) in h.0.iter().enumerate() {
+            let (a, b) = (self.c[2 * k + 1], self.c[2 * k + 2]);
             r = r + c.mul_s(a) + s.mul_s(b);
         }
         r

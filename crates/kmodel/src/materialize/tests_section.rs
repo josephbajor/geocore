@@ -278,14 +278,14 @@ fn lowering_is_deterministic() {
     assert_eq!(text(), text());
 }
 
-/// X_T round trip where the format's reader accepts the edges: open arcs.
-#[test]
-fn open_arcs_round_trip_through_xt() {
-    for solid in fixtures(1, 4..9) {
+/// Every fixture, its open and its closed section edges, through X_T.
+fn exchanges_through_xt(place: usize, range: core::ops::Range<usize>) {
+    for solid in fixtures(place, range) {
         let (store, body) = lower(&solid.brep);
         let text = kxt::export_text(&store, body).unwrap();
         let mut other = Store::new();
-        let read = kxt::import(text.as_bytes(), &mut other).unwrap();
+        let read = kxt::import(text.as_bytes(), &mut other)
+            .unwrap_or_else(|error| panic!("{}: {error:?}", solid.name));
         let [body] = read.bodies[..] else {
             panic!("one body expected")
         };
@@ -296,19 +296,19 @@ fn open_arcs_round_trip_through_xt() {
     }
 }
 
-/// The X_T writer states a closed section edge as a B-curve through one
-/// vertex; the reader does not find the bounds of such an edge yet and says
-/// so by type. When it does, these fixtures belong in the test above.
 #[test]
-fn closed_section_edges_are_refused_by_the_xt_reader() {
-    let solid = fixtures(0, 3..4).swap_remove(0);
-    let (store, body) = lower(&solid.brep);
-    let text = kxt::export_text(&store, body).unwrap();
-    let read = kxt::import(text.as_bytes(), &mut Store::new());
-    assert!(
-        matches!(read, Err(kxt::XtError::BadField { .. })),
-        "{read:?}"
-    );
+fn section_edges_round_trip_through_xt() {
+    exchanges_through_xt(0, 0..13);
+}
+
+#[test]
+fn section_edges_round_trip_through_xt_in_the_second_placement() {
+    exchanges_through_xt(1, 0..13);
+}
+
+#[test]
+fn section_edges_round_trip_through_xt_in_the_third_placement() {
+    exchanges_through_xt(2, 0..13);
 }
 
 /// A vertex off its curve is refused by the gate before lowering.

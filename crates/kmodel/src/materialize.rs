@@ -10,9 +10,13 @@
 //!    exact incidence and pairing certificates (for example, Plane/Cylinder
 //!    rulings need `normal · axis == 0` exactly). When every shell passes,
 //!    the form is assembled by it.
+//!    It takes the image of every loop where the carriers' own parameters
+//!    put it, so a face it can describe has all its loops within one period
+//!    of the surface; a face whose loops together span more is not its form.
 //! 2. **General.** When any certificate is missing (rotated frames, tangent
-//!    joins, loops winding around a cylinder axis, lineage beyond binary),
-//!    the form is assembled directly through
+//!    joins, loops winding around a cylinder axis, lineage beyond binary) or
+//!    a face is wider than a period (rings of one cylinder starting at
+//!    different angles, a pocket across the surface's seam), the form is assembled directly through
 //!    [`ktopo::transaction::AssemblyStore`] (see [`general`]). Incidence is
 //!    admitted by certified *tolerant* interval bounds instead: every edge
 //!    span lies within the linear tolerance of both using surfaces over its
@@ -20,8 +24,15 @@
 //!    otherwise a typed refusal names the edge and face. Tangency between
 //!    adjacent faces is allowed.
 //!
+//! Where a surface or a ring starts is a free choice of whoever builds a
+//! form, and the general tier moves windows and rings to suit; the neutral
+//! form is not normalized for it, as producers and readers would each have
+//! to keep such a rule and no exact form needs it.
+//!
 //! The tier is chosen for the whole form before any allocation, so a
-//! refusal never leaves partial topology behind. [`check_brep`] and
+//! refusal never leaves partial topology behind. [`plan_lowering`] does all
+//! of that without a transaction, and its [`Lowering`] can be assembled any
+//! number of times: a caller that may have to commit twice plans once. [`check_brep`] and
 //! [`check_orientation`] gate both tiers: no form that violates a
 //! neutral-form convention, or whose face senses or shell orientations
 //! contradict their loops and roles, is lowered.
@@ -49,6 +60,7 @@
 //! general tier stores every carrier as authored.
 
 use core::fmt;
+use std::collections::BTreeMap;
 
 use kcore::tolerance::Tolerances;
 use kgeom::curve::{Circle, Curve, Line};
@@ -61,10 +73,11 @@ use ktopo::analytic_shell::{
     AnalyticEdgeKey, AnalyticFaceKey, AnalyticPcurveUse, AnalyticShellAssemblyError,
     AnalyticShellClosedEdge, AnalyticShellCurve, AnalyticShellEdge, AnalyticShellFace,
     AnalyticShellFin, AnalyticShellInput, AnalyticShellLoop, AnalyticShellPcurve,
-    AnalyticShellSurface, AnalyticShellVertex, AnalyticVertexKey, validate_analytic_shell_batch,
+    AnalyticShellSurface, AnalyticShellVertex, AnalyticVertexKey, PreparedAnalyticShellBatch,
 };
 use ktopo::check::{CheckLevel, check_body_report};
 use ktopo::entity::{BodyId, EntityRef, FaceDomain, PcurveChart, Sense};
+use ktopo::store::Store;
 use ktopo::transaction::{LineageEvent, Transaction};
 
 use crate::brep::{
@@ -97,11 +110,15 @@ mod tests_negative_curved;
 #[cfg(test)]
 mod tests_orientation;
 #[cfg(test)]
+mod tests_plan;
+#[cfg(test)]
 mod tests_section;
 #[cfg(test)]
 mod tests_sphere_arcs;
 #[cfg(test)]
 mod tests_winding;
+#[cfg(test)]
+mod tests_windows;
 
 /// Typed refusal to lower a neutral form.
 #[derive(Debug)]
@@ -239,59 +256,110 @@ pub fn materialize(
 /// as one region (exterior plus cavities) and a face split across solids
 /// degrades to derived-from lineage on each piece. The general tier records
 /// splits and merges of any arity across all solids (see `lineage`).
+///
+/// Every body is Fast-checked here; a caller whose commit does that anyway
+/// can use [`plan_lowering`] and [`Lowering::assemble`] instead.
 pub fn materialize_with_report(
     transaction: &mut Transaction<'_>,
     brep: &Brep,
     tolerances: Tolerances,
 ) -> Result<Vec<MaterializedBody>, MaterializeError> {
+    let lowering = plan_lowering(transaction.store(), brep, tolerances)?;
+    if let TierPlan::General(plan) = &lowering.plan {
+        plan.rehearse()?;
+    }
+    let bodies = lowering.assemble(transaction)?;
+    if lowering.tier() == LoweringTier::Certified {
+        // The certified assembler does not certify face-sense/loop
+        // orientation agreement; the Fast check is the gate.
+        for (solid, lowered) in bodies.iter().enumerate() {
+            let report = check_body_report(transaction.store(), lowered.body, CheckLevel::Fast)
+                .map_err(MaterializeError::Store)?;
+            if !report.faults.is_empty() {
+                return Err(MaterializeError::FastFaults {
+                    solid,
+                    faults: report.faults,
+                });
+            }
+        }
+    }
+    Ok(bodies)
+}
+
+/// A neutral form that passed every check of its tier and is ready to be
+/// assembled, any number of times, without repeating them.
+#[derive(Debug)]
+pub struct Lowering<'a> {
+    brep: &'a Brep,
+    plan: TierPlan<'a>,
+}
+
+#[derive(Debug)]
+enum TierPlan<'a> {
+    Certified(CertifiedPlan),
+    General(general::Plan<'a>),
+}
+
+/// Check `brep` and plan its lowering into `store`, which is only read to
+/// verify that lineage sources are live.
+///
+/// This is everything [`materialize`] does before it allocates, except the
+/// Fast-check rehearsal of the general tier.
+pub fn plan_lowering<'a>(
+    store: &Store,
+    brep: &'a Brep,
+    tolerances: Tolerances,
+) -> Result<Lowering<'a>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
     check_orientation(brep, tolerances).map_err(MaterializeError::Check)?;
     let tolerance = tolerances.linear();
-    let tier = match certified_plan(transaction, brep, tolerance) {
-        Some(plan) => {
-            let bodies = assemble_certified(transaction, brep, &plan, tolerance)?;
-            // The certified assembler does not certify face-sense/loop
-            // orientation agreement; the Fast check is the gate.
-            for (solid, &body) in bodies.iter().enumerate() {
-                let report = check_body_report(transaction.store(), body, CheckLevel::Fast)
-                    .map_err(MaterializeError::Store)?;
-                if !report.faults.is_empty() {
-                    return Err(MaterializeError::FastFaults {
-                        solid,
-                        faults: report.faults,
-                    });
-                }
-            }
-            return Ok(bodies
-                .into_iter()
-                .map(|body| MaterializedBody {
-                    body,
-                    tier: LoweringTier::Certified,
-                })
-                .collect());
-        }
-        None => LoweringTier::General,
+    let plan = match certified_plan(store, brep, tolerance) {
+        Some(plan) => TierPlan::Certified(plan),
+        None => TierPlan::General(general::Plan::new(brep, tolerance)?),
     };
-    let bodies = general::assemble(transaction, brep, tolerance)?;
-    Ok(bodies
-        .into_iter()
-        .map(|body| MaterializedBody { body, tier })
-        .collect())
+    Ok(Lowering { brep, plan })
 }
 
-/// Certified-tier inputs grouped by assembler call.
+impl Lowering<'_> {
+    /// The tier that assembles the form.
+    pub const fn tier(&self) -> LoweringTier {
+        match self.plan {
+            TierPlan::Certified(_) => LoweringTier::Certified,
+            TierPlan::General(_) => LoweringTier::General,
+        }
+    }
+
+    /// Assemble the form into `transaction`: one new body per solid, in
+    /// solid order, equal to what [`materialize`] builds.
+    ///
+    /// The bodies are *not* Fast-checked here: commit them with a checked
+    /// commit, and roll back when this or the commit fails.
+    pub fn assemble(
+        &self,
+        transaction: &mut Transaction<'_>,
+    ) -> Result<Vec<MaterializedBody>, MaterializeError> {
+        let bodies = match &self.plan {
+            TierPlan::Certified(plan) => assemble_certified(transaction, self.brep, plan)?,
+            TierPlan::General(plan) => plan.assemble(transaction)?,
+        };
+        let tier = self.tier();
+        Ok(bodies
+            .into_iter()
+            .map(|body| MaterializedBody { body, tier })
+            .collect())
+    }
+}
+
+/// Certified-tier plans grouped by assembler call.
+#[derive(Debug)]
 struct CertifiedPlan {
     batch: bool,
-    groups: Vec<Vec<AnalyticShellInput>>,
+    groups: Vec<PreparedAnalyticShellBatch>,
 }
 
 /// Translate and preflight every shell for the certified tier; `None` when
 /// any certificate (or binary lineage) is unavailable.
-fn certified_plan(
-    transaction: &Transaction<'_>,
-    brep: &Brep,
-    tolerance: f64,
-) -> Option<CertifiedPlan> {
+fn certified_plan(store: &Store, brep: &Brep, tolerance: f64) -> Option<CertifiedPlan> {
     let batch = brep.solids.iter().all(|solid| solid.cavities.is_empty());
     let groups: Vec<Vec<&BrepShell>> = if batch {
         vec![brep.solids.iter().map(|solid| &solid.outer).collect()]
@@ -307,19 +375,18 @@ fn certified_plan(
     };
     let group_of_face = group_of_face(brep, &groups);
     let plan = lineage::plan(brep, &group_of_face)?;
-    let mut inputs = Vec::with_capacity(groups.len());
+    let mut prepared = Vec::with_capacity(groups.len());
     for shells in &groups {
         let group = shells
             .iter()
             .map(|shell| shell_input(brep, shell, &plan))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        validate_analytic_shell_batch(&group, transaction.store(), tolerance).ok()?;
-        inputs.push(group);
+        prepared.push(PreparedAnalyticShellBatch::new(&group, store, tolerance).ok()?);
     }
     Some(CertifiedPlan {
         batch,
-        groups: inputs,
+        groups: prepared,
     })
 }
 
@@ -327,16 +394,15 @@ fn assemble_certified(
     transaction: &mut Transaction<'_>,
     brep: &Brep,
     plan: &CertifiedPlan,
-    tolerance: f64,
 ) -> Result<Vec<BodyId>, MaterializeError> {
     let mut bodies = Vec::new();
     let mut vertex_lineage = Vec::new();
-    for (group_index, inputs) in plan.groups.iter().enumerate() {
+    for (group_index, group) in plan.groups.iter().enumerate() {
         let solid = if plan.batch { 0 } else { group_index };
         let outputs = if plan.batch {
-            transaction.assemble_analytic_shell_batch(inputs, tolerance)
+            transaction.assemble_prepared_analytic_shell_batch(group)
         } else {
-            transaction.assemble_analytic_shell_region(inputs, tolerance)
+            transaction.assemble_prepared_analytic_shell_region(group)
         }
         .map_err(|error| MaterializeError::Assembly { solid, error })?;
         for output in &outputs {
@@ -438,16 +504,14 @@ fn shell_input(
     shell: &BrepShell,
     plan: &lineage::Plan,
 ) -> Result<AnalyticShellInput, MaterializeError> {
-    let mut edge_users: Vec<(EdgeIx, Vec<FaceIx>)> = Vec::new();
+    // Users of every edge in shell face order, by ascending edge.
+    let mut edge_users: BTreeMap<EdgeIx, Vec<FaceIx>> = BTreeMap::new();
     for &face in &shell.faces {
         let Some(record) = brep.faces.get(face.0) else {
             continue;
         };
         for use_ in record.loops.iter().flat_map(|l| &l.uses) {
-            match edge_users.binary_search_by_key(&use_.edge, |(edge, _)| *edge) {
-                Ok(position) => edge_users[position].1.push(face),
-                Err(position) => edge_users.insert(position, (use_.edge, vec![face])),
-            }
+            edge_users.entry(use_.edge).or_default().push(face);
         }
     }
     let mut carriers = Vec::with_capacity(edge_users.len());
@@ -635,6 +699,15 @@ fn face_input(
         edge: None,
         reason: "face domain is empty or not finite",
     })?;
+    if periodic && !within_one_period(domain.u) {
+        // The assembler charts every loop where its carrier's own parameters
+        // put it. The general tier also moves the window and re-ranges rings.
+        return Err(MaterializeError::Geometry {
+            face,
+            edge: None,
+            reason: "the loops do not share one period where their carriers chart them",
+        });
+    }
     Ok(AnalyticShellFace::new(
         AnalyticFaceKey::new(key_u64(face.0)),
         analytic,
@@ -658,6 +731,13 @@ fn padded_domain(extent: Option<(Point2, Point2)>, periodic: bool) -> Option<Fac
         pad
     };
     FaceDomain::from_bounds(min.x - u_pad, max.x + u_pad, min.y - pad, max.y + pad).ok()
+}
+
+/// Whether an angular window is no wider than one turn, up to the rounding
+/// the Fast checker allows a face domain.
+fn within_one_period(window: ParamRange) -> bool {
+    let scale = window.lo.abs().max(window.hi.abs()).max(1.0);
+    window.width() <= FULL_TURN + 128.0 * f64::EPSILON * scale
 }
 
 /// Integer period shifts making consecutive uses of one cylinder loop meet;
