@@ -6,6 +6,10 @@
 //! every topological question with certified tolerant predicates and refuse
 //! what they cannot decide, and lowered back through checked transactions.
 
+// Test support shared with other crates names this one from outside.
+#[cfg(test)]
+extern crate self as kmodel;
+
 pub mod blend;
 pub mod boolean;
 pub mod brep;

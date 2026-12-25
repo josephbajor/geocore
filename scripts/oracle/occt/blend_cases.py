@@ -683,6 +683,61 @@ def uneven_families(c: Cases):
               stage("chamfer2", (0.2, 0.35), [top, *loop_edges(fr, points, 1.0)]))
 
 
+# Found by chained modeling steps -------------------------------------------
+
+def campaign_families(c: Cases):
+    # Pockets, slots and shoulders in millimetres: blends that meet the ends
+    # of a neighbour, or that are cut by a face crossing a ring twice.
+    third = 1.0 / 3.0
+    oblique_z, oblique_x = (2 * third, 2 * third, third), (2 * third, -third, -2 * third)
+    for tag, fr in FRAMES:
+        plate = block(fr, (0, 0, 0), (40, 40, 20))
+        pocket = [plate, block(fr, (0, 0, 10), (20, 20, 16)), "subtract"]
+        slanted = [plate, block(fr, (148 * third, 136 * third, 80 * third), (300, 300, 100), oblique_z, oblique_x), "subtract",
+                   block(fr, (16.5, 13, 10), (3, 3, 60)), "subtract"]
+        shoulder = [cylinder(fr, (0, 0, 0), 15.0, 10.0), cylinder(fr, (0, 0, 0), 11.0, 40.0), "unite"]
+        bracket = [prism(fr, [(0, 0), (30, 0), (30, 8), (8, 8), (8, 30), (0, 30)], 20.0)]
+        drilled = [*bracket, cylinder(Fr(fr.p((12.0, 4.0, 10.0)), fr.v(Y), fr.v(X)), (0, 0, 0), 1.0, 10.0), "subtract"]
+        nick = [plate, block(fr, (0, 0, 10), (6, 50, 2)), "subtract"]
+        front = [line(fr, (-20, -20, 10), (-3, -20, 10)), line(fr, (3, -20, 10), (20, -20, 10))]
+        rod = cylinder(fr, (0, 0, 0), 10.0, 40.0)
+        notch = [rod, block(fr, (10, 0, 40), (8, 5, 20)), "subtract"]
+        through = [rod, block(fr, (0, 0, 40), (30, 5, 20)), "subtract"]
+        sleeve = [cylinder(fr, (0, 0, 0), 20.0, 30.0), cylinder(fr, (0, 0, -5), 10.0, 40.0), "subtract",
+                  block(fr, (10, 0, 15), (6, 5, 60)), "subtract"]
+        tube = [cylinder(fr, (0, 0, 0), 10.0, 20.0), cylinder(fr, (1, 0, -5), 5.0, 40.0), "subtract"]
+        side = Fr(fr.p((0, 0, 0)), fr.v(X), fr.v(Y))
+
+        def vee(half, start):
+            # A groove in the shaft's end from x = start on, its walls 60
+            # degrees off the axis: they cut a 45 degree chamfer in ellipses.
+            slope = math.sqrt(3.0)
+            deep, up = half / slope, 3.0
+            return [rod, prism(side, [(0, 40 - deep), (half + up * slope, 40 + up), (-half - up * slope, 40 + up)], 30.0, (0, 0, start)), "subtract"]
+
+        far = arc(fr, (0, 0, 40), 10.0, (-10, 0, 40))
+        halves = [arc(fr, (0, 0, 40), 10.0, (0, s * 10, 40)) for s in (-1, 1)]
+        slant = line(fr, (15, 13, 10), (15, 14.5, 7))
+        foot = circle(fr, (0, 0, 10), 11.0)
+        inner = line(fr, (8, 8, 0), (8, 8, 20))
+        for kind in KINDS:
+            c.add(f"pocket_rim_mm_{kind}{tag}", "campaign", pocket, stage(kind, 2.0, loop_edges(fr, rectangle(10.0, 10.0), 10.0)))
+            for size in (1.3, 1.4, 2.0):
+                c.add(f"slant_end_{str(size).replace('.', 'p')}_{kind}{tag}", "campaign", slanted, stage(kind, size, [slant]))
+            for size in (3.0, 5.0, 30.0):
+                c.add(f"shoulder_{int(size)}_{kind}{tag}", "campaign", shoulder, stage(kind, size, [foot]))
+            for size in (2.0, 8.0):
+                c.add(f"bracket_hole_{int(size)}_{kind}{tag}", "campaign", drilled, stage(kind, size, [inner]))
+            for size in (0.5, 2.0):
+                c.add(f"nicked_edge_{str(size).replace('.', 'p')}_{kind}{tag}", "campaign", nick, stage(kind, size, front))
+            c.add(f"slotted_end_blind_{kind}{tag}", "slotted_rim", notch, stage(kind, 1.0, [far]))
+            c.add(f"slotted_end_through_{kind}{tag}", "slotted_rim", through, stage(kind, 1.0, halves))
+            c.add(f"slotted_bore_{kind}{tag}", "slotted_rim", sleeve, stage(kind, 1.0, [arc(fr, (0, 0, 30), 10.0, (-10, 0, 30))]))
+            c.add(f"eccentric_tube_{kind}{tag}", "eccentric", tube, stage(kind, 1.0, [circle(fr, (0, 0, 20), 10.0)]))
+        for name, half, start, chosen in [("blind", 2.5, 0.0, [far]), ("narrow", 0.3, 0.0, [far]), ("through", 2.5, -15.0, halves)]:
+            c.add(f"vee_end_{name}_chamfer{tag}", "slotted_rim", vee(half, start), stage("chamfer", 0.1 if half < 1 else 0.8, chosen))
+
+
 def all_cases() -> list[list[str]]:
     c = Cases()
     block_families(c)
@@ -694,6 +749,7 @@ def all_cases() -> list[list[str]]:
     ruling_families(c)
     round_families(c)
     uneven_families(c)
+    campaign_families(c)
     return c.entries
 
 

@@ -243,7 +243,7 @@ sharing an apex; quadrics of revolution about one inscribed sphere (two
 plane conics); contact along a circle; coincident supports of every class.
 Decisions do not depend on placement. Engine-level OpenCascade
 differential, 0 disagree: v1 set 315/319 agree (1e-7), 4 refuse; revolved
-set 406/413 agree (1e-6), 7 refuse; blend set 437 agree, 24 refuse.
+set 406/413 agree (1e-6), 7 refuse; blend set 467 agree, 44 refuse.
 
 Facade: `BooleanBodiesRequest::with_strategy(BooleanStrategy::{Certified,
 General, CertifiedThenGeneral})` in `crates/kernel/src/boolean/general.rs`.

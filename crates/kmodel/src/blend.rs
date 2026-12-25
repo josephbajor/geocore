@@ -37,7 +37,10 @@
 //! where the edge runs on smoothly; the tools of a chain of smoothly joined
 //! edges are glued along their common sections and applied as one. Any other
 //! third face, plane or curved: the tool is made longer and cut by that
-//! face's surface.
+//! face's surface. The surface may cross the tool again elsewhere (the plane
+//! of a slot's wall crosses the ring around a shaft's end twice), so each
+//! such end is cut on a piece of its own and glued to the rest; the cut must
+//! have made exactly one face there.
 //!
 //! # Where edges meet
 //!
@@ -60,8 +63,17 @@
 //! common vertex must not overlap. In the result each blend must still meet
 //! both faces it was made between along its contact curves: a blend that
 //! reaches exactly to the far side of a face passes the volume test but
-//! leaves no such face. Anything else is
-//! [`Interference`](BlendError::Interference).
+//! leaves no such face. And the tool must have lain on the two faces all the
+//! way from the edge to the contact curves: its strips on them vanish with
+//! what they cover, so any piece of a strip left in the result is a place
+//! where the tool ran past the face's end or bridged a hole in it. Anything
+//! else is [`Interference`](BlendError::Interference).
+//!
+//! This is the size limit, the same for edges that are cut and edges that
+//! are filled: **the region between the edge and each contact curve must
+//! belong to the face the contact is with.** Close to the limit, where
+//! surfaces nearly touch, the refusal may be the engine's
+//! ([`Boolean`](BlendError::Boolean)).
 //!
 //! Tool faces and edges carry private labels through the Boolean engine;
 //! they give the contact test and the [origin](FaceOrigin) of every face.
@@ -79,9 +91,15 @@ mod section;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_campaign;
+#[cfg(test)]
 mod tests_carriers;
 #[cfg(test)]
 mod tests_corners;
+#[cfg(test)]
+mod tests_fixture;
+#[cfg(test)]
+mod tests_limits;
 #[cfg(test)]
 pub(crate) mod tests_occt;
 mod trace;
@@ -197,9 +215,9 @@ pub enum BlendError {
         error: BooleanError,
     },
     /// The tool does not lie wholly inside the solid (convex edge) or wholly
-    /// outside it (concave edge), or applying it changes the number of
-    /// solids: the blend is too large for a neighbouring face or runs into
-    /// other geometry.
+    /// outside it (concave edge), leaves one of the two faces before its
+    /// contact curve, or changes the number of solids: the blend is too large
+    /// for a neighbouring face or runs into other geometry.
     Interference {
         /// The edge whose tool interferes.
         edge: EdgeIx,

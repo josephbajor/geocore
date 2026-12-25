@@ -13,7 +13,7 @@ use kgeom::frame::Frame;
 
 use super::cell::{Cell, Joint, glue, swept};
 use super::corner::{Meeting, NoSeat, Seat, corner, seat};
-use super::ends::{Cut, End, beyond, cut, ending, faces_at, mitre, open, trim};
+use super::ends::{Cut, End, beyond, cut, ended, ending, faces_at, mitre, open};
 use super::rail::{Rail, rail};
 use super::section::Size;
 use super::trace::{EdgeTag, FaceTag, Labels};
@@ -478,10 +478,7 @@ fn cells(
         if (range[1] - range[0]) * speed <= crate::numeric::EPS_OFF {
             return Err(BlendError::Interference { edge });
         }
-        let cell =
-            swept(input, rail, Some((range[0], range[1])), job, labels).map_err(tool_error)?;
-        let label = labels.face(FaceTag::Cap(job));
-        cells.push(trim(rail, cell, cuts, label)?);
+        cells.push(ended(input, rail, range, cuts, job, labels)?);
     }
     for (index, patch) in patches.iter().enumerate() {
         let meeting = meeting(input, rails, patch.vertex, patch.members);
@@ -838,7 +835,12 @@ fn place(
 }
 
 /// Read what every face of the result comes from, and check that every
-/// blend still meets both faces it was made between.
+/// blend lies on, and still meets, both faces it was made between.
+///
+/// A tool's strips lie on the carriers of the two neighbours. Where a strip
+/// lies on the neighbour itself, it and the neighbour vanish together; a
+/// piece of strip in the result is a place where the tool has left the
+/// neighbour, over a hole it has bridged or past the neighbour's end.
 ///
 /// The contact of a blend with a neighbour may be cut short by other blends,
 /// but it must exist, and beyond it there must be the neighbour itself: a
@@ -855,6 +857,13 @@ fn lineage(
     let tags: Vec<Vec<FaceTag>> = (0..result.faces.len())
         .map(|face| labels.face_tags(result, face))
         .collect();
+    for tag in tags.iter().flatten() {
+        if let FaceTag::Strip(job) = tag {
+            return Err(BlendError::Interference {
+                edge: rails[*job].edge,
+            });
+        }
+    }
     let mut beside: Vec<Vec<usize>> = vec![Vec::new(); result.edges.len()];
     for (face, data) in result.faces.iter().enumerate() {
         for use_ in data.loops.iter().flat_map(|lp| lp.uses.iter()) {
@@ -899,9 +908,11 @@ fn lineage(
                         .map_or(jobs[patch.members[0].0].origin, FaceOrigin::Vertex);
                     merge(&mut origins, &[origin]);
                 }
-                // Tool faces that are no blend show where a blend stops
-                // short of a vertex.
-                FaceTag::Strip(job) | FaceTag::Cap(job) => merge(&mut made, &[jobs[job].origin]),
+                // A tool's end shows where a blend stops at a vertex the
+                // edge could run past.
+                FaceTag::Cap(job) => merge(&mut made, &[jobs[job].origin]),
+                // Refused above.
+                FaceTag::Strip(_) => {}
             }
         }
         if origins.is_empty() {

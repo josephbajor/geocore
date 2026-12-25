@@ -8,23 +8,27 @@
 //! checked afterwards: nothing of the extension's end may be left.
 
 use kgeom::frame::Frame;
-use kgeom::vec::Point3;
+use kgeom::vec::{Point2, Point3};
 use ktopo::entity::FaceId;
 
-use super::cell::{Cap, Cell, find_cap, swept};
+use super::cell::{Cap, Cell, Joint, find_cap, glue, swept};
 use super::rail::{Motion, Rail, outward};
-use super::trace::Labels;
+use super::trace::{FaceTag, Labels};
 use super::{ALIGNED, BlendDomain, BlendError};
 use crate::boolean::{BoolOp, boolean};
 use crate::brep::{Brep, BrepSurface, EdgeSpan, VertexIx};
 use crate::build::{BuildError, block, cone, cylinder, sphere, torus};
 use crate::geom::{Fr, Surface};
+use crate::numeric::EPS_OFF;
 use crate::query::bounds::loose_bounds_in;
 
 /// Smallest sine between an edge and the face it ends on.
 const MIN_CUT: f64 = 1.0e-6;
 /// Farthest a tool is extended to cross a curved face, in section sizes.
 const FARTHEST: f64 = 32.0;
+/// Largest angle a revolved piece with an extended end may span: it must not
+/// run into itself.
+const MOST_TURN: f64 = core::f64::consts::TAU - 0.1;
 
 /// What an edge ends on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +116,11 @@ pub(super) struct Cut {
     keep: f64,
     /// Parameter the tool is extended to.
     pub(super) to: f64,
+    /// Parameter, inside the edge, by which the whole section is on the
+    /// edge's side.
+    pub(super) clear: f64,
+    /// Whether the carrier can cross the tool only once.
+    pub(super) single: bool,
 }
 
 /// Plan the cut of end `end` by `face`.
@@ -142,49 +151,54 @@ pub(super) fn cut(brep: &Brep, rail: &Rail, end: usize, face: usize) -> Result<C
     };
     let reach = rail.section.reach();
     let speed = motion.speed(&rail.section);
-    let mut beyond = 0.0_f64;
-    for p in rail.section.samples() {
-        let past = |s: f64| side(motion.at(at + way * s, p)) < 0.0;
-        if past(0.0) {
-            continue;
+    let flat = matches!(
+        (motion, &surface),
+        (Motion::Slide { .. }, Surface::Plane(_))
+    );
+    // How far from the vertex the section point `p` crosses the carrier,
+    // walking `along` the edge from the side `p` starts on.
+    let crossing = |p: Point2, along: f64| -> Option<f64> {
+        let start = side(motion.at(at, p)) < 0.0;
+        if flat {
+            return Some(side(motion.at(at, p)).abs() / slope.abs());
         }
-        let crossing = match (motion, &surface) {
-            (Motion::Slide { .. }, Surface::Plane(_)) => side(motion.at(at, p)) / slope.abs(),
-            _ => {
-                // Walk out until the carrier is crossed, then close in.
-                let mut near = 0.0;
-                let mut far = 0.03 * reach / speed;
-                while !past(far) {
-                    near = far;
-                    far *= 1.25;
-                    if far * speed > FARTHEST * reach {
-                        return Err(refuse);
-                    }
-                }
-                for _ in 0..60 {
-                    let half = 0.5 * (near + far);
-                    if past(half) {
-                        far = half;
-                    } else {
-                        near = half;
-                    }
-                }
-                far
+        let crossed = |s: f64| (side(motion.at(at + along * s, p)) < 0.0) != start;
+        // Walk until the carrier is crossed, then close in.
+        let mut near = 0.0;
+        let mut far = 0.03 * reach / speed;
+        while !crossed(far) {
+            near = far;
+            far *= 1.25;
+            if far * speed > FARTHEST * reach {
+                return None;
             }
-        };
-        beyond = beyond.max(crossing);
+        }
+        for _ in 0..60 {
+            let half = 0.5 * (near + far);
+            if crossed(half) {
+                far = half;
+            } else {
+                near = half;
+            }
+        }
+        Some(far)
+    };
+    let (mut beyond, mut within) = (0.0_f64, 0.0_f64);
+    for p in rail.section.samples() {
+        if side(motion.at(at, p)) < 0.0 {
+            within = within.max(crossing(p, -way).ok_or(refuse.clone())?);
+        } else {
+            beyond = beyond.max(crossing(p, way).ok_or(refuse.clone())?);
+        }
     }
-    let to = at + way * (beyond + 0.1 * reach / speed);
-    if matches!(motion, Motion::Turn { .. })
-        && (range.1.max(to) - range.0.min(to)) >= core::f64::consts::TAU - 0.1
-    {
-        return Err(refuse);
-    }
+    let margin = 0.1 * reach / speed;
     Ok(Cut {
         carrier,
         surface,
         keep,
-        to,
+        to: at + way * (beyond + margin),
+        clear: at - way * (within + margin),
+        single: flat,
     })
 }
 
@@ -338,14 +352,87 @@ pub(super) fn mitre(
     Ok(common)
 }
 
+/// Build the tool of `rail` over `range`, whose ends with a cut are extended,
+/// and cut those ends. Tool faces are labelled by `job`.
+///
+/// A carrier may cross the tool again far from the vertex it is cut at: the
+/// plane of a slot's wall crosses the ring around a shaft's end twice. Where
+/// that is possible the ends are cut on pieces of their own, short enough to
+/// hold the vertex's crossing only, and glued to the rest.
+pub(super) fn ended(
+    brep: &Brep,
+    rail: &Rail,
+    range: [f64; 2],
+    cuts: [Option<Cut>; 2],
+    job: usize,
+    labels: &mut Labels,
+) -> Result<Cell, BlendError> {
+    let edge = rail.edge;
+    let refuse = BlendError::OutsideDomain {
+        edge,
+        reason: BlendDomain::End,
+    };
+    let room = EPS_OFF / rail.motion.speed(&rail.section);
+    let mut inner = range;
+    for (at, cut) in inner.iter_mut().zip(&cuts) {
+        if let Some(cut) = cut.filter(|cut| !cut.single) {
+            *at = cut.clear;
+        }
+    }
+    let apart = inner != range && inner[1] - inner[0] > room;
+    if !apart {
+        inner = range;
+    }
+    let mut piece = |from: f64, to: f64, cuts: [Option<Cut>; 2]| {
+        let turns = matches!(rail.motion, Motion::Turn { .. });
+        if turns && cuts.iter().any(Option::is_some) && to - from >= MOST_TURN {
+            return Err(refuse.clone());
+        }
+        let cell = swept(brep, rail, Some((from, to)), job, labels)
+            .map_err(|error| BlendError::Tool { edge, error })?;
+        let own = [0, 1].map(|_| labels.face(FaceTag::Cap(job)));
+        trim(rail, cell, cuts, own)
+    };
+    if !apart {
+        return piece(range[0], range[1], cuts);
+    }
+    let split = [0, 1].map(|end| inner[end] != range[end]);
+    let mut cells = Vec::with_capacity(3);
+    if split[0] {
+        cells.push(piece(range[0], inner[0], [cuts[0], None])?);
+    }
+    let middle = [0, 1].map(|end| cuts[end].filter(|_| !split[end]));
+    cells.push(piece(inner[0], inner[1], middle)?);
+    if split[1] {
+        cells.push(piece(inner[1], range[1], [None, cuts[1]])?);
+    }
+    let joints: Vec<Joint> = (1..cells.len()).map(|k| [(k - 1, 1), (k, 0)]).collect();
+    let whole = glue(&cells, &joints).map_err(|error| BlendError::Tool { edge, error })?;
+    let section = &rail.section;
+    let points = [section.corner, section.blend.from, section.blend.to];
+    let mut caps = Vec::with_capacity(2);
+    for end in 0..2 {
+        caps.push(if cuts[end].is_some() {
+            None
+        } else {
+            let there = points.map(|p| rail.motion.at(range[end], p));
+            Some(find_cap(&whole, there).ok_or(refuse.clone())?)
+        });
+    }
+    Ok(Cell { brep: whole, caps })
+}
+
 /// Cut the ends of `cell` that have a cut; it was built with those ends
-/// extended.
-/// Faces the cut makes get `label`.
-pub(super) fn trim(
+/// extended. The face made at each end gets that end's label.
+///
+/// Certified afterwards: one piece is left, nothing of an extension's end
+/// remains, the ends without a cut are whole, and each carrier has cut one
+/// face, so it has crossed the tool once and at that end.
+fn trim(
     rail: &Rail,
     cell: Cell,
     cuts: [Option<Cut>; 2],
-    label: FaceId,
+    own: [FaceId; 2],
 ) -> Result<Cell, BlendError> {
     if cuts.iter().all(Option::is_none) {
         return Ok(cell);
@@ -356,7 +443,10 @@ pub(super) fn trim(
         reason: BlendDomain::End,
     };
     let mut brep = cell.brep.clone();
-    for cut in cuts.iter().flatten() {
+    for (cut, label) in cuts.iter().zip(own) {
+        let Some(cut) = cut else {
+            continue;
+        };
         let (mut region, op) =
             beside(cut, &brep).map_err(|error| BlendError::Tool { edge, error })?;
         for face in &mut region.faces {
@@ -368,7 +458,7 @@ pub(super) fn trim(
         return Err(refuse);
     }
     let mut caps = Vec::with_capacity(2);
-    for (cap, cut) in cell.caps.iter().zip(cuts) {
+    for ((cap, cut), label) in cell.caps.iter().zip(cuts).zip(own) {
         let cap = cap.ok_or(refuse.clone())?;
         if cut.is_none() {
             // An end that was not cut keeps its cross-section.
@@ -376,8 +466,8 @@ pub(super) fn trim(
             caps.push(Some(find_cap(&brep, points).ok_or(refuse.clone())?));
             continue;
         }
-        // Nothing of an extension's end may be left.
-        if left(&cell, &cap, &brep) {
+        let made = brep.faces.iter().filter(|f| f.sources.contains(&label));
+        if left(&cell, &cap, &brep) || made.count() != 1 {
             return Err(refuse);
         }
         caps.push(None);

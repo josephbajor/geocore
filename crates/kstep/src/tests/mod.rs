@@ -1,5 +1,6 @@
 //! Crate tests: fixtures from OpenCascade, writer round trips, robustness.
 
+mod blends;
 mod compare;
 mod corpus;
 mod curved;

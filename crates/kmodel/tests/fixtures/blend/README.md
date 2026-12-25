@@ -1,6 +1,6 @@
 # Edge-blend differential fixtures
 
-`cases.txt` (473 cases, `scripts/oracle/occt/blend_cases.py`) and
+`cases.txt` (539 cases, `scripts/oracle/occt/blend_cases.py`) and
 `reference.tsv` (`scripts/oracle/occt/blend_reference.py`, OpenCascade
 `BRepFilletAPI_MakeChamfer` / `MakeFillet`) drive
 `crates/kmodel/src/blend/tests_occt.rs`. Regenerate both together; never edit
@@ -53,10 +53,12 @@ and tori and between two cylinders, where OpenCascade makes B-spline blends;
 three of those chamfers are good to `4e-7` only and are compared at `1e-6`
 (`APPROXIMATE` in the test; closed forms in `tests_carriers.rs` decide them).
 
-`status` is `ok` for 461 rows. Excluded rows (no comparable answer):
-`failed:blendN` (OpenCascade did not complete stage N: 4 blends wider than
-the face, 2 chamfers over a rounded block's top loop with equal radii),
-`chain:N` (4; see below), `corner:N` (2; see below).
+`status` is `ok` for 511 rows. Excluded rows (no comparable answer):
+`failed:blendN` (OpenCascade did not complete stage N: 12 blends wider than a
+face, 2 chamfers over a rounded block's top loop with equal radii, 4 blends
+deeper than a slot across the edge), `invalid` (4 chamfers that pass the end
+of a wall; the result fails `BRepCheck_Analyzer`), `chain:N` (4; see below),
+`corner:N` (2; see below).
 
 ## Semantic differences
 
@@ -82,3 +84,9 @@ the face, 2 chamfers over a rounded block's top loop with equal radii),
   chamfers (`corner:N`); the kernel fills or cuts the edge that is alone in
   its kind first and turns the others around the new face. For fillets this is
   OpenCascade's corner too.
+- A fill that covers a blind hole (`bracket_hole_8_*`): OpenCascade fills the
+  hole as well and drops its faces. The kernel refuses, because the blend
+  leaves the face before it reaches its contact line.
+- Edge pieces beside a slot shallower than the blend (`nicked_edge_2p0_*`):
+  OpenCascade does not complete them; the kernel ends each blend on the plane
+  of the slot's wall, which leaves a ridge under the slot.

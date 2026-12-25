@@ -19,14 +19,17 @@ the facade's lowering path, like the general Boolean.
   spheres about a circle. The tool is one plane section swept by that
   motion.
 - Ends: flat, joined to a smooth neighbour, or cut by the third face's
-  surface. A chain of smoothly joined edges is glued along shared sections
-  into one tool (cell by cell where the engine refuses the glued tool).
+  surface on a piece of its own (the surface may cross the tool again
+  elsewhere). A chain of smoothly joined edges is glued along shared
+  sections into one tool (cell by cell where the engine refuses it).
 - Vertices: two blends mitre, also beyond a reflex corner; three like
   fillets get the ball (`blend/corner.rs`); with mixed convexity the odd
   edge goes first and the others turn around its face.
-- Certified: a tool moves its own volume (`1e-9`); tools of separate edges
-  do not overlap; each blend still meets both its faces along its contact
-  curves. Otherwise `Interference`.
+- Certified, for cut and filled edges alike: a tool moves its own volume
+  (`1e-9`); tools of separate edges do not overlap; each blend meets both
+  its faces along its contact curves; the region between the edge and each
+  contact curve belongs to the face the contact is with (no strip of a
+  tool survives in the result). Otherwise `Interference`.
 - Facade: `PartEdit::blend_edges(BlendEdgesRequest)` creates a new body
   (source stays live); `BlendCreated::faces()` names each face's sources;
   unequal chamfers need a reference face; typed `BlendRefusal`.
@@ -38,13 +41,17 @@ the facade's lowering path, like the general Boolean.
   `a_shaft_end_becomes_a_hemisphere`), `tests_corners.rs` (reflex, mixed,
   skew, 32 placements, swallowed faces, origins): closed forms to `1e-10`
   in world and tilted frames.
-- `blend::tests_occt::occt_blend_differential_ratchet`: 473 cases against
+- `blend::tests_occt::occt_blend_differential_ratchet`: 539 cases against
   OpenCascade (`crates/kmodel/tests/fixtures/blend`, grammar in its README;
-  regenerate with `scripts/oracle/occt/blend_{cases,reference}.py`): 437
-  agree (volume and area `1e-7`, centroid, `check_brep`), 24 refused, 0
-  wrong, 12 excluded.
-- `crates/kernel/src/blend.rs` (lineage, unequal chamfers, Fast check, STEP
-  round trips); `kfeature::tests::blend_failures` (closed forms).
+  regenerate with `scripts/oracle/occt/blend_{cases,reference}.py`): 467
+  agree (volume and area `1e-7`, centroid, `check_brep`), 44 refused, 0
+  wrong, 28 excluded. Every solid it produces is embedded, meshes to its
+  volume and round-trips through STEP (`meshes_of_blended_solids_*`, kstep
+  `blended_solids_round_trip_*`, `embed::tests::valid`).
+- `blend::tests_campaign` (pocket rims, shoulders, holes under a fill,
+  interrupted rims), `blend::tests_limits` (sizes around every limit build
+  to the closed form or refuse by type); `crates/kernel/src/blend.rs`;
+  `kfeature::tests::blend_failures`.
 
 ### Open items
 
@@ -52,8 +59,11 @@ the facade's lowering path, like the general Boolean.
   hyperbola, spiric or quartic (rung 7 in the engine); unequal radii at a
   vertex; two blends of opposite convexity beside a sharp edge; variable
   radius and setbacks.
-- Engine: glued chain tools refused although representable (worked
-  around); a tangent double root inside the guard band (one pinned case).
+- Engine: rims ending on slot walls and eccentric tubes need non-conic
+  edges; glued chain tools refused although representable (worked around);
+  a tangent double root inside the guard band (one pinned case).
+- A chamfer that passes the end of a wall is refused, not trimmed; a fill
+  over a hole is refused.
 
 ## Body transforms and patterns
 
