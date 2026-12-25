@@ -286,3 +286,56 @@ fn steinmetz_ellipses() {
     let q = integrate(&|t| (1.0 + sin(t).powi(2)).sqrt(), 0.0, TAU, 32);
     assert!((p - q).abs() < 1e-13 * p);
 }
+
+#[test]
+fn coaxial_cones_with_different_apexes_meet_where_their_profiles_cross() {
+    // A cone surface has both nappes: in the half-plane (ρ, z), A is
+    // ρ = |z|/2. Against ρ = |z − 1| the profiles cross at (1, 2) and
+    // (1/3, 2/3); against ρ = |z − 3|, built opening downwards, at (1, 2)
+    // and (3, 6); against ρ = |z − 1|/4 at (1/6, 1/3) and (1/2, −1).
+    let quarter = core::f64::consts::FRAC_PI_4;
+    let down = [0.0, 0.0, -1.0];
+    let flat = kcore::math::atan(0.25);
+    let third = 1.0 / 3.0;
+    for m in [Rigid::id(), Lcg(0x7c1).rigid(), Lcg(0x90d).rigid()] {
+        let a = apex_cone(&m);
+        let cases = [
+            (
+                cone(&m, fr([0.0, 0.0, 2.0], Z, X), 1.0, quarter),
+                [(1.0, 2.0), (third, 2.0 * third)],
+            ),
+            (
+                cone(&m, fr([0.0, 0.0, 2.0], down, X), 1.0, quarter),
+                [(1.0, 2.0), (3.0, 6.0)],
+            ),
+            (
+                cone(&m, fr([0.0, 0.0, 5.0], Z, X), 1.0, flat),
+                [(0.5 * third, third), (0.5, -1.0)],
+            ),
+        ];
+        let axis = m.dir(Vec3::new(0.0, 0.0, 1.0));
+        for (b, expected) in &cases {
+            for sec in [components(&a, b).unwrap(), components(b, &a).unwrap()] {
+                assert_eq!(sec.components.len(), 2, "{:?}", sec.components);
+                let mut found = [false; 2];
+                for c in &sec.components {
+                    let Component::Circle(k) = c else {
+                        panic!("{c:?}")
+                    };
+                    assert!(k.frame().z().cross(axis).norm() < 1e-12);
+                    for (hit, (rho, z)) in found.iter_mut().zip(expected) {
+                        let centre = m.pt(Vec3::new(0.0, 0.0, *z));
+                        *hit |= (k.radius() - rho).abs() < 1e-12
+                            && (k.frame().origin() - centre).norm() < 1e-12;
+                    }
+                    for i in 0..16 {
+                        let p = k.eval(TAU * f64::from(i) / 16.0);
+                        assert!(residual(&a, p).abs() < 1e-11, "{}", residual(&a, p));
+                        assert!(residual(b, p).abs() < 1e-11, "{}", residual(b, p));
+                    }
+                }
+                assert_eq!(found, [true; 2], "{:?}", sec.components);
+            }
+        }
+    }
+}

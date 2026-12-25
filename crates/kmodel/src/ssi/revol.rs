@@ -214,9 +214,10 @@ fn cross(p: &Prof, q: &Prof, ell: f64) -> Result<Vec<Cross>, SsiError> {
             if same_apex == Mag::Ambiguous {
                 return Err(amb("cone apexes nearly coincident"));
             }
+            // τ = t s1 / s2, so t (c1 s2 - s1 c2) = (h2 - h1) s2.
             let dh = h2 - h1;
-            let t = (-dh * s2) / det;
-            let tau = (-dh * s1) / det;
+            let t = dh * s2 / det;
+            let tau = dh * s1 / det;
             if t > err && tau > err {
                 Ok(vec![(t * s1, h1 + t * c1, false)])
             } else if t < -err || tau < -err {
