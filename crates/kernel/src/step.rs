@@ -9,10 +9,10 @@
 use kcore::operation::OperationScope;
 use kgraph::{EvalBudgetProfile, EvalLimits};
 use kstep::{LengthUnit, ReadOptions, StepNote, StepReadError, WriteOptions};
-use ktopo::transaction::FullCommitRequirement;
 
 use crate::BodyId;
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::lower::Lowered;
 use crate::operation::{
     BodyCheckReport, ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
 };
@@ -232,7 +232,8 @@ impl ImportStepResult {
     }
 
     /// Full reports in the same order as [`Self::bodies`]; a report may be
-    /// indeterminate, never faulted.
+    /// indeterminate, never faulted. The list is empty when a Full proof
+    /// exhausted the work budget and the bodies rest on their Fast check.
     pub fn reports(&self) -> &[BodyCheckReport] {
         &self.reports
     }
@@ -434,36 +435,32 @@ impl PartEdit<'_> {
                 Ok(import) => import,
                 Err(error) => return refused(StepImportRefusal::from_reader(&error)),
             };
-            let mut transaction = self.state.store.transaction()?;
-            let mut raw_bodies = Vec::new();
-            for (index, solid) in import.solids.iter().enumerate() {
-                match kmodel::materialize::materialize(&mut transaction, &solid.brep, tolerances) {
-                    Ok(bodies) => raw_bodies.extend(bodies),
-                    Err(_) => {
-                        transaction.rollback()?;
-                        return refused(StepImportRefusal::LoweringRejected { solid: index });
-                    }
+            let solids: Vec<&kmodel::brep::Brep> =
+                import.solids.iter().map(|solid| &solid.brep).collect();
+            let lowered = crate::lower::commit_lowered(self, &solids, tolerances, &mut scope)?;
+            let adapt = |checks: &[ktopo::transaction::FullBodyCheck]| {
+                checks
+                    .iter()
+                    .map(|check| adapt_transaction_check(&part, check))
+                    .collect::<Vec<_>>()
+            };
+            let (raw_bodies, journal, reports) = match lowered {
+                Lowered::Committed {
+                    bodies,
+                    journal,
+                    checks,
+                } => (bodies, journal, adapt(&checks)),
+                Lowered::LoweringRejected(solid) => {
+                    return refused(StepImportRefusal::LoweringRejected { solid });
                 }
-            }
-            let decision = match transaction.commit_full_in_scope(
-                &raw_bodies,
-                FullCommitRequirement::AllowIndeterminate,
-                &mut scope,
-                0,
-            ) {
-                Ok(decision) => decision,
-                Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => {
+                Lowered::FastFaults(fault_count) => {
                     return refused(StepImportRefusal::CandidateTopologyInvalid { fault_count });
                 }
-                Err(source) => return Err(Error::from(source)),
-            };
-            let (journal, checks) = decision.into_parts();
-            let reports = checks
-                .iter()
-                .map(|check| adapt_transaction_check(&part, check))
-                .collect::<Vec<_>>();
-            let Some(journal) = journal else {
-                return refused(StepImportRefusal::FullValidationRejected { reports });
+                Lowered::FullFaults(checks) => {
+                    return refused(StepImportRefusal::FullValidationRejected {
+                        reports: adapt(&checks),
+                    });
+                }
             };
             let mut schema = Vec::new();
             let mut ignored = Vec::new();

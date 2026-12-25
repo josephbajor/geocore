@@ -37,39 +37,60 @@ Rungs 1 and 3 of the critical path: general operations over the neutral
   arc decisions solve closed-form intersections, attributing contacts within
   `1e-6 × profile scale` of a shared join vertex to the join (this admits
   tangent joins).
-- `materialize::materialize(&mut Transaction, &Brep, Tolerances) ->
-  Result<Vec<BodyId>, MaterializeError>`: runs `check_brep`, builds one
-  `AnalyticShellInput` per shell, assembles without committing (caller picks
-  the commit level), one body per solid. No cavities → one
-  `assemble_analytic_shell_batch`; otherwise one
-  `assemble_analytic_shell_region` per solid. Pcurves: plane `Line2d`/
-  `Circle2d`; cylinder `(angle, height)` `Line2d`, period charts chained use
-  by use; rings carry closure winding. Line edges on a cylinder face are
-  re-expressed on the exact signed cylinder axis. Lineage: one unshared
-  source → derived-from; one source shared by exactly two faces in one
-  assembly call (or two bounded edges of one shell) → binary split; shared
-  otherwise → derived-from on each; two sources → face/ring merge or
-  bounded-edge two-source derivation; more → `FaceLineage`/`EdgeLineage`.
-  Vertex lineage is not representable in the assembler and is dropped.
-  Assembler rejections are `MaterializeError::Assembly` with the original
-  error.
+- `materialize::materialize_with_report(&mut Transaction, &Brep, Tolerances)
+  -> Result<Vec<MaterializedBody { body, tier }>, MaterializeError>`
+  (`materialize` is the source-compatible `Vec<BodyId>` wrapper): runs
+  `check_brep`, then picks one tier for the whole form before allocating:
+  - **Certified** (`LoweringTier::Certified`): every shell translated to an
+    `AnalyticShellInput` and preflighted by `validate_analytic_shell_batch`;
+    assembled by `assemble_analytic_shell_batch` (no cavities) or one
+    `assemble_analytic_shell_region` per solid. Unchanged geometry;
+    vertex lineage is now recorded through the seam below.
+  - **General** (`LoweringTier::General`), when any certificate or the
+    binary lineage is unavailable: interval-certified tolerant incidence
+    (`VertexOffCurve`, `EdgeOffSurface`), per-face pcurve/chart planning,
+    a scratch-store rehearsal that is Fast-checked (`FastFaults`, nothing
+    allocated), then direct `AssemblyStore` allocation in the certified
+    region layout (`[void, solid]`, cavities as extra shells plus void
+    regions; one surface/curve node per neutral index per body).
+  Pcurves: plane `Line2d`/`Circle2d`; cylinder `(angle, height)` lines with
+  `PcurveChart` period shifts; rulings snapped onto adjacent arc rows; ring
+  pcurves re-ranged to the face's full-period window; repeated circle
+  pcurves of one loop get exactly rotated parameterizations. Winding loops
+  get a full-period domain `[a, a+2π]` when one exists, else `domain: None`,
+  and their loop starts are rotated so the start-to-start cut lies inside
+  the face. Lineage of any arity, through
+  `ktopo::transaction::Transaction::record_assembly_lineage` (validates that
+  every referenced entity is live): derived-from; ordered split of any
+  piece count; merge of any source count (faces, ring edges); one
+  derived-from per source (bounded edges); vertex derived-from. Both tiers
+  end with the Fast gate (`FastFaults`).
 
 ### Status
 
-Implemented; all listed shapes materialize Fast-valid; Full outcome per
-shape is pinned below.
+Implemented. World-aligned shapes keep the certified tier and the
+`build` table below. Under 40 seeded generic rigid frames
+(`Lcg(0x5eed_f00d)`), `[certified Valid, certified Indeterminate, general
+Valid, general Indeterminate]`:
 
-| Shape (world-aligned frame) | Full outcome | Gap kinds |
+| Shape | World frame Full | 40 rotated frames |
 | --- | --- | --- |
-| block, cylinder (`build`) | Valid | — |
-| slot | Valid | — |
-| rounded rectangle (four tangent fillets) | Valid | — |
-| D-shape; D-shape crossing the angular origin | Valid | — |
-| plate with two circular holes | Valid | — |
-| plate with slot-shaped hole | Valid | — |
-| annulus (tube) | Indeterminate | ShellOrientation, ShellSelfIntersection |
-| disk | Valid | — |
+| block, cylinder (`build`) | Valid | [40,0,0,0] |
+| slot | Valid | [8,2,25,5] |
+| rounded rectangle (four tangent fillets) | Valid | [0,0,13,27] |
+| D-shape; D-shape crossing the angular origin | Valid | [39,0,1,0] each |
+| plate with two circular holes | Valid | [0,40,0,0] |
+| plate with slot-shaped hole | Valid | [2,1,18,19] |
+| annulus (tube) | Indeterminate | [0,40,0,0] |
+| disk | Valid | [40,0,0,0] |
 | block with block cavity | Valid | — |
+
+World frame plus 15 rotated frames: S-curves [0,0,13,3] each; same-sign
+tangent arcs r=1/r=2 [0,0,9,7]. World plus 7: union of two overlapping
+disks [7,0,1,0]; slot plate with circular hole [1,0,0,7]. Winding loops
+(rim split into arcs, both rims split, rectangular rim notch) lower in the
+general tier; Fast, tessellation, extraction and X_T round trip pass; Full
+is Indeterminate and body properties are refused.
 
 ### Evidence
 
@@ -86,21 +107,51 @@ shape is pinned below.
   `materialize::tests::ktopo_primitives_round_trip_through_the_neutral_form`,
   `materialize::tests::materialized_copies_extract_again_with_the_same_counts`,
   `materialize::tests::cavities_and_multiple_solids_materialize_as_regions_and_bodies`,
-  `materialize::tests::lineage_is_recorded_as_derivation_split_and_merge`,
-  `materialize::tests::winding_bounded_loops_on_a_band_are_refused`.
+  `materialize::tests::lineage_is_recorded_as_derivation_split_and_merge`.
+- Oracle per body (`materialize::tests::oracle_with`): Fast zero faults,
+  `commit_full(AllowIndeterminate)` commits, counts, extraction counts and
+  geometry, watertight btess with converging closed-form volume, X_T
+  export/import Fast-clean with equal counts.
+  `materialize::tests_general::rotated_*` (pinned tallies),
+  `world_aligned_generators_keep_the_certified_tier`,
+  `s_curve_profiles_materialize`,
+  `same_sign_tangent_arcs_of_different_radii_materialize`,
+  `boolean_shaped_profiles_materialize`,
+  `rotated_solids_with_cavities_materialize`,
+  `rotated_two_solid_breps_materialize`,
+  `materializing_twice_gives_identical_journals_and_exchange_bytes`;
+  `materialize::tests_winding::{a_rim_split_into_two_arcs_winds_once_around_the_band,
+  both_rims_split_at_different_angles_wind_without_a_common_cut,
+  a_rectangular_notch_in_the_rim_closes_with_walls_and_floor,
+  winding_face_consumers_are_measured}`;
+  `materialize::tests_lineage::{a_face_and_an_edge_split_into_three_pieces_and_vertices_derive,
+  a_face_and_a_ring_edge_merge_three_sources,
+  bounded_edges_with_several_sources_derive_from_each,
+  faces_with_up_to_eight_sources_lower_with_every_source_recorded,
+  the_certified_tier_records_vertex_lineage_through_the_seam,
+  the_assembly_lineage_seam_refuses_dead_or_empty_references}`;
+  `materialize::tests_negative::{a_vertex_off_its_curve_is_refused_with_the_edge_and_end,
+  an_edge_off_its_face_surface_is_refused_with_the_edge_and_face,
+  offsets_well_inside_tolerance_still_lower,
+  a_flipped_face_sense_is_refused_by_the_fast_gate,
+  a_deterministic_corruption_sweep_never_commits_a_faulty_body}`.
 
-### Open items
+### Open items and limits
 
-- Plane/Cylinder ruling certificates need an exact zero of plane normal ·
-  cylinder axis; extrusions in frames whose axes are not exactly
-  representable may be refused at assembly (`Assembly`/`PairingCertification`).
-- Cylinder/Cylinder rulings must be strict transverse secants: tangent
-  arc–arc joins (S-curves) are refused at assembly.
-- A band whose bounded loops wind around the axis needs a seam:
-  `MaterializeError::WindingLoop`.
-- Annulus/tube Full proof gaps (shell orientation and self-intersection for
-  coaxial bands) belong to rung 2.
-- Merge lineage with more than two sources; vertex lineage.
+- Winding faces: Full is Indeterminate (loop orientation, shell
+  orientation/self-intersection gaps) and body properties refuse them.
+- Two winding loops whose vertices share no angle get `domain: None`: the
+  Fast rule "every fin endpoint inside the face domain" with domain width
+  ≤ period cannot hold for them. A checker change (endpoints modulo the
+  period, or a declared seam-free full-period domain) would remove this.
+- The certified assembler accepts a face whose sense contradicts its loops
+  (e.g. one flipped `build::block` face) and produces a Fast-faulty body;
+  the Fast gate refuses it (`FastFaults`) after allocation, so the caller
+  must roll back.
+- btess needs bit-exact collinear UV boundaries at ruling/arc corners
+  (snapped here); a ~3e-16 mismatch gave a duplicate triangle.
+- Annulus/tube Full proof gaps (coaxial bands) belong to rung 2.
+- Carriers other than Line/Circle on Plane/Cylinder are out of scope.
 
 ## General Full proofs (`crates/ktopo`, rung 2)
 
@@ -188,13 +239,15 @@ agreement at 1e-7 relative, 0 disagree under every strategy):
 | Strategy | Agree, certified | Agree, closed form | Refused |
 | --- | --- | --- | --- |
 | `certified` | 173 | 0 | 146 |
-| `general` | 218 | 73 | 28 |
-| `fallback` | 239 | 37 | 43 |
+| `general` | 222 | 91 | 6 |
+| `fallback` | 244 | 67 | 8 |
 
-`general` refusals: 22 lowering, 5 non-representable, 1 non-manifold.
-`fallback` refuses more because results of the certified planar pipeline
-keep coplanar facets; the engine merges them into faces with up to eight
-sources, which `materialize` refuses (binary lineage).
+`general` refuses exactly the engine's ratcheted six (5 non-representable,
+1 non-manifold). `fallback` adds two `AmbiguousGeometry` refusals on
+operands produced by the certified planar pipeline. A Full proof that
+exhausts its work budget (one case, `plate_features_21`) no longer fails
+the operation: `crates/kernel/src/lower.rs` commits on the Fast check and
+returns no report.
 
 ### Evidence
 
@@ -222,4 +275,3 @@ sources, which `materialize` refuses (binary lineage).
 - Lineage (`sources`) is filled but not yet exercised by tests (needs store
   handles; cover once extraction feeds the engine).
 - The facade path charges no engine work to the operation budget.
-- Facade strategy wiring through `extract`/`materialize`.

@@ -270,6 +270,7 @@ mod id;
 mod interchange;
 mod intersection;
 mod iter;
+mod lower;
 mod measure;
 mod operation;
 mod primitive;

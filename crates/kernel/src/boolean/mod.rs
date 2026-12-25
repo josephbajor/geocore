@@ -379,7 +379,10 @@ impl BooleanCreatedResult {
     /// Full reports in the same order as [`Self::bodies`].
     ///
     /// Every report is valid after the certified pipelines. After the
-    /// general engine a report may be indeterminate, never faulted.
+    /// general engine a report may be indeterminate, never faulted, and the
+    /// list is empty when a Full proof exhausted the work budget: the bodies
+    /// then rest on their Fast check, and the operation report records the
+    /// limit.
     pub fn reports(&self) -> &[BodyCheckReport] {
         &self.reports
     }

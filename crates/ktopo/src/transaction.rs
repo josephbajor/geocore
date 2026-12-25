@@ -362,8 +362,9 @@ impl FullCommitDecision {
 /// # Stability
 ///
 /// `AssemblyStore` is an unstable trusted-adapter seam, not an application
-/// modeling API. Its reviewed cross-crate users are X_T reconstruction and the
-/// X_T external-oracle fixture generator. New interchange formats must keep raw
+/// modeling API. Its reviewed cross-crate users are X_T reconstruction, the
+/// X_T external-oracle fixture generator, and `kmodel` neutral-form
+/// materialization. New interchange formats must keep raw
 /// assembly inside their lower-layer adapters. A future breaking release may
 /// seal or replace this type after those consumers migrate; ordinary facade
 /// clients must not depend on its methods or raw entity layout.
@@ -641,6 +642,64 @@ impl<'a> Transaction<'a> {
             source,
             pieces: pieces.to_vec(),
         });
+    }
+
+    /// Record one semantic lineage event for entities a trusted lower-layer
+    /// adapter assembled through [`Self::assembly`].
+    ///
+    /// This is the lineage half of the [`AssemblyStore`] seam: in-crate
+    /// assemblers record derivations, splits, and merges directly, and a
+    /// reviewed cross-crate adapter (currently `kmodel` materialization)
+    /// records the same event kinds here. Every referenced entity — results
+    /// and sources alike — must be live in the in-progress store; a split
+    /// needs at least one piece and a merge at least one source. A rejected
+    /// event leaves the journal unchanged. Events are journaled in call
+    /// order, so the caller owns their canonical ordering.
+    pub fn record_assembly_lineage(&mut self, event: LineageEvent) -> Result<()> {
+        let live = |entity: &EntityRef| -> Result<()> {
+            match *entity {
+                EntityRef::Body(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Region(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Shell(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Face(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Loop(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Fin(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Edge(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Vertex(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Curve(handle) => self.store.curve(handle).map(|_| ()),
+                EntityRef::Surface(handle) => self.store.surface(handle).map(|_| ()),
+                EntityRef::Point(handle) => self.store.get(handle).map(|_| ()),
+                EntityRef::Curve2d(handle) => self.store.pcurve(handle).map(|_| ()),
+            }
+        };
+        let empty = |what| Error::InvalidGeometry { reason: what };
+        match &event {
+            LineageEvent::DerivedFrom { derived, source } => {
+                live(derived)?;
+                live(source)?;
+            }
+            LineageEvent::Split { source, pieces } => {
+                if pieces.is_empty() {
+                    return Err(empty("assembly lineage split has no piece"));
+                }
+                live(source)?;
+                pieces.iter().try_for_each(live)?;
+            }
+            LineageEvent::Merge { sources, result } => {
+                if sources.is_empty() {
+                    return Err(empty("assembly lineage merge has no source"));
+                }
+                sources.iter().try_for_each(live)?;
+                live(result)?;
+            }
+            LineageEvent::Replaced { old, new } => {
+                live(old)?;
+                live(new)?;
+            }
+            LineageEvent::Deleted { entity } => live(entity)?,
+        }
+        self.lineage.push(event);
+        Ok(())
     }
 
     /// Open the unstable low-level reconstruction/assembly seam for this

@@ -1,21 +1,45 @@
 //! Lowering the neutral [`Brep`] form into the `ktopo` store.
 //!
-//! [`materialize`] translates every shell into one
-//! [`ktopo::analytic_shell::AnalyticShellInput`] and assembles it inside the
-//! caller's transaction; the caller chooses the commit level. Pcurves are
-//! derived from the carrier classes:
+//! [`materialize`] (and [`materialize_with_report`], which also says how
+//! each body was built) lowers every solid inside the caller's transaction;
+//! the caller chooses the commit level. Lowering has two tiers:
+//!
+//! 1. **Certified.** Every shell is translated into one
+//!    [`ktopo::analytic_shell::AnalyticShellInput`] and the whole form is
+//!    preflighted by the certified analytic-shell assembler, which demands
+//!    exact incidence and pairing certificates (for example, Plane/Cylinder
+//!    rulings need `normal · axis == 0` exactly). When every shell passes,
+//!    the form is assembled by it.
+//! 2. **General.** When any certificate is missing (rotated frames, tangent
+//!    joins, loops winding around a cylinder axis, lineage beyond binary),
+//!    the form is assembled directly through
+//!    [`ktopo::transaction::AssemblyStore`] (see [`general`]). Incidence is
+//!    admitted by certified *tolerant* interval bounds instead: every edge
+//!    span lies within the linear tolerance of both using surfaces over its
+//!    whole extent and every vertex within tolerance of its carrier ends;
+//!    otherwise a typed refusal names the edge and face. Tangency between
+//!    adjacent faces is allowed.
+//!
+//! The tier is chosen for the whole form before any allocation, so a
+//! refusal never leaves partial topology behind. [`check_brep`] gates both
+//! tiers: no form that violates a neutral-form convention is lowered.
+//!
+//! Pcurves are derived from the carrier classes in both tiers:
 //!
 //! * on a plane, lines and circles map to `Line2d`/`Circle2d` in the plane
 //!   frame;
 //! * on a cylinder, rulings and cross-section circles map to `Line2d` in the
 //!   `(angle, height)` chart. Each loop is chained use by use, choosing the
 //!   integer period chart that makes consecutive uses meet, so arcs crossing
-//!   the angular origin stay continuous. A loop of bounded uses that winds
-//!   around the axis needs a seam, which the form excludes; it is refused.
+//!   the angular origin stay continuous. The certified tier refuses a loop
+//!   of bounded uses that winds around the axis; the general tier represents
+//!   it with per-use chart shifts in one full-period face window (see
+//!   [`charts`]).
 //!
-//! Line edges used by a cylinder face are re-expressed on a carrier whose
-//! direction is exactly the signed cylinder axis, which the ruling
-//! certificates require; the vertices and span are unchanged.
+//! In the certified tier, line edges used by a cylinder face are re-expressed
+//! on a carrier whose direction is exactly the signed cylinder axis, which
+//! the ruling certificates require; the vertices and span are unchanged. The
+//! general tier stores every carrier as authored.
 
 use core::fmt;
 
@@ -30,17 +54,30 @@ use ktopo::analytic_shell::{
     AnalyticEdgeKey, AnalyticFaceKey, AnalyticPcurveUse, AnalyticShellAssemblyError,
     AnalyticShellClosedEdge, AnalyticShellCurve, AnalyticShellEdge, AnalyticShellFace,
     AnalyticShellFin, AnalyticShellInput, AnalyticShellLoop, AnalyticShellPcurve,
-    AnalyticShellSurface, AnalyticShellVertex, AnalyticVertexKey,
+    AnalyticShellSurface, AnalyticShellVertex, AnalyticVertexKey, validate_analytic_shell_batch,
 };
-use ktopo::entity::{BodyId, FaceDomain, PcurveChart, Sense};
-use ktopo::transaction::Transaction;
+use ktopo::check::{CheckLevel, check_body_report};
+use ktopo::entity::{BodyId, EntityRef, FaceDomain, PcurveChart, Sense};
+use ktopo::transaction::{LineageEvent, Transaction};
 
 use crate::brep::{Brep, BrepCurve, BrepShell, BrepSurface, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::check::{BrepCheckError, FULL_TURN, check_brep};
 
+pub(crate) mod charts;
+pub(crate) mod general;
+mod incidence;
 mod lineage;
+mod seam;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_general;
+#[cfg(test)]
+mod tests_lineage;
+#[cfg(test)]
+mod tests_negative;
+#[cfg(test)]
+mod tests_winding;
 
 /// Typed refusal to lower a neutral form.
 #[derive(Debug)]
@@ -48,19 +85,22 @@ pub(crate) mod tests;
 pub enum MaterializeError {
     /// The form violates a neutral-form convention.
     Check(BrepCheckError),
-    /// A loop of bounded uses winds around a cylinder axis and would need a
-    /// seam edge to be represented.
-    WindingLoop {
-        /// Face owning the loop.
-        face: FaceIx,
-        /// Face-local loop index.
-        loop_index: usize,
+    /// A bounded edge's vertex could not be certified within the linear
+    /// tolerance of its carrier at the corresponding range end.
+    VertexOffCurve {
+        /// Offending edge.
+        edge: EdgeIx,
+        /// `0` for the start vertex, `1` for the end vertex.
+        end: usize,
     },
-    /// A face lists more than two source faces; assembly merge lineage is
-    /// binary.
-    FaceLineage(FaceIx),
-    /// An edge lists more than two source edges.
-    EdgeLineage(EdgeIx),
+    /// An edge span could not be certified within the linear tolerance of a
+    /// using face's surface over its whole extent.
+    EdgeOffSurface {
+        /// Offending edge.
+        edge: EdgeIx,
+        /// Face whose surface the span leaves.
+        face: FaceIx,
+    },
     /// A pcurve, carrier, or face domain could not be constructed.
     Geometry {
         /// Face being lowered.
@@ -70,13 +110,28 @@ pub enum MaterializeError {
         /// Constructor explanation.
         reason: &'static str,
     },
-    /// The analytic shell assembler rejected a shell; its reason is kept.
+    /// The certified assembler failed while realizing a preflighted shell;
+    /// the transaction must be rolled back.
     Assembly {
         /// Solid whose shells were being assembled.
         solid: usize,
         /// Assembler failure.
         error: AnalyticShellAssemblyError,
     },
+    /// A lowered body has Fast-check faults (for example a loop whose
+    /// orientation contradicts its face sense). The general tier detects
+    /// this in a scratch-store rehearsal, before the caller's transaction
+    /// is touched; the certified tier detects it after assembly, and then
+    /// the transaction must be rolled back.
+    FastFaults {
+        /// Solid whose body was faulty.
+        solid: usize,
+        /// Fast-check faults of the rehearsed body.
+        faults: Vec<ktopo::check::Fault>,
+    },
+    /// A store insertion or lineage record of the general tier failed; the
+    /// transaction must be rolled back.
+    Store(kcore::error::Error),
 }
 
 impl fmt::Display for MaterializeError {
@@ -87,22 +142,102 @@ impl fmt::Display for MaterializeError {
 
 impl std::error::Error for MaterializeError {}
 
+/// How a body was lowered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoweringTier {
+    /// Assembled by the certified analytic-shell assembler.
+    Certified,
+    /// Assembled directly under certified tolerant incidence bounds.
+    General,
+}
+
+/// One lowered body and the tier that built it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MaterializedBody {
+    /// New solid body.
+    pub body: BodyId,
+    /// Tier that assembled it.
+    pub tier: LoweringTier,
+}
+
 /// Lower every solid of `brep` into `transaction` and return one new body
 /// per solid, in solid order, without committing.
 ///
-/// The form is checked with [`check_brep`] first. Assembly runs
-/// `tolerances.linear()` as the incidence tolerance. When no solid has a
-/// cavity, all solids are assembled in one lineage batch (face splits may
-/// span solids); otherwise each solid is assembled as one region (exterior
-/// plus cavities) and a face split across solids degrades to derived-from
-/// lineage on each piece.
+/// Equivalent to [`materialize_with_report`] without the per-body tiers.
 pub fn materialize(
     transaction: &mut Transaction<'_>,
     brep: &Brep,
     tolerances: Tolerances,
 ) -> Result<Vec<BodyId>, MaterializeError> {
+    Ok(materialize_with_report(transaction, brep, tolerances)?
+        .into_iter()
+        .map(|lowered| lowered.body)
+        .collect())
+}
+
+/// Lower every solid of `brep` into `transaction` and return one new body
+/// per solid, in solid order, with the tier that built it, without
+/// committing.
+///
+/// The form is checked with [`check_brep`] first. Both tiers use
+/// `tolerances.linear()` as the incidence tolerance. In the certified tier,
+/// when no solid has a cavity, all solids are assembled in one lineage
+/// batch (face splits may span solids); otherwise each solid is assembled
+/// as one region (exterior plus cavities) and a face split across solids
+/// degrades to derived-from lineage on each piece. The general tier records
+/// splits and merges of any arity across all solids (see `lineage`).
+pub fn materialize_with_report(
+    transaction: &mut Transaction<'_>,
+    brep: &Brep,
+    tolerances: Tolerances,
+) -> Result<Vec<MaterializedBody>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
     let tolerance = tolerances.linear();
+    let tier = match certified_plan(transaction, brep, tolerance) {
+        Some(plan) => {
+            let bodies = assemble_certified(transaction, brep, &plan, tolerance)?;
+            // The certified assembler does not certify face-sense/loop
+            // orientation agreement; the Fast check is the gate.
+            for (solid, &body) in bodies.iter().enumerate() {
+                let report = check_body_report(transaction.store(), body, CheckLevel::Fast)
+                    .map_err(MaterializeError::Store)?;
+                if !report.faults.is_empty() {
+                    return Err(MaterializeError::FastFaults {
+                        solid,
+                        faults: report.faults,
+                    });
+                }
+            }
+            return Ok(bodies
+                .into_iter()
+                .map(|body| MaterializedBody {
+                    body,
+                    tier: LoweringTier::Certified,
+                })
+                .collect());
+        }
+        None => LoweringTier::General,
+    };
+    let bodies = general::assemble(transaction, brep, tolerance)?;
+    Ok(bodies
+        .into_iter()
+        .map(|body| MaterializedBody { body, tier })
+        .collect())
+}
+
+/// Certified-tier inputs grouped by assembler call.
+struct CertifiedPlan {
+    batch: bool,
+    groups: Vec<Vec<AnalyticShellInput>>,
+}
+
+/// Translate and preflight every shell for the certified tier; `None` when
+/// any certificate (or binary lineage) is unavailable.
+fn certified_plan(
+    transaction: &Transaction<'_>,
+    brep: &Brep,
+    tolerance: f64,
+) -> Option<CertifiedPlan> {
     let batch = brep.solids.iter().all(|solid| solid.cavities.is_empty());
     let groups: Vec<Vec<&BrepShell>> = if batch {
         vec![brep.solids.iter().map(|solid| &solid.outer).collect()]
@@ -118,24 +253,66 @@ pub fn materialize(
     };
     let group_of_face = group_of_face(brep, &groups);
     let plan = lineage::plan(brep, &group_of_face)?;
-    let mut bodies = Vec::with_capacity(brep.solids.len());
-    for (group_index, shells) in groups.iter().enumerate() {
-        let inputs = shells
+    let mut inputs = Vec::with_capacity(groups.len());
+    for shells in &groups {
+        let group = shells
             .iter()
             .map(|shell| shell_input(brep, shell, &plan))
-            .collect::<Result<Vec<_>, _>>()?;
-        let solid = if batch { 0 } else { group_index };
-        let outputs = if batch {
-            transaction.assemble_analytic_shell_batch(&inputs, tolerance)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        validate_analytic_shell_batch(&group, transaction.store(), tolerance).ok()?;
+        inputs.push(group);
+    }
+    Some(CertifiedPlan {
+        batch,
+        groups: inputs,
+    })
+}
+
+fn assemble_certified(
+    transaction: &mut Transaction<'_>,
+    brep: &Brep,
+    plan: &CertifiedPlan,
+    tolerance: f64,
+) -> Result<Vec<BodyId>, MaterializeError> {
+    let mut bodies = Vec::new();
+    let mut vertex_lineage = Vec::new();
+    for (group_index, inputs) in plan.groups.iter().enumerate() {
+        let solid = if plan.batch { 0 } else { group_index };
+        let outputs = if plan.batch {
+            transaction.assemble_analytic_shell_batch(inputs, tolerance)
         } else {
-            transaction.assemble_analytic_shell_region(&inputs, tolerance)
+            transaction.assemble_analytic_shell_region(inputs, tolerance)
         }
         .map_err(|error| MaterializeError::Assembly { solid, error })?;
-        if batch {
+        for output in &outputs {
+            for &(key, vertex) in output.vertices() {
+                let source = usize::try_from(key.value())
+                    .ok()
+                    .and_then(|index| brep.vertices.get(index))
+                    .and_then(|record| record.source);
+                if let Some(source) = source {
+                    vertex_lineage.push((key.value(), vertex, source));
+                }
+            }
+        }
+        if plan.batch {
             bodies.extend(outputs.iter().map(|output| output.body()));
         } else if let Some(first) = outputs.first() {
             bodies.push(first.body());
         }
+    }
+    // The assembler carries face and edge lineage; vertex lineage is
+    // recorded through the assembly lineage seam, in vertex-key order.
+    vertex_lineage.sort_by_key(|&(key, _, _)| key);
+    vertex_lineage.dedup_by_key(|&mut (key, _, _)| key);
+    for (_, vertex, source) in vertex_lineage {
+        transaction
+            .record_assembly_lineage(LineageEvent::DerivedFrom {
+                derived: EntityRef::Vertex(vertex),
+                source: EntityRef::Vertex(source),
+            })
+            .map_err(MaterializeError::Store)?;
     }
     Ok(bodies)
 }
@@ -323,11 +500,50 @@ fn face_input(
             pcurves.push((use_.edge, use_.sense, pcurve));
         }
         let shifts = if periodic {
-            chain_periods(&pcurves, &mut reference)
-                .ok_or(MaterializeError::WindingLoop { face, loop_index })?
+            chain_periods(&pcurves, &mut reference).ok_or(MaterializeError::Geometry {
+                face,
+                edge: None,
+                reason: "a bounded loop winds around the cylinder axis",
+            })?
         } else {
             vec![0; pcurves.len()]
         };
+        let mut shifts = shifts;
+        if let BrepSurface::Cylinder(cylinder) = surface {
+            let mut snaps: Vec<charts::Snap<'_>> = pcurves
+                .iter_mut()
+                .zip(shifts.iter_mut())
+                .map(|((edge, sense, pcurve), shift)| {
+                    let (carrier, range) = carriers
+                        .binary_search_by_key(edge, |(edge, ..)| *edge)
+                        .map(|position| (carriers[position].1, carriers[position].2))
+                        .unwrap_or((
+                            AnalyticShellCurve::Circle(Circle::new(*cylinder.frame(), 1.0).ok()?),
+                            None,
+                        ));
+                    let ruling_rate = match carrier {
+                        AnalyticShellCurve::Line(line) => {
+                            Some(line.dir().dot(cylinder.frame().z()))
+                        }
+                        _ => None,
+                    };
+                    Some(charts::Snap {
+                        edge: *edge,
+                        sense: *sense,
+                        edge_range: range.unwrap_or((0.0, FULL_TURN)),
+                        ruling_rate,
+                        pcurve,
+                        shift,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or(MaterializeError::Geometry {
+                    face,
+                    edge: None,
+                    reason: "cylinder frame is degenerate",
+                })?;
+            charts::snap_rulings(face, &mut snaps)?;
+        }
         let mut fins = Vec::with_capacity(pcurves.len());
         for ((edge, sense, pcurve), shift) in pcurves.into_iter().zip(shifts) {
             let delta = f64::from(shift) * FULL_TURN;

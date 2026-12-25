@@ -328,106 +328,260 @@ fn lineage_is_recorded_as_derivation_split_and_merge() {
             .any(|face| merges[0].1 == EntityRef::Face(*face))
     );
 
+    // Three sources are beyond the certified tier's binary lineage; the
+    // general tier records them as one faithful merge.
     brep.faces[2].sources.push(source_faces[3]);
     let mut transaction = store.transaction().unwrap();
-    assert!(matches!(
-        materialize(&mut transaction, &brep, Tolerances::default()),
-        Err(super::MaterializeError::FaceLineage(crate::brep::FaceIx(2)))
-    ));
-    transaction.rollback().unwrap();
+    let lowered =
+        super::materialize_with_report(&mut transaction, &brep, Tolerances::default()).unwrap();
+    assert_eq!(lowered[0].tier, super::LoweringTier::General);
+    let journal = transaction.commit_checked(&[lowered[0].body]).unwrap();
+    let merges: Vec<usize> = journal
+        .lineage()
+        .iter()
+        .filter_map(|event| match event {
+            LineageEvent::Merge { sources, .. } => Some(sources.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(merges, vec![3]);
 }
 
-/// A full band whose circles are each split into two arcs: valid neutral
-/// form, but its bounded loops wind around the axis and need a seam.
-#[test]
-fn winding_bounded_loops_on_a_band_are_refused() {
-    use crate::brep::{
-        BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepShell, BrepSolid, BrepSurface, BrepVertex,
-        CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
-    };
-    use core::f64::consts::PI;
-    use kgeom::curve::Circle;
-    use kgeom::surface::{Cylinder, Plane};
-    use ktopo::entity::Sense::{Forward, Reversed};
-    let bottom = Frame::world();
-    let top = bottom.with_origin(Point3::new(0.0, 0.0, 1.0));
-    let vertex = |x: f64, z: f64| BrepVertex {
-        point: Point3::new(x, 0.0, z),
-        source: None,
-    };
-    let arc = |curve: usize, lo: f64, a: usize, b: usize| BrepEdge {
-        curve: CurveIx(curve),
-        span: EdgeSpan::Bounded {
-            range: (lo, lo + PI),
-            vertices: [VertexIx(a), VertexIx(b)],
-        },
-        sources: Vec::new(),
-    };
-    let uses = |list: &[(usize, ktopo::entity::Sense)]| BrepLoop {
-        uses: list
-            .iter()
-            .map(|&(edge, sense)| EdgeUse {
-                edge: EdgeIx(edge),
-                sense,
-            })
-            .collect(),
-    };
-    let face = |surface: usize, sense, loops| BrepFace {
-        surface: SurfaceIx(surface),
-        sense,
-        loops,
-        sources: Vec::new(),
-    };
-    let brep = Brep {
-        surfaces: vec![
-            BrepSurface::Plane(Plane::new(bottom)),
-            BrepSurface::Plane(Plane::new(top)),
-            BrepSurface::Cylinder(Cylinder::new(bottom, 1.0).unwrap()),
-        ],
-        curves: vec![
-            BrepCurve::Circle(Circle::new(bottom, 1.0).unwrap()),
-            BrepCurve::Circle(Circle::new(top, 1.0).unwrap()),
-        ],
-        vertices: vec![
-            vertex(1.0, 0.0),
-            vertex(-1.0, 0.0),
-            vertex(1.0, 1.0),
-            vertex(-1.0, 1.0),
-        ],
-        edges: vec![
-            arc(0, 0.0, 0, 1),
-            arc(0, PI, 1, 0),
-            arc(1, 0.0, 2, 3),
-            arc(1, PI, 3, 2),
-        ],
-        faces: vec![
-            face(0, Reversed, vec![uses(&[(0, Reversed), (1, Reversed)])]),
-            face(1, Forward, vec![uses(&[(2, Forward), (3, Forward)])]),
-            face(
-                2,
-                Forward,
-                vec![
-                    uses(&[(0, Forward), (1, Forward)]),
-                    uses(&[(3, Reversed), (2, Reversed)]),
-                ],
-            ),
-        ],
-        solids: vec![BrepSolid {
-            outer: BrepShell {
-                faces: vec![FaceIx(0), FaceIx(1), FaceIx(2)],
-            },
-            cavities: Vec::new(),
-        }],
-    };
-    check_brep(&brep, Tolerances::default()).unwrap();
+/// Neutral `(faces, edges, vertices)` of one solid.
+pub(crate) fn solid_counts(brep: &Brep, solid: usize) -> (usize, usize, usize) {
+    let solid = &brep.solids[solid];
+    let mut edges = Vec::new();
+    let mut faces = 0;
+    for shell in core::iter::once(&solid.outer).chain(&solid.cavities) {
+        faces += shell.faces.len();
+        for face in &shell.faces {
+            for use_ in brep.faces[face.0].loops.iter().flat_map(|l| &l.uses) {
+                edges.push(use_.edge);
+            }
+        }
+    }
+    edges.sort();
+    edges.dedup();
+    let mut vertices: Vec<_> = edges
+        .iter()
+        .filter_map(|edge| match brep.edges[edge.0].span {
+            crate::brep::EdgeSpan::Bounded { vertices, .. } => Some(vertices),
+            crate::brep::EdgeSpan::Ring => None,
+        })
+        .flatten()
+        .collect();
+    vertices.sort();
+    vertices.dedup();
+    (faces, edges.len(), vertices.len())
+}
+
+/// Closed-form expectation for one solid of a form under the oracle.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Expect {
+    /// Exact enclosed volume.
+    pub(crate) volume: f64,
+    /// Total area of curved faces; bounds the inscribed-chord volume loss.
+    pub(crate) curved_area: f64,
+}
+
+/// What the oracle measured for one body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Measured {
+    pub(crate) tier: super::LoweringTier,
+    pub(crate) full: CheckOutcome,
+}
+
+/// Faces, sorted vertex positions, and `(planes, cylinders)` of one solid.
+fn solid_geometry(brep: &Brep, solid: usize) -> (Vec<[f64; 3]>, (usize, usize)) {
+    let solid = &brep.solids[solid];
+    let faces: Vec<_> = core::iter::once(&solid.outer)
+        .chain(&solid.cavities)
+        .flat_map(|shell| shell.faces.iter().copied())
+        .collect();
+    let mut vertices: Vec<_> = faces
+        .iter()
+        .flat_map(|face| brep.faces[face.0].loops.iter().flat_map(|l| &l.uses))
+        .filter_map(|use_| match brep.edges[use_.edge.0].span {
+            crate::brep::EdgeSpan::Bounded { vertices, .. } => Some(vertices),
+            crate::brep::EdgeSpan::Ring => None,
+        })
+        .flatten()
+        .collect();
+    vertices.sort();
+    vertices.dedup();
+    let mut points: Vec<[f64; 3]> = vertices
+        .iter()
+        .map(|v| brep.vertices[v.0].point.to_array())
+        .collect();
+    points.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let planes = faces
+        .iter()
+        .filter(|f| {
+            matches!(
+                brep.surfaces[brep.faces[f.0].surface.0],
+                crate::brep::BrepSurface::Plane(_)
+            )
+        })
+        .count();
+    (points, (planes, faces.len() - planes))
+}
+
+/// The independent oracle battery: Fast-clean bodies, an
+/// `AllowIndeterminate` Full commit, watertight tessellation converging to
+/// the closed-form volume, extraction reproducing counts and geometry, and
+/// an X_T round trip to a Fast-valid body with the same counts.
+pub(crate) fn oracle(brep: &Brep, expect: &[Expect]) -> Vec<Measured> {
+    oracle_with(brep, expect, true)
+}
+
+/// [`oracle`] with the tessellation and X_T legs optional (for wide sweeps).
+pub(crate) fn oracle_with(brep: &Brep, expect: &[Expect], exchange: bool) -> Vec<Measured> {
+    assert_eq!(brep.solids.len(), expect.len());
     let mut store = Store::new();
     let mut transaction = store.transaction().unwrap();
-    assert!(matches!(
-        materialize(&mut transaction, &brep, Tolerances::default()),
-        Err(super::MaterializeError::WindingLoop {
-            face: FaceIx(2),
-            loop_index: 0
+    let lowered = super::materialize_with_report(&mut transaction, brep, Tolerances::default())
+        .unwrap_or_else(|error| panic!("materialize refused: {error:?}"));
+    let bodies: Vec<BodyId> = lowered.iter().map(|l| l.body).collect();
+    for body in &bodies {
+        let report = check_body_report(transaction.store(), *body, CheckLevel::Fast).unwrap();
+        assert!(report.faults.is_empty(), "Fast faults: {:?}", report.faults);
+    }
+    let decision = transaction
+        .commit_full(&bodies, FullCommitRequirement::AllowIndeterminate)
+        .unwrap();
+    assert!(
+        decision.is_committed(),
+        "Full commit rejected: {decision:?}"
+    );
+    let outcomes: Vec<CheckOutcome> = bodies
+        .iter()
+        .map(|body| {
+            decision
+                .checks()
+                .iter()
+                .find(|check| check.body() == *body)
+                .map_or(CheckOutcome::Valid, |check| check.report().outcome())
         })
-    ));
-    transaction.rollback().unwrap();
+        .collect();
+    for (index, body) in bodies.iter().enumerate() {
+        assert_eq!(counts(&store, *body), solid_counts(brep, index));
+        let again = extract_solid(&store, *body).unwrap();
+        assert_eq!(solid_counts(&again, 0), solid_counts(brep, index));
+        assert_eq!(solid_geometry(&again, 0), solid_geometry(brep, index));
+        assert_eq!(
+            again.solids[0].cavities.len(),
+            brep.solids[index].cavities.len()
+        );
+        if !exchange {
+            continue;
+        }
+        let Expect {
+            volume,
+            curved_area,
+        } = expect[index];
+        let mut errors = Vec::new();
+        for chord in [2.0e-2, 5.0e-3] {
+            let mesh = mesh(&store, *body, chord);
+            let problems = ktopo::btess::check_watertight(&mesh);
+            assert!(problems.is_empty(), "mesh not watertight: {problems:?}");
+            let error = (ktopo::btess::signed_volume(&mesh) - volume).abs();
+            let bound = chord * curved_area + 1.0e-9 * volume.abs().max(1.0);
+            assert!(
+                error <= bound,
+                "mesh volume error {error} > {bound} at {chord}"
+            );
+            errors.push(error);
+        }
+        assert!(errors[1] <= errors[0] + 1.0e-9 * volume.abs().max(1.0));
+        let text = kxt::export_text(&store, *body).unwrap();
+        let mut imported = Store::new();
+        let reconstruction = kxt::import(text.as_bytes(), &mut imported)
+            .unwrap_or_else(|error| panic!("X_T re-import failed: {error:?}"));
+        let [copy] = reconstruction.bodies[..] else {
+            panic!("X_T must carry one body")
+        };
+        assert_fast_clean(&imported, copy);
+        assert_eq!(counts(&imported, copy), counts(&store, *body));
+    }
+    lowered
+        .iter()
+        .zip(outcomes)
+        .map(|(lowered, full)| Measured {
+            tier: lowered.tier,
+            full,
+        })
+        .collect()
+}
+
+/// Body tessellation at chord tolerance `chord`.
+pub(crate) fn mesh(store: &Store, body: BodyId, chord: f64) -> ktopo::btess::BodyMesh {
+    let options = TessOptions {
+        chord_tol: chord,
+        max_edge_len: None,
+    };
+    let session = SessionPolicy::v1();
+    let context = OperationContext::new(&session, Tolerances::default()).unwrap();
+    ktopo::btess::tessellate_body_with_context(store, body, &options, &context)
+        .unwrap()
+        .into_result()
+        .unwrap_or_else(|error| panic!("tessellation failed: {error:?}"))
+}
+
+/// Deterministic linear congruential generator for seeded sweeps.
+pub(crate) struct Lcg(pub(crate) u64);
+
+impl Lcg {
+    /// Next value in `[0, 1)`.
+    pub(crate) fn next(&mut self) -> f64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    /// Next value in `[lo, hi)`.
+    pub(crate) fn range(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next()
+    }
+
+    /// A generic rigid frame: uniform random rotation (unit quaternion)
+    /// and an offset origin; axis-aligned draws are rejected.
+    pub(crate) fn frame(&mut self) -> Frame {
+        loop {
+            let q = [
+                self.range(-1.0, 1.0),
+                self.range(-1.0, 1.0),
+                self.range(-1.0, 1.0),
+                self.range(-1.0, 1.0),
+            ];
+            let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            if !(0.2..=1.0).contains(&norm) {
+                continue;
+            }
+            let [w, x, y, z] = q.map(|c| c / norm);
+            let axis_x = Vec3::new(
+                1.0 - 2.0 * (y * y + z * z),
+                2.0 * (x * y + w * z),
+                2.0 * (x * z - w * y),
+            );
+            let axis_z = Vec3::new(
+                2.0 * (x * z + w * y),
+                2.0 * (y * z - w * x),
+                1.0 - 2.0 * (x * x + y * y),
+            );
+            let generic = [axis_x, axis_z]
+                .iter()
+                .all(|v| v.to_array().iter().all(|c| c.abs() > 0.05));
+            if !generic {
+                continue;
+            }
+            let origin = Point3::new(
+                self.range(-5.0, 5.0),
+                self.range(-5.0, 5.0),
+                self.range(-5.0, 5.0),
+            );
+            return Frame::new(origin, axis_z, axis_x).unwrap();
+        }
+    }
 }

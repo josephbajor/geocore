@@ -15,7 +15,10 @@
 //! private or replace the assembly seam without changing facade behavior.
 //!
 //! The currently reviewed cross-crate assembly consumers are X_T
-//! reconstruction and the external-oracle fixture generator in `kxt`. Adding a
+//! reconstruction and the external-oracle fixture generator in `kxt`, and
+//! neutral-form materialization in `kmodel` (its general lowering tier, which
+//! also records lineage through
+//! [`transaction::Transaction::record_assembly_lineage`]). Adding a
 //! new consumer is an architecture-boundary change. Every persisted assembly
 //! still passes through checked commit; this instability notice does not create
 //! an unchecked persistence path.

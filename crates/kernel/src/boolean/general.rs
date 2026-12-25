@@ -3,14 +3,15 @@
 //! The certified pipelines accept only configurations they can prove end to
 //! end. This path reads both operands into the neutral boundary form,
 //! combines them with the general engine, lowers the result into topology,
-//! and commits it when it is Fast valid. The Full report of every result
-//! body is returned as evidence and may be indeterminate: the engine decides
-//! with certified tolerant predicates, but the store's Full proofs do not
-//! yet cover every boundary it can produce.
+//! and commits it when Full checking finds no fault. The Full report of
+//! every result body is returned as evidence and may be indeterminate: the
+//! engine decides with certified tolerant predicates, but the store's Full
+//! proofs do not yet cover every boundary it can produce. When a Full proof
+//! exhausts the operation's work budget the result is committed on its Fast
+//! check and no report is returned.
 
 use kcore::operation::OperationScope;
 use kmodel::boolean::{BoolOp, BooleanError, Operand};
-use ktopo::transaction::FullCommitRequirement;
 
 use super::pipeline::validate_operand;
 use super::{
@@ -18,6 +19,7 @@ use super::{
     BooleanResult,
 };
 use crate::error::Result;
+use crate::lower::Lowered;
 use crate::operation::{
     ChangeJournal, OperationOutcome, OperationSettings, adapt_transaction_check,
 };
@@ -160,35 +162,31 @@ pub(crate) fn execute_general(
             return Ok(BooleanOutcome::Success(BooleanResult::ProvenEmpty));
         }
 
-        let mut transaction = edit.state.store.transaction()?;
-        let Ok(raw_bodies) = kmodel::materialize::materialize(&mut transaction, &brep, tolerances)
-        else {
-            transaction.rollback()?;
-            return Ok(refused(GeneralBooleanRefusal::LoweringRejected));
-        };
-        let decision = match transaction.commit_full_in_scope(
-            &raw_bodies,
-            FullCommitRequirement::AllowIndeterminate,
-            &mut scope,
-            0,
-        ) {
-            Ok(decision) => decision,
-            Err(kcore::error::Error::TopologyCheckFailed { fault_count }) => {
+        let lowered = crate::lower::commit_lowered(edit, &[&brep], tolerances, &mut scope)?;
+        let (raw_bodies, journal, checks) = match lowered {
+            Lowered::Committed {
+                bodies,
+                journal,
+                checks,
+            } => (bodies, journal, checks),
+            Lowered::LoweringRejected(_) => {
+                return Ok(refused(GeneralBooleanRefusal::LoweringRejected));
+            }
+            Lowered::FastFaults(fault_count) => {
                 return Ok(BooleanOutcome::Refused(
                     BooleanRefusal::CandidateTopologyInvalid { fault_count },
                 ));
             }
-            Err(source) => return Err(source.into()),
-        };
-        let (journal, checks) = decision.into_parts();
-        let reports = checks
-            .iter()
-            .map(|check| adapt_transaction_check(&part, check))
-            .collect::<Vec<_>>();
-        let Some(journal) = journal else {
-            return Ok(BooleanOutcome::Refused(
-                BooleanRefusal::FullValidationRejected { reports },
-            ));
+            Lowered::FullFaults(checks) => {
+                return Ok(BooleanOutcome::Refused(
+                    BooleanRefusal::FullValidationRejected {
+                        reports: checks
+                            .iter()
+                            .map(|check| adapt_transaction_check(&part, check))
+                            .collect(),
+                    },
+                ));
+            }
         };
         Ok(BooleanOutcome::Success(BooleanResult::Created(
             BooleanCreatedResult {
@@ -197,7 +195,10 @@ pub(crate) fn execute_general(
                     .map(|body| BodyId::new(part.clone(), body))
                     .collect(),
                 journal: ChangeJournal::from_raw(part.clone(), journal),
-                reports,
+                reports: checks
+                    .iter()
+                    .map(|check| adapt_transaction_check(&part, check))
+                    .collect(),
             },
         )))
     })();
@@ -393,6 +394,60 @@ mod tests {
             &flush,
         ));
         assert!(close(volume(&session, &part, &general.bodies()[0]), 16.0));
+    }
+
+    #[test]
+    fn a_full_proof_that_exhausts_its_budget_commits_on_the_fast_check() {
+        use crate::{BudgetPlan, LimitSpec, OperationSettings, StageId};
+
+        let stage = StageId::new("ktopo.check.shell-surgery-work").unwrap();
+        let defaults = crate::BooleanBudgetProfile::v1_defaults();
+        let spec = defaults
+            .limits()
+            .iter()
+            .find(|limit| limit.stage == stage)
+            .expect("the Full profile limits this stage");
+        let starved =
+            BudgetPlan::new([LimitSpec::new(spec.stage, spec.resource, spec.mode, 1)]).unwrap();
+
+        for (settings, reports) in [
+            (OperationSettings::new(), 1),
+            (OperationSettings::new().with_budget_overrides(starved), 0),
+        ] {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let plate = block(&mut session, &part, at([0.0, 0.0, 0.0]), [10.0, 8.0, 2.0]);
+            let drill = cylinder(&mut session, &part, at([1.0, 0.5, -2.0]), 1.5, 4.0);
+            let outcome = session
+                .edit_part(part.clone())
+                .unwrap()
+                .boolean_bodies(
+                    BooleanBodiesRequest::new(BooleanOperation::Subtract, plate, drill)
+                        .with_strategy(BooleanStrategy::General)
+                        .with_settings(settings),
+                )
+                .unwrap();
+            let crossed = outcome
+                .report()
+                .limit_events()
+                .iter()
+                .any(|event| event.stage == stage);
+            assert_eq!(
+                crossed,
+                reports == 0,
+                "limit events: {:?}",
+                outcome.report()
+            );
+            let result = created(outcome.into_result().unwrap());
+            assert_eq!(result.bodies().len(), 1);
+            assert_eq!(result.reports().len(), reports);
+            // The same solid is committed either way.
+            assert!(close(
+                volume(&session, &part, &result.bodies()[0]),
+                160.0 - 4.5 * PI
+            ));
+            assert_eq!(session.part(part).unwrap().bodies().count(), 3);
+        }
     }
 
     #[test]
