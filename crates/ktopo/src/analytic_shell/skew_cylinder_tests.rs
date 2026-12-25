@@ -155,7 +155,7 @@ fn scaffold_input_with_certificate(
     (
         AnalyticShellInput::new(
             first.vertices().to_vec(),
-            vec![first.edge(), second.edge()],
+            vec![first.edge().clone(), second.edge().clone()],
             faces,
         ),
         certificate,
@@ -744,7 +744,9 @@ fn persistent_skew_malformed_swapped_and_stale_pairings_refuse_before_allocation
         transaction.rollback().unwrap();
         edge
     };
-    stale.edges[0] = stale.edges[0].with_source(EntityRef::Edge(stale_edge));
+    stale.edges[0] = stale.edges[0]
+        .clone()
+        .with_source(EntityRef::Edge(stale_edge));
     assert_preflight_refusal(&mut store, &stale, |error| {
         matches!(
             error,

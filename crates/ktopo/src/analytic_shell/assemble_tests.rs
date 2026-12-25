@@ -577,7 +577,7 @@ fn bounded_edge_multi_source_derivation_preserves_caller_source_order() {
         };
         let sources = [EntityRef::Face(ordered[0]), EntityRef::Face(ordered[1])];
         let mut input = half_cylinder_input();
-        input.edges[0] = input.edges[0].with_derived_sources(sources);
+        input.edges[0] = input.edges[0].clone().with_derived_sources(sources);
 
         let mut transaction = store.transaction().unwrap();
         let output = transaction
@@ -642,6 +642,7 @@ fn invalid_bounded_edge_multi_source_derivation_refuses_before_any_allocation() 
 
     let mut conflict = half_cylinder_input();
     conflict.edges[0] = conflict.edges[0]
+        .clone()
         .with_source(sources[0])
         .with_derived_sources(sources);
     assert_refused(&mut store, &conflict, |error| {
@@ -649,7 +650,9 @@ fn invalid_bounded_edge_multi_source_derivation_refuses_before_any_allocation() 
     });
 
     let mut duplicate = half_cylinder_input();
-    duplicate.edges[0] = duplicate.edges[0].with_derived_sources([sources[0], sources[0]]);
+    duplicate.edges[0] = duplicate.edges[0]
+        .clone()
+        .with_derived_sources([sources[0], sources[0]]);
     assert_refused(&mut store, &duplicate, |error| {
         matches!(error, AnalyticShellPlanError::InvalidEdgeDerivedLineage(_))
     });
@@ -664,7 +667,9 @@ fn invalid_bounded_edge_multi_source_derivation_refuses_before_any_allocation() 
         EntityRef::Face(face)
     };
     let mut stale = half_cylinder_input();
-    stale.edges[0] = stale.edges[0].with_derived_sources([sources[0], stale_face]);
+    stale.edges[0] = stale.edges[0]
+        .clone()
+        .with_derived_sources([sources[0], stale_face]);
     assert_refused(
         &mut store,
         &stale,
@@ -824,8 +829,12 @@ fn analytic_edge_split_lineage_is_explicit_binary_ordered_and_deterministic() {
         let source_body = make::block(&mut store, &Frame::world(), [3.0, 3.0, 3.0]).unwrap();
         let source = EntityRef::Edge(store.edges_of_body(source_body).unwrap()[0]);
         let mut input = half_cylinder_input();
-        input.edges[0] = input.edges[0].with_split_lineage(source, AnalyticEdgeSplitPiece::Second);
-        input.edges[1] = input.edges[1].with_split_lineage(source, AnalyticEdgeSplitPiece::First);
+        input.edges[0] = input.edges[0]
+            .clone()
+            .with_split_lineage(source, AnalyticEdgeSplitPiece::Second);
+        input.edges[1] = input.edges[1]
+            .clone()
+            .with_split_lineage(source, AnalyticEdgeSplitPiece::First);
         if reverse_declarations {
             input.edges.reverse();
         }
@@ -863,8 +872,8 @@ fn repeated_edge_derivations_are_not_inferred_as_a_split() {
     let source_body = make::block(&mut store, &Frame::world(), [3.0, 3.0, 3.0]).unwrap();
     let source = EntityRef::Edge(store.edges_of_body(source_body).unwrap()[0]);
     let mut input = half_cylinder_input();
-    input.edges[0] = input.edges[0].with_source(source);
-    input.edges[1] = input.edges[1].with_source(source);
+    input.edges[0] = input.edges[0].clone().with_source(source);
+    input.edges[1] = input.edges[1].clone().with_source(source);
 
     let mut transaction = store.transaction().unwrap();
     let output = transaction
@@ -889,28 +898,33 @@ fn invalid_binary_edge_split_metadata_refuses_before_allocation() {
     let source_face = EntityRef::Face(store.faces_of_body(source_body).unwrap()[0]);
 
     let mut incomplete = half_cylinder_input();
-    incomplete.edges[0] =
-        incomplete.edges[0].with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
+    incomplete.edges[0] = incomplete.edges[0]
+        .clone()
+        .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
     assert!(matches!(
         super::prepare_analytic_shell(&incomplete, &store, 1.0e-12),
         Err(AnalyticShellPlanError::InvalidEdgeSplitLineage(source)) if source == source_edge
     ));
 
     let mut duplicate = half_cylinder_input();
-    duplicate.edges[0] =
-        duplicate.edges[0].with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
-    duplicate.edges[1] =
-        duplicate.edges[1].with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
+    duplicate.edges[0] = duplicate.edges[0]
+        .clone()
+        .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
+    duplicate.edges[1] = duplicate.edges[1]
+        .clone()
+        .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
     assert!(matches!(
         super::prepare_analytic_shell(&duplicate, &store, 1.0e-12),
         Err(AnalyticShellPlanError::InvalidEdgeSplitLineage(source)) if source == source_edge
     ));
 
     let mut wrong_kind = half_cylinder_input();
-    wrong_kind.edges[0] =
-        wrong_kind.edges[0].with_split_lineage(source_face, AnalyticEdgeSplitPiece::First);
-    wrong_kind.edges[1] =
-        wrong_kind.edges[1].with_split_lineage(source_face, AnalyticEdgeSplitPiece::Second);
+    wrong_kind.edges[0] = wrong_kind.edges[0]
+        .clone()
+        .with_split_lineage(source_face, AnalyticEdgeSplitPiece::First);
+    wrong_kind.edges[1] = wrong_kind.edges[1]
+        .clone()
+        .with_split_lineage(source_face, AnalyticEdgeSplitPiece::Second);
     assert!(matches!(
         super::prepare_analytic_shell(&wrong_kind, &store, 1.0e-12),
         Err(AnalyticShellPlanError::InvalidEdgeSplitLineage(source)) if source == source_face
@@ -929,8 +943,10 @@ fn invalid_binary_edge_split_metadata_refuses_before_allocation() {
         .with_derived_sources(sources);
         let mut cross_declaration_conflict = half_cylinder_input().with_closed_edges(vec![closed]);
         cross_declaration_conflict.edges[0] = cross_declaration_conflict.edges[0]
+            .clone()
             .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
         cross_declaration_conflict.edges[1] = cross_declaration_conflict.edges[1]
+            .clone()
             .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::Second);
 
         let before = counts(&store);
@@ -947,11 +963,14 @@ fn invalid_binary_edge_split_metadata_refuses_before_allocation() {
 
     let mut bounded_cross_declaration_conflict = half_cylinder_input();
     bounded_cross_declaration_conflict.edges[0] = bounded_cross_declaration_conflict.edges[0]
+        .clone()
         .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
     bounded_cross_declaration_conflict.edges[1] = bounded_cross_declaration_conflict.edges[1]
+        .clone()
         .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::Second);
     let conflict_key = bounded_cross_declaration_conflict.edges[2].key();
     bounded_cross_declaration_conflict.edges[2] = bounded_cross_declaration_conflict.edges[2]
+        .clone()
         .with_derived_sources([source_edge, source_face]);
     let before = counts(&store);
     let mut transaction = store.transaction().unwrap();
@@ -966,10 +985,12 @@ fn invalid_binary_edge_split_metadata_refuses_before_allocation() {
 
     let mut conflicting = half_cylinder_input();
     conflicting.edges[0] = conflicting.edges[0]
+        .clone()
         .with_source(source_edge)
         .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::First);
-    conflicting.edges[1] =
-        conflicting.edges[1].with_split_lineage(source_edge, AnalyticEdgeSplitPiece::Second);
+    conflicting.edges[1] = conflicting.edges[1]
+        .clone()
+        .with_split_lineage(source_edge, AnalyticEdgeSplitPiece::Second);
     let before = counts(&store);
     let mut transaction = store.transaction().unwrap();
     assert!(matches!(

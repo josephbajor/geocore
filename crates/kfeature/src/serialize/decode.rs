@@ -339,47 +339,71 @@ fn layout(node: &SExpr) -> R<PatternLayout> {
 }
 
 fn kind(node: &SExpr) -> R<FeatureKind> {
+    /// Gives one arm its own frame. Unoptimized builds reserve every arm's
+    /// temporaries at once, which came to 75 KiB.
+    #[inline(never)]
+    fn apart(read: impl FnOnce() -> R<FeatureKind>) -> R<FeatureKind> {
+        read()
+    }
+
     let (head, mut items) = tagged(node, "feature kind")?;
     let kind = match head {
-        "sketch" => FeatureKind::Sketch(Box::new(super::sketch::read_sketch(&mut items)?)),
-        "block" => FeatureKind::Block {
-            placement: placement(items.next("placement")?)?,
-            size: exprs(items.next("size")?)?,
-        },
-        "cylinder" => FeatureKind::Cylinder {
-            placement: placement(items.next("placement")?)?,
-            radius: expr(items.next("radius")?)?,
-            height: expr(items.next("height")?)?,
-        },
-        "sphere" => FeatureKind::Sphere {
-            placement: placement(items.next("placement")?)?,
-            radius: expr(items.next("radius")?)?,
-        },
-        "cone" => FeatureKind::Cone {
-            placement: placement(items.next("placement")?)?,
-            base_radius: expr(items.next("base radius")?)?,
-            top_radius: expr(items.next("top radius")?)?,
-            height: expr(items.next("height")?)?,
-        },
-        "torus" => FeatureKind::Torus {
-            placement: placement(items.next("placement")?)?,
-            major_radius: expr(items.next("major radius")?)?,
-            minor_radius: expr(items.next("minor radius")?)?,
-        },
-        "revolve" => FeatureKind::Revolve {
-            placement: placement(items.next("placement")?)?,
-            profile: profile(items.next("profile")?)?,
-            axis: revolve_axis(items.next("revolve axis")?)?,
-            extent: revolve_extent(items.next("revolve extent")?)?,
-            mode: mode(items.next("combine mode")?)?,
-        },
-        "extrude" => FeatureKind::Extrude {
-            placement: placement(items.next("placement")?)?,
-            profile: profile(items.next("profile")?)?,
-            distance: expr(items.next("distance")?)?,
-            mode: mode(items.next("combine mode")?)?,
-        },
-        "hole" => {
+        "sketch" => apart(|| {
+            let sketch = super::sketch::read_sketch(&mut items)?;
+            Ok(FeatureKind::Sketch(Box::new(sketch)))
+        }),
+        "block" => apart(|| {
+            Ok(FeatureKind::Block {
+                placement: placement(items.next("placement")?)?,
+                size: exprs(items.next("size")?)?,
+            })
+        }),
+        "cylinder" => apart(|| {
+            Ok(FeatureKind::Cylinder {
+                placement: placement(items.next("placement")?)?,
+                radius: expr(items.next("radius")?)?,
+                height: expr(items.next("height")?)?,
+            })
+        }),
+        "sphere" => apart(|| {
+            Ok(FeatureKind::Sphere {
+                placement: placement(items.next("placement")?)?,
+                radius: expr(items.next("radius")?)?,
+            })
+        }),
+        "cone" => apart(|| {
+            Ok(FeatureKind::Cone {
+                placement: placement(items.next("placement")?)?,
+                base_radius: expr(items.next("base radius")?)?,
+                top_radius: expr(items.next("top radius")?)?,
+                height: expr(items.next("height")?)?,
+            })
+        }),
+        "torus" => apart(|| {
+            Ok(FeatureKind::Torus {
+                placement: placement(items.next("placement")?)?,
+                major_radius: expr(items.next("major radius")?)?,
+                minor_radius: expr(items.next("minor radius")?)?,
+            })
+        }),
+        "revolve" => apart(|| {
+            Ok(FeatureKind::Revolve {
+                placement: placement(items.next("placement")?)?,
+                profile: profile(items.next("profile")?)?,
+                axis: revolve_axis(items.next("revolve axis")?)?,
+                extent: revolve_extent(items.next("revolve extent")?)?,
+                mode: mode(items.next("combine mode")?)?,
+            })
+        }),
+        "extrude" => apart(|| {
+            Ok(FeatureKind::Extrude {
+                placement: placement(items.next("placement")?)?,
+                profile: profile(items.next("profile")?)?,
+                distance: expr(items.next("distance")?)?,
+                mode: mode(items.next("combine mode")?)?,
+            })
+        }),
+        "hole" => apart(|| {
             let target = body(items.next("target")?)?;
             let placement = placement(items.next("placement")?)?;
             let position = exprs(items.next("position")?)?;
@@ -392,25 +416,29 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 _ => return Err(expected("hole depth", depth_node)),
             };
             depth_items.finish()?;
-            FeatureKind::Hole {
+            Ok(FeatureKind::Hole {
                 target,
                 placement,
                 position,
                 diameter,
                 depth,
-            }
-        }
-        "boolean" => FeatureKind::Boolean {
-            op: op(items.next("operation")?)?,
-            target: body(items.next("target")?)?,
-            tool: body(items.next("tool")?)?,
-        },
-        "pattern" => FeatureKind::Pattern {
-            seed: FeatureId::new(integer(items.next("seed")?, "seed feature id")?),
-            target: body(items.next("target")?)?,
-            layout: layout(items.next("layout")?)?,
-        },
-        "transform" => {
+            })
+        }),
+        "boolean" => apart(|| {
+            Ok(FeatureKind::Boolean {
+                op: op(items.next("operation")?)?,
+                target: body(items.next("target")?)?,
+                tool: body(items.next("tool")?)?,
+            })
+        }),
+        "pattern" => apart(|| {
+            Ok(FeatureKind::Pattern {
+                seed: FeatureId::new(integer(items.next("seed")?, "seed feature id")?),
+                target: body(items.next("target")?)?,
+                layout: layout(items.next("layout")?)?,
+            })
+        }),
+        "transform" => apart(|| {
             let source = body(items.next("source")?)?;
             let motion_node = items.next("motion")?;
             let mut motion_items = tagged_as(motion_node, "motion")?;
@@ -420,40 +448,46 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 angle: expr(motion_items.next("angle")?)?,
             };
             motion_items.finish()?;
-            FeatureKind::Transform {
+            Ok(FeatureKind::Transform {
                 source,
                 motion,
                 keep_original: boolean(items.next("keep-original flag")?)?,
-            }
-        }
-        "chamfer" => FeatureKind::Chamfer {
-            target: body(items.next("target")?)?,
-            edges: edge_refs(items.next("edge list")?)?,
-            distance: expr(items.next("chamfer distance")?)?,
-        },
-        "fillet" => FeatureKind::Fillet {
-            target: body(items.next("target")?)?,
-            edges: edge_refs(items.next("edge list")?)?,
-            radius: expr(items.next("fillet radius")?)?,
-        },
-        "shell" => FeatureKind::Shell {
-            target: body(items.next("target")?)?,
-            open: tagged_as(items.next("open faces")?, "open")?
-                .rest()
-                .iter()
-                .map(face_name)
-                .collect::<R<Vec<_>>>()?,
-            thickness: expr(items.next("shell thickness")?)?,
-            side: {
-                let side = items.next("shell side")?;
-                match side {
-                    SExpr::Symbol(text, _) if text == "inward" => ShellSide::Inward,
-                    SExpr::Symbol(text, _) if text == "outward" => ShellSide::Outward,
-                    _ => return Err(expected("inward or outward", side)),
-                }
-            },
-        },
-        "offset-faces" => {
+            })
+        }),
+        "chamfer" => apart(|| {
+            Ok(FeatureKind::Chamfer {
+                target: body(items.next("target")?)?,
+                edges: edge_refs(items.next("edge list")?)?,
+                distance: expr(items.next("chamfer distance")?)?,
+            })
+        }),
+        "fillet" => apart(|| {
+            Ok(FeatureKind::Fillet {
+                target: body(items.next("target")?)?,
+                edges: edge_refs(items.next("edge list")?)?,
+                radius: expr(items.next("fillet radius")?)?,
+            })
+        }),
+        "shell" => apart(|| {
+            Ok(FeatureKind::Shell {
+                target: body(items.next("target")?)?,
+                open: tagged_as(items.next("open faces")?, "open")?
+                    .rest()
+                    .iter()
+                    .map(face_name)
+                    .collect::<R<Vec<_>>>()?,
+                thickness: expr(items.next("shell thickness")?)?,
+                side: {
+                    let side = items.next("shell side")?;
+                    match side {
+                        SExpr::Symbol(text, _) if text == "inward" => ShellSide::Inward,
+                        SExpr::Symbol(text, _) if text == "outward" => ShellSide::Outward,
+                        _ => return Err(expected("inward or outward", side)),
+                    }
+                },
+            })
+        }),
+        "offset-faces" => apart(|| {
             let target = body(items.next("target")?)?;
             let mut faces = Vec::new();
             for offset in tagged_as(items.next("offsets")?, "offsets")?.rest() {
@@ -463,43 +497,51 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 parts.finish()?;
                 faces.push((face, distance));
             }
-            FeatureKind::OffsetFaces { target, faces }
-        }
-        "mirror" => FeatureKind::Mirror {
-            target: body(items.next("target")?)?,
-            plane: placement(items.next("mirror plane")?)?,
-            mode: {
-                let mode = items.next("mirror mode")?;
-                match mode {
-                    SExpr::Symbol(text, _) if text == "image" => MirrorMode::Image,
-                    SExpr::Symbol(text, _) if text == "copy" => MirrorMode::Copy,
-                    SExpr::Symbol(text, _) if text == "unite" => MirrorMode::Unite,
-                    _ => return Err(expected("image, copy, or unite", mode)),
-                }
-            },
-        },
-        "scale" => FeatureKind::Scale {
-            target: body(items.next("target")?)?,
-            center: exprs(items.next("scale center")?)?,
-            factor: expr(items.next("scale factor")?)?,
-        },
-        "sweep" => FeatureKind::Sweep {
-            placement: placement(items.next("placement")?)?,
-            profile: profile(items.next("profile")?)?,
-            path: tagged_as(items.next("path")?, "path")?
-                .rest()
-                .iter()
-                .map(path_piece)
-                .collect::<R<Vec<_>>>()?,
-            mode: mode(items.next("combine mode")?)?,
-        },
-        "body-pattern" => FeatureKind::BodyPattern {
-            target: body(items.next("target")?)?,
-            layout: layout(items.next("layout")?)?,
-            unite: boolean(items.next("unite flag")?)?,
-        },
+            Ok(FeatureKind::OffsetFaces { target, faces })
+        }),
+        "mirror" => apart(|| {
+            Ok(FeatureKind::Mirror {
+                target: body(items.next("target")?)?,
+                plane: placement(items.next("mirror plane")?)?,
+                mode: {
+                    let mode = items.next("mirror mode")?;
+                    match mode {
+                        SExpr::Symbol(text, _) if text == "image" => MirrorMode::Image,
+                        SExpr::Symbol(text, _) if text == "copy" => MirrorMode::Copy,
+                        SExpr::Symbol(text, _) if text == "unite" => MirrorMode::Unite,
+                        _ => return Err(expected("image, copy, or unite", mode)),
+                    }
+                },
+            })
+        }),
+        "scale" => apart(|| {
+            Ok(FeatureKind::Scale {
+                target: body(items.next("target")?)?,
+                center: exprs(items.next("scale center")?)?,
+                factor: expr(items.next("scale factor")?)?,
+            })
+        }),
+        "sweep" => apart(|| {
+            Ok(FeatureKind::Sweep {
+                placement: placement(items.next("placement")?)?,
+                profile: profile(items.next("profile")?)?,
+                path: tagged_as(items.next("path")?, "path")?
+                    .rest()
+                    .iter()
+                    .map(path_piece)
+                    .collect::<R<Vec<_>>>()?,
+                mode: mode(items.next("combine mode")?)?,
+            })
+        }),
+        "body-pattern" => apart(|| {
+            Ok(FeatureKind::BodyPattern {
+                target: body(items.next("target")?)?,
+                layout: layout(items.next("layout")?)?,
+                unite: boolean(items.next("unite flag")?)?,
+            })
+        }),
         _ => return Err(expected("feature kind", node)),
-    };
+    }?;
     items.finish()?;
     Ok(kind)
 }

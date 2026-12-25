@@ -408,10 +408,10 @@ impl Store {
         &mut self,
         source_surfaces: [SurfaceHandle; 2],
         pcurves: [Curve2dHandle; 2],
-        certificate: PersistentSkewCylinderOpenSpanCertificate,
+        certificate: &PersistentSkewCylinderOpenSpanCertificate,
     ) -> Result<CurveId> {
         self.geometry
-            .insert_verified_skew_cylinder_open_span_curve(source_surfaces, pcurves, certificate)
+            .insert_verified_skew_cylinder_open_span_curve(source_surfaces, pcurves, *certificate)
             .map_err(map_graph_error)
     }
 

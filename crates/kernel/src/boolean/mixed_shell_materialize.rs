@@ -2210,9 +2210,12 @@ fn materialize_skew_edge(
     if section.skew_persistence().is_none() {
         return Ok(None);
     }
-    let certified = certificates.get(edge_index).copied().flatten().ok_or(
-        MixedShellMaterializationError::MissingPersistentSkewInput(fragment),
-    )?;
+    let certified = certificates
+        .get(edge_index)
+        .and_then(Option::as_ref)
+        .ok_or(MixedShellMaterializationError::MissingPersistentSkewInput(
+            fragment,
+        ))?;
     let points = certified.endpoint_points();
     let mut vertices = [AnalyticVertexKey::new(0); 2];
     for endpoint in 0..2 {
@@ -2228,7 +2231,7 @@ fn materialize_skew_edge(
         return Err(MixedShellMaterializationError::InvalidAnalyticGeometry);
     }
     Ok(Some((
-        declarations.edge(),
+        declarations.edge().clone(),
         certified.logical_range(),
         declarations.pcurves(),
     )))
@@ -2619,8 +2622,8 @@ fn component_input(
     let edges = global
         .edges()
         .iter()
-        .copied()
         .filter(|edge| edge_keys.contains(&edge.key()))
+        .cloned()
         .collect::<Vec<_>>();
     let closed_edges = global
         .closed_edges()

@@ -81,6 +81,16 @@ pub(super) struct CertifiedIsolatedRootEvidence {
     pub(super) edge_parameter: Interval,
 }
 
+/// Whether the edge carries any skew-cylinder certificate.
+fn is_skew_edge(edge: &IntersectionBranchEdge) -> bool {
+    let certificate = &edge.certificate;
+    certificate.as_skew_cylinder_two_sheet_ref().is_some()
+        || certificate.as_skew_cylinder_whole_contact_ref().is_some()
+        || certificate.as_skew_cylinder_open_span_ref().is_some()
+        || certificate.as_skew_cylinder_folded_support().is_some()
+        || certificate.as_skew_cylinder_touching_support().is_some()
+}
+
 /// Publish all graph branches for one Cylinder/Cylinder face pair atomically.
 ///
 /// Parallel rulings retain their established per-branch clipper. Once any
@@ -106,16 +116,7 @@ pub(super) fn append_face_pair_branches(
     let has_skew = !isolated_contacts.is_empty()
         || !through_contacts.is_empty()
         || !support_contacts.is_empty()
-        || edges.iter().any(|edge| {
-            edge.certificate.as_skew_cylinder_two_sheet().is_some()
-                || edge.certificate.as_skew_cylinder_whole_contact().is_some()
-                || edge.certificate.as_skew_cylinder_open_span().is_some()
-                || edge.certificate.as_skew_cylinder_folded_support().is_some()
-                || edge
-                    .certificate
-                    .as_skew_cylinder_touching_support()
-                    .is_some()
-        });
+        || edges.iter().any(is_skew_edge);
     if !has_skew {
         for edge in edges {
             super::cylinder_cylinder_publish::append_branch(
@@ -133,16 +134,7 @@ pub(super) fn append_face_pair_branches(
         }
         return Ok(());
     }
-    if !edges.iter().all(|edge| {
-        edge.certificate.as_skew_cylinder_two_sheet().is_some()
-            || edge.certificate.as_skew_cylinder_whole_contact().is_some()
-            || edge.certificate.as_skew_cylinder_open_span().is_some()
-            || edge.certificate.as_skew_cylinder_folded_support().is_some()
-            || edge
-                .certificate
-                .as_skew_cylinder_touching_support()
-                .is_some()
-    }) {
+    if !edges.iter().all(is_skew_edge) {
         acc.gaps.push(SectionGap {
             reason: GAP_PAIR_UNRESOLVED,
             faces: facades.to_vec(),
@@ -265,7 +257,7 @@ fn prepare_isolated_contacts(
     scope: &mut OperationScope<'_, '_>,
 ) -> Result<Option<Vec<CertifiedSectionIsolatedContact>>> {
     let mut prepared = Vec::with_capacity(contacts.len());
-    for contact in contacts.iter().copied() {
+    for contact in contacts {
         let point = contact.point();
         let surface_parameters = contact.surface_parameters();
         if !finite_point(point)
@@ -302,7 +294,7 @@ fn prepare_isolated_contacts(
                     SectionSkewCylinderAxialBoundary::Upper,
                 ),
             };
-            if graph_root.sheet != contact.certificate().event_certificate().sheet()
+            if graph_root.sheet != contact.certificate_ref().event_certificate_ref().sheet()
                 || ring.face() != raw_faces[operand]
                 || ring.authored_height().to_bits() != graph_root.bound.to_bits()
             {
@@ -345,7 +337,7 @@ fn prepare_isolated_contacts(
             );
             let root_point = ring.circle().eval(source_root_scalar.parameter());
             if !finite_point(root_point)
-                || root_point.dist(point) > contact.certificate().family().tolerance()
+                || root_point.dist(point) > contact.certificate_ref().family_ref().tolerance()
             {
                 return Ok(None);
             }
@@ -399,7 +391,7 @@ fn prepare_isolated_contacts(
         }
         prepared.push(CertifiedSectionIsolatedContact {
             faces: facades.clone(),
-            source: SectionIsolatedContactSource::FiniteWindow(Box::new(contact)),
+            source: SectionIsolatedContactSource::FiniteWindow(Box::new(*contact)),
             endpoint: closed_stitch::CertifiedClosedEndpoint::trim_site(
                 stitch::VertexKey {
                     a: sites[0],
@@ -596,11 +588,15 @@ fn prepare_skew_face_pair(
     let mut prepared = Vec::with_capacity(edges.len());
     for edge in edges {
         let branch_index = base_branch + prepared.len();
-        if let Some(certificate) = edge.certificate.as_skew_cylinder_two_sheet().or_else(|| {
-            edge.certificate
-                .as_skew_cylinder_whole_contact()
-                .map(|certificate| certificate.residual_certificate())
-        }) {
+        if let Some(certificate) = edge
+            .certificate
+            .as_skew_cylinder_two_sheet_ref()
+            .or_else(|| {
+                edge.certificate
+                    .as_skew_cylinder_whole_contact_ref()
+                    .map(|certificate| certificate.residual_certificate_ref())
+            })
+        {
             let branch = match super::cylinder_cylinder_publish::adapt_skew_two_sheet_branch(
                 facades,
                 edge,
@@ -758,7 +754,7 @@ fn prepare_folded_support_member(
     let Some(folded) = edge.certificate.as_skew_cylinder_folded_support() else {
         return Ok(None);
     };
-    let certificate = folded.residual_certificate();
+    let certificate = folded.residual_certificate_ref();
     let Some((carrier, source_pcurves)) = validate_open_graph_edge(edge, certificate) else {
         return Ok(None);
     };
@@ -964,7 +960,7 @@ fn prepare_touching_support_member(
     let Some(touching) = edge.certificate.as_skew_cylinder_touching_support() else {
         return Ok(None);
     };
-    let certificate = touching.residual_certificate();
+    let certificate = touching.residual_certificate_ref();
     let Some((carrier, source_pcurves)) = validate_open_graph_edge(edge, certificate) else {
         return Ok(None);
     };
@@ -1228,10 +1224,10 @@ pub(super) fn prepare_open_span(
     roots: &mut RootIdentityAuthority,
     scope: &mut OperationScope<'_, '_>,
 ) -> Result<OpenSkewCylinderAdaptation> {
-    let Some(open_certificate) = edge.certificate.as_skew_cylinder_open_span_branch() else {
+    let Some(open_certificate) = edge.certificate.as_skew_cylinder_open_span_branch_ref() else {
         return Ok(OpenSkewCylinderAdaptation::Unproven);
     };
-    let certificate = open_certificate.residual_certificate();
+    let certificate = open_certificate.residual_certificate_ref();
     let Some((carrier, source_pcurves)) = validate_open_graph_edge(edge, certificate) else {
         return Ok(OpenSkewCylinderAdaptation::Unproven);
     };
@@ -1312,7 +1308,7 @@ pub(super) fn prepare_open_span(
             vertex.point,
             section_parameter,
             certificate,
-            open_certificate.root_corridors()[graph_slot],
+            &open_certificate.root_corridors_ref()[graph_slot],
             graph_slot,
             annuli,
             roots,
@@ -1364,7 +1360,7 @@ pub(super) fn prepare_open_span(
 
 fn validate_open_graph_edge(
     edge: &IntersectionBranchEdge,
-    certificate: PairedSkewCylinderBranchResidualCertificate,
+    certificate: &PairedSkewCylinderBranchResidualCertificate,
 ) -> Option<(
     kgraph::SkewCylinderBranchCarrier,
     [kgraph::SkewCylinderBranchPcurve; 2],
@@ -1395,8 +1391,8 @@ fn certify_endpoint(
     proof: kops::intersect::SkewCylinderAxialRootEndpointProof,
     inside_point: Point3,
     inside_carrier_parameter: f64,
-    certificate: PairedSkewCylinderBranchResidualCertificate,
-    root_corridor: SkewCylinderBranchPcurveRootCorridorCertificate,
+    certificate: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridor: &SkewCylinderBranchPcurveRootCorridorCertificate,
     graph_slot: usize,
     annuli: &[CertifiedSourceAnnulus; 2],
     roots: &mut RootIdentityAuthority,
@@ -1495,7 +1491,7 @@ fn certify_endpoint(
 
 fn root_corridor_matches_endpoint(
     proof: kops::intersect::SkewCylinderAxialRootEndpointProof,
-    corridor: SkewCylinderBranchPcurveRootCorridorCertificate,
+    corridor: &SkewCylinderBranchPcurveRootCorridorCertificate,
     graph_slot: usize,
     range: kgeom::param::ParamRange,
     trace_operands: [usize; 2],
@@ -1827,8 +1823,8 @@ mod tests {
             .as_skew_cylinder_open_span_branch()
             .expect("bounded skew edge lost its sealed open-span proof");
         let range = edge.carrier_range;
-        let forward = SectionSkewCylinderEmbeddingCertificate::new(source, range, false).unwrap();
-        let reversed = SectionSkewCylinderEmbeddingCertificate::new(source, range, true).unwrap();
+        let forward = SectionSkewCylinderEmbeddingCertificate::new(&source, range, false).unwrap();
+        let reversed = SectionSkewCylinderEmbeddingCertificate::new(&source, range, true).unwrap();
         let last = forward.guarded_cell_count() - 1;
         for section_index in 0..=last {
             let graph_cell = forward.guarded_cell(last - section_index).unwrap();

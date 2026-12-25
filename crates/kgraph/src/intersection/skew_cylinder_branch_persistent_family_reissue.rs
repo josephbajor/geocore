@@ -14,8 +14,7 @@ use super::super::{
     classify_skew_cylinder_exact_discriminant, classify_skew_cylinder_open_spans,
 };
 use super::{
-    PERSISTENT_SKEW_CYLINDER_FINITE_WINDOW_MAX_MEMBERS, PersistentSkewCylinderAxialBoundary,
-    PersistentSkewCylinderFiniteWindowFamilyCertificate,
+    PersistentSkewCylinderAxialBoundary, PersistentSkewCylinderFiniteWindowFamilyCertificate,
     PersistentSkewCylinderFiniteWindowMemberInput, derived_open_members,
     validate_finite_window_family_membership,
 };
@@ -24,48 +23,55 @@ use super::{
 ///
 /// The source family is retained so selecting a member from a different
 /// family cannot silently reuse an ordinal.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PersistentSkewCylinderFiniteWindowFamilyReissue {
-    source: PersistentSkewCylinderFiniteWindowFamilyCertificate,
-    certificate: PersistentSkewCylinderFiniteWindowFamilyCertificate,
-    members: [Option<PersistentSkewCylinderFiniteWindowMemberInput>;
-        PERSISTENT_SKEW_CYLINDER_FINITE_WINDOW_MAX_MEMBERS],
+    source: Box<PersistentSkewCylinderFiniteWindowFamilyCertificate>,
+    certificate: Box<PersistentSkewCylinderFiniteWindowFamilyCertificate>,
+    members: Vec<PersistentSkewCylinderFiniteWindowMemberInput>,
 }
 
 impl PersistentSkewCylinderFiniteWindowFamilyReissue {
     /// Source family whose deterministic member order was transformed.
-    pub const fn source_family(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
-        self.source
+    pub fn source_family(&self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        *self.source
+    }
+
+    /// [`Self::source_family`] without copying the certificate.
+    pub fn source_family_ref(&self) -> &PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        &self.source
     }
 
     /// Fresh complete family over the transformed cylinders.
-    pub const fn certificate(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
-        self.certificate
+    pub fn certificate(&self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        *self.certificate
+    }
+
+    /// [`Self::certificate`] without copying the certificate.
+    pub fn certificate_ref(&self) -> &PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        &self.certificate
     }
 
     /// Reissue one source member using transformed logical endpoint points.
     pub fn reissue_member(
-        self,
+        &self,
         source: PersistentSkewCylinderOpenSpanCertificate,
         transformed_logical_endpoint_points: [Vec3; 2],
     ) -> Result<PersistentSkewCylinderOpenSpanCertificate, IntersectionCertificateError> {
         let membership = source
-            .finite_window_family_membership()
+            .finite_window_family_membership_ref()
             .ok_or(IntersectionCertificateError::InvalidTraceFamily)?;
-        if membership.family() != self.source {
+        if *membership.family_ref() != *self.source {
             return Err(IntersectionCertificateError::InvalidTraceFamily);
         }
         validate_finite_window_family_membership(
             membership,
-            source.residual_certificate(),
-            source.root_corridors(),
+            source.residual_certificate_ref(),
+            source.root_corridors_ref(),
         )?;
         let ordinal = membership.ordinal();
         let input = self
             .members
             .get(ordinal)
-            .copied()
-            .flatten()
             .ok_or(IntersectionCertificateError::InvalidTraceFamily)?;
         let transformed_membership = self
             .certificate
@@ -178,27 +184,23 @@ pub fn reissue_persistent_skew_cylinder_finite_window_family(
             ],
         });
     }
-    let certificate = certify_persistent_skew_cylinder_finite_window_family(
+    let certificate = Box::new(certify_persistent_skew_cylinder_finite_window_family(
         admission,
         &finite_topology,
         &member_inputs,
         source.tolerance(),
-    )?;
-    validate_reissued_shape(source, certificate)?;
-    let mut members = [None; PERSISTENT_SKEW_CYLINDER_FINITE_WINDOW_MAX_MEMBERS];
-    for (slot, member) in members.iter_mut().zip(member_inputs) {
-        *slot = Some(member);
-    }
+    )?);
+    validate_reissued_shape(&source, &certificate)?;
     Ok(PersistentSkewCylinderFiniteWindowFamilyReissue {
-        source,
+        source: Box::new(source),
         certificate,
-        members,
+        members: member_inputs,
     })
 }
 
 fn validate_reissued_shape(
-    source: PersistentSkewCylinderFiniteWindowFamilyCertificate,
-    reissued: PersistentSkewCylinderFiniteWindowFamilyCertificate,
+    source: &PersistentSkewCylinderFiniteWindowFamilyCertificate,
+    reissued: &PersistentSkewCylinderFiniteWindowFamilyCertificate,
 ) -> Result<(), IntersectionCertificateError> {
     if source.formula_windows() != reissued.formula_windows()
         || source.formula_to_source() != reissued.formula_to_source()

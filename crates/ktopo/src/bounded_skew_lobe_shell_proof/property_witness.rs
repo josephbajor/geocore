@@ -15,15 +15,15 @@ use kgraph::VerifiedSkewCylinderOpenSpanCurveDescriptor;
 
 /// Exact identities authorized for lobe-specific property integration.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct BoundedSkewLobePropertyWitness {
+pub(crate) struct BoundedSkewLobePropertyWitness<'store> {
     faces: [FaceId; 4],
     cylinder_faces: [FaceId; 2],
     cylinder_loops: [LoopId; 2],
     persistent_edges: [EdgeId; 2],
-    persistent_descriptors: [VerifiedSkewCylinderOpenSpanCurveDescriptor; 2],
+    persistent_descriptors: [&'store VerifiedSkewCylinderOpenSpanCurveDescriptor; 2],
 }
 
-impl BoundedSkewLobePropertyWitness {
+impl<'store> BoundedSkewLobePropertyWitness<'store> {
     pub(crate) fn owns_exact_faces(self, faces: &[FaceId]) -> bool {
         faces.len() == self.faces.len()
             && self
@@ -45,7 +45,7 @@ impl BoundedSkewLobePropertyWitness {
     pub(crate) fn persistent_descriptor(
         self,
         edge: EdgeId,
-    ) -> Option<VerifiedSkewCylinderOpenSpanCurveDescriptor> {
+    ) -> Option<&'store VerifiedSkewCylinderOpenSpanCurveDescriptor> {
         self.persistent_edges
             .iter()
             .position(|candidate| *candidate == edge)
@@ -57,27 +57,27 @@ impl BoundedSkewLobePropertyWitness {
 pub(crate) fn certify_bounded_skew_lobe_property_witness(
     store: &Store,
     shell_id: ShellId,
-) -> Result<Option<BoundedSkewLobePropertyWitness>> {
+) -> Result<Option<BoundedSkewLobePropertyWitness<'_>>> {
     let Some(topology) = recognize_lobe_topology(store, shell_id)? else {
         return Ok(None);
     };
     let Some(family) = resolve_complete_family(store, &topology)? else {
         return Ok(None);
     };
-    if cylinder_loop_orientations(store, &topology, family)?.is_none() {
+    if cylinder_loop_orientations(store, &topology, &family)?.is_none() {
         return Ok(None);
     }
-    project_witness(topology, family.source_faces, family.ordered)
+    project_witness(&topology, family.source_faces, family.ordered)
 }
 
-fn project_witness(
-    topology: LobeTopology,
+fn project_witness<'store>(
+    topology: &LobeTopology<'store>,
     cylinder_faces: [FaceId; 2],
-    persistent: [PersistentBoundary; 2],
-) -> Result<Option<BoundedSkewLobePropertyWitness>> {
+    persistent: [PersistentBoundary<'store>; 2],
+) -> Result<Option<BoundedSkewLobePropertyWitness<'store>>> {
     let cylinder_loops = [
-        loop_for_face(&topology, cylinder_faces[0])?,
-        loop_for_face(&topology, cylinder_faces[1])?,
+        loop_for_face(topology, cylinder_faces[0])?,
+        loop_for_face(topology, cylinder_faces[1])?,
     ];
     let faces = [
         topology.caps[0].face,

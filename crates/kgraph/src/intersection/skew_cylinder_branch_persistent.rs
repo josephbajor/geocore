@@ -70,42 +70,64 @@ pub struct PersistentSkewCylinderOpenSpanCertificate {
 
 impl PersistentSkewCylinderOpenSpanCertificate {
     /// Compact guarded paired residual proof.
-    pub const fn residual_certificate(self) -> PairedSkewCylinderBranchResidualCertificate {
+    pub const fn residual_certificate(&self) -> PairedSkewCylinderBranchResidualCertificate {
         self.residual
     }
 
+    /// [`Self::residual_certificate`] without copying the certificate.
+    pub const fn residual_certificate_ref(&self) -> &PairedSkewCylinderBranchResidualCertificate {
+        &self.residual
+    }
+
     /// Root corridors in canonical `[lower, upper]` longitude order.
-    pub const fn root_corridors(self) -> [SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
+    pub const fn root_corridors(&self) -> [SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
         self.root_corridors
     }
 
+    /// [`Self::root_corridors`] without copying the certificate.
+    pub const fn root_corridors_ref(
+        &self,
+    ) -> &[SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
+        &self.root_corridors
+    }
+
     /// Logical traversal orientation.
-    pub const fn orientation(self) -> PersistentSkewCylinderOpenSpanOrientation {
+    pub const fn orientation(&self) -> PersistentSkewCylinderOpenSpanOrientation {
         self.orientation
     }
 
     /// Nonperiodic logical evaluator domain.
-    pub const fn logical_range(self) -> ParamRange {
+    pub const fn logical_range(&self) -> ParamRange {
         LOGICAL_RANGE
     }
 
     /// Persistent normalized spatial evaluator.
-    pub const fn carrier(self) -> PersistentSkewCylinderOpenSpanCarrier {
+    pub const fn carrier(&self) -> PersistentSkewCylinderOpenSpanCarrier {
         self.carrier
     }
 
+    /// [`Self::carrier`] without copying the certificate.
+    pub const fn carrier_ref(&self) -> &PersistentSkewCylinderOpenSpanCarrier {
+        &self.carrier
+    }
+
     /// Persistent normalized pcurves in current source order.
-    pub const fn pcurves(self) -> [PersistentSkewCylinderOpenSpanPcurve; 2] {
+    pub const fn pcurves(&self) -> [PersistentSkewCylinderOpenSpanPcurve; 2] {
         self.pcurves
     }
 
+    /// [`Self::pcurves`] without copying the certificate.
+    pub const fn pcurves_ref(&self) -> &[PersistentSkewCylinderOpenSpanPcurve; 2] {
+        &self.pcurves
+    }
+
     /// Topology metric endpoint points in logical `[0, 1]` order.
-    pub const fn endpoint_points(self) -> [Vec3; 2] {
+    pub const fn endpoint_points(&self) -> [Vec3; 2] {
         self.endpoint_points
     }
 
     /// Complete-domain paired residual bounds in current source order.
-    pub const fn residual_bounds(self) -> [f64; 2] {
+    pub const fn residual_bounds(&self) -> [f64; 2] {
         self.residual_bounds
     }
 
@@ -113,7 +135,7 @@ impl PersistentSkewCylinderOpenSpanCertificate {
     ///
     /// A topology layer may floor this at its session linear resolution, but
     /// must not author a smaller value.
-    pub const fn required_edge_tolerance(self) -> f64 {
+    pub const fn required_edge_tolerance(&self) -> f64 {
         self.required_edge_tolerance
     }
 
@@ -122,13 +144,20 @@ impl PersistentSkewCylinderOpenSpanCertificate {
     /// `None` is retained only by the legacy synthetic certifier. Real
     /// finite-window operation results use the family-aware certifier.
     pub const fn finite_window_family_membership(
-        self,
+        &self,
     ) -> Option<PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
         self.finite_window_family_membership
     }
 
+    /// [`Self::finite_window_family_membership`] without copying the certificate.
+    pub const fn finite_window_family_membership_ref(
+        &self,
+    ) -> Option<&PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
+        self.finite_window_family_membership.as_ref()
+    }
+
     /// Exact logical proof work represented by this certificate.
-    pub const fn work(self) -> u64 {
+    pub const fn work(&self) -> u64 {
         PERSISTENT_SKEW_CYLINDER_OPEN_SPAN_WORK
     }
 }
@@ -152,8 +181,8 @@ pub fn certify_persistent_skew_cylinder_open_span(
     orientation: PersistentSkewCylinderOpenSpanOrientation,
 ) -> Result<PersistentSkewCylinderOpenSpanCertificate, IntersectionCertificateError> {
     certify_persistent_skew_cylinder_open_span_impl(
-        residual,
-        root_corridors,
+        &residual,
+        &root_corridors,
         physical_endpoint_points,
         orientation,
         None,
@@ -169,26 +198,26 @@ pub fn certify_persistent_skew_cylinder_open_span_in_family(
     membership: PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
 ) -> Result<PersistentSkewCylinderOpenSpanCertificate, IntersectionCertificateError> {
     persistent_family::validate_finite_window_family_membership(
-        membership,
-        residual,
-        root_corridors,
+        &membership,
+        &residual,
+        &root_corridors,
     )?;
     certify_persistent_skew_cylinder_open_span_impl(
-        residual,
-        root_corridors,
+        &residual,
+        &root_corridors,
         physical_endpoint_points,
         orientation,
-        Some(membership),
+        Some(&membership),
     )
 }
 
 fn certify_persistent_skew_cylinder_open_span_impl(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    root_corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
     physical_endpoint_points: [Vec3; 2],
     orientation: PersistentSkewCylinderOpenSpanOrientation,
     finite_window_family_membership: Option<
-        PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
+        &PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
     >,
 ) -> Result<PersistentSkewCylinderOpenSpanCertificate, IntersectionCertificateError> {
     let canonical_representatives =
@@ -214,15 +243,15 @@ fn certify_persistent_skew_cylinder_open_span_impl(
     }
     let required_edge_tolerance = certify_required_edge_tolerance(
         residual,
-        carrier,
-        pcurves,
+        &carrier,
+        &pcurves,
         endpoint_points,
         residual_bounds,
     )?;
 
     Ok(PersistentSkewCylinderOpenSpanCertificate {
-        residual,
-        root_corridors,
+        residual: *residual,
+        root_corridors: *root_corridors,
         orientation,
         carrier,
         pcurves,
@@ -230,13 +259,13 @@ fn certify_persistent_skew_cylinder_open_span_impl(
         residual_bounds,
         required_edge_tolerance,
         directed_chart_integrals,
-        finite_window_family_membership,
+        finite_window_family_membership: finite_window_family_membership.copied(),
     })
 }
 
 fn certify_persistent_directed_chart_integrals(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    root_corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
     canonical_representatives: [f64; 2],
     orientation: PersistentSkewCylinderOpenSpanOrientation,
 ) -> Result<[SkewCylinderBranchDirectedChartIntegral; 2], IntersectionCertificateError> {
@@ -246,7 +275,7 @@ fn certify_persistent_directed_chart_integrals(
         positive_interval_width(guarded.hi, canonical_representatives[1])?,
     ];
     let mut integrals = residual.directed_chart_integrals;
-    for (corridor, width) in root_corridors.into_iter().zip(corridor_widths) {
+    for (corridor, width) in root_corridors.iter().zip(corridor_widths) {
         for (aggregate, pcurve) in integrals.iter_mut().zip(corridor.corridor().pcurves()) {
             accumulate_directed_chart_integral(aggregate, pcurve, width)?;
         }
@@ -319,8 +348,8 @@ fn negate_interval(interval: Interval) -> Result<Interval, IntersectionCertifica
 }
 
 fn validate_composite_inputs(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    root_corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
     physical_endpoint_points: [Vec3; 2],
 ) -> Result<[f64; 2], IntersectionCertificateError> {
     let [lower, upper] = root_corridors;
@@ -331,7 +360,7 @@ fn validate_composite_inputs(
         residual.certify_lower_pcurve_root_corridor(lower_root)?,
         residual.certify_upper_pcurve_root_corridor(upper_root)?,
     ];
-    let expected_operands = residual.traces().map(|trace| trace.pcurve().operand());
+    let expected_operands = [0, 1].map(|index: usize| residual.traces[index].pcurve.operand());
     let corridors_match = root_corridors.iter().all(|corridor| {
         corridor.root_pcurves().map(|pcurve| pcurve.operand()) == expected_operands
             && corridor.corridor().pcurves().map(|pcurve| pcurve.operand()) == expected_operands
@@ -342,7 +371,7 @@ fn validate_composite_inputs(
         || upper_root.lo() <= guarded.hi
         || lower.corridor().parameter() != Interval::new(lower_root.lo(), guarded.lo)
         || upper.corridor().parameter() != Interval::new(guarded.hi, upper_root.hi())
-        || root_corridors != reissued_corridors
+        || *root_corridors != reissued_corridors
         || !corridors_match
     {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
@@ -357,8 +386,8 @@ fn validate_composite_inputs(
 }
 
 fn build_composite_evaluators(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    root_corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
     parameter_map: PersistentSkewCylinderLogicalMap,
 ) -> Result<
     (
@@ -379,8 +408,8 @@ fn build_composite_evaluators(
         return Err(IntersectionCertificateError::NonFiniteGeometry);
     }
 
-    let traces = residual.traces();
-    let mut pcurve_boxes = traces.map(|trace| trace.pcurve().bounding_box(guarded));
+    let traces = &residual.traces;
+    let mut pcurve_boxes = [0, 1].map(|index: usize| traces[index].pcurve.bounding_box(guarded));
     for corridor in root_corridors {
         for (index, enclosure) in corridor.corridor().pcurves().into_iter().enumerate() {
             pcurve_boxes[index] = pcurve_boxes[index].union(pcurve_box(enclosure.stored_uv()));
@@ -428,20 +457,20 @@ fn build_composite_evaluators(
 }
 
 fn certify_required_edge_tolerance(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    carrier: PersistentSkewCylinderOpenSpanCarrier,
-    pcurves: [PersistentSkewCylinderOpenSpanPcurve; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    carrier: &PersistentSkewCylinderOpenSpanCarrier,
+    pcurves: &[PersistentSkewCylinderOpenSpanPcurve; 2],
     endpoint_points: [Vec3; 2],
     residual_bounds: [f64; 2],
 ) -> Result<f64, IntersectionCertificateError> {
-    let traces = residual.traces();
+    let traces = &residual.traces;
     let mut required_edge_tolerance = residual_bounds.into_iter().fold(0.0, f64::max);
     for (endpoint, logical) in [LOGICAL_RANGE.lo, LOGICAL_RANGE.hi].into_iter().enumerate() {
         required_edge_tolerance = required_edge_tolerance.max(outward_distance(
             carrier.eval(logical),
             endpoint_points[endpoint],
         )?);
-        for (trace, pcurve) in traces.into_iter().zip(pcurves) {
+        for (trace, pcurve) in traces.iter().zip(pcurves) {
             let uv = pcurve.eval(logical);
             let lifted = trace.surface().eval([uv.x, uv.y]);
             required_edge_tolerance =
@@ -469,12 +498,12 @@ pub struct PersistentSkewCylinderOpenSpanCarrier {
 
 impl PersistentSkewCylinderOpenSpanCarrier {
     /// Canonical source cylinders used by this evaluator.
-    pub const fn cylinders(self) -> [Cylinder; 2] {
+    pub const fn cylinders(&self) -> [Cylinder; 2] {
         self.algebra.cylinders
     }
 
     /// Ordered quadratic sheet.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.algebra.sheet
     }
 }
@@ -523,12 +552,12 @@ pub struct PersistentSkewCylinderOpenSpanPcurve {
 
 impl PersistentSkewCylinderOpenSpanPcurve {
     /// Canonical source operand represented by this pcurve.
-    pub const fn operand(self) -> usize {
+    pub const fn operand(&self) -> usize {
         self.operand as usize
     }
 
     /// Ordered quadratic sheet.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.algebra.sheet
     }
 
@@ -615,21 +644,26 @@ impl VerifiedSkewCylinderOpenSpanCurveDescriptor {
     }
 
     /// Exact ordered live source identities.
-    pub const fn source_surfaces(self) -> [SurfaceHandle; 2] {
+    pub const fn source_surfaces(&self) -> [SurfaceHandle; 2] {
         self.source_surfaces
     }
 
     /// Exact ordered persistent pcurve identities.
-    pub const fn pcurves(self) -> [Curve2dHandle; 2] {
+    pub const fn pcurves(&self) -> [Curve2dHandle; 2] {
         self.pcurves
     }
 
     /// Complete normalized composite proof.
-    pub const fn certificate(self) -> PersistentSkewCylinderOpenSpanCertificate {
+    pub const fn certificate(&self) -> PersistentSkewCylinderOpenSpanCertificate {
         self.certificate
     }
 
-    pub(crate) fn visit_dependencies(self, visit: &mut dyn FnMut(GeometryRef)) {
+    /// [`Self::certificate`] without copying the certificate.
+    pub const fn certificate_ref(&self) -> &PersistentSkewCylinderOpenSpanCertificate {
+        &self.certificate
+    }
+
+    pub(crate) fn visit_dependencies(&self, visit: &mut dyn FnMut(GeometryRef)) {
         for source in self.source_surfaces {
             visit(GeometryRef::Surface(source));
         }

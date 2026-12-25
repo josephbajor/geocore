@@ -282,6 +282,8 @@ mod section;
 mod session;
 mod shell;
 mod solid;
+#[cfg(test)]
+mod stack_budget;
 mod step;
 mod sweep;
 mod tessellation;

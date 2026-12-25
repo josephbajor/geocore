@@ -103,12 +103,17 @@ pub struct PersistentSkewCylinderSpanRelationshipCertificate {
 
 impl PersistentSkewCylinderSpanRelationshipCertificate {
     /// Exact graph-bound descriptors in caller order.
-    pub const fn spans(self) -> [VerifiedSkewCylinderOpenSpanCurveDescriptor; 2] {
+    pub const fn spans(&self) -> [VerifiedSkewCylinderOpenSpanCurveDescriptor; 2] {
         self.spans
     }
 
+    /// [`Self::spans`] without copying the certificate.
+    pub const fn spans_ref(&self) -> &[VerifiedSkewCylinderOpenSpanCurveDescriptor; 2] {
+        &self.spans
+    }
+
     /// Exact ordered live source identities retained independently per span.
-    pub const fn span_source_surfaces(self) -> [[SurfaceHandle; 2]; 2] {
+    pub const fn span_source_surfaces(&self) -> [[SurfaceHandle; 2]; 2] {
         [
             self.spans[0].source_surfaces(),
             self.spans[1].source_surfaces(),
@@ -116,19 +121,19 @@ impl PersistentSkewCylinderSpanRelationshipCertificate {
     }
 
     /// Caller request verified by this certificate.
-    pub const fn request(self) -> PersistentSkewCylinderSpanRelationshipRequest {
+    pub const fn request(&self) -> PersistentSkewCylinderSpanRelationshipRequest {
         self.request
     }
 
     /// Relationship-specific certified payload.
-    pub const fn kind(self) -> PersistentSkewCylinderSpanRelationshipKind {
+    pub const fn kind(&self) -> PersistentSkewCylinderSpanRelationshipKind {
         self.kind
     }
 
     /// Per-span directed integral enclosures in caller span order, then exact
     /// ordered source-surface order.
     pub const fn span_directed_chart_integrals(
-        self,
+        &self,
     ) -> [[PersistentSkewCylinderDirectedChartIntegralCertificate; 2]; 2] {
         self.span_directed_chart_integrals
     }
@@ -202,18 +207,18 @@ pub fn certify_persistent_skew_cylinder_span_relationship(
     PersistentSkewCylinderSpanRelationshipCertificate,
     PersistentSkewCylinderSpanRelationshipError,
 > {
-    let first_certificate = first.certificate();
-    let second_certificate = second.certificate();
+    let first_certificate = &first.certificate;
+    let second_certificate = &second.certificate;
     let first_span = validate_sealed_span(first_certificate)?;
     let second_span = validate_sealed_span(second_certificate)?;
-    let first_residual = first_certificate.residual;
-    let second_residual = second_certificate.residual;
+    let first_residual = &first_certificate.residual;
+    let second_residual = &second_certificate.residual;
     if !exact_ordered_trace_surfaces(first_residual, second_residual) {
         return Err(PersistentSkewCylinderSpanRelationshipError::SourceOrderMismatch);
     }
     if !same_exact_algebra_family(
-        first_residual.carrier.algebra,
-        second_residual.carrier.algebra,
+        &first_residual.carrier.algebra,
+        &second_residual.carrier.algebra,
     ) {
         return Err(PersistentSkewCylinderSpanRelationshipError::AlgebraMismatch);
     }
@@ -255,10 +260,10 @@ struct SealedSpan {
 }
 
 fn validate_sealed_span(
-    certificate: PersistentSkewCylinderOpenSpanCertificate,
+    certificate: &PersistentSkewCylinderOpenSpanCertificate,
 ) -> Result<SealedSpan, PersistentSkewCylinderSpanRelationshipError> {
-    let residual = certificate.residual;
-    let [lower, upper] = certificate.root_corridors;
+    let residual = &certificate.residual;
+    let [lower, upper] = &certificate.root_corridors;
     let roots = [lower.root_parameter(), upper.root_parameter()];
     let canonical_representatives = match roots.map(interval_midpoint) {
         [Some(lower), Some(upper)] => [lower, upper],
@@ -276,11 +281,11 @@ fn validate_sealed_span(
         .iter()
         .all(|pcurve| pcurve.parameter_map == expected_parameter_map);
     let algebra_match =
-        exact_complete_algebra(certificate.carrier.algebra, residual.carrier.algebra)
+        exact_complete_algebra(&certificate.carrier.algebra, &residual.carrier.algebra)
             && certificate
                 .pcurves
                 .iter()
-                .all(|pcurve| exact_complete_algebra(pcurve.algebra, residual.carrier.algebra));
+                .all(|pcurve| exact_complete_algebra(&pcurve.algebra, &residual.carrier.algebra));
     let root_structure_matches = lower.guarded_end() == SkewCylinderBranchGuardedEnd::Lower
         && upper.guarded_end() == SkewCylinderBranchGuardedEnd::Upper
         && roots[0].hi() < residual_range.lo
@@ -324,8 +329,8 @@ fn validate_sealed_span(
 }
 
 fn certify_disjoint_range(
-    first: PersistentSkewCylinderOpenSpanCertificate,
-    second: PersistentSkewCylinderOpenSpanCertificate,
+    first: &PersistentSkewCylinderOpenSpanCertificate,
+    second: &PersistentSkewCylinderOpenSpanCertificate,
     first_span: SealedSpan,
     second_span: SealedSpan,
     order: PersistentSkewCylinderSpanRangeOrder,
@@ -436,17 +441,17 @@ fn positive_difference(
 }
 
 fn exact_ordered_trace_surfaces(
-    first: PairedSkewCylinderBranchResidualCertificate,
-    second: PairedSkewCylinderBranchResidualCertificate,
+    first: &PairedSkewCylinderBranchResidualCertificate,
+    second: &PairedSkewCylinderBranchResidualCertificate,
 ) -> bool {
     first
         .traces
-        .into_iter()
-        .zip(second.traces)
+        .iter()
+        .zip(&second.traces)
         .all(|(first, second)| exact_cylinder(first.surface, second.surface))
 }
 
-fn same_exact_algebra_family(first: BranchAlgebra, second: BranchAlgebra) -> bool {
+fn same_exact_algebra_family(first: &BranchAlgebra, second: &BranchAlgebra) -> bool {
     first
         .cylinders
         .into_iter()
@@ -465,7 +470,7 @@ fn same_exact_algebra_family(first: BranchAlgebra, second: BranchAlgebra) -> boo
         && exact_harmonic(first.l, second.l)
 }
 
-fn exact_complete_algebra(first: BranchAlgebra, second: BranchAlgebra) -> bool {
+fn exact_complete_algebra(first: &BranchAlgebra, second: &BranchAlgebra) -> bool {
     same_exact_algebra_family(first, second)
         && exact_param_range(first.carrier_range, second.carrier_range)
         && first.sheet == second.sheet

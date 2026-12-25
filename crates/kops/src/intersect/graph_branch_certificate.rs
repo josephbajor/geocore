@@ -45,6 +45,11 @@ impl SkewCylinderFoldedSupportBranchCertificate {
         self.residual
     }
 
+    /// Borrow the guarded paired residual member.
+    pub const fn residual_certificate_ref(&self) -> &PairedSkewCylinderBranchResidualCertificate {
+        &self.residual
+    }
+
     /// Shared exact two-root support topology.
     pub const fn folded_certificate(&self) -> &PersistentSkewCylinderFoldedSupportCertificate {
         &self.folded
@@ -76,6 +81,11 @@ impl SkewCylinderTouchingSupportBranchCertificate {
     /// Guarded paired residual member in caller source order.
     pub const fn residual_certificate(&self) -> PairedSkewCylinderBranchResidualCertificate {
         self.residual
+    }
+
+    /// Borrow the guarded paired residual member.
+    pub const fn residual_certificate_ref(&self) -> &PairedSkewCylinderBranchResidualCertificate {
+        &self.residual
     }
 
     /// Shared exact repeated-root support topology.
@@ -116,13 +126,27 @@ impl SkewCylinderWholeContactBranchCertificate {
     }
 
     /// Whole-cycle paired residual proof for the represented analytic branch.
-    pub const fn residual_certificate(self) -> PairedSkewCylinderBranchResidualCertificate {
+    pub const fn residual_certificate(&self) -> PairedSkewCylinderBranchResidualCertificate {
         self.residual
     }
 
+    /// Borrow the whole-cycle paired residual proof.
+    pub const fn residual_certificate_ref(&self) -> &PairedSkewCylinderBranchResidualCertificate {
+        &self.residual
+    }
+
     /// Exact finite-window family proving closed whole occupancy and contacts.
-    pub const fn finite_window_family(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+    pub const fn finite_window_family(
+        &self,
+    ) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
         self.family
+    }
+
+    /// Borrow the exact finite-window family.
+    pub const fn finite_window_family_ref(
+        &self,
+    ) -> &PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        &self.family
     }
 }
 
@@ -176,9 +200,9 @@ impl SkewCylinderOpenSpanBranchCertificate {
     }
 
     pub(super) fn bind_finite_window_family(
-        mut self,
-        membership: PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
-    ) -> Result<Self, IntersectionCertificateError> {
+        &mut self,
+        membership: &PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
+    ) -> Result<(), IntersectionCertificateError> {
         let member = membership.member();
         if member.sheet() != self.residual.sheet()
             || member.guarded_range() != self.residual.carrier_range()
@@ -187,30 +211,49 @@ impl SkewCylinderOpenSpanBranchCertificate {
                     .root_corridors
                     .map(|corridor| corridor.root_parameter())
             || member.residual_bounds()
-                != combined_residual_bounds(self.residual, self.root_corridors)
+                != combined_residual_bounds(&self.residual, &self.root_corridors)
             || member.tolerance().to_bits() != self.residual.tolerance().to_bits()
         {
             return Err(IntersectionCertificateError::InvalidTraceFamily);
         }
-        self.finite_window_family_membership = Some(membership);
-        Ok(self)
+        self.finite_window_family_membership = Some(*membership);
+        Ok(())
     }
 
     /// Compact paired residual proof for the guarded open span.
-    pub const fn residual_certificate(self) -> PairedSkewCylinderBranchResidualCertificate {
+    pub const fn residual_certificate(&self) -> PairedSkewCylinderBranchResidualCertificate {
         self.residual
     }
 
+    /// Borrow the compact paired residual proof.
+    pub const fn residual_certificate_ref(&self) -> &PairedSkewCylinderBranchResidualCertificate {
+        &self.residual
+    }
+
     /// Physical-root continuation evidence ordered `[lower/start, upper/end]`.
-    pub const fn root_corridors(self) -> [SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
+    pub const fn root_corridors(&self) -> [SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
         self.root_corridors
+    }
+
+    /// Borrow the physical-root continuation evidence.
+    pub const fn root_corridors_ref(
+        &self,
+    ) -> &[SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
+        &self.root_corridors
     }
 
     /// Complete finite-window family and immutable member ordinal.
     pub const fn finite_window_family_membership(
-        self,
+        &self,
     ) -> Option<PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
         self.finite_window_family_membership
+    }
+
+    /// Borrow the complete finite-window family membership.
+    pub const fn finite_window_family_membership_ref(
+        &self,
+    ) -> Option<&PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
+        self.finite_window_family_membership.as_ref()
     }
 
     /// Reissue one sealed guarded pcurve cell by its fixed partition index.
@@ -223,8 +266,8 @@ impl SkewCylinderOpenSpanBranchCertificate {
 }
 
 fn combined_residual_bounds(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
 ) -> [f64; 2] {
     let mut bounds = residual.residual_bounds();
     for corridor in corridors {
@@ -285,17 +328,11 @@ impl IntersectionBranchCertificate {
             Self::PlaneCylinderRuling(certificate) => certificate.residual_bounds(),
             Self::CylinderCylinderRuling(certificate) => certificate.residual_bounds(),
             Self::SkewCylinderTwoSheet(certificate) => certificate.residual_bounds(),
-            Self::SkewCylinderWholeContact(certificate) => {
-                certificate.residual_certificate().residual_bounds()
-            }
-            Self::SkewCylinderOpenSpan(certificate) => {
-                certificate.residual_certificate().residual_bounds()
-            }
-            Self::SkewCylinderFoldedSupport(certificate) => {
-                certificate.residual_certificate().residual_bounds()
-            }
+            Self::SkewCylinderWholeContact(certificate) => certificate.residual.residual_bounds(),
+            Self::SkewCylinderOpenSpan(certificate) => certificate.residual.residual_bounds(),
+            Self::SkewCylinderFoldedSupport(certificate) => certificate.residual.residual_bounds(),
             Self::SkewCylinderTouchingSupport(certificate) => {
-                certificate.residual_certificate().residual_bounds()
+                certificate.residual.residual_bounds()
             }
             Self::Nurbs(certificate) => certificate.residual_bounds(),
         }
@@ -309,18 +346,10 @@ impl IntersectionBranchCertificate {
             Self::PlaneCylinderRuling(certificate) => certificate.tolerance(),
             Self::CylinderCylinderRuling(certificate) => certificate.tolerance(),
             Self::SkewCylinderTwoSheet(certificate) => certificate.tolerance(),
-            Self::SkewCylinderWholeContact(certificate) => {
-                certificate.residual_certificate().tolerance()
-            }
-            Self::SkewCylinderOpenSpan(certificate) => {
-                certificate.residual_certificate().tolerance()
-            }
-            Self::SkewCylinderFoldedSupport(certificate) => {
-                certificate.residual_certificate().tolerance()
-            }
-            Self::SkewCylinderTouchingSupport(certificate) => {
-                certificate.residual_certificate().tolerance()
-            }
+            Self::SkewCylinderWholeContact(certificate) => certificate.residual.tolerance(),
+            Self::SkewCylinderOpenSpan(certificate) => certificate.residual.tolerance(),
+            Self::SkewCylinderFoldedSupport(certificate) => certificate.residual.tolerance(),
+            Self::SkewCylinderTouchingSupport(certificate) => certificate.residual.tolerance(),
             Self::Nurbs(certificate) => certificate.tolerance(),
         }
     }
@@ -413,17 +442,16 @@ impl IntersectionBranchCertificate {
     pub fn as_skew_cylinder_two_sheet(
         &self,
     ) -> Option<PairedSkewCylinderBranchResidualCertificate> {
+        self.as_skew_cylinder_two_sheet_ref().copied()
+    }
+
+    /// Borrow the two-sheet proof in place when it matches.
+    pub fn as_skew_cylinder_two_sheet_ref(
+        &self,
+    ) -> Option<&PairedSkewCylinderBranchResidualCertificate> {
         match self {
-            Self::SkewCylinderTwoSheet(certificate) => Some(**certificate),
-            Self::Analytic(_)
-            | Self::PlaneCylinderCircle(_)
-            | Self::PlaneCylinderRuling(_)
-            | Self::CylinderCylinderRuling(_)
-            | Self::SkewCylinderWholeContact(_)
-            | Self::SkewCylinderOpenSpan(_)
-            | Self::SkewCylinderFoldedSupport(_)
-            | Self::SkewCylinderTouchingSupport(_)
-            | Self::Nurbs(_) => None,
+            Self::SkewCylinderTwoSheet(certificate) => Some(certificate),
+            _ => None,
         }
     }
 
@@ -431,17 +459,16 @@ impl IntersectionBranchCertificate {
     pub fn as_skew_cylinder_whole_contact(
         &self,
     ) -> Option<SkewCylinderWholeContactBranchCertificate> {
+        self.as_skew_cylinder_whole_contact_ref().copied()
+    }
+
+    /// Borrow the whole-contact proof in place when it matches.
+    pub fn as_skew_cylinder_whole_contact_ref(
+        &self,
+    ) -> Option<&SkewCylinderWholeContactBranchCertificate> {
         match self {
-            Self::SkewCylinderWholeContact(certificate) => Some(**certificate),
-            Self::Analytic(_)
-            | Self::PlaneCylinderCircle(_)
-            | Self::PlaneCylinderRuling(_)
-            | Self::CylinderCylinderRuling(_)
-            | Self::SkewCylinderTwoSheet(_)
-            | Self::SkewCylinderOpenSpan(_)
-            | Self::SkewCylinderFoldedSupport(_)
-            | Self::SkewCylinderTouchingSupport(_)
-            | Self::Nurbs(_) => None,
+            Self::SkewCylinderWholeContact(certificate) => Some(certificate),
+            _ => None,
         }
     }
 
@@ -449,17 +476,16 @@ impl IntersectionBranchCertificate {
     pub fn as_skew_cylinder_open_span(
         &self,
     ) -> Option<PairedSkewCylinderBranchResidualCertificate> {
+        self.as_skew_cylinder_open_span_ref().copied()
+    }
+
+    /// Borrow the open-span residual proof in place when it matches.
+    pub fn as_skew_cylinder_open_span_ref(
+        &self,
+    ) -> Option<&PairedSkewCylinderBranchResidualCertificate> {
         match self {
-            Self::SkewCylinderOpenSpan(certificate) => Some(certificate.residual_certificate()),
-            Self::Analytic(_)
-            | Self::PlaneCylinderCircle(_)
-            | Self::PlaneCylinderRuling(_)
-            | Self::CylinderCylinderRuling(_)
-            | Self::SkewCylinderTwoSheet(_)
-            | Self::SkewCylinderWholeContact(_)
-            | Self::SkewCylinderFoldedSupport(_)
-            | Self::SkewCylinderTouchingSupport(_)
-            | Self::Nurbs(_) => None,
+            Self::SkewCylinderOpenSpan(certificate) => Some(certificate.residual_certificate_ref()),
+            _ => None,
         }
     }
 
@@ -467,17 +493,16 @@ impl IntersectionBranchCertificate {
     pub fn as_skew_cylinder_open_span_branch(
         &self,
     ) -> Option<SkewCylinderOpenSpanBranchCertificate> {
+        self.as_skew_cylinder_open_span_branch_ref().copied()
+    }
+
+    /// Borrow the bounded-span proof in place when it matches.
+    pub fn as_skew_cylinder_open_span_branch_ref(
+        &self,
+    ) -> Option<&SkewCylinderOpenSpanBranchCertificate> {
         match self {
-            Self::SkewCylinderOpenSpan(certificate) => Some(**certificate),
-            Self::Analytic(_)
-            | Self::PlaneCylinderCircle(_)
-            | Self::PlaneCylinderRuling(_)
-            | Self::CylinderCylinderRuling(_)
-            | Self::SkewCylinderTwoSheet(_)
-            | Self::SkewCylinderWholeContact(_)
-            | Self::SkewCylinderFoldedSupport(_)
-            | Self::SkewCylinderTouchingSupport(_)
-            | Self::Nurbs(_) => None,
+            Self::SkewCylinderOpenSpan(certificate) => Some(certificate),
+            _ => None,
         }
     }
 

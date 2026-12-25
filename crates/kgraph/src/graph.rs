@@ -1132,7 +1132,7 @@ fn validate_curve_references(
             }
         }
     }
-    if let Some(intersection) = descriptor.as_persistent_skew_cylinder_open_span().copied() {
+    if let Some(intersection) = descriptor.as_persistent_skew_cylinder_open_span() {
         validate_persistent_skew_cylinder_open_span_references(graph, intersection)?;
     }
     if let Some(intersection) = descriptor.as_verified_nurbs_intersection() {
@@ -1342,19 +1342,19 @@ fn validate_curve_references(
 
 fn validate_persistent_skew_cylinder_open_span_references(
     graph: &GeometryGraph,
-    intersection: VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    intersection: &VerifiedSkewCylinderOpenSpanCurveDescriptor,
 ) -> GeometryGraphResult<()> {
-    let certificate = intersection.certificate();
+    let certificate = intersection.certificate_ref();
     for ((source, pcurve), (trace, certified_pcurve)) in intersection
         .source_surfaces()
         .into_iter()
         .zip(intersection.pcurves())
         .zip(
             certificate
-                .residual_certificate()
-                .traces()
-                .into_iter()
-                .zip(certificate.pcurves()),
+                .residual_certificate_ref()
+                .traces_ref()
+                .iter()
+                .zip(certificate.pcurves_ref()),
         )
     {
         let source_geometry = GeometryRef::Surface(source);
@@ -1366,10 +1366,7 @@ fn validate_persistent_skew_cylinder_open_span_references(
             .curve2d(pcurve)
             .ok_or_else(|| stale(pcurve_geometry))?;
         if actual_source.as_cylinder().copied() != Some(trace.surface())
-            || actual_pcurve
-                .as_persistent_skew_cylinder_open_span()
-                .copied()
-                != Some(certified_pcurve)
+            || actual_pcurve.as_persistent_skew_cylinder_open_span() != Some(certified_pcurve)
         {
             return Err(invalid_intersection_descriptor(
                 "persistent skew-cylinder source or pcurve does not match its ordered composite proof",
@@ -1737,10 +1734,10 @@ fn validate_curve(descriptor: &CurveDescriptor) -> GeometryGraphResult<()> {
                 && v.certificate().carrier_range().width() > 0.0
         }
         CurveDescriptor::PersistentSkewCylinderOpenSpan(v) => {
-            let certificate = v.certificate();
+            let certificate = v.certificate_ref();
             certificate.logical_range() == kgeom::param::ParamRange::new(0.0, 1.0)
-                && certificate.carrier().param_range() == certificate.logical_range()
-                && certificate.carrier().periodicity().is_none()
+                && certificate.carrier_ref().param_range() == certificate.logical_range()
+                && certificate.carrier_ref().periodicity().is_none()
                 && certificate.endpoint_points().into_iter().all(finite3)
                 && certificate
                     .residual_bounds()

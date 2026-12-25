@@ -353,12 +353,12 @@ pub struct SkewCylinderBranchCarrier {
 
 impl SkewCylinderBranchCarrier {
     /// Ordered sheet represented by this carrier.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.algebra.sheet
     }
 
     /// Canonical source cylinders used by the procedural definition.
-    pub const fn cylinders(self) -> [Cylinder; 2] {
+    pub const fn cylinders(&self) -> [Cylinder; 2] {
         self.algebra.cylinders
     }
 }
@@ -396,12 +396,12 @@ pub struct SkewCylinderBranchPcurve {
 
 impl SkewCylinderBranchPcurve {
     /// Canonical source operand (`0` or `1`) whose chart this pcurve uses.
-    pub const fn operand(self) -> usize {
+    pub const fn operand(&self) -> usize {
         self.operand as usize
     }
 
     /// Ordered sheet represented by this pcurve.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.algebra.sheet
     }
 }
@@ -459,17 +459,17 @@ pub struct SkewCylinderBranchTrace {
 
 impl SkewCylinderBranchTrace {
     /// Source cylinder represented by this trace.
-    pub const fn surface(self) -> Cylinder {
+    pub const fn surface(&self) -> Cylinder {
         self.surface
     }
 
     /// Certified parameter-space curve.
-    pub const fn pcurve(self) -> SkewCylinderBranchPcurve {
+    pub const fn pcurve(&self) -> SkewCylinderBranchPcurve {
         self.pcurve
     }
 
     /// Identity carrier-to-pcurve parameter map.
-    pub const fn parameter_map(self) -> AffineParamMap1d {
+    pub const fn parameter_map(&self) -> AffineParamMap1d {
         self.parameter_map
     }
 }
@@ -534,41 +534,46 @@ pub struct PairedSkewCylinderBranchResidualCertificate {
 
 impl PairedSkewCylinderBranchResidualCertificate {
     /// Verified procedural carrier.
-    pub const fn carrier(self) -> SkewCylinderBranchCarrier {
+    pub const fn carrier(&self) -> SkewCylinderBranchCarrier {
         self.carrier
     }
 
     /// Complete canonical longitude cycle covered by the proof.
-    pub const fn carrier_range(self) -> ParamRange {
+    pub const fn carrier_range(&self) -> ParamRange {
         self.carrier_range
     }
 
     /// Verified cylinder traces in current source order.
-    pub const fn traces(self) -> [SkewCylinderBranchTrace; 2] {
+    pub const fn traces(&self) -> [SkewCylinderBranchTrace; 2] {
         self.traces
     }
 
+    /// [`Self::traces`] without copying the certificates.
+    pub const fn traces_ref(&self) -> &[SkewCylinderBranchTrace; 2] {
+        &self.traces
+    }
+
     /// Identity carrier-to-pcurve parameter maps in current source order.
-    pub const fn parameter_maps(self) -> [AffineParamMap1d; 2] {
+    pub const fn parameter_maps(&self) -> [AffineParamMap1d; 2] {
         [self.traces[0].parameter_map, self.traces[1].parameter_map]
     }
 
     /// Conservative whole-range model-space residual bounds.
-    pub const fn residual_bounds(self) -> [f64; 2] {
+    pub const fn residual_bounds(&self) -> [f64; 2] {
         self.residual_bounds
     }
 
     /// Requested model-space certification tolerance.
-    pub const fn tolerance(self) -> f64 {
+    pub const fn tolerance(&self) -> f64 {
         self.tolerance
     }
 
     /// Ordered quadratic sheet represented by the certificate.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.sheet
     }
 
-    pub(super) const fn chart_windows(self) -> [ParamRange; 2] {
+    pub(super) const fn chart_windows(&self) -> [ParamRange; 2] {
         self.chart_windows
     }
 

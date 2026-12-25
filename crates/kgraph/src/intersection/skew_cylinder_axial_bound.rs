@@ -802,12 +802,12 @@ impl SkewCylinderDiscriminantContactTopologyCertificate {
 
 impl SkewCylinderStrictPositiveTwoSheetAdmissionCertificate {
     /// Exact cylinders in the admitted ruling formula order.
-    pub const fn formula_cylinders(self) -> [Cylinder; 2] {
+    pub const fn formula_cylinders(&self) -> [Cylinder; 2] {
         self.formula_cylinders
     }
 
     /// Existing logical work represented by this one parameterization.
-    pub const fn work(self) -> u64 {
+    pub const fn work(&self) -> u64 {
         SKEW_CYLINDER_AXIAL_BOUND_EXACT_WORK
     }
 }

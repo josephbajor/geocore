@@ -22,24 +22,24 @@ pub(super) fn prepare(
     base_branch: usize,
 ) -> Result<Option<Vec<SectionThroughContact>>> {
     let mut prepared = Vec::with_capacity(contacts.len());
-    for contact in contacts.iter().copied() {
-        let family = contact.certificate().family();
-        let member_membership = contact.certificate().member_membership();
+    for contact in contacts {
+        let family = contact.certificate_ref().family_ref();
+        let member_membership = contact.certificate_ref().member_membership();
         let mut matching_branches = edges.iter().enumerate().filter(|(_, edge)| {
-            if let Some(membership) = member_membership {
+            if let Some(membership) = &member_membership {
                 edge.certificate
-                    .as_skew_cylinder_open_span_branch()
-                    .and_then(|certificate| certificate.finite_window_family_membership())
+                    .as_skew_cylinder_open_span_branch_ref()
+                    .and_then(|certificate| certificate.finite_window_family_membership_ref())
                     == Some(membership)
             } else {
                 family.sheet_occupancy(contact.sheet())
                     == kgraph::PersistentSkewCylinderFiniteWindowSheetOccupancy::Whole
                     && edge
                         .certificate
-                        .as_skew_cylinder_whole_contact()
+                        .as_skew_cylinder_whole_contact_ref()
                         .is_some_and(|certificate| {
-                            certificate.finite_window_family() == family
-                                && certificate.residual_certificate().sheet() == contact.sheet()
+                            certificate.finite_window_family_ref() == family
+                                && certificate.residual_certificate_ref().sheet() == contact.sheet()
                         })
             }
         });
@@ -143,7 +143,7 @@ pub(super) fn prepare(
         prepared.push(SectionThroughContact {
             faces: facades.clone(),
             branch: base_branch + edge_ordinal,
-            source: contact,
+            source: *contact,
             roots: public_roots,
         });
     }

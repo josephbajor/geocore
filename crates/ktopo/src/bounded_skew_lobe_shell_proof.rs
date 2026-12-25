@@ -41,9 +41,8 @@ use kgraph::{
     PersistentSkewCylinderFiniteWindowFamilyCertificate,
     PersistentSkewCylinderFiniteWindowRootEventKind,
     PersistentSkewCylinderFiniteWindowSheetOccupancy, PersistentSkewCylinderOpenSpanOrientation,
-    PersistentSkewCylinderSpanRangeOrder, PersistentSkewCylinderSpanRelationshipCertificate,
-    PersistentSkewCylinderSpanRelationshipRequest, SkewCylinderSheet,
-    VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    PersistentSkewCylinderSpanRangeOrder, PersistentSkewCylinderSpanRelationshipRequest,
+    SkewCylinderSheet, VerifiedSkewCylinderOpenSpanCurveDescriptor,
     certify_persistent_skew_cylinder_span_relationship,
 };
 
@@ -74,17 +73,17 @@ pub(crate) fn bounded_skew_lobe_shell_proof_budget() -> BudgetPlan {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct PersistentBoundary {
+struct PersistentBoundary<'store> {
     edge: EdgeId,
-    descriptor: VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    descriptor: &'store VerifiedSkewCylinderOpenSpanCurveDescriptor,
 }
 
 #[derive(Debug)]
-struct LobeTopology {
+struct LobeTopology<'store> {
     cylinders: [FaceId; 2],
     caps: [Cap; 2],
     cylinder_loops: [LoopId; 2],
-    persistent: [PersistentBoundary; 2],
+    persistent: [PersistentBoundary<'store>; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,10 +93,14 @@ struct TaggedVertex {
     bound: f64,
 }
 
+/// The directed chart integrals of both ordered spans on both sources, the
+/// only part of the relationship certificate the theorem reads later.
+type SpanChartIntegrals = [[PersistentSkewCylinderDirectedChartIntegralCertificate; 2]; 2];
+
 #[derive(Debug, Clone, Copy)]
-struct CompleteFamily {
-    ordered: [PersistentBoundary; 2],
-    relationship: PersistentSkewCylinderSpanRelationshipCertificate,
+struct CompleteFamily<'store> {
+    ordered: [PersistentBoundary<'store>; 2],
+    integrals: SpanChartIntegrals,
     source_faces: [FaceId; 2],
     cap_slab: CapSlab,
 }
@@ -124,11 +127,11 @@ struct CornerPlaneFace {
 }
 
 #[derive(Debug)]
-struct CornerContactTopology {
+struct CornerContactTopology<'store> {
     cylinders: [CornerCylinderFace; 3],
     planes: [CornerPlaneFace; 5],
-    persistent: [PersistentBoundary; 2],
-    relationship: PersistentSkewCylinderSpanRelationshipCertificate,
+    persistent: [PersistentBoundary<'store>; 2],
+    integrals: SpanChartIntegrals,
     host_sign: i8,
 }
 
@@ -136,8 +139,8 @@ struct CornerContactTopology {
 ///
 /// The lobe has four faces and the corner contact seven or eight, neither
 /// has wire edges or an isolated vertex, and each owns exactly two edges on
-/// persistent skew-Cylinder spans. The proof bodies keep several family
-/// certificates in their frames (hundreds of kilobytes unoptimized), so the
+/// persistent skew-Cylinder spans. The proof bodies still need close
+/// to a hundred kilobytes of frames unoptimized, so the
 /// entry points test this first: a shell that cannot use the theorem must
 /// not pay for that stack. A failed lookup answers `false`, leaving every
 /// inconsistent store to the proof bodies exactly as before.
@@ -207,7 +210,7 @@ fn bounded_skew_lobe_shell_proof(
     let Some(family) = resolve_complete_family(store, &topology)? else {
         return Ok(Some(indeterminate()));
     };
-    let Some(orientations) = cylinder_loop_orientations(store, &topology, family)? else {
+    let Some(orientations) = cylinder_loop_orientations(store, &topology, &family)? else {
         return Ok(Some(indeterminate()));
     };
     let locally_coherent = topology.caps.iter().all(|cap| cap.local_orientation_valid)
@@ -264,7 +267,7 @@ fn bounded_skew_cylinder_loop_proof(
     let Some(family) = resolve_complete_family(store, &topology)? else {
         return Ok(None);
     };
-    let Some(orientations) = cylinder_loop_orientations(store, &topology, family)? else {
+    let Some(orientations) = cylinder_loop_orientations(store, &topology, &family)? else {
         return Ok(None);
     };
     let Some(index) = family
@@ -465,7 +468,7 @@ fn corner_loop_axial_range(
 fn recognize_corner_contact_topology(
     store: &Store,
     shell_id: ShellId,
-) -> Result<Option<Box<CornerContactTopology>>> {
+) -> Result<Option<Box<CornerContactTopology<'_>>>> {
     let shell = store.get(shell_id)?;
     if !matches!(shell.faces.len(), 7 | 8) || !shell.edges.is_empty() || shell.vertex.is_some() {
         return Ok(None);
@@ -573,11 +576,7 @@ fn recognize_corner_contact_topology(
         if first == second {
             return Ok(None);
         }
-        if let Some(descriptor) = store
-            .get(curve_id)?
-            .as_persistent_skew_cylinder_open_span()
-            .copied()
-        {
+        if let Some(descriptor) = store.get(curve_id)?.as_persistent_skew_cylinder_open_span() {
             if edge.tolerance.is_none() {
                 return Ok(None);
             }
@@ -597,14 +596,14 @@ fn recognize_corner_contact_topology(
     let memberships = persistent.map(|boundary| {
         boundary
             .descriptor
-            .certificate()
-            .finite_window_family_membership()
+            .certificate_ref()
+            .finite_window_family_membership_ref()
     });
     let [Some(first_membership), Some(second_membership)] = memberships else {
         return Ok(None);
     };
-    let family = first_membership.family();
-    if second_membership.family() != family
+    let family = first_membership.family_ref();
+    if second_membership.family_ref() != family
         || family.member_count() != 2
         || first_membership.ordinal() == second_membership.ordinal()
     {
@@ -616,8 +615,8 @@ fn recognize_corner_contact_topology(
     let ordered_memberships = persistent.map(|boundary| {
         boundary
             .descriptor
-            .certificate()
-            .finite_window_family_membership()
+            .certificate_ref()
+            .finite_window_family_membership_ref()
             .expect("checked above")
     });
     let sheet = ordered_memberships[0].member().sheet();
@@ -649,7 +648,10 @@ fn recognize_corner_contact_topology(
         match event.kind() {
             PersistentSkewCylinderFiniteWindowRootEventKind::Boundary => boundary_events += 1,
             PersistentSkewCylinderFiniteWindowRootEventKind::Isolated => {
-                let Some(point) = family.isolated_point_certificate(sheet, ordinal) else {
+                let Some(point) = family
+                    .isolated_point_certificate(sheet, ordinal)
+                    .map(|isolated| isolated.point())
+                else {
                     return Ok(None);
                 };
                 isolated_events.push(point);
@@ -663,14 +665,14 @@ fn recognize_corner_contact_topology(
     {
         return Ok(None);
     }
-    let relationship = match certify_persistent_skew_cylinder_span_relationship(
-        persistent[0].descriptor,
-        persistent[1].descriptor,
+    let integrals = match certify_persistent_skew_cylinder_span_relationship(
+        *persistent[0].descriptor,
+        *persistent[1].descriptor,
         PersistentSkewCylinderSpanRelationshipRequest::DisjointRange {
             order: PersistentSkewCylinderSpanRangeOrder::FirstBeforeSecond,
         },
     ) {
-        Ok(relationship) => relationship,
+        Ok(relationship) => relationship.span_directed_chart_integrals(),
         Err(_) => return Ok(None),
     };
     let source_cylinders = family.source_cylinders();
@@ -814,8 +816,7 @@ fn recognize_corner_contact_topology(
     }
     let tolerance = family.tolerance().max(LINEAR_RESOLUTION);
     let mut matched_contacts = Vec::with_capacity(2);
-    for isolated in isolated_events {
-        let point = isolated.point();
+    for point in isolated_events {
         let matching = contacts
             .iter()
             .copied()
@@ -841,7 +842,7 @@ fn recognize_corner_contact_topology(
         cylinders: cylinders.try_into().expect("length checked"),
         planes: planes.try_into().expect("length checked"),
         persistent,
-        relationship,
+        integrals,
         host_sign,
     })))
 }
@@ -1086,7 +1087,7 @@ fn corner_cylinder_loop_orientation(
     {
         return Ok(Some(orientation));
     }
-    let integrals = topology.relationship.span_directed_chart_integrals();
+    let integrals = topology.integrals;
     let mut stored = Interval::point(0.0);
     let mut source = Interval::point(0.0);
     let loop_ = store.get(loop_id)?;
@@ -1377,7 +1378,7 @@ fn corner_axial_boundary_orientation(
 ///
 /// `None` is not a negative geometric result. It means either that this
 /// theorem is inapplicable or that one of its proof obligations is absent.
-fn recognize_lobe_topology(store: &Store, shell_id: ShellId) -> Result<Option<LobeTopology>> {
+fn recognize_lobe_topology(store: &Store, shell_id: ShellId) -> Result<Option<LobeTopology<'_>>> {
     let shell = store.get(shell_id)?;
     if shell.faces.len() != 4 || !shell.edges.is_empty() || shell.vertex.is_some() {
         return Ok(None);
@@ -1628,11 +1629,11 @@ fn same_unordered_face_pair(first: (FaceId, FaceId), second: (FaceId, FaceId)) -
     first == second || (first.0 == second.1 && first.1 == second.0)
 }
 
-fn persistent_boundaries(
-    store: &Store,
+fn persistent_boundaries<'store>(
+    store: &'store Store,
     edges: [EdgeId; 6],
     cylinder_faces: [FaceId; 2],
-) -> Result<Option<[PersistentBoundary; 2]>> {
+) -> Result<Option<[PersistentBoundary<'store>; 2]>> {
     let cylinder_surfaces = cylinder_faces.map(|face| store.get(face).map(|face| face.surface));
     let [first_surface, second_surface] = cylinder_surfaces;
     let (Ok(first_surface), Ok(second_surface)) = (first_surface, second_surface) else {
@@ -1642,11 +1643,7 @@ fn persistent_boundaries(
     for edge_id in edges {
         let edge = store.get(edge_id)?;
         let Some(curve_id) = edge.curve else { continue };
-        let Some(descriptor) = store
-            .get(curve_id)?
-            .as_persistent_skew_cylinder_open_span()
-            .copied()
-        else {
+        let Some(descriptor) = store.get(curve_id)?.as_persistent_skew_cylinder_open_span() else {
             continue;
         };
         let mut adjacent = Vec::with_capacity(2);
@@ -1708,21 +1705,21 @@ fn prepare_cap_digons(
     Ok(caps.try_into().ok())
 }
 
-fn resolve_complete_family(
+fn resolve_complete_family<'store>(
     store: &Store,
-    topology: &LobeTopology,
-) -> Result<Option<CompleteFamily>> {
+    topology: &LobeTopology<'store>,
+) -> Result<Option<CompleteFamily<'store>>> {
     let memberships = topology.persistent.map(|boundary| {
         boundary
             .descriptor
-            .certificate()
-            .finite_window_family_membership()
+            .certificate_ref()
+            .finite_window_family_membership_ref()
     });
     let [Some(first_membership), Some(second_membership)] = memberships else {
         return Ok(None);
     };
-    let family = first_membership.family();
-    if second_membership.family() != family
+    let family = first_membership.family_ref();
+    if second_membership.family_ref() != family
         || first_membership.ordinal() == second_membership.ordinal()
         || [SkewCylinderSheet::Lower, SkewCylinderSheet::Upper]
             .into_iter()
@@ -1759,8 +1756,8 @@ fn resolve_complete_family(
         return Ok(None);
     }
     let Ok(relationship) = certify_persistent_skew_cylinder_span_relationship(
-        earlier.descriptor,
-        later.descriptor,
+        *earlier.descriptor,
+        *later.descriptor,
         PersistentSkewCylinderSpanRelationshipRequest::DisjointRange {
             order: PersistentSkewCylinderSpanRangeOrder::FirstBeforeSecond,
         },
@@ -1805,7 +1802,7 @@ fn resolve_complete_family(
     }
     Ok(Some(CompleteFamily {
         ordered: [earlier, later],
-        relationship,
+        integrals: relationship.span_directed_chart_integrals(),
         source_faces,
         cap_slab,
     }))
@@ -1814,9 +1811,9 @@ fn resolve_complete_family(
 fn cylinder_loop_orientations(
     store: &Store,
     topology: &LobeTopology,
-    family: CompleteFamily,
+    family: &CompleteFamily,
 ) -> Result<Option<[PredicateOrientation; 2]>> {
-    let integrals = family.relationship.span_directed_chart_integrals();
+    let integrals = family.integrals;
     let mut output = Vec::with_capacity(2);
     for (source_slot, face_id) in family.source_faces.into_iter().enumerate() {
         let loop_id = loop_for_face(topology, face_id)?;
@@ -1828,13 +1825,13 @@ fn cylinder_loop_orientations(
             return Ok(None);
         }
         if source_slot == family.cap_slab.source_slot {
-            let Some(orientation) = slab_cylinder_loop_orientation(store, loop_id, &family)? else {
+            let Some(orientation) = slab_cylinder_loop_orientation(store, loop_id, family)? else {
                 return Ok(None);
             };
             output.push(orientation);
             continue;
         }
-        let Some(radial_orientation) = radial_cylinder_loop_orientation(store, loop_id, &family)?
+        let Some(radial_orientation) = radial_cylinder_loop_orientation(store, loop_id, family)?
         else {
             return Ok(None);
         };
@@ -2084,7 +2081,7 @@ fn persistent_fin_integrals(
     store: &Store,
     fin_id: FinId,
     source_slot: usize,
-    descriptor: VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    descriptor: &VerifiedSkewCylinderOpenSpanCurveDescriptor,
     integral: PersistentSkewCylinderDirectedChartIntegralCertificate,
 ) -> Result<Option<[Interval; 2]>> {
     let fin = store.get(fin_id)?;
@@ -2296,7 +2293,7 @@ fn selected_members_are_adjacent(
 fn source_face_order(
     store: &Store,
     topology: &LobeTopology,
-    descriptor: VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    descriptor: &VerifiedSkewCylinderOpenSpanCurveDescriptor,
 ) -> Result<Option<[FaceId; 2]>> {
     let sources = descriptor.source_surfaces();
     let mut output = [topology.cylinders[0]; 2];
@@ -2322,7 +2319,7 @@ fn source_face_order(
 
 fn descriptor_matches_source_faces(
     store: &Store,
-    descriptor: VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    descriptor: &VerifiedSkewCylinderOpenSpanCurveDescriptor,
     source_faces: [FaceId; 2],
 ) -> Result<bool> {
     let expected = [
@@ -2346,7 +2343,7 @@ fn loop_for_face(topology: &LobeTopology, face: FaceId) -> Result<LoopId> {
 fn certify_cap_slab(
     store: &Store,
     topology: &LobeTopology,
-    family: PersistentSkewCylinderFiniteWindowFamilyCertificate,
+    family: &PersistentSkewCylinderFiniteWindowFamilyCertificate,
     ordered: [PersistentBoundary; 2],
     source_faces: [FaceId; 2],
 ) -> Result<Option<CapSlab>> {
@@ -2449,8 +2446,8 @@ fn tagged_persistent_vertices(
         let [Some(first), Some(second)] = edge.vertices else {
             return Ok(None);
         };
-        let certificate = boundary.descriptor.certificate();
-        let Some(membership) = certificate.finite_window_family_membership() else {
+        let certificate = boundary.descriptor.certificate_ref();
+        let Some(membership) = certificate.finite_window_family_membership_ref() else {
             return Ok(None);
         };
         let mut endpoints = membership.member().endpoints();

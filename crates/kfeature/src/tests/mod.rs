@@ -20,6 +20,7 @@ mod sketch;
 mod sketch_diagnosis;
 mod sketch_failures;
 mod sketcher;
+mod stack_budget;
 mod sweeps;
 mod turned;
 

@@ -11,7 +11,7 @@ use kgraph::PersistentSkewCylinderFiniteWindowFamilyCertificate;
 pub(super) fn complete_family_window_witness(
     store: &Store,
     topology: &LobeTopology,
-    family: PersistentSkewCylinderFiniteWindowFamilyCertificate,
+    family: &PersistentSkewCylinderFiniteWindowFamilyCertificate,
     source_faces: [FaceId; 2],
     cap_slab: CapSlab,
     retained_ordinals: [usize; 2],

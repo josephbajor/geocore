@@ -224,7 +224,7 @@ fn assemble_scaffold(
     ];
     let input = AnalyticShellInput::new(
         first.vertices().to_vec(),
-        vec![first.edge(), second.edge()],
+        vec![first.edge().clone(), second.edge().clone()],
         faces,
     );
     let mut transaction = store.transaction().unwrap();

@@ -29,7 +29,7 @@ pub(super) fn integrate_lobe_cylinder_loop(
     loop_id: LoopId,
     cylinder: Cylinder,
     anchor: Point3,
-    witness: BoundedSkewLobePropertyWitness,
+    witness: BoundedSkewLobePropertyWitness<'_>,
     source_slot: usize,
 ) -> core::result::Result<SpanIntegral, BodyPropertiesRefusal> {
     let loop_ = store
@@ -75,10 +75,10 @@ pub(super) fn integrate_lobe_cylinder_loop(
                 integrate_persistent_span(
                     cylinder,
                     anchor,
-                    descriptor.certificate(),
+                    descriptor.certificate_ref(),
                     source_slot,
                     chart_offset,
-                    traversal_sign(fin.sense, descriptor.certificate().orientation()),
+                    traversal_sign(fin.sense, descriptor.certificate_ref().orientation()),
                 )
                 .ok_or_else(|| gap(face_id))?
             }
@@ -122,7 +122,7 @@ fn validate_persistent_use(
     store: &Store,
     face_id: FaceId,
     source_slot: usize,
-    descriptor: VerifiedSkewCylinderOpenSpanCurveDescriptor,
+    descriptor: &VerifiedSkewCylinderOpenSpanCurveDescriptor,
     pcurve: &kgraph::PersistentSkewCylinderOpenSpanPcurve,
     edge: &crate::entity::Edge,
     use_: crate::entity::FinPcurve,
@@ -133,16 +133,15 @@ fn validate_persistent_use(
     let spatial = edge
         .curve
         .and_then(|curve| store.get(curve).ok())
-        .and_then(|curve| curve.as_persistent_skew_cylinder_open_span())
-        .copied();
+        .and_then(|curve| curve.as_persistent_skew_cylinder_open_span());
     if spatial != Some(descriptor)
         || edge.bounds != Some((0.0, 1.0))
         || descriptor.source_surfaces()[source_slot] != face.surface
         || descriptor.pcurves()[source_slot] != use_.curve()
-        || descriptor.certificate().pcurves()[source_slot] != *pcurve
+        || descriptor.certificate_ref().pcurves_ref()[source_slot] != *pcurve
         || descriptor
-            .certificate()
-            .finite_window_family_membership()
+            .certificate_ref()
+            .finite_window_family_membership_ref()
             .is_none()
         || use_.edge_to_pcurve() != ParamMap1d::identity()
         || use_.closure_winding().is_some()
@@ -167,14 +166,14 @@ fn traversal_sign(sense: Sense, orientation: PersistentSkewCylinderOpenSpanOrien
 fn integrate_persistent_span(
     cylinder: Cylinder,
     anchor: Point3,
-    certificate: PersistentSkewCylinderOpenSpanCertificate,
+    certificate: &PersistentSkewCylinderOpenSpanCertificate,
     source_slot: usize,
     chart_offset: Point2,
     sign: f64,
 ) -> Option<SpanIntegral> {
-    let residual = certificate.residual_certificate();
+    let residual = certificate.residual_certificate_ref();
     let guarded = residual.carrier_range();
-    let corridors = certificate.root_corridors();
+    let corridors = certificate.root_corridors_ref();
     let lower_width = Interval::point(guarded.lo) - corridors[0].root_parameter();
     let upper_width = corridors[1].root_parameter() - Interval::point(guarded.hi);
     if lower_width.lo() <= 0.0 || upper_width.lo() <= 0.0 {

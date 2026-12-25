@@ -1466,7 +1466,7 @@ fn finite_window_through_contacts_are_branch_attached_without_raw_points() {
         Point3::new(1.0, 0.0, -2.0),
         Point3::new(1.0, 0.0, 2.0),
     ];
-    for contact in contacts.iter().copied() {
+    for contact in contacts {
         assert_eq!(contact.certificate().family(), family);
         assert_eq!(contact.root_count(), 1);
         let root = contact.root(0).unwrap();
@@ -1539,7 +1539,7 @@ fn clipped_through_contacts_bind_unique_open_members_without_raw_points() {
         assert_eq!(contacts.len(), 2);
         let mut memberships = Vec::new();
         let mut points = Vec::new();
-        for contact in contacts.iter().copied() {
+        for contact in contacts {
             let membership = contact
                 .certificate()
                 .member_membership()

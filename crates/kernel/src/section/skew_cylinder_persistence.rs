@@ -68,26 +68,28 @@ pub(crate) struct SectionSkewCylinderPersistenceInput {
 
 impl SectionSkewCylinderPersistenceInput {
     /// Guarded paired residual certificate in graph source order.
-    pub(crate) const fn residual_certificate(self) -> PairedSkewCylinderBranchResidualCertificate {
-        self.residual
+    pub(crate) const fn residual_certificate(
+        &self,
+    ) -> &PairedSkewCylinderBranchResidualCertificate {
+        &self.residual
     }
 
     /// Raw root corridors in graph canonical `[lower, upper]` order.
     pub(crate) const fn root_corridors(
-        self,
-    ) -> [SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
-        self.root_corridors
+        &self,
+    ) -> &[SkewCylinderBranchPcurveRootCorridorCertificate; 2] {
+        &self.root_corridors
     }
 
     /// Complete finite-window family and immutable represented ordinal.
     pub(crate) const fn family_membership(
-        self,
-    ) -> PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate {
-        self.family_membership
+        &self,
+    ) -> &PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate {
+        &self.family_membership
     }
 
     /// Whether Section traversal reverses graph canonical longitude.
-    pub(crate) const fn reversed(self) -> bool {
+    pub(crate) const fn reversed(&self) -> bool {
         self.reversed
     }
 
@@ -95,12 +97,12 @@ impl SectionSkewCylinderPersistenceInput {
     ///
     /// Each root retains its topology endpoint, topology-owned point, and
     /// Section-oriented canonical-longitude enclosure.
-    pub(crate) const fn physical_roots(self) -> [SectionBoundedProceduralPhysicalRoot; 2] {
+    pub(crate) const fn physical_roots(&self) -> [SectionBoundedProceduralPhysicalRoot; 2] {
         self.physical_roots
     }
 
     /// Topology-owned endpoint points in graph canonical `[lower, upper]` order.
-    pub(crate) const fn physical_endpoint_points(self) -> [Point3; 2] {
+    pub(crate) const fn physical_endpoint_points(&self) -> [Point3; 2] {
         [
             self.physical_roots[0].point(),
             self.physical_roots[1].point(),
@@ -108,7 +110,7 @@ impl SectionSkewCylinderPersistenceInput {
     }
 
     /// Exact source-window tags in graph canonical `[lower, upper]` order.
-    pub(crate) const fn endpoint_slabs(self) -> [SectionSkewCylinderEndpointSlab; 2] {
+    pub(crate) const fn endpoint_slabs(&self) -> [SectionSkewCylinderEndpointSlab; 2] {
         self.endpoint_slabs
     }
 }
@@ -130,16 +132,16 @@ pub(crate) fn bounded_skew_persistence_input(
     store: &Store,
     branch: &SectionBranch,
     fragment: &SectionCurveFragment,
-) -> Option<SectionSkewCylinderPersistenceInput> {
+) -> Option<Box<SectionSkewCylinderPersistenceInput>> {
     let SectionCurveFragmentSpan::BoundedProcedural { endpoints } = fragment.span() else {
         return None;
     };
     let ends: &[SectionBoundedProceduralFragmentEnd; 2] = endpoints.as_ref();
     let embedding = branch.embedding_certificate()?;
     let source = embedding.source_certificate();
-    let residual = source.residual_certificate();
-    let root_corridors = source.root_corridors();
-    let family_membership = source.finite_window_family_membership()?;
+    let residual = source.residual_certificate_ref();
+    let root_corridors = source.root_corridors_ref();
+    let family_membership = source.finite_window_family_membership_ref()?;
     let range = branch.range();
     let reversed = embedding.reversed();
 
@@ -207,7 +209,7 @@ pub(crate) fn bounded_skew_persistence_input(
             reversed,
             section_end,
             end,
-            root_corridors[graph_end],
+            &root_corridors[graph_end],
         ) {
             return None;
         }
@@ -245,20 +247,20 @@ pub(crate) fn bounded_skew_persistence_input(
     ) {
         return None;
     }
-    Some(SectionSkewCylinderPersistenceInput {
-        residual,
-        root_corridors,
-        family_membership,
+    Some(Box::new(SectionSkewCylinderPersistenceInput {
+        residual: *residual,
+        root_corridors: *root_corridors,
+        family_membership: *family_membership,
         reversed,
         physical_roots,
         endpoint_slabs,
-    })
+    }))
 }
 
 fn valid_family_member(
-    membership: PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    root_corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    membership: &PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
     range: kgeom::param::ParamRange,
     graph_ends: [&SectionBoundedProceduralFragmentEnd; 2],
 ) -> bool {
@@ -268,7 +270,8 @@ fn valid_family_member(
         || member.root_parameter_enclosures()
             != root_corridors.map(|corridor| corridor.root_parameter())
         || member.tolerance().to_bits() != residual.tolerance().to_bits()
-        || membership.family().source_cylinders() != residual.traces().map(|trace| trace.surface())
+        || membership.family_ref().source_cylinders()
+            != residual.traces().map(|trace| trace.surface())
     {
         return false;
     }
@@ -317,12 +320,12 @@ fn valid_family_member(
 }
 
 fn valid_raw_corridors(
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
 ) -> bool {
     let range = residual.carrier_range();
     let expected_operands = residual.traces().map(|trace| trace.pcurve().operand());
-    for (graph_end, corridor) in corridors.into_iter().enumerate() {
+    for (graph_end, corridor) in corridors.iter().enumerate() {
         let expected_end = if graph_end == 0 {
             SkewCylinderBranchGuardedEnd::Lower
         } else {
@@ -375,7 +378,7 @@ fn valid_section_end(
     reversed: bool,
     section_end: usize,
     end: &SectionBoundedProceduralFragmentEnd,
-    graph_corridor: SkewCylinderBranchPcurveRootCorridorCertificate,
+    graph_corridor: &SkewCylinderBranchPcurveRootCorridorCertificate,
 ) -> bool {
     let physical = end.physical_root();
     let section_enclosure = physical.carrier_parameter();

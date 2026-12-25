@@ -27,6 +27,15 @@ pub(crate) enum PersistentSkewPcurvePrecheck {
     Indeterminate,
 }
 
+/// The live descriptor of a persistent span and the source slot of a surface.
+type EdgeContext<'store> = Result<
+    (
+        &'store kgraph::VerifiedSkewCylinderOpenSpanCurveDescriptor,
+        usize,
+    ),
+    PersistentSkewIncidence,
+>;
+
 /// Reject malformed persistent metadata before generic evaluators see it.
 pub(crate) fn precheck_pcurve(
     store: &Store,
@@ -59,20 +68,20 @@ pub(crate) fn certify_pcurve(
             Err(result) => return result,
         };
     residual_result(
-        descriptor.certificate().residual_bounds()[source_slot],
+        descriptor.certificate_ref().residual_bounds()[source_slot],
         tolerance,
     )
 }
 
-fn pcurve_context(
-    store: &Store,
+fn pcurve_context<'store>(
+    store: &'store Store,
     edge: &Edge,
     surface: SurfaceId,
     pcurve_use: FinPcurve,
     tolerance: f64,
-) -> Result<(kgraph::VerifiedSkewCylinderOpenSpanCurveDescriptor, usize), PersistentSkewIncidence> {
+) -> EdgeContext<'store> {
     let (descriptor, source_slot) = certify_edge_context(store, edge, surface, tolerance)?;
-    let certificate = descriptor.certificate();
+    let certificate = descriptor.certificate_ref();
 
     if descriptor.pcurves()[source_slot] != pcurve_use.curve() {
         return Err(PersistentSkewIncidence::Indeterminate);
@@ -84,7 +93,7 @@ fn pcurve_context(
     else {
         return Err(PersistentSkewIncidence::Indeterminate);
     };
-    if *live_pcurve != certificate.pcurves()[source_slot]
+    if *live_pcurve != certificate.pcurves_ref()[source_slot]
         || !is_logical_range(Some((pcurve_use.range().lo, pcurve_use.range().hi)))
         || !is_identity(pcurve_use.edge_to_pcurve())
         || pcurve_use.endpoint_kinds() != [PcurveEndpointKind::Regular; 2]
@@ -110,27 +119,27 @@ pub(crate) fn certify_edge(
         Err(result) => return result,
     };
     residual_result(
-        descriptor.certificate().residual_bounds()[source_slot],
+        descriptor.certificate_ref().residual_bounds()[source_slot],
         tolerance,
     )
 }
 
-fn certify_edge_context(
-    store: &Store,
+fn certify_edge_context<'store>(
+    store: &'store Store,
     edge: &Edge,
     surface: SurfaceId,
     tolerance: f64,
-) -> Result<(kgraph::VerifiedSkewCylinderOpenSpanCurveDescriptor, usize), PersistentSkewIncidence> {
+) -> EdgeContext<'store> {
     let Some(curve) = edge.curve() else {
         return Err(PersistentSkewIncidence::NotApplicable);
     };
     let Ok(curve) = store.curve(curve) else {
         return Err(PersistentSkewIncidence::Indeterminate);
     };
-    let Some(descriptor) = curve.as_persistent_skew_cylinder_open_span().copied() else {
+    let Some(descriptor) = curve.as_persistent_skew_cylinder_open_span() else {
         return Err(PersistentSkewIncidence::NotApplicable);
     };
-    let certificate = descriptor.certificate();
+    let certificate = descriptor.certificate_ref();
 
     if !tolerance.is_finite()
         || tolerance < 0.0
@@ -158,7 +167,7 @@ fn certify_edge_context(
     let Some(SurfaceGeom::Cylinder(live_source)) = store.surface(surface).ok() else {
         return Err(PersistentSkewIncidence::Indeterminate);
     };
-    if *live_source != certificate.residual_certificate().traces()[source_slot].surface() {
+    if *live_source != certificate.residual_certificate_ref().traces_ref()[source_slot].surface() {
         return Err(PersistentSkewIncidence::Indeterminate);
     }
     Ok((descriptor, source_slot))

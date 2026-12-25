@@ -248,8 +248,12 @@ fn exact_topology_mints_complete_deterministic_family_without_added_work() {
                 .root_corridors
                 .map(|corridor| corridor.root_parameter())
         );
-        validate_finite_window_family_membership(membership, input.residual, input.root_corridors)
-            .unwrap();
+        validate_finite_window_family_membership(
+            &membership,
+            &input.residual,
+            &input.root_corridors,
+        )
+        .unwrap();
     }
 }
 
@@ -573,9 +577,9 @@ fn membership_replay_rejects_another_members_evidence() {
 
     assert_eq!(
         validate_finite_window_family_membership(
-            first_membership,
-            second.residual,
-            second.root_corridors,
+            &first_membership,
+            &second.residual,
+            &second.root_corridors,
         ),
         Err(IntersectionCertificateError::InvalidTraceFamily)
     );

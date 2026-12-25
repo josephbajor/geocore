@@ -233,7 +233,7 @@ fn adapt_branch(
     if edge.kind != ContactKind::Transverse {
         return CylinderCylinderBranchAdaptation::Unsupported;
     }
-    if let Some(certificate) = edge.certificate.as_skew_cylinder_two_sheet() {
+    if let Some(certificate) = edge.certificate.as_skew_cylinder_two_sheet_ref() {
         return adapt_skew_two_sheet_branch(faces, edge, vertices, surfaces, senses, certificate);
     }
     let Some(certificate) = edge.certificate.as_cylinder_cylinder_ruling() else {
@@ -337,7 +337,7 @@ pub(super) fn adapt_skew_two_sheet_branch(
     vertices: &[kops::intersect::IntersectionBranchVertex],
     surfaces: [&SurfaceGeom; 2],
     senses: [Sense; 2],
-    certificate: kgraph::PairedSkewCylinderBranchResidualCertificate,
+    certificate: &kgraph::PairedSkewCylinderBranchResidualCertificate,
 ) -> CylinderCylinderBranchAdaptation {
     let Some(carrier) = edge.carrier.as_skew_cylinder_branch().copied() else {
         return CylinderCylinderBranchAdaptation::Unsupported;

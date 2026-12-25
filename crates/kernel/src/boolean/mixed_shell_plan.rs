@@ -358,7 +358,7 @@ pub(crate) struct MixedSectionEdgePlan {
     branch: SectionBranch,
     endpoints: [usize; 2],
     carrier_faces: [MixedSourceFaceKey; 2],
-    skew_persistence: Option<SectionSkewCylinderPersistenceInput>,
+    skew_persistence: Option<Box<SectionSkewCylinderPersistenceInput>>,
 }
 
 impl MixedSectionEdgePlan {
@@ -382,8 +382,8 @@ impl MixedSectionEdgePlan {
         self.carrier_faces
     }
 
-    pub(crate) const fn skew_persistence(&self) -> Option<SectionSkewCylinderPersistenceInput> {
-        self.skew_persistence
+    pub(crate) fn skew_persistence(&self) -> Option<&SectionSkewCylinderPersistenceInput> {
+        self.skew_persistence.as_deref()
     }
 }
 

@@ -152,7 +152,7 @@ fn persistent_body(certificate: PersistentSkewCylinderOpenSpanCertificate) -> (S
     ];
     let input = AnalyticShellInput::new(
         spans[0].vertices().to_vec(),
-        spans.into_iter().map(|span| span.edge()).collect(),
+        spans.iter().map(|span| span.edge().clone()).collect(),
         faces,
     );
     let mut store = Store::new();

@@ -19,6 +19,8 @@ use kgeom::vec::{Vec2, Vec3};
 
 use super::*;
 
+#[path = "skew_cylinder_branch_persistent_family_borrow.rs"]
+mod borrow;
 #[path = "skew_cylinder_branch_persistent_family_reissue.rs"]
 mod reissue;
 pub use reissue::{
@@ -291,22 +293,22 @@ pub struct PersistentSkewCylinderAxialBoundOutcome {
 
 impl PersistentSkewCylinderAxialBoundOutcome {
     /// Caller-order bound identity.
-    pub const fn tag(self) -> PersistentSkewCylinderAxialBoundTag {
+    pub const fn tag(&self) -> PersistentSkewCylinderAxialBoundTag {
         self.tag
     }
 
     /// Exact caller-authored bound.
-    pub const fn bound(self) -> f64 {
+    pub const fn bound(&self) -> f64 {
         self.bound
     }
 
     /// Number of sheet-owned root events.
-    pub const fn root_count(self) -> usize {
+    pub const fn root_count(&self) -> usize {
         self.root_count as usize
     }
 
     /// Root event by packed index.
-    pub const fn root(self, index: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
+    pub const fn root(&self, index: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
         if index < self.root_count as usize {
             self.roots[index]
         } else {
@@ -315,13 +317,13 @@ impl PersistentSkewCylinderAxialBoundOutcome {
     }
 
     /// Number of distinct cyclic open cells.
-    pub const fn open_cell_count(self) -> usize {
+    pub const fn open_cell_count(&self) -> usize {
         self.open_cell_count as usize
     }
 
     /// Two-sheet relation on one cyclic open cell.
     pub const fn open_cell_relations(
-        self,
+        &self,
         index: usize,
     ) -> Option<[PersistentSkewCylinderAxialRelation; 2]> {
         if index < self.open_cell_count as usize {
@@ -348,47 +350,47 @@ pub struct PersistentSkewCylinderFiniteWindowMemberCertificate {
 
 impl PersistentSkewCylinderFiniteWindowMemberCertificate {
     /// Immutable ordinal in `(sheet, guarded/root range)` order.
-    pub const fn ordinal(self) -> usize {
+    pub const fn ordinal(&self) -> usize {
         self.ordinal as usize
     }
 
     /// Ordered quadratic sheet.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.sheet
     }
 
     /// Complete guarded span range.
-    pub const fn guarded_range(self) -> ParamRange {
+    pub const fn guarded_range(&self) -> ParamRange {
         self.guarded_range
     }
 
     /// Full physical-root enclosures in lower/upper canonical order.
-    pub const fn root_parameter_enclosures(self) -> [Interval; 2] {
+    pub const fn root_parameter_enclosures(&self) -> [Interval; 2] {
         self.root_parameter_enclosures
     }
 
     /// Exact endpoint tags and retained slab sides.
-    pub const fn endpoints(self) -> [PersistentSkewCylinderFiniteWindowEndpointProof; 2] {
+    pub const fn endpoints(&self) -> [PersistentSkewCylinderFiniteWindowEndpointProof; 2] {
         self.endpoints
     }
 
     /// Complete carrier enclosure including both root corridors.
-    pub const fn carrier_box(self) -> Aabb3 {
+    pub const fn carrier_box(&self) -> Aabb3 {
         self.carrier_box
     }
 
     /// Complete pcurve boxes including both root corridors, in source order.
-    pub const fn pcurve_boxes(self) -> [Aabb2; 2] {
+    pub const fn pcurve_boxes(&self) -> [Aabb2; 2] {
         self.pcurve_boxes
     }
 
     /// Whole guarded/corridor paired residual envelopes in source order.
-    pub const fn residual_bounds(self) -> [f64; 2] {
+    pub const fn residual_bounds(&self) -> [f64; 2] {
         self.residual_bounds
     }
 
     /// Sealed model-space proof tolerance.
-    pub const fn tolerance(self) -> f64 {
+    pub const fn tolerance(&self) -> f64 {
         self.tolerance
     }
 }
@@ -430,44 +432,44 @@ pub struct PersistentSkewCylinderFiniteWindowFamilyCertificate {
 
 impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
     /// Certificate schema version.
-    pub const fn version(self) -> u16 {
+    pub const fn version(&self) -> u16 {
         PERSISTENT_SKEW_CYLINDER_FINITE_WINDOW_FAMILY_VERSION
     }
 
     /// Exact strict-positive admission retained by this family.
-    pub const fn admission(self) -> SkewCylinderStrictPositiveTwoSheetAdmissionCertificate {
+    pub const fn admission(&self) -> SkewCylinderStrictPositiveTwoSheetAdmissionCertificate {
         self.admission
     }
 
     /// Exact cylinders in formula/ruling order.
-    pub const fn formula_cylinders(self) -> [Cylinder; 2] {
+    pub const fn formula_cylinders(&self) -> [Cylinder; 2] {
         self.formula_cylinders
     }
 
     /// Exact authored windows in formula/ruling order.
-    pub const fn formula_windows(self) -> [[ParamRange; 2]; 2] {
+    pub const fn formula_windows(&self) -> [[ParamRange; 2]; 2] {
         self.formula_windows
     }
 
     /// Formula-slot to caller/live-source-slot permutation.
-    pub const fn formula_to_source(self) -> [usize; 2] {
+    pub const fn formula_to_source(&self) -> [usize; 2] {
         self.formula_to_source
     }
 
     /// Exact cylinders in caller/live dependency order.
-    pub fn source_cylinders(self) -> [Cylinder; 2] {
+    pub fn source_cylinders(&self) -> [Cylinder; 2] {
         permute_formula_to_source(self.formula_cylinders, self.formula_to_source)
     }
 
     /// Exact authored windows in caller/live dependency order.
-    pub fn source_windows(self) -> [[ParamRange; 2]; 2] {
+    pub fn source_windows(&self) -> [[ParamRange; 2]; 2] {
         permute_formula_to_source(self.formula_windows, self.formula_to_source)
     }
 
     /// Complete bound outcome in formula-window order:
     /// `[first lower, first upper, second lower, second upper]`.
     pub const fn axial_bound_outcome(
-        self,
+        &self,
         index: usize,
     ) -> Option<PersistentSkewCylinderAxialBoundOutcome> {
         if index < 4 {
@@ -507,13 +509,13 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
     /// stratum: Boundary, Contact, and Isolated. Consumers remain responsible
     /// for publishing only the strata they can represent without omission.
     pub const fn root_event_certificate(
-        self,
+        &self,
         sheet: SkewCylinderSheet,
         ordinal: usize,
     ) -> Option<PersistentSkewCylinderFiniteWindowRootEventCertificate> {
         if ordinal < self.root_event_count(sheet) {
             Some(PersistentSkewCylinderFiniteWindowRootEventCertificate {
-                family: self,
+                family: *self,
                 sheet,
                 ordinal: ordinal as u8,
             })
@@ -528,15 +530,18 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
     /// downstream representations remain distinct from isolated points and
     /// positive-length member endpoints respectively.
     pub fn isolated_point_certificate(
-        self,
+        &self,
         sheet: SkewCylinderSheet,
         ordinal: usize,
     ) -> Option<PersistentSkewCylinderFiniteWindowIsolatedPointCertificate> {
-        let event = self.root_event_certificate(sheet, ordinal)?;
-        if event.event().kind() != PersistentSkewCylinderFiniteWindowRootEventKind::Isolated {
+        if self.root_event(sheet, ordinal)?.kind()
+            != PersistentSkewCylinderFiniteWindowRootEventKind::Isolated
+        {
             return None;
         }
-        let certificate = PersistentSkewCylinderFiniteWindowIsolatedPointCertificate { event };
+        let certificate = PersistentSkewCylinderFiniteWindowIsolatedPointCertificate {
+            event: self.root_event_certificate(sheet, ordinal)?,
+        };
         let carrier = certificate.point();
         let parameters = certificate.source_surface_parameters();
         let surface_points = certificate.source_surface_points();
@@ -563,23 +568,25 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
     /// member endpoint root identities must select exactly one member.
     /// Boundary and Isolated events deliberately return `None`.
     pub fn through_contact_certificate(
-        self,
+        &self,
         sheet: SkewCylinderSheet,
         ordinal: usize,
     ) -> Option<PersistentSkewCylinderFiniteWindowThroughContactCertificate> {
-        let event = self.root_event_certificate(sheet, ordinal)?;
-        if event.event().kind() != PersistentSkewCylinderFiniteWindowRootEventKind::Contact
+        if self.root_event(sheet, ordinal)?.kind()
+            != PersistentSkewCylinderFiniteWindowRootEventKind::Contact
             || match self.sheet_occupancy(sheet) {
                 PersistentSkewCylinderFiniteWindowSheetOccupancy::Whole => false,
                 PersistentSkewCylinderFiniteWindowSheetOccupancy::Open { .. } => {
-                    self.contact_member_membership(sheet, ordinal).is_none()
+                    self.contact_member_ordinal(sheet, ordinal).is_none()
                 }
                 PersistentSkewCylinderFiniteWindowSheetOccupancy::Outside => true,
             }
         {
             return None;
         }
-        let certificate = PersistentSkewCylinderFiniteWindowThroughContactCertificate { event };
+        let certificate = PersistentSkewCylinderFiniteWindowThroughContactCertificate {
+            event: self.root_event_certificate(sheet, ordinal)?,
+        };
         let carrier = certificate.point();
         let parameters = certificate.source_surface_parameters();
         let surface_points = certificate.source_surface_points();
@@ -632,20 +639,20 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
 
     /// Complete occupancy for Lower or Upper.
     pub const fn sheet_occupancy(
-        self,
+        &self,
         sheet: SkewCylinderSheet,
     ) -> PersistentSkewCylinderFiniteWindowSheetOccupancy {
         self.sheet_occupancy[sheet_index(sheet)]
     }
 
     /// Exact number of open members.
-    pub const fn member_count(self) -> usize {
+    pub const fn member_count(&self) -> usize {
         self.member_count as usize
     }
 
     /// Deterministic member by ordinal.
     pub const fn member(
-        self,
+        &self,
         ordinal: usize,
     ) -> Option<PersistentSkewCylinderFiniteWindowMemberCertificate> {
         if ordinal < self.member_count as usize {
@@ -656,12 +663,12 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
     }
 
     /// Common model-space certification tolerance.
-    pub const fn tolerance(self) -> f64 {
+    pub const fn tolerance(&self) -> f64 {
         self.tolerance
     }
 
     /// Existing logical work represented by the complete family.
-    pub const fn work(self) -> u64 {
+    pub const fn work(&self) -> u64 {
         PERSISTENT_SKEW_CYLINDER_FINITE_WINDOW_FAMILY_BASE_WORK
             + self.root_cluster_query_plan.work()
             + self.member_count as u64 * PERSISTENT_SKEW_CYLINDER_OPEN_SPAN_WORK
@@ -669,13 +676,13 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
 
     /// Bind one exact member ordinal for carriage through persistence.
     pub const fn membership(
-        self,
+        &self,
         ordinal: usize,
     ) -> Option<PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
         if ordinal < self.member_count as usize {
             Some(
                 PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate {
-                    family: self,
+                    family: *self,
                     ordinal: ordinal as u8,
                 },
             )
@@ -684,11 +691,12 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
         }
     }
 
-    fn contact_member_membership(
-        self,
+    /// The one open member whose exact cyclic range contains a Contact event.
+    fn contact_member_ordinal(
+        &self,
         sheet: SkewCylinderSheet,
         event_ordinal: usize,
-    ) -> Option<PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
+    ) -> Option<usize> {
         let event = self.root_event(sheet, event_ordinal)?;
         if event.kind() != PersistentSkewCylinderFiniteWindowRootEventKind::Contact {
             return None;
@@ -718,14 +726,14 @@ impl PersistentSkewCylinderFiniteWindowFamilyCertificate {
                 if matched.is_some() {
                     return None;
                 }
-                matched = self.membership(member_ordinal);
+                matched = Some(member_ordinal);
             }
         }
         matched
     }
 
     fn boundary_event_ordinal(
-        self,
+        &self,
         sheet: SkewCylinderSheet,
         endpoint: PersistentSkewCylinderFiniteWindowEndpointProof,
     ) -> Option<usize> {
@@ -765,22 +773,22 @@ pub struct PersistentSkewCylinderFiniteWindowRootEventCertificate {
 
 impl PersistentSkewCylinderFiniteWindowRootEventCertificate {
     /// Complete finite-window family owning this event.
-    pub const fn family(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+    pub const fn family(&self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
         self.family
     }
 
     /// Ordered quadratic sheet owning this event.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.sheet
     }
 
     /// Immutable sheet-local event ordinal.
-    pub const fn ordinal(self) -> usize {
+    pub const fn ordinal(&self) -> usize {
         self.ordinal as usize
     }
 
     /// Compact physical event selected by this certificate.
-    pub const fn event(self) -> PersistentSkewCylinderFiniteWindowRootEvent {
+    pub const fn event(&self) -> PersistentSkewCylinderFiniteWindowRootEvent {
         match self.family.root_event(self.sheet, self.ordinal as usize) {
             Some(event) => event,
             None => panic!("sealed root-event certificate always names one event"),
@@ -788,7 +796,7 @@ impl PersistentSkewCylinderFiniteWindowRootEventCertificate {
     }
 
     /// Exact authored-bound root grouped into this physical event.
-    pub fn root(self, root_ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
+    pub fn root(&self, root_ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
         self.family
             .root_event_root(self.sheet, self.ordinal as usize, root_ordinal)
     }
@@ -807,54 +815,56 @@ pub struct PersistentSkewCylinderFiniteWindowIsolatedPointCertificate {
 
 impl PersistentSkewCylinderFiniteWindowIsolatedPointCertificate {
     /// Complete finite-window family owning this point.
-    pub const fn family(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
-        self.event.family()
+    pub const fn family(&self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        self.event.family
     }
 
     /// Sealed exact physical-root identity.
-    pub const fn event_certificate(self) -> PersistentSkewCylinderFiniteWindowRootEventCertificate {
+    pub const fn event_certificate(
+        &self,
+    ) -> PersistentSkewCylinderFiniteWindowRootEventCertificate {
         self.event
     }
 
     /// Deterministic authored-chart representative used by the point carrier.
-    pub const fn carrier_parameter(self) -> f64 {
+    pub const fn carrier_parameter(&self) -> f64 {
         self.event.event().carrier_parameter()
     }
 
     /// Exact authored-bound root grouped into this isolated event.
-    pub fn root(self, root_ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
+    pub fn root(&self, root_ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
         self.event.root(root_ordinal)
     }
 
     /// Deterministic model-space point on the admitted analytic carrier.
-    pub fn point(self) -> Vec3 {
+    pub fn point(&self) -> Vec3 {
         let algebra = self.algebra();
         algebra.carrier_derivs(self.carrier_parameter(), 0).d[0]
     }
 
     /// Parameters on both source cylinders in caller/live dependency order.
-    pub fn source_surface_parameters(self) -> [[f64; 2]; 2] {
+    pub fn source_surface_parameters(&self) -> [[f64; 2]; 2] {
         let algebra = self.algebra();
         let parameter = self.carrier_parameter();
         let formula = [0, 1].map(|operand| {
             let uv = algebra.pcurve_derivs(operand, parameter, 0).d[0];
             [uv.x, uv.y]
         });
-        permute_formula_to_source(formula, self.family().formula_to_source())
+        permute_formula_to_source(formula, self.event.family.formula_to_source)
     }
 
     /// Independent source-surface evaluations at the retained parameters.
-    pub fn source_surface_points(self) -> [Vec3; 2] {
+    pub fn source_surface_points(&self) -> [Vec3; 2] {
         let parameters = self.source_surface_parameters();
-        let cylinders = self.family().source_cylinders();
+        let cylinders = self.event.family.source_cylinders();
         [
             cylinders[0].eval(parameters[0]),
             cylinders[1].eval(parameters[1]),
         ]
     }
 
-    fn algebra(self) -> BranchAlgebra {
-        let family = self.family();
+    fn algebra(&self) -> BranchAlgebra {
+        let family = &self.event.family;
         let windows = family.formula_windows();
         let mut algebra = build_algebra(
             family.formula_cylinders(),
@@ -885,17 +895,19 @@ pub struct PersistentSkewCylinderFiniteWindowThroughContactCertificate {
 
 impl PersistentSkewCylinderFiniteWindowThroughContactCertificate {
     /// Complete finite-window family owning the branch contact.
-    pub const fn family(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
-        self.event.family()
+    pub const fn family(&self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+        self.event.family
     }
 
     /// Sealed exact physical-root identity.
-    pub const fn event_certificate(self) -> PersistentSkewCylinderFiniteWindowRootEventCertificate {
+    pub const fn event_certificate(
+        &self,
+    ) -> PersistentSkewCylinderFiniteWindowRootEventCertificate {
         self.event
     }
 
     /// Ordered quadratic sheet carrying this contact.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.event.sheet()
     }
 
@@ -903,51 +915,51 @@ impl PersistentSkewCylinderFiniteWindowThroughContactCertificate {
     /// Whole-sheet contacts return `None` because their sheet is already one
     /// complete represented branch.
     pub fn member_membership(
-        self,
+        &self,
     ) -> Option<PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate> {
-        self.family()
-            .contact_member_membership(self.sheet(), self.event.ordinal())
+        let family = &self.event.family;
+        family.membership(family.contact_member_ordinal(self.sheet(), self.event.ordinal())?)
     }
 
     /// Deterministic authored-chart representative of the exact event.
-    pub const fn carrier_parameter(self) -> f64 {
+    pub const fn carrier_parameter(&self) -> f64 {
         self.event.event().carrier_parameter()
     }
 
     /// Exact authored-bound root grouped into this contact.
-    pub fn root(self, root_ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
+    pub fn root(&self, root_ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
         self.event.root(root_ordinal)
     }
 
     /// Deterministic model-space point on the represented analytic branch.
-    pub fn point(self) -> Vec3 {
+    pub fn point(&self) -> Vec3 {
         let algebra = self.algebra();
         algebra.carrier_derivs(self.carrier_parameter(), 0).d[0]
     }
 
     /// Parameters on both source cylinders in caller/live dependency order.
-    pub fn source_surface_parameters(self) -> [[f64; 2]; 2] {
+    pub fn source_surface_parameters(&self) -> [[f64; 2]; 2] {
         let algebra = self.algebra();
         let parameter = self.carrier_parameter();
         let formula = [0, 1].map(|operand| {
             let uv = algebra.pcurve_derivs(operand, parameter, 0).d[0];
             [uv.x, uv.y]
         });
-        permute_formula_to_source(formula, self.family().formula_to_source())
+        permute_formula_to_source(formula, self.event.family.formula_to_source)
     }
 
     /// Independent source-surface evaluations at the retained parameters.
-    pub fn source_surface_points(self) -> [Vec3; 2] {
+    pub fn source_surface_points(&self) -> [Vec3; 2] {
         let parameters = self.source_surface_parameters();
-        let cylinders = self.family().source_cylinders();
+        let cylinders = self.event.family.source_cylinders();
         [
             cylinders[0].eval(parameters[0]),
             cylinders[1].eval(parameters[1]),
         ]
     }
 
-    fn algebra(self) -> BranchAlgebra {
-        let family = self.family();
+    fn algebra(&self) -> BranchAlgebra {
+        let family = &self.event.family;
         let windows = family.formula_windows();
         let mut algebra = build_algebra(
             family.formula_cylinders(),
@@ -972,17 +984,17 @@ pub struct PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate {
 
 impl PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate {
     /// Complete finite-window family.
-    pub const fn family(self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
+    pub const fn family(&self) -> PersistentSkewCylinderFiniteWindowFamilyCertificate {
         self.family
     }
 
     /// Immutable represented ordinal.
-    pub const fn ordinal(self) -> usize {
+    pub const fn ordinal(&self) -> usize {
         self.ordinal as usize
     }
 
     /// Compact member evidence selected by the ordinal.
-    pub const fn member(self) -> PersistentSkewCylinderFiniteWindowMemberCertificate {
+    pub const fn member(&self) -> PersistentSkewCylinderFiniteWindowMemberCertificate {
         match self.family.member(self.ordinal as usize) {
             Some(member) => member,
             None => panic!("sealed family membership always names one member"),
@@ -1043,7 +1055,7 @@ pub fn certify_persistent_skew_cylinder_finite_window_family(
         source_cylinders,
     };
     let mut certified_members = [None; PERSISTENT_SKEW_CYLINDER_FINITE_WINDOW_MAX_MEMBERS];
-    for (ordinal, (input, derived)) in members.iter().copied().zip(derived_members).enumerate() {
+    for (ordinal, (input, derived)) in members.iter().zip(derived_members).enumerate() {
         certified_members[ordinal] = Some(certify_family_member(
             ordinal, input, derived, geometry, &outcomes, tolerance,
         )?);
@@ -1069,18 +1081,18 @@ pub fn certify_persistent_skew_cylinder_finite_window_family(
 }
 
 pub(super) fn validate_finite_window_family_membership(
-    membership: PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
-    residual: PairedSkewCylinderBranchResidualCertificate,
-    root_corridors: [SkewCylinderBranchPcurveRootCorridorCertificate; 2],
+    membership: &PersistentSkewCylinderFiniteWindowFamilyMembershipCertificate,
+    residual: &PairedSkewCylinderBranchResidualCertificate,
+    root_corridors: &[SkewCylinderBranchPcurveRootCorridorCertificate; 2],
 ) -> Result<(), IntersectionCertificateError> {
-    let family = membership.family();
+    let family = &membership.family;
     let member = membership.member();
     let input = PersistentSkewCylinderFiniteWindowMemberInput {
-        residual,
-        root_corridors,
+        residual: *residual,
+        root_corridors: *root_corridors,
     };
     validate_member_input_identity(
-        input,
+        &input,
         FamilyMemberGeometry {
             formula_cylinders: family.formula_cylinders,
             formula_windows: family.formula_windows,
@@ -1089,8 +1101,8 @@ pub(super) fn validate_finite_window_family_membership(
         family.tolerance,
     )?;
     let guarded = residual.carrier_range();
-    let root_parameters = root_corridors.map(|corridor| corridor.root_parameter());
-    let (carrier_box, pcurve_boxes, residual_bounds) = member_enclosures(input)?;
+    let root_parameters = [0, 1].map(|index: usize| root_corridors[index].root_parameter());
+    let (carrier_box, pcurve_boxes, residual_bounds) = member_enclosures(&input)?;
     if member.ordinal() != membership.ordinal()
         || member.sheet() != residual.sheet()
         || !exact_range(member.guarded_range(), guarded)
@@ -1420,16 +1432,16 @@ struct FamilyMemberGeometry {
 
 fn certify_family_member(
     ordinal: usize,
-    input: PersistentSkewCylinderFiniteWindowMemberInput,
+    input: &PersistentSkewCylinderFiniteWindowMemberInput,
     derived: SkewCylinderOpenSpan,
     geometry: FamilyMemberGeometry,
     outcomes: &[PersistentSkewCylinderAxialBoundOutcome; 4],
     tolerance: f64,
 ) -> Result<PersistentSkewCylinderFiniteWindowMemberCertificate, IntersectionCertificateError> {
     validate_member_input_identity(input, geometry, tolerance)?;
-    let residual = input.residual;
+    let residual = &input.residual;
     let guarded = residual.carrier_range();
-    let [lower, upper] = input.root_corridors;
+    let [lower, upper] = &input.root_corridors;
     let expected_roots = derived
         .root_longitude_intervals(geometry.formula_windows[0][0])
         .ok_or(IntersectionCertificateError::InvalidTraceFamily)?;
@@ -1462,7 +1474,7 @@ fn certify_family_member(
 }
 
 fn validate_member_input_identity(
-    input: PersistentSkewCylinderFiniteWindowMemberInput,
+    input: &PersistentSkewCylinderFiniteWindowMemberInput,
     geometry: FamilyMemberGeometry,
     tolerance: f64,
 ) -> Result<(), IntersectionCertificateError> {
@@ -1471,9 +1483,9 @@ fn validate_member_input_identity(
         formula_windows,
         source_cylinders,
     } = geometry;
-    let residual = input.residual;
+    let residual = &input.residual;
     let guarded = residual.carrier_range();
-    let [lower, upper] = input.root_corridors;
+    let [lower, upper] = &input.root_corridors;
     let recertified_lower = residual
         .certify_lower_pcurve_root_corridor(lower.root_parameter())
         .map_err(|_| IntersectionCertificateError::InvalidTraceFamily)?;
@@ -1492,8 +1504,8 @@ fn validate_member_input_identity(
         || residual.tolerance().to_bits() != tolerance.to_bits()
         || lower.guarded_end() != SkewCylinderBranchGuardedEnd::Lower
         || upper.guarded_end() != SkewCylinderBranchGuardedEnd::Upper
-        || recertified_lower != lower
-        || recertified_upper != upper
+        || recertified_lower != *lower
+        || recertified_upper != *upper
         || lower.root_parameter().hi() >= guarded.lo
         || upper.root_parameter().lo() <= guarded.hi
     {
@@ -1505,7 +1517,7 @@ fn validate_member_input_identity(
 fn validate_derived_endpoints(
     endpoints: [PersistentSkewCylinderFiniteWindowEndpointProof; 2],
     outcomes: &[PersistentSkewCylinderAxialBoundOutcome; 4],
-    input: PersistentSkewCylinderFiniteWindowMemberInput,
+    input: &PersistentSkewCylinderFiniteWindowMemberInput,
 ) -> Result<(), IntersectionCertificateError> {
     let guarded = input.residual.carrier_range();
     let expected_sides = [
@@ -1548,7 +1560,7 @@ fn validate_derived_endpoints(
             if root.sheet != input.residual.sheet()
                 || inside_relation != required_relation
                 || !outcome_contains_root
-                || !root_pcurves_contain_bound(input.root_corridors[index], root)
+                || !root_pcurves_contain_bound(&input.root_corridors[index], root)
             {
                 return Err(IntersectionCertificateError::InvalidTraceFamily);
             }
@@ -1558,7 +1570,7 @@ fn validate_derived_endpoints(
 }
 
 fn root_pcurves_contain_bound(
-    corridor: SkewCylinderBranchPcurveRootCorridorCertificate,
+    corridor: &SkewCylinderBranchPcurveRootCorridorCertificate,
     root: PersistentSkewCylinderAxialRootEventInput,
 ) -> bool {
     let pcurve = corridor.root_pcurves()[root.tag.source_slot()];
@@ -1574,7 +1586,7 @@ fn root_pcurves_contain_bound(
 }
 
 fn endpoint_root_pcurves_contain_bounds(
-    corridor: SkewCylinderBranchPcurveRootCorridorCertificate,
+    corridor: &SkewCylinderBranchPcurveRootCorridorCertificate,
     endpoint: PersistentSkewCylinderFiniteWindowEndpointProof,
     outcomes: &[PersistentSkewCylinderAxialBoundOutcome; 4],
 ) -> bool {
@@ -1588,9 +1600,9 @@ fn endpoint_root_pcurves_contain_bounds(
 }
 
 fn member_enclosures(
-    input: PersistentSkewCylinderFiniteWindowMemberInput,
+    input: &PersistentSkewCylinderFiniteWindowMemberInput,
 ) -> Result<(Aabb3, [Aabb2; 2], [f64; 2]), IntersectionCertificateError> {
-    let residual = input.residual;
+    let residual = &input.residual;
     let guarded = residual.carrier_range();
     let mut carrier_box = residual.carrier().bounding_box(guarded);
     let mut pcurve_boxes = residual

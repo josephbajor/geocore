@@ -19,26 +19,26 @@ use crate::boolean::mixed_shell_plan::{
 };
 
 /// One charged, certified composite waiting for stable topology keys.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct CertifiedSkewCylinderSpan {
-    certificate: PersistentSkewCylinderOpenSpanCertificate,
+    certificate: Box<PersistentSkewCylinderOpenSpanCertificate>,
 }
 
 impl CertifiedSkewCylinderSpan {
-    pub(super) const fn endpoint_points(self) -> [Point3; 2] {
+    pub(super) fn endpoint_points(&self) -> [Point3; 2] {
         self.certificate.endpoint_points()
     }
 
-    pub(super) const fn logical_range(self) -> ParamRange {
+    pub(super) fn logical_range(&self) -> ParamRange {
         self.certificate.logical_range()
     }
 
     pub(super) fn declarations(
-        self,
+        &self,
         edge: AnalyticEdgeKey,
         vertices: [AnalyticVertexKey; 2],
     ) -> AnalyticShellSkewCylinderOpenSpan {
-        AnalyticShellSkewCylinderOpenSpan::new(edge, vertices, self.certificate)
+        AnalyticShellSkewCylinderOpenSpan::new(edge, vertices, *self.certificate)
     }
 }
 
@@ -67,6 +67,7 @@ pub(super) fn physical_work(
 ///
 /// The operation caller must already have charged the reusable blueprint's
 /// complete `work()`, including its explicit `persistent_skew_work()`.
+#[inline(never)]
 pub(super) fn certify(
     edge: &MixedSectionEdgePlan,
 ) -> Result<CertifiedSkewCylinderSpan, MixedShellMaterializationError> {
@@ -108,12 +109,13 @@ pub(super) fn certify(
         PersistentSkewCylinderOpenSpanOrientation::Forward
     };
     let certificate = certify_persistent_skew_cylinder_open_span_in_family(
-        input.residual_certificate(),
-        input.root_corridors(),
+        *input.residual_certificate(),
+        *input.root_corridors(),
         input.physical_endpoint_points(),
         orientation,
-        input.family_membership(),
+        *input.family_membership(),
     )
+    .map(Box::new)
     .map_err(MixedShellMaterializationError::PersistentSkewCertificate)?;
     if certificate.work() != PERSISTENT_SKEW_CYLINDER_OPEN_SPAN_WORK
         || certificate.logical_range() != ParamRange::new(0.0, 1.0)

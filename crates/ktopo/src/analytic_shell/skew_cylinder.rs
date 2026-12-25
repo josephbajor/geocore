@@ -10,11 +10,11 @@ use kgeom::vec::Point3;
 use kgraph::{AffineParamMap1d, IntersectionCertificateError};
 
 pub(super) fn validate_edge_declaration(
-    edge: AnalyticShellEdge,
+    edge: &AnalyticShellEdge,
 ) -> Result<(), AnalyticShellPlanError> {
-    match (edge.carrier, edge.persistent_skew_certificate) {
+    match (&edge.carrier, edge.persistent_skew_certificate.as_deref()) {
         (AnalyticShellCurve::PersistentSkewCylinderOpenSpan(carrier), Some(certificate))
-            if carrier == certificate.carrier()
+            if carrier == certificate.carrier_ref()
                 && edge.range == certificate.logical_range()
                 && edge.vertices[0] != edge.vertices[1] =>
         {
@@ -37,8 +37,12 @@ pub(super) fn validate_edge_declaration(
     }
 }
 
-pub(super) fn endpoint_matches(edge: AnalyticShellEdge, endpoint: usize, position: Point3) -> bool {
-    let Some(certificate) = edge.persistent_skew_certificate else {
+pub(super) fn endpoint_matches(
+    edge: &AnalyticShellEdge,
+    endpoint: usize,
+    position: Point3,
+) -> bool {
+    let Some(certificate) = edge.persistent_skew_certificate.as_deref() else {
         return false;
     };
     let expected = certificate.endpoint_points()[endpoint];
@@ -50,22 +54,23 @@ pub(super) fn endpoint_matches(edge: AnalyticShellEdge, endpoint: usize, positio
     point_bits_equal(position, expected)
         && super::certify_endpoint_incidence(
             position,
-            certificate.carrier().eval(parameter),
+            certificate.carrier_ref().eval(parameter),
             certificate.required_edge_tolerance(),
         )
 }
 
 pub(super) fn certify_pair(
-    declaration: AnalyticEdgeDeclaration,
-    uses: [UseCandidate; 2],
+    declaration: AnalyticEdgeDeclaration<'_>,
+    uses: &[UseCandidate; 2],
 ) -> Result<AnalyticEdgeProof, IntersectionCertificateError> {
     let AnalyticEdgeDeclaration::Bounded(edge) = declaration else {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
     };
-    let Some(certificate) = edge.persistent_skew_certificate else {
+    let Some(certificate) = edge.persistent_skew_certificate.as_deref() else {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
     };
-    if edge.carrier != AnalyticShellCurve::PersistentSkewCylinderOpenSpan(certificate.carrier())
+    if !matches!(&edge.carrier, AnalyticShellCurve::PersistentSkewCylinderOpenSpan(carrier)
+        if carrier == certificate.carrier_ref())
         || edge.range != certificate.logical_range()
     {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
@@ -74,9 +79,9 @@ pub(super) fn certify_pair(
     if !pair_matches(certificate, uses)? {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
     }
-    Ok(AnalyticEdgeProof::PersistentSkewCylinderOpenSpan(
-        certificate,
-    ))
+    Ok(AnalyticEdgeProof::PersistentSkewCylinderOpenSpan(Box::new(
+        *certificate,
+    )))
 }
 
 /// Return the uses in certificate source order.
@@ -86,35 +91,39 @@ pub(super) fn certify_pair(
 /// period chart shifts remain free because they do not change the graph-bound
 /// pcurve; generic loop/domain preflight validates their lifted coordinates.
 pub(super) fn order_pair(
-    declaration: AnalyticEdgeDeclaration,
-    uses: [UseCandidate; 2],
+    declaration: AnalyticEdgeDeclaration<'_>,
+    uses: &[UseCandidate; 2],
 ) -> Result<[UseCandidate; 2], IntersectionCertificateError> {
     let AnalyticEdgeDeclaration::Bounded(edge) = declaration else {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
     };
-    let Some(certificate) = edge.persistent_skew_certificate else {
+    let Some(certificate) = edge.persistent_skew_certificate.as_deref() else {
         return Err(IntersectionCertificateError::InvalidTraceFamily);
     };
     let direct = pair_matches(certificate, uses)?;
-    let swapped = pair_matches(certificate, [uses[1], uses[0]])?;
-    match (direct, swapped) {
-        (true, false) => Ok(uses),
-        (false, true) => Ok([uses[1], uses[0]]),
+    let swapped = [uses[1], uses[0]];
+    let reversed = pair_matches(certificate, &swapped)?;
+    match (direct, reversed) {
+        (true, false) => Ok(*uses),
+        (false, true) => Ok(swapped),
         _ => Err(IntersectionCertificateError::InvalidTraceFamily),
     }
 }
 
 fn pair_matches(
-    certificate: kgraph::PersistentSkewCylinderOpenSpanCertificate,
-    uses: [UseCandidate; 2],
+    certificate: &kgraph::PersistentSkewCylinderOpenSpanCertificate,
+    uses: &[UseCandidate; 2],
 ) -> Result<bool, IntersectionCertificateError> {
-    let traces = certificate.residual_certificate().traces();
-    let pcurves = certificate.pcurves();
+    let traces = certificate.residual_certificate_ref().traces_ref();
+    let pcurves = certificate.pcurves_ref();
     let identity = AffineParamMap1d::new(1.0, 0.0)?;
     Ok((0..2).all(|index| {
         uses[index].surface == AnalyticShellSurface::Cylinder(traces[index].surface())
-            && uses[index].pcurve.curve
-                == AnalyticShellPcurve::PersistentSkewCylinderOpenSpan(pcurves[index])
+            && matches!(
+                &uses[index].pcurve.curve,
+                AnalyticShellPcurve::PersistentSkewCylinderOpenSpan(pcurve)
+                    if *pcurve == pcurves[index]
+            )
             && uses[index].pcurve.edge_to_pcurve == identity
             && uses[index].pcurve.closure_winding.is_none()
     }))

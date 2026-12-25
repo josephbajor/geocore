@@ -155,65 +155,71 @@ fn two(v: Dual, w: Dual) -> Out {
 
 /// Evaluates the residual rows of one equation.
 pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
+    /// Gives one arm its own frame. Unoptimized builds reserve every arm's
+    /// dual-number temporaries at once, which came to 120 KiB.
+    #[inline(never)]
+    fn apart(rows: impl FnOnce() -> Out) -> Out {
+        rows()
+    }
     match *eq {
-        Eq::Coincident(p, q) => {
+        Eq::Coincident(p, q) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             two(p.x - q.x, p.y - q.y)
-        }
-        Eq::PointOnLine(p, l) => {
+        }),
+        Eq::PointOnLine(p, l) => apart(|| {
             let p = ctx.p(p);
             one(ctx.signed_distance(p, l))
-        }
-        Eq::PointOnCurve(p, k) => {
+        }),
+        Eq::PointOnCurve(p, k) => apart(|| {
             let p = ctx.p(p);
             let (c, r) = ctx.curve(k);
             one(p.sub(c).norm() - r)
-        }
-        Eq::Midpoint(p, l) => {
+        }),
+        Eq::Midpoint(p, l) => apart(|| {
             let p = ctx.p(p);
             let (a, b) = (ctx.p(l.a), ctx.p(l.b));
             let m = a.add(b);
             two(p.x - m.x * 0.5, p.y - m.y * 0.5)
-        }
-        Eq::Horizontal(l) => {
+        }),
+        Eq::Horizontal(l) => apart(|| {
             let (_, d) = ctx.line(l);
             one(d.y)
-        }
-        Eq::Vertical(l) => {
+        }),
+        Eq::Vertical(l) => apart(|| {
             let (_, d) = ctx.line(l);
             one(d.x)
-        }
-        Eq::HorizontalPoints(p, q) => {
+        }),
+        Eq::HorizontalPoints(p, q) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             one(p.y - q.y)
-        }
-        Eq::VerticalPoints(p, q) => {
+        }),
+        Eq::VerticalPoints(p, q) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             one(p.x - q.x)
-        }
-        Eq::Parallel(l1, l2) => {
+        }),
+        Eq::Parallel(l1, l2) => apart(|| {
             let ((_, d1), (_, d2)) = (ctx.line(l1), ctx.line(l2));
             one(d1.cross(d2) / (d1.norm() * d2.norm()) * s)
-        }
-        Eq::Perpendicular(l1, l2) => {
+        }),
+        Eq::Perpendicular(l1, l2) => apart(|| {
             let ((_, d1), (_, d2)) = (ctx.line(l1), ctx.line(l2));
             one(d1.dot(d2) / (d1.norm() * d2.norm()) * s)
-        }
-        Eq::Collinear(l1, l2) => {
+        }),
+        Eq::Collinear(l1, l2) => apart(|| {
             let (a2, b2) = (ctx.p(l2.a), ctx.p(l2.b));
             two(ctx.signed_distance(a2, l1), ctx.signed_distance(b2, l1))
-        }
-        Eq::TangentLineCurve(l, k) => {
+        }),
+        Eq::TangentLineCurve(l, k) => apart(|| {
             let (c, r) = ctx.curve(k);
             one(ctx.signed_distance(c, l).abs() - r)
-        }
-        Eq::TangentLineCurveAt(l, at, k) => {
+        }),
+        Eq::TangentLineCurveAt(l, at, k) => apart(|| {
             let at = ctx.p(at);
             let (_, d) = ctx.line(l);
             let c = ctx.center(k);
             one(d.dot(at.sub(c)) / d.norm())
-        }
-        Eq::TangentCurvesAt(k1, k2, at, kind) => {
+        }),
+        Eq::TangentCurvesAt(k1, k2, at, kind) => apart(|| {
             let at = ctx.p(at);
             let (c1, c2) = (ctx.center(k1), ctx.center(k2));
             let u1 = at.sub(c1);
@@ -225,12 +231,12 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             };
             let norms = u1.norm() * w.norm();
             one(half_angle(u1.cross(w), u1.dot(w), norms) / norms.sqrt())
-        }
-        Eq::TangentLineCurveSided(l, k, sign) => {
+        }),
+        Eq::TangentLineCurveSided(l, k, sign) => apart(|| {
             let (c, r) = ctx.curve(k);
             one(ctx.signed_distance(c, l) - r * sign)
-        }
-        Eq::TangentLineCurveSidedAt(l, at, k, sign) => {
+        }),
+        Eq::TangentLineCurveSidedAt(l, at, k, sign) => apart(|| {
             let at = ctx.p(at);
             let (_, d) = ctx.line(l);
             let c = ctx.center(k);
@@ -243,13 +249,13 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             };
             let dn = d.norm();
             one(half_angle(d.cross(tau), d.dot(tau), dn * tau.norm()) / dn)
-        }
+        }),
         Eq::PointOnArc {
             point,
             center,
             start,
             end,
-        } => {
+        } => apart(|| {
             let (p, c) = (ctx.p(point), ctx.p(center));
             let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
             let u = p.sub(c);
@@ -274,21 +280,21 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
             };
             let outside = ah.sub(uh).dot(m) / m.norm() * ra;
             two(ru - ra, hinge(outside))
-        }
-        Eq::PointOnSegment(p, l) => {
+        }),
+        Eq::PointOnSegment(p, l) => apart(|| {
             let p = ctx.p(p);
             let (a, d) = ctx.line(l);
             let n = d.norm();
             let along = d.dot(p.sub(a)) / n;
             let beyond = if along.v < 0.0 { -along } else { along - n };
             two(d.cross(p.sub(a)) / n, hinge(beyond))
-        }
+        }),
         Eq::ArcLength {
             center,
             start,
             end,
             value,
-        } => {
+        } => apart(|| {
             let c = ctx.p(center);
             let (a, b) = (ctx.p(start).sub(c), ctx.p(end).sub(c));
             let mut sweep = a.cross(b).atan2(a.dot(b));
@@ -296,44 +302,44 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
                 sweep = sweep + 2.0 * core::f64::consts::PI;
             }
             one(a.norm() * sweep - value)
-        }
-        Eq::EqualAngle(l1, l2, l3, l4) => {
+        }),
+        Eq::EqualAngle(l1, l2, l3, l4) => apart(|| {
             let (s1, c1) = line_angle(ctx, l1, l2);
             let (s2, c2) = line_angle(ctx, l3, l4);
             let sin_e = s1 * c2 - c1 * s2;
             let cos_e = c1 * c2 + s1 * s2;
             one(half_angle(sin_e, cos_e, Dual::constant(1.0)) * s)
-        }
-        Eq::SignedDistance(p, l, v) => {
+        }),
+        Eq::SignedDistance(p, l, v) => apart(|| {
             let p = ctx.p(p);
             one(ctx.signed_distance(p, l) - v)
-        }
-        Eq::ParallelOffset(l1, l2, v) => {
+        }),
+        Eq::ParallelOffset(l1, l2, v) => apart(|| {
             let ((_, d1), (a2, d2)) = (ctx.line(l1), ctx.line(l2));
             let par = d1.cross(d2) / (d1.norm() * d2.norm()) * s;
             two(par, ctx.signed_distance(a2, l1) - v)
-        }
-        Eq::TangentCurves(k1, k2, kind) => {
+        }),
+        Eq::TangentCurves(k1, k2, kind) => apart(|| {
             let ((c1, r1), (c2, r2)) = (ctx.curve(k1), ctx.curve(k2));
             let d = c1.sub(c2).norm();
             one(match kind {
                 TangencyKind::External => d - (r1 + r2),
                 TangencyKind::Internal => d - (r1 - r2).abs(),
             })
-        }
-        Eq::Concentric(k1, k2) => {
+        }),
+        Eq::Concentric(k1, k2) => apart(|| {
             let ((c1, _), (c2, _)) = (ctx.curve(k1), ctx.curve(k2));
             two(c1.x - c2.x, c1.y - c2.y)
-        }
-        Eq::EqualLength(l1, l2) => {
+        }),
+        Eq::EqualLength(l1, l2) => apart(|| {
             let ((_, d1), (_, d2)) = (ctx.line(l1), ctx.line(l2));
             one(d1.norm() - d2.norm())
-        }
-        Eq::EqualRadius(k1, k2) => {
+        }),
+        Eq::EqualRadius(k1, k2) => apart(|| {
             let ((_, r1), (_, r2)) = (ctx.curve(k1), ctx.curve(k2));
             one(r1 - r2)
-        }
-        Eq::Symmetric(p, q, l) => {
+        }),
+        Eq::Symmetric(p, q, l) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             let (a, d) = ctx.line(l);
             let n = d.norm();
@@ -343,46 +349,46 @@ pub(crate) fn evaluate(eq: &Eq, ctx: &mut Ctx<'_>, s: f64) -> Out {
                 y: m.y * 0.5,
             };
             two(d.cross(m.sub(a)) / n, q.sub(p).dot(d) / n)
-        }
-        Eq::Fix(p, x, y) => {
+        }),
+        Eq::Fix(p, x, y) => apart(|| {
             let p = ctx.p(p);
             two(p.x - x, p.y - y)
-        }
-        Eq::Distance(p, q, v) => {
+        }),
+        Eq::Distance(p, q, v) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             one(p.sub(q).norm() - v)
-        }
-        Eq::DistancePointLine(p, l, v) => {
+        }),
+        Eq::DistancePointLine(p, l, v) => apart(|| {
             let p = ctx.p(p);
             let dist = ctx.signed_distance(p, l);
             one(if v == 0.0 { dist } else { dist.abs() - v })
-        }
-        Eq::HorizontalDistance(p, q, v) => {
+        }),
+        Eq::HorizontalDistance(p, q, v) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             one(q.x - p.x - v)
-        }
-        Eq::VerticalDistance(p, q, v) => {
+        }),
+        Eq::VerticalDistance(p, q, v) => apart(|| {
             let (p, q) = (ctx.p(p), ctx.p(q));
             one(q.y - p.y - v)
-        }
-        Eq::Length(l, v) => {
+        }),
+        Eq::Length(l, v) => apart(|| {
             let (_, d) = ctx.line(l);
             one(d.norm() - v)
-        }
+        }),
         Eq::Angle(l1, l2, theta) => one(angle_residual(ctx, l1, l2, theta, s)),
-        Eq::Radius(k, v) => {
+        Eq::Radius(k, v) => apart(|| {
             let (_, r) = ctx.curve(k);
             one(r - v)
-        }
-        Eq::Diameter(k, v) => {
+        }),
+        Eq::Diameter(k, v) => apart(|| {
             let (_, r) = ctx.curve(k);
             one(r * 2.0 - v)
-        }
-        Eq::ArcConsistency { center, start, end } => {
+        }),
+        Eq::ArcConsistency { center, start, end } => apart(|| {
             let c = ctx.p(center);
             let (st, en) = (ctx.p(start), ctx.p(end));
             one(en.sub(c).norm() - st.sub(c).norm())
-        }
+        }),
     }
 }
 

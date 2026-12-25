@@ -376,7 +376,7 @@ impl Transaction<'_> {
                     self.store_mut().insert_verified_plane_intersection_curve(
                         source_surfaces,
                         source_pcurves,
-                        certificate,
+                        *certificate,
                     )?
                 }
                 AnalyticEdgeProof::CylinderCylinderRuling(certificate) => {
@@ -386,7 +386,7 @@ impl Transaction<'_> {
                         uses,
                         surfaces,
                         pcurves,
-                        certificate,
+                        *certificate,
                     )?;
                     self.store_mut().insert_curve(CurveGeom::Line(carrier))?
                 }

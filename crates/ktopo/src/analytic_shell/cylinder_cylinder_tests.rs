@@ -1323,8 +1323,8 @@ fn materialization_rejects_swapped_proof_and_wrong_carrier_trace_or_source() {
         .unwrap();
 
     let mut swapped = prepared.clone();
-    let first = swapped.edges[lower].proof;
-    swapped.edges[lower].proof = swapped.edges[upper].proof;
+    let first = swapped.edges[lower].proof.clone();
+    swapped.edges[lower].proof = swapped.edges[upper].proof.clone();
     swapped.edges[upper].proof = first;
     assert_materialization_refuses(&swapped);
 

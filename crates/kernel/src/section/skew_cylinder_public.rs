@@ -682,13 +682,13 @@ pub struct SectionSkewCylinderEmbeddingCertificate {
 
 impl SectionSkewCylinderEmbeddingCertificate {
     pub(super) fn new(
-        source: SkewCylinderOpenSpanBranchCertificate,
+        source: &SkewCylinderOpenSpanBranchCertificate,
         range: ParamRange,
         reversed: bool,
     ) -> Option<Self> {
-        (range.is_finite() && source.residual_certificate().carrier_range() == range).then_some(
+        (range.is_finite() && source.residual_certificate_ref().carrier_range() == range).then_some(
             Self {
-                source,
+                source: *source,
                 range,
                 reversed,
             },
@@ -712,8 +712,8 @@ impl SectionSkewCylinderEmbeddingCertificate {
     /// restricted to sibling Section adapters so raw branch and endpoint
     /// evidence cannot be assembled independently.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) const fn source_certificate(&self) -> SkewCylinderOpenSpanBranchCertificate {
-        self.source
+    pub(super) const fn source_certificate(&self) -> &SkewCylinderOpenSpanBranchCertificate {
+        &self.source
     }
 
     /// Number of fixed indexed guarded cells.
@@ -772,7 +772,7 @@ impl SectionSkewCylinderEmbeddingCertificate {
         } else {
             section_end
         };
-        let source = self.source.root_corridors()[graph_end];
+        let source = &self.source.root_corridors_ref()[graph_end];
         Some(SectionSkewCylinderRootCorridorCertificate {
             section_end,
             root_parameter: orient_parameter_interval(
@@ -799,7 +799,7 @@ impl SectionSkewCylinderEmbeddingCertificate {
         } else {
             section_end
         };
-        Some(self.source.root_corridors()[graph_end])
+        Some(self.source.root_corridors_ref()[graph_end])
     }
 
     fn orient_cell(

@@ -14,6 +14,8 @@
 //! reverse chart, but only a strict-positive
 //! reverse proof can supersede Contact; no sampled marcher may claim completion.
 
+mod finite_window;
+
 use kcore::error::CapabilityId;
 use kcore::operation::{DiagnosticCode, DiagnosticKind, OperationScope, StageId};
 use kcore::predicates::{Orientation, orient3d};
@@ -223,32 +225,42 @@ pub struct SkewCylinderIsolatedContact {
 
 impl SkewCylinderIsolatedContact {
     /// Sealed kgraph proof owning the exact zero-dimensional carrier.
-    pub const fn certificate(self) -> PersistentSkewCylinderFiniteWindowIsolatedPointCertificate {
+    pub const fn certificate(&self) -> PersistentSkewCylinderFiniteWindowIsolatedPointCertificate {
         self.certificate
     }
 
+    /// Borrow the sealed kgraph proof.
+    pub const fn certificate_ref(
+        &self,
+    ) -> &PersistentSkewCylinderFiniteWindowIsolatedPointCertificate {
+        &self.certificate
+    }
+
     /// Exact analytic point carrier, independent of the symmetric raw point.
-    pub fn point(self) -> Point3 {
+    pub fn point(&self) -> Point3 {
         self.certificate.point()
     }
 
     /// Caller-order parameters on the two source cylinders.
-    pub fn surface_parameters(self) -> [[f64; 2]; 2] {
+    pub fn surface_parameters(&self) -> [[f64; 2]; 2] {
         self.certificate.source_surface_parameters()
     }
 
     /// Number of exact authored-bound roots grouped into this contact.
-    pub const fn root_count(self) -> usize {
-        self.certificate.event_certificate().event().root_count()
+    pub const fn root_count(&self) -> usize {
+        self.certificate
+            .event_certificate_ref()
+            .event()
+            .root_count()
     }
 
     /// Exact authored-bound root grouped into this contact.
-    pub fn root(self, ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
+    pub fn root(&self, ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
         self.certificate.root(ordinal)
     }
 
     /// Canonical raw point retained by the legacy solver result.
-    pub const fn raw_point(self) -> SurfaceSurfacePoint {
+    pub const fn raw_point(&self) -> SurfaceSurfacePoint {
         self.raw_point
     }
 
@@ -258,7 +270,7 @@ impl SkewCylinderIsolatedContact {
         let parameters = certificate.source_surface_parameters();
         let [first, second] = certificate.source_surface_points();
         let residual = first.dist(second);
-        let tolerance = certificate.family().tolerance();
+        let tolerance = certificate.family_ref().tolerance();
         if !residual.is_finite() || residual > tolerance {
             return Err(IntersectionCertificateError::InvalidTraceFamily);
         }
@@ -411,32 +423,42 @@ impl SkewCylinderSupportContact {
 
 impl SkewCylinderThroughContact {
     /// Sealed kgraph proof owning the exact branch-attached event.
-    pub const fn certificate(self) -> PersistentSkewCylinderFiniteWindowThroughContactCertificate {
+    pub const fn certificate(&self) -> PersistentSkewCylinderFiniteWindowThroughContactCertificate {
         self.certificate
     }
 
+    /// Borrow the sealed kgraph proof.
+    pub const fn certificate_ref(
+        &self,
+    ) -> &PersistentSkewCylinderFiniteWindowThroughContactCertificate {
+        &self.certificate
+    }
+
     /// Exact analytic point on the represented branch.
-    pub fn point(self) -> Point3 {
+    pub fn point(&self) -> Point3 {
         self.certificate.point()
     }
 
     /// Caller-order parameters on the two source cylinders.
-    pub fn surface_parameters(self) -> [[f64; 2]; 2] {
+    pub fn surface_parameters(&self) -> [[f64; 2]; 2] {
         self.certificate.source_surface_parameters()
     }
 
     /// Ordered quadratic sheet carrying this contact and its whole branch.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.certificate.sheet()
     }
 
     /// Number of exact authored-bound roots grouped into this contact.
-    pub const fn root_count(self) -> usize {
-        self.certificate.event_certificate().event().root_count()
+    pub const fn root_count(&self) -> usize {
+        self.certificate
+            .event_certificate_ref()
+            .event()
+            .root_count()
     }
 
     /// Exact authored-bound root grouped into this contact.
-    pub fn root(self, ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
+    pub fn root(&self, ordinal: usize) -> Option<PersistentSkewCylinderAxialRootEventInput> {
         self.certificate.root(ordinal)
     }
 
@@ -445,7 +467,7 @@ impl SkewCylinderThroughContact {
     ) -> Result<Self, IntersectionCertificateError> {
         let [first, second] = certificate.source_surface_points();
         let residual = first.dist(second);
-        let tolerance = certificate.family().tolerance();
+        let tolerance = certificate.family_ref().tolerance();
         if !residual.is_finite() || residual > tolerance {
             return Err(IntersectionCertificateError::InvalidTraceFamily);
         }
@@ -483,13 +505,13 @@ pub(super) enum CertifiedSkewCylinderBranchProof {
 }
 
 impl CertifiedSkewCylinderBranchProof {
-    pub(super) fn residual(&self) -> PairedSkewCylinderBranchResidualCertificate {
+    pub(super) fn residual(&self) -> &PairedSkewCylinderBranchResidualCertificate {
         match self {
-            Self::TwoSheet(certificate) => **certificate,
-            Self::WholeContact(certificate) => certificate.residual_certificate(),
-            Self::OpenSpan(certificate) => certificate.residual_certificate(),
-            Self::FoldedSupport(certificate) => certificate.residual_certificate(),
-            Self::TouchingSupport(certificate) => certificate.residual_certificate(),
+            Self::TwoSheet(certificate) => certificate,
+            Self::WholeContact(certificate) => certificate.residual_certificate_ref(),
+            Self::OpenSpan(certificate) => certificate.residual_certificate_ref(),
+            Self::FoldedSupport(certificate) => certificate.residual_certificate_ref(),
+            Self::TouchingSupport(certificate) => certificate.residual_certificate_ref(),
         }
     }
 }
@@ -1309,315 +1331,16 @@ fn intersect_strict_positive_two_sheet(
             }
         }
     }
-    publish_finite_window_topology(
+    finite_window::publish_finite_window_topology(
         strict_positive,
-        finite_topology,
-        certified,
+        &finite_topology,
+        &certified,
         cylinders,
         ranges,
         reversed,
         tolerance,
         scope,
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn publish_finite_window_topology(
-    strict_positive: SkewCylinderStrictPositiveTwoSheetAdmissionCertificate,
-    finite_topology: SkewCylinderFiniteWindowTopologyCertificate,
-    certified: [Result<PairedSkewCylinderBranchResidualCertificate, IntersectionCertificateError>;
-        2],
-    cylinders: [Cylinder; 2],
-    ranges: [[ParamRange; 2]; 2],
-    reversed: bool,
-    tolerance: f64,
-    scope: &mut OperationScope<'_, '_>,
-) -> GraphSurfaceIntersectionResult<CertifiedSkewCylinderIntersections> {
-    let sheets = [SkewCylinderSheet::Lower, SkewCylinderSheet::Upper];
-    let open_span_count = sheets
-        .into_iter()
-        .map(|sheet| match finite_topology.sheet(sheet) {
-            SkewCylinderFiniteSheetTopology::Open(spans) => spans.len(),
-            SkewCylinderFiniteSheetTopology::Outside | SkewCylinderFiniteSheetTopology::Whole => 0,
-        })
-        .sum::<usize>();
-    let isolated_count = sheets
-        .into_iter()
-        .map(|sheet| {
-            finite_topology
-                .root_events(sheet)
-                .iter()
-                .filter(|event| event.kind() == SkewCylinderFiniteWindowRootEventKind::Isolated)
-                .count()
-        })
-        .sum::<usize>();
-    let through_contact_count = sheets
-        .into_iter()
-        .map(|sheet| {
-            finite_topology
-                .root_events(sheet)
-                .iter()
-                .filter(|event| event.kind() == SkewCylinderFiniteWindowRootEventKind::Contact)
-                .count()
-        })
-        .sum::<usize>();
-    if open_span_count > 0 {
-        scope.ledger_mut().charge(
-            SKEW_CYLINDER_OPEN_SPAN_WORK,
-            SKEW_CYLINDER_OPEN_SPAN_EXACT_WORK_PER_BRANCH * open_span_count as u64,
-        )?;
-    }
-    let whole_contact_recertification_count = sheets
-        .into_iter()
-        .zip(certified.iter())
-        .filter(|(sheet, certificate)| {
-            certificate.is_err()
-                && matches!(
-                    finite_topology.sheet(*sheet),
-                    SkewCylinderFiniteSheetTopology::Whole
-                )
-                && finite_topology
-                    .root_events(*sheet)
-                    .iter()
-                    .any(|event| event.kind() == SkewCylinderFiniteWindowRootEventKind::Contact)
-        })
-        .count();
-    if whole_contact_recertification_count > 0 {
-        scope.ledger_mut().charge(
-            SKEW_CYLINDER_TWO_SHEET_WORK,
-            SKEW_CYLINDER_THROUGH_CONTACT_EXACT_WORK_PER_BRANCH
-                * whole_contact_recertification_count as u64,
-        )?;
-    }
-
-    let mut branches = Vec::with_capacity(2 + open_span_count);
-    let mut family_members = Vec::with_capacity(open_span_count);
-    for (sheet, whole_certificate) in sheets.into_iter().zip(certified.iter()) {
-        match finite_topology.sheet(sheet) {
-            SkewCylinderFiniteSheetTopology::Outside => {}
-            SkewCylinderFiniteSheetTopology::Whole => {
-                let has_contact = finite_topology
-                    .root_events(sheet)
-                    .iter()
-                    .any(|event| event.kind() == SkewCylinderFiniteWindowRootEventKind::Contact);
-                let certificate = match whole_certificate {
-                    Ok(certificate) => *certificate,
-                    Err(_) if has_contact => {
-                        match certify_paired_skew_cylinder_branch_residuals(
-                            cylinders,
-                            contact_residual_ranges(ranges),
-                            sheet,
-                            tolerance,
-                        ) {
-                            Ok(certificate) => certificate,
-                            Err(failure) => {
-                                return Ok(single_branch_certificate_failure(&failure, scope));
-                            }
-                        }
-                    }
-                    Err(failure) => return Ok(single_branch_certificate_failure(failure, scope)),
-                };
-                branches.push(CertifiedSkewCylinderBranch {
-                    proof: CertifiedSkewCylinderBranchProof::TwoSheet(Box::new(if reversed {
-                        certificate.swapped()
-                    } else {
-                        certificate
-                    })),
-                    endpoint_proofs: [None; 2],
-                });
-            }
-            SkewCylinderFiniteSheetTopology::Open(spans) => {
-                let has_contact = finite_topology
-                    .root_events(sheet)
-                    .iter()
-                    .any(|event| event.kind() == SkewCylinderFiniteWindowRootEventKind::Contact);
-                for span in spans.iter().copied() {
-                    if span.sheet != sheet {
-                        return Ok(CertifiedSkewCylinderIntersections {
-                            raw: numeric_resolution(scope, SKEW_CYLINDER_AXIAL_CLIP_WORK),
-                            strict_miss: None,
-                            branches: None,
-                            isolated_contacts: Vec::new(),
-                            through_contacts: Vec::new(),
-                            support_contacts: Vec::new(),
-                            folded_support_curves: Vec::new(),
-                            touching_support_curves: Vec::new(),
-                        });
-                    }
-                    let open_span = match certify_open_span_pcurve_transport(
-                        cylinders,
-                        if has_contact {
-                            contact_residual_ranges(ranges)
-                        } else {
-                            ranges
-                        },
-                        ranges[0][0],
-                        span,
-                        reversed,
-                        tolerance,
-                    ) {
-                        Ok(certificate) => certificate,
-                        Err(failure) => {
-                            return Ok(open_span_certificate_failure(&failure, scope));
-                        }
-                    };
-                    family_members.push(PersistentSkewCylinderFiniteWindowMemberInput {
-                        residual: open_span.residual_certificate(),
-                        root_corridors: open_span.root_corridors(),
-                    });
-                    branches.push(CertifiedSkewCylinderBranch {
-                        proof: CertifiedSkewCylinderBranchProof::OpenSpan(Box::new(open_span)),
-                        endpoint_proofs: [span.start, span.end].map(graph_endpoint_proof),
-                    });
-                }
-            }
-        }
-    }
-    let mut isolated_contacts = Vec::with_capacity(isolated_count);
-    let mut through_contacts = Vec::with_capacity(through_contact_count);
-    if open_span_count > 0 || isolated_count > 0 || through_contact_count > 0 {
-        let family = match certify_persistent_skew_cylinder_finite_window_family(
-            strict_positive,
-            &finite_topology,
-            &family_members,
-            tolerance,
-        ) {
-            Ok(family) => family,
-            Err(failure) => return Ok(open_span_certificate_failure(&failure, scope)),
-        };
-        let mut ordinal = 0;
-        for branch in &mut branches {
-            if let CertifiedSkewCylinderBranchProof::OpenSpan(certificate) = &mut branch.proof {
-                let membership = family.membership(ordinal).ok_or(
-                    GraphSurfaceIntersectionError::BranchCertificate(
-                        IntersectionCertificateError::InvalidTraceFamily,
-                    ),
-                )?;
-                **certificate = certificate
-                    .bind_finite_window_family(membership)
-                    .map_err(GraphSurfaceIntersectionError::BranchCertificate)?;
-                ordinal += 1;
-            }
-        }
-        if ordinal != family.member_count() {
-            return Err(GraphSurfaceIntersectionError::BranchCertificate(
-                IntersectionCertificateError::InvalidTraceFamily,
-            ));
-        }
-        for branch in &mut branches {
-            let whole_contact = match &branch.proof {
-                CertifiedSkewCylinderBranchProof::TwoSheet(residual)
-                    if (0..family.root_event_count(residual.sheet())).any(|ordinal| {
-                        family
-                            .root_event(residual.sheet(), ordinal)
-                            .is_some_and(|event| {
-                                event.kind()
-                                == kgraph::PersistentSkewCylinderFiniteWindowRootEventKind::Contact
-                            })
-                    }) =>
-                {
-                    Some(SkewCylinderWholeContactBranchCertificate::mint(
-                        **residual, family,
-                    ))
-                }
-                CertifiedSkewCylinderBranchProof::TwoSheet(_)
-                | CertifiedSkewCylinderBranchProof::WholeContact(_)
-                | CertifiedSkewCylinderBranchProof::OpenSpan(_)
-                | CertifiedSkewCylinderBranchProof::FoldedSupport(_)
-                | CertifiedSkewCylinderBranchProof::TouchingSupport(_) => None,
-            };
-            if let Some(certificate) = whole_contact {
-                branch.proof = CertifiedSkewCylinderBranchProof::WholeContact(Box::new(
-                    certificate.map_err(GraphSurfaceIntersectionError::BranchCertificate)?,
-                ));
-            }
-        }
-        for sheet in sheets {
-            for event_ordinal in 0..family.root_event_count(sheet) {
-                let Some(event) = family.root_event(sheet, event_ordinal) else {
-                    return Err(GraphSurfaceIntersectionError::BranchCertificate(
-                        IntersectionCertificateError::InvalidTraceFamily,
-                    ));
-                };
-                match event.kind() {
-                    kgraph::PersistentSkewCylinderFiniteWindowRootEventKind::Isolated => {
-                        let certificate =
-                            family
-                                .isolated_point_certificate(sheet, event_ordinal)
-                                .ok_or(GraphSurfaceIntersectionError::BranchCertificate(
-                                    IntersectionCertificateError::InvalidTraceFamily,
-                                ))?;
-                        isolated_contacts.push(
-                            SkewCylinderIsolatedContact::mint(certificate)
-                                .map_err(GraphSurfaceIntersectionError::BranchCertificate)?,
-                        );
-                    }
-                    kgraph::PersistentSkewCylinderFiniteWindowRootEventKind::Contact => {
-                        let certificate = family
-                            .through_contact_certificate(sheet, event_ordinal)
-                            .ok_or(GraphSurfaceIntersectionError::BranchCertificate(
-                                IntersectionCertificateError::InvalidTraceFamily,
-                            ))?;
-                        through_contacts.push(
-                            SkewCylinderThroughContact::mint(certificate)
-                                .map_err(GraphSurfaceIntersectionError::BranchCertificate)?,
-                        );
-                    }
-                    kgraph::PersistentSkewCylinderFiniteWindowRootEventKind::Boundary => {}
-                }
-            }
-        }
-        if isolated_contacts.len() != isolated_count
-            || through_contacts.len() != through_contact_count
-        {
-            return Err(GraphSurfaceIntersectionError::BranchCertificate(
-                IntersectionCertificateError::InvalidTraceFamily,
-            ));
-        }
-    }
-    publish_skew_topology(branches, isolated_contacts, through_contacts, Vec::new())
-}
-
-fn contact_residual_ranges(mut ranges: [[ParamRange; 2]; 2]) -> [[ParamRange; 2]; 2] {
-    // The existing trusted residual theorem needs strict axial enclosure. The
-    // exact finite-window family separately proves closed authored-window
-    // occupancy, so this auxiliary proof uses one finite universal envelope
-    // only for evaluator/residual certification; it never changes topology.
-    let bound = f64::MAX / 4.0;
-    for window in &mut ranges {
-        window[1] = ParamRange::new(-bound, bound);
-    }
-    ranges
-}
-
-fn certify_open_span_pcurve_transport(
-    cylinders: [Cylinder; 2],
-    residual_ranges: [[ParamRange; 2]; 2],
-    authored_longitude: ParamRange,
-    span: SkewCylinderOpenSpan,
-    reversed: bool,
-    tolerance: f64,
-) -> Result<SkewCylinderOpenSpanBranchCertificate, IntersectionCertificateError> {
-    let certificate = certify_paired_skew_cylinder_branch_subrange_residuals(
-        cylinders,
-        residual_ranges,
-        span.range,
-        span.sheet,
-        tolerance,
-    )?;
-    let certificate = if reversed {
-        certificate.swapped()
-    } else {
-        certificate
-    };
-    let [lower_root, upper_root] = span.root_longitude_intervals(authored_longitude).ok_or(
-        IntersectionCertificateError::UnsupportedCarrierParameterization {
-            reason: ROOT_CORRIDOR_REASON,
-        },
-    )?;
-    let lower_corridor = certificate.certify_lower_pcurve_root_corridor(lower_root)?;
-    let upper_corridor = certificate.certify_upper_pcurve_root_corridor(upper_root)?;
-    SkewCylinderOpenSpanBranchCertificate::mint(certificate, [lower_corridor, upper_corridor])
 }
 
 fn publish_whole_sheets(
@@ -1698,7 +1421,7 @@ fn publish_skew_topology_with_support_curves(
         .collect::<Vec<_>>();
     let curves = branches
         .iter()
-        .map(|branch| raw_skew_curve(&branch.proof.residual()))
+        .map(|branch| raw_skew_curve(branch.proof.residual()))
         .collect::<Vec<_>>();
     let raw = if points.is_empty() && curves.is_empty() {
         SurfaceSurfaceIntersections::complete_empty()

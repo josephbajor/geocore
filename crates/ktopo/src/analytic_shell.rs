@@ -247,13 +247,13 @@ impl AnalyticPcurveUse {
 }
 
 /// One bounded analytic edge shared by exactly two face uses.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnalyticShellEdge {
     key: AnalyticEdgeKey,
     vertices: [AnalyticVertexKey; 2],
     carrier: AnalyticShellCurve,
     range: ParamRange,
-    persistent_skew_certificate: Option<PersistentSkewCylinderOpenSpanCertificate>,
+    persistent_skew_certificate: Option<Box<PersistentSkewCylinderOpenSpanCertificate>>,
     source: Option<EntityRef>,
     derived_sources: Option<[EntityRef; 2]>,
     split_lineage: Option<(EntityRef, AnalyticEdgeSplitPiece)>,
@@ -265,9 +265,9 @@ pub struct AnalyticShellEdge {
 /// topology metric endpoints, logical `[0, 1]` domain, and required edge
 /// tolerance. Generic edge construction cannot author this retained proof and
 /// is therefore rejected when paired with a persistent composite carrier.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AnalyticShellSkewCylinderOpenSpan {
-    certificate: PersistentSkewCylinderOpenSpanCertificate,
+    certificate: Box<PersistentSkewCylinderOpenSpanCertificate>,
     vertices: [AnalyticShellVertex; 2],
     edge: AnalyticShellEdge,
     pcurves: [AnalyticPcurveUse; 2],
@@ -280,11 +280,11 @@ impl AnalyticShellSkewCylinderOpenSpan {
         vertices: [AnalyticVertexKey; 2],
         certificate: PersistentSkewCylinderOpenSpanCertificate,
     ) -> Self {
+        let certificate = Box::new(certificate);
         let endpoint_points = certificate.endpoint_points();
         let identity = AffineParamMap1d::new(1.0, 0.0)
             .expect("the persistent skew logical correspondence is identity");
         Self {
-            certificate,
             vertices: [
                 AnalyticShellVertex::new(vertices[0], endpoint_points[0]),
                 AnalyticShellVertex::new(vertices[1], endpoint_points[1]),
@@ -294,7 +294,7 @@ impl AnalyticShellSkewCylinderOpenSpan {
                 vertices,
                 carrier: AnalyticShellCurve::PersistentSkewCylinderOpenSpan(certificate.carrier()),
                 range: certificate.logical_range(),
-                persistent_skew_certificate: Some(certificate),
+                persistent_skew_certificate: Some(certificate.clone()),
                 source: None,
                 derived_sources: None,
                 split_lineage: None,
@@ -305,27 +305,28 @@ impl AnalyticShellSkewCylinderOpenSpan {
                     identity,
                 )
             }),
+            certificate,
         }
     }
 
     /// Topology endpoint declarations in logical order.
-    pub const fn vertices(self) -> [AnalyticShellVertex; 2] {
+    pub const fn vertices(&self) -> [AnalyticShellVertex; 2] {
         self.vertices
     }
 
     /// Bounded edge declaration retaining the sealed certificate.
-    pub const fn edge(self) -> AnalyticShellEdge {
-        self.edge
+    pub const fn edge(&self) -> &AnalyticShellEdge {
+        &self.edge
     }
 
     /// Exact source-ordered pcurve uses with identity logical maps.
-    pub const fn pcurves(self) -> [AnalyticPcurveUse; 2] {
+    pub const fn pcurves(&self) -> [AnalyticPcurveUse; 2] {
         self.pcurves
     }
 
     /// Persistent proof from which every declaration was derived.
-    pub const fn certificate(self) -> PersistentSkewCylinderOpenSpanCertificate {
-        self.certificate
+    pub fn certificate(&self) -> &PersistentSkewCylinderOpenSpanCertificate {
+        &self.certificate
     }
 }
 
@@ -406,37 +407,37 @@ impl AnalyticShellEdge {
     }
 
     /// Stable edge identity.
-    pub const fn key(self) -> AnalyticEdgeKey {
+    pub const fn key(&self) -> AnalyticEdgeKey {
         self.key
     }
 
     /// Tail/head vertex identities in increasing carrier-parameter order.
-    pub const fn vertices(self) -> [AnalyticVertexKey; 2] {
+    pub const fn vertices(&self) -> [AnalyticVertexKey; 2] {
         self.vertices
     }
 
     /// Exact analytic carrier.
-    pub const fn carrier(self) -> AnalyticShellCurve {
+    pub const fn carrier(&self) -> AnalyticShellCurve {
         self.carrier
     }
 
     /// Active finite carrier interval.
-    pub const fn range(self) -> ParamRange {
+    pub const fn range(&self) -> ParamRange {
         self.range
     }
 
     /// Optional source entity.
-    pub const fn source(self) -> Option<EntityRef> {
+    pub const fn source(&self) -> Option<EntityRef> {
         self.source
     }
 
     /// Ordered source identities for optional independent derivation events.
-    pub const fn derived_sources(self) -> Option<[EntityRef; 2]> {
+    pub const fn derived_sources(&self) -> Option<[EntityRef; 2]> {
         self.derived_sources
     }
 
     /// Optional explicit binary split source and semantic piece order.
-    pub const fn split_lineage(self) -> Option<(EntityRef, AnalyticEdgeSplitPiece)> {
+    pub const fn split_lineage(&self) -> Option<(EntityRef, AnalyticEdgeSplitPiece)> {
         self.split_lineage
     }
 }
@@ -765,10 +766,9 @@ impl AnalyticShellInput {
 }
 
 /// Whole-interval proof retained for one pair of analytic face uses.
-// Complete exact proof payloads stay inline so the established Copy
-// certificate contract survives value handoff without indirection.
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+// The analytic payloads stay inline; the skew composite is boxed because the
+// proof is stored and moved by value (11 KiB otherwise).
+#[derive(Debug, Clone, PartialEq)]
 pub enum AnalyticEdgeProof {
     /// A finite line lifted through two planar pcurves.
     PlaneLine(PairedPlaneLineResidualCertificate),
@@ -782,11 +782,11 @@ pub enum AnalyticEdgeProof {
     /// A circle whose complete period is proved on a plane and cylinder.
     PlaneCylinderCircle(PairedPlaneCylinderCircleResidualCertificate),
     /// A normalized skew-cylinder composite bound to two ordered cylinders.
-    PersistentSkewCylinderOpenSpan(PersistentSkewCylinderOpenSpanCertificate),
+    PersistentSkewCylinderOpenSpan(Box<PersistentSkewCylinderOpenSpanCertificate>),
 }
 
 impl AnalyticEdgeProof {
-    const fn persistent_edge_tolerance(self) -> Option<f64> {
+    fn persistent_edge_tolerance(&self) -> Option<f64> {
         match self {
             Self::PersistentSkewCylinderOpenSpan(certificate) => {
                 Some(certificate.required_edge_tolerance())
@@ -796,16 +796,14 @@ impl AnalyticEdgeProof {
     }
 }
 
-// Bounded edges keep their complete proof payload inline so the established
-// Copy declaration contract survives value handoff without indirection.
-#[allow(clippy::large_enum_variant)]
+/// Borrowed view of one caller-authored edge of either kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum AnalyticEdgeDeclaration {
-    Bounded(AnalyticShellEdge),
-    Closed(AnalyticShellClosedEdge),
+enum AnalyticEdgeDeclaration<'edge> {
+    Bounded(&'edge AnalyticShellEdge),
+    Closed(&'edge AnalyticShellClosedEdge),
 }
 
-impl AnalyticEdgeDeclaration {
+impl AnalyticEdgeDeclaration<'_> {
     const fn key(self) -> AnalyticEdgeKey {
         match self {
             Self::Bounded(edge) => edge.key(),
@@ -864,7 +862,7 @@ impl AnalyticEdgeUseRef {
 }
 
 /// One canonical edge plus its two exact face-use proofs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PreparedAnalyticEdge {
     edge: AnalyticShellEdge,
     uses: [AnalyticEdgeUseRef; 2],
@@ -873,8 +871,8 @@ pub struct PreparedAnalyticEdge {
 
 impl PreparedAnalyticEdge {
     /// Canonical edge declaration.
-    pub const fn edge(self) -> AnalyticShellEdge {
-        self.edge
+    pub const fn edge(&self) -> &AnalyticShellEdge {
+        &self.edge
     }
 
     /// Two uses in proof order.
@@ -882,18 +880,18 @@ impl PreparedAnalyticEdge {
     /// Ordinary analytic pairs retain canonical face/loop/fin order.
     /// Persistent skew-cylinder pairs use the certificate's geometric source
     /// order, independent of numeric face keys.
-    pub const fn uses(self) -> [AnalyticEdgeUseRef; 2] {
+    pub const fn uses(&self) -> [AnalyticEdgeUseRef; 2] {
         self.uses
     }
 
     /// Whole-interval pairing certificate.
-    pub const fn proof(self) -> AnalyticEdgeProof {
-        self.proof
+    pub const fn proof(&self) -> &AnalyticEdgeProof {
+        &self.proof
     }
 }
 
 /// One canonical endpoint-free edge plus its two exact face-use proofs.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PreparedAnalyticClosedEdge {
     edge: AnalyticShellClosedEdge,
     uses: [AnalyticEdgeUseRef; 2],
@@ -902,18 +900,18 @@ pub struct PreparedAnalyticClosedEdge {
 
 impl PreparedAnalyticClosedEdge {
     /// Canonical endpoint-free edge declaration.
-    pub const fn edge(self) -> AnalyticShellClosedEdge {
-        self.edge
+    pub const fn edge(&self) -> &AnalyticShellClosedEdge {
+        &self.edge
     }
 
     /// Two uses ordered by face, loop, then fin identity.
-    pub const fn uses(self) -> [AnalyticEdgeUseRef; 2] {
+    pub const fn uses(&self) -> [AnalyticEdgeUseRef; 2] {
         self.uses
     }
 
     /// Whole-period pairing certificate.
-    pub const fn proof(self) -> AnalyticEdgeProof {
-        self.proof
+    pub const fn proof(&self) -> &AnalyticEdgeProof {
+        &self.proof
     }
 }
 
@@ -1006,7 +1004,7 @@ impl PreparedAnalyticShell {
         &self.face_splits
     }
 
-    fn declaration(&self, key: AnalyticEdgeKey) -> Option<AnalyticEdgeDeclaration> {
+    fn declaration(&self, key: AnalyticEdgeKey) -> Option<AnalyticEdgeDeclaration<'_>> {
         if let Ok(index) = self
             .edges
             .binary_search_by_key(&key, |candidate| candidate.edge().key())
@@ -1271,7 +1269,7 @@ pub(super) fn prepare_analytic_shell_component(
         }
         let candidates = match declaration.carrier() {
             AnalyticShellCurve::PersistentSkewCylinderOpenSpan(_) => {
-                skew_cylinder::order_pair(declaration, *candidates).map_err(|source| {
+                skew_cylinder::order_pair(declaration, candidates).map_err(|source| {
                     AnalyticShellPlanError::PairingCertification { edge: key, source }
                 })?
             }
@@ -1283,7 +1281,7 @@ pub(super) fn prepare_analytic_shell_component(
         if candidates[0].face == candidates[1].face {
             return Err(AnalyticShellPlanError::SelfAdjacentEdge(key));
         }
-        let proof = certify_edge_pair(key, declaration, candidates, store, tolerance)?;
+        let proof = certify_edge_pair(key, declaration, &candidates, store, tolerance)?;
         let refs = candidates.map(|candidate| AnalyticEdgeUseRef {
             face: candidate.face,
             loop_index: candidate.loop_index,
@@ -1293,14 +1291,14 @@ pub(super) fn prepare_analytic_shell_component(
         match declaration {
             AnalyticEdgeDeclaration::Bounded(edge) => {
                 prepared_edges.push(PreparedAnalyticEdge {
-                    edge,
+                    edge: edge.clone(),
                     uses: refs,
                     proof,
                 });
             }
             AnalyticEdgeDeclaration::Closed(edge) => {
                 prepared_closed_edges.push(PreparedAnalyticClosedEdge {
-                    edge,
+                    edge: *edge,
                     uses: refs,
                     proof,
                 });
@@ -1336,15 +1334,15 @@ fn prepare_vertices(
     Ok(vertices)
 }
 
-fn prepare_edges(
-    input: &[AnalyticShellEdge],
+fn prepare_edges<'input>(
+    input: &'input [AnalyticShellEdge],
     vertices: &BTreeMap<AnalyticVertexKey, AnalyticShellVertex>,
     store: &Store,
     tolerance: f64,
-) -> Result<BTreeMap<AnalyticEdgeKey, AnalyticShellEdge>, AnalyticShellPlanError> {
+) -> Result<BTreeMap<AnalyticEdgeKey, &'input AnalyticShellEdge>, AnalyticShellPlanError> {
     let mut edges = BTreeMap::new();
     let mut used_vertices = BTreeSet::new();
-    for &edge in input {
+    for edge in input {
         if !edge.range.is_finite() || edge.range.lo >= edge.range.hi {
             return Err(AnalyticShellPlanError::InvalidGeometry {
                 reason: "analytic shell edge range must be finite and increasing",
@@ -1437,8 +1435,8 @@ fn prepare_edges(
 }
 
 fn prepare_edge_splits(
-    bounded: &BTreeMap<AnalyticEdgeKey, AnalyticShellEdge>,
-    closed: &BTreeMap<AnalyticEdgeKey, AnalyticShellClosedEdge>,
+    bounded: &BTreeMap<AnalyticEdgeKey, &AnalyticShellEdge>,
+    closed: &BTreeMap<AnalyticEdgeKey, &AnalyticShellClosedEdge>,
 ) -> Result<Vec<PreparedAnalyticEdgeSplit>, AnalyticShellPlanError> {
     let mut groups: Vec<(EntityRef, [Option<AnalyticEdgeKey>; 2])> = Vec::new();
     for (&key, &edge) in bounded {
@@ -1563,12 +1561,12 @@ pub(super) fn prepare_analytic_face_splits(
     Ok(splits)
 }
 
-fn prepare_closed_edges(
-    input: &[AnalyticShellClosedEdge],
+fn prepare_closed_edges<'input>(
+    input: &'input [AnalyticShellClosedEdge],
     store: &Store,
-) -> Result<BTreeMap<AnalyticEdgeKey, AnalyticShellClosedEdge>, AnalyticShellPlanError> {
+) -> Result<BTreeMap<AnalyticEdgeKey, &'input AnalyticShellClosedEdge>, AnalyticShellPlanError> {
     let mut edges = BTreeMap::new();
-    for &edge in input {
+    for edge in input {
         let AnalyticShellCurve::Circle(circle) = edge.carrier else {
             return Err(AnalyticShellPlanError::ClosedEdgeRequiresCircle(edge.key));
         };
@@ -1629,7 +1627,7 @@ fn prepare_closed_edges(
 
 fn prepare_faces(
     input: &[AnalyticShellFace],
-    edges: &BTreeMap<AnalyticEdgeKey, AnalyticEdgeDeclaration>,
+    edges: &BTreeMap<AnalyticEdgeKey, AnalyticEdgeDeclaration<'_>>,
     store: &Store,
     tolerance: f64,
 ) -> Result<Vec<AnalyticShellFace>, AnalyticShellPlanError> {
@@ -1691,7 +1689,7 @@ fn validate_loop(
     face: &AnalyticShellFace,
     loop_: &AnalyticShellLoop,
     loop_index: usize,
-    edges: &BTreeMap<AnalyticEdgeKey, AnalyticEdgeDeclaration>,
+    edges: &BTreeMap<AnalyticEdgeKey, AnalyticEdgeDeclaration<'_>>,
     tolerance: f64,
 ) -> Result<(), AnalyticShellPlanError> {
     for (index, fin) in loop_.fins.iter().enumerate() {
@@ -1721,7 +1719,7 @@ fn validate_loop(
         let AnalyticEdgeDeclaration::Bounded(edge) = declaration else {
             unreachable!("closed declaration returned above")
         };
-        let next = loop_.fins[(index + 1) % loop_.fins.len()];
+        let next = &loop_.fins[(index + 1) % loop_.fins.len()];
         let next_declaration =
             edges
                 .get(&next.edge)
@@ -1735,14 +1733,14 @@ fn validate_loop(
                 edge: next.edge,
             });
         };
-        if directed_head(*edge, fin.sense) != directed_tail(*next_edge, next.sense) {
+        if directed_head(edge, fin.sense) != directed_tail(next_edge, next.sense) {
             return Err(AnalyticShellPlanError::OpenLoop {
                 face: face.key,
                 loop_index,
             });
         }
-        let current_end = directed_pcurve_endpoints(face, *edge, fin)?.1;
-        let next_start = directed_pcurve_endpoints(face, *next_edge, &next)?.0;
+        let current_end = directed_pcurve_endpoints(face, edge, fin)?.1;
+        let next_start = directed_pcurve_endpoints(face, next_edge, next)?.0;
         if !point2_bits_equal(current_end, next_start)
             && !certify_endpoint_incidence(
                 face.surface.eval(current_end),
@@ -1762,7 +1760,7 @@ fn validate_loop(
 
 fn validate_closed_pcurve_use(
     face: &AnalyticShellFace,
-    edge: AnalyticEdgeDeclaration,
+    edge: AnalyticEdgeDeclaration<'_>,
     fin: &AnalyticShellFin,
 ) -> Result<(), AnalyticShellPlanError> {
     let winding =
@@ -1797,7 +1795,7 @@ fn validate_closed_pcurve_use(
 
 fn directed_pcurve_endpoints(
     face: &AnalyticShellFace,
-    edge: AnalyticShellEdge,
+    edge: &AnalyticShellEdge,
     fin: &AnalyticShellFin,
 ) -> Result<(Point2, Point2), AnalyticShellPlanError> {
     let [start, end] = match fin.sense {
@@ -1901,7 +1899,7 @@ const fn sense_rank(sense: Sense) -> u8 {
 
 fn collect_uses(
     faces: &[AnalyticShellFace],
-    edges: &BTreeMap<AnalyticEdgeKey, AnalyticEdgeDeclaration>,
+    edges: &BTreeMap<AnalyticEdgeKey, AnalyticEdgeDeclaration<'_>>,
 ) -> Result<BTreeMap<AnalyticEdgeKey, [UseCandidate; 2]>, AnalyticShellPlanError> {
     let mut uses = BTreeMap::<AnalyticEdgeKey, Vec<UseCandidate>>::new();
     for face in faces {
@@ -1978,8 +1976,8 @@ fn certify_connected_faces(
 
 fn certify_edge_pair(
     key: AnalyticEdgeKey,
-    edge: AnalyticEdgeDeclaration,
-    uses: [UseCandidate; 2],
+    edge: AnalyticEdgeDeclaration<'_>,
+    uses: &[UseCandidate; 2],
     store: &Store,
     tolerance: f64,
 ) -> Result<AnalyticEdgeProof, AnalyticShellPlanError> {
@@ -2042,7 +2040,7 @@ fn certify_edge_pair(
 fn certify_cylinder_cylinder_ruling(
     carrier: Line,
     range: ParamRange,
-    uses: [UseCandidate; 2],
+    uses: &[UseCandidate; 2],
     tolerance: f64,
 ) -> Result<AnalyticEdgeProof, IntersectionCertificateError> {
     let traces = uses.map(|use_| {
@@ -2066,7 +2064,7 @@ fn certify_cylinder_cylinder_ruling(
 fn certify_ruling(
     carrier: Line,
     range: ParamRange,
-    uses: [UseCandidate; 2],
+    uses: &[UseCandidate; 2],
     store: &Store,
     tolerance: f64,
 ) -> Result<AnalyticEdgeProof, IntersectionCertificateError> {
@@ -2125,7 +2123,7 @@ fn certify_ruling(
 
 fn certify_circle(
     carrier: Circle,
-    uses: [UseCandidate; 2],
+    uses: &[UseCandidate; 2],
     plane: Plane,
     cylinder: Cylinder,
     cylinder_first: bool,
@@ -2163,14 +2161,14 @@ fn certify_circle(
     .map(AnalyticEdgeProof::PlaneCylinderCircle)
 }
 
-const fn directed_tail(edge: AnalyticShellEdge, sense: Sense) -> AnalyticVertexKey {
+const fn directed_tail(edge: &AnalyticShellEdge, sense: Sense) -> AnalyticVertexKey {
     match sense {
         Sense::Forward => edge.vertices[0],
         Sense::Reversed => edge.vertices[1],
     }
 }
 
-const fn directed_head(edge: AnalyticShellEdge, sense: Sense) -> AnalyticVertexKey {
+const fn directed_head(edge: &AnalyticShellEdge, sense: Sense) -> AnalyticVertexKey {
     match sense {
         Sense::Forward => edge.vertices[1],
         Sense::Reversed => edge.vertices[0],

@@ -580,10 +580,10 @@ fn integrate_body(
     })
 }
 
-fn bounded_skew_lobe_witness(
-    store: &Store,
+fn bounded_skew_lobe_witness<'store>(
+    store: &'store Store,
     faces: &[FaceId],
-) -> core::result::Result<Option<BoundedSkewLobePropertyWitness>, BodyPropertiesRefusal> {
+) -> core::result::Result<Option<BoundedSkewLobePropertyWitness<'store>>, BodyPropertiesRefusal> {
     let face = store
         .get(faces[0])
         .map_err(|_| BodyPropertiesRefusal::BodyNotFullValid)?;
@@ -675,7 +675,7 @@ fn integrate_face(
     store: &Store,
     face_id: FaceId,
     anchor: Point3,
-    lobe_witness: Option<BoundedSkewLobePropertyWitness>,
+    lobe_witness: Option<BoundedSkewLobePropertyWitness<'_>>,
 ) -> core::result::Result<FaceIntegral, BodyPropertiesRefusal> {
     let face = store
         .get(face_id)

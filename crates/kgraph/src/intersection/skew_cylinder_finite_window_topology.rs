@@ -125,22 +125,22 @@ pub struct SkewCylinderFiniteWindowRootEvent {
 
 impl SkewCylinderFiniteWindowRootEvent {
     /// Ordered quadratic sheet owning this physical event.
-    pub const fn sheet(self) -> SkewCylinderSheet {
+    pub const fn sheet(&self) -> SkewCylinderSheet {
         self.sheet
     }
 
     /// Closed-set role of this event.
-    pub const fn kind(self) -> SkewCylinderFiniteWindowRootEventKind {
+    pub const fn kind(&self) -> SkewCylinderFiniteWindowRootEventKind {
         self.kind
     }
 
     /// Number of exact bound roots active at the physical event.
-    pub const fn root_count(self) -> usize {
+    pub const fn root_count(&self) -> usize {
         self.root_count as usize
     }
 
     /// Exact bound root in canonical bound order.
-    pub const fn root(self, index: usize) -> Option<SkewCylinderAxialRoot> {
+    pub const fn root(&self, index: usize) -> Option<SkewCylinderAxialRoot> {
         if index < self.root_count as usize {
             self.roots[index]
         } else {
@@ -149,7 +149,7 @@ impl SkewCylinderFiniteWindowRootEvent {
     }
 
     /// Deterministic authored-chart representative of the physical root.
-    pub const fn carrier_parameter(self) -> f64 {
+    pub const fn carrier_parameter(&self) -> f64 {
         self.carrier_parameter
     }
 }
@@ -187,7 +187,10 @@ impl SkewCylinderOpenSpan {
     /// parameter, independent of caller operand order. The exact projective
     /// provenance remains attached to `start` and `end`; these intervals are
     /// only its monotone longitude image for pcurve corridor certification.
-    pub fn root_longitude_intervals(self, authored_longitude: ParamRange) -> Option<[Interval; 2]> {
+    pub fn root_longitude_intervals(
+        &self,
+        authored_longitude: ParamRange,
+    ) -> Option<[Interval; 2]> {
         if self.start.inside_side != SkewCylinderRootInsideSide::After
             || self.end.inside_side != SkewCylinderRootInsideSide::Before
             || self.start.carrier_parameter.to_bits() != self.range.lo.to_bits()

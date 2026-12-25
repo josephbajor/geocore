@@ -89,27 +89,27 @@ pub struct SkewCylinderBranchPcurveCellCertificate {
 
 impl SkewCylinderBranchPcurveCellCertificate {
     /// Closed canonical carrier interval covered by this cell.
-    pub const fn parameter(self) -> Interval {
+    pub const fn parameter(&self) -> Interval {
         self.parameter
     }
 
     /// Pcurve enclosures in the certificate's current trace order.
-    pub const fn pcurves(self) -> [SkewCylinderBranchPcurveEnclosure; 2] {
+    pub const fn pcurves(&self) -> [SkewCylinderBranchPcurveEnclosure; 2] {
         self.pcurves
     }
 
     /// Conservative model-space carrier box over this complete interval.
-    pub const fn carrier_box(self) -> Aabb3 {
+    pub const fn carrier_box(&self) -> Aabb3 {
         self.carrier_box
     }
 
     /// Paired model-space residual bounds in current trace order.
-    pub const fn residual_bounds(self) -> [f64; 2] {
+    pub const fn residual_bounds(&self) -> [f64; 2] {
         self.residual_bounds
     }
 
     /// Fixed caller work debit for this cell.
-    pub const fn work(self) -> u64 {
+    pub const fn work(&self) -> u64 {
         SKEW_CYLINDER_BRANCH_PCURVE_CELL_WORK
     }
 }
@@ -125,27 +125,27 @@ pub struct SkewCylinderBranchPcurveRootCorridorCertificate {
 
 impl SkewCylinderBranchPcurveRootCorridorCertificate {
     /// Guarded end joined by this continuation.
-    pub const fn guarded_end(self) -> SkewCylinderBranchGuardedEnd {
+    pub const fn guarded_end(&self) -> SkewCylinderBranchGuardedEnd {
         self.guarded_end
     }
 
     /// Caller-provided exact-source root enclosure in canonical longitude.
-    pub const fn root_parameter(self) -> Interval {
+    pub const fn root_parameter(&self) -> Interval {
         self.root_parameter
     }
 
     /// Root-only pcurve enclosures in current trace order.
-    pub const fn root_pcurves(self) -> [SkewCylinderBranchPcurveEnclosure; 2] {
+    pub const fn root_pcurves(&self) -> [SkewCylinderBranchPcurveEnclosure; 2] {
         self.root_pcurves
     }
 
     /// Closed interval cell from the complete root enclosure to the guard.
-    pub const fn corridor(self) -> SkewCylinderBranchPcurveCellCertificate {
+    pub const fn corridor(&self) -> SkewCylinderBranchPcurveCellCertificate {
         self.corridor
     }
 
     /// Fixed caller work debit for the root and corridor recertifications.
-    pub const fn work(self) -> u64 {
+    pub const fn work(&self) -> u64 {
         SKEW_CYLINDER_BRANCH_PCURVE_ROOT_CORRIDOR_WORK
     }
 }

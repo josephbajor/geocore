@@ -15,11 +15,11 @@ impl Copier<'_> {
     ) -> BodyCopyResult<CurveId> {
         let source_surfaces = descriptor.source_surfaces();
         let source_pcurves = descriptor.pcurves();
-        let certificate = descriptor.certificate();
+        let certificate = descriptor.certificate_ref();
         let family = certificate
-            .finite_window_family_membership()
+            .finite_window_family_membership_ref()
             .ok_or_else(unsupported_family)?
-            .family();
+            .family_ref();
         if !persistent_dependencies_match(
             self.store,
             source_surfaces,
@@ -44,10 +44,10 @@ impl Copier<'_> {
         ];
         let reissue = self.reissued_persistent_family(family, transformed_formula_cylinders)?;
         let transformed_endpoint_points = self.transform_points(certificate.endpoint_points())?;
-        let certificate = reissue
-            .reissue_member(certificate, transformed_endpoint_points)
+        let certificate = self.persistent_skew_families[reissue]
+            .reissue_member(*certificate, transformed_endpoint_points)
             .map_err(BodyCopyError::Certificate)?;
-        let issued_pcurves = certificate.pcurves();
+        let issued_pcurves = certificate.pcurves_ref();
         let copied_pcurves = [
             self.copy_persistent_skew_pcurve(source_pcurves[0], issued_pcurves[0])?,
             self.copy_persistent_skew_pcurve(source_pcurves[1], issued_pcurves[1])?,
@@ -55,35 +55,36 @@ impl Copier<'_> {
         let curve = self.store.insert_verified_skew_cylinder_open_span_curve(
             copied_surfaces,
             copied_pcurves,
-            certificate,
+            &certificate,
         )?;
         self.register_curve_copy(source, curve);
         Ok(curve)
     }
 
+    /// Index of the family's reissue in `persistent_skew_families`.
     fn reissued_persistent_family(
         &mut self,
-        source: PersistentSkewCylinderFiniteWindowFamilyCertificate,
+        source: &PersistentSkewCylinderFiniteWindowFamilyCertificate,
         transformed_formula_cylinders: [Cylinder; 2],
-    ) -> BodyCopyResult<kgraph::PersistentSkewCylinderFiniteWindowFamilyReissue> {
-        if let Some(reissue) = self
+    ) -> BodyCopyResult<usize> {
+        if let Some(index) = self
             .persistent_skew_families
             .iter()
-            .copied()
-            .find(|reissue| reissue.source_family() == source)
+            .position(|reissue| reissue.source_family_ref() == source)
         {
-            if reissue.certificate().formula_cylinders() != transformed_formula_cylinders {
+            let reissue = &self.persistent_skew_families[index];
+            if reissue.certificate_ref().formula_cylinders() != transformed_formula_cylinders {
                 return Err(unsupported_family());
             }
-            return Ok(reissue);
+            return Ok(index);
         }
         let reissue = reissue_persistent_skew_cylinder_finite_window_family(
-            source,
+            *source,
             transformed_formula_cylinders,
         )
         .map_err(BodyCopyError::Certificate)?;
         self.persistent_skew_families.push(reissue);
-        Ok(reissue)
+        Ok(self.persistent_skew_families.len() - 1)
     }
 
     fn copy_persistent_skew_pcurve(
@@ -114,19 +115,18 @@ fn persistent_dependencies_match(
     store: &Store,
     source_surfaces: [SurfaceId; 2],
     source_pcurves: [Curve2dId; 2],
-    certificate: kgraph::PersistentSkewCylinderOpenSpanCertificate,
-    family: PersistentSkewCylinderFiniteWindowFamilyCertificate,
+    certificate: &kgraph::PersistentSkewCylinderOpenSpanCertificate,
+    family: &PersistentSkewCylinderFiniteWindowFamilyCertificate,
 ) -> BodyCopyResult<bool> {
     let expected_cylinders = family.source_cylinders();
-    let expected_pcurves = certificate.pcurves();
+    let expected_pcurves = certificate.pcurves_ref();
     for index in 0..2 {
         if store.get(source_surfaces[index])?.as_cylinder().copied()
             != Some(expected_cylinders[index])
             || store
                 .get(source_pcurves[index])?
                 .as_persistent_skew_cylinder_open_span()
-                .copied()
-                != Some(expected_pcurves[index])
+                != Some(&expected_pcurves[index])
         {
             return Ok(false);
         }
