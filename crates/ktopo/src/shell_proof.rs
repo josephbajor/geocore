@@ -44,6 +44,8 @@ pub(crate) mod bounded_skew_lobe_shell_proof;
 mod convex_cylindrical_shell_proof;
 #[path = "mixed_profile_prism_proof.rs"]
 mod mixed_profile_prism_proof;
+#[path = "revolution_shell_proof.rs"]
+mod revolution_shell_proof;
 #[path = "shell_lemmas.rs"]
 pub(crate) mod shell_lemmas;
 #[path = "shell_surgery.rs"]
@@ -54,6 +56,7 @@ pub(crate) use bounded_skew_lobe_shell_proof::BOUNDED_SKEW_LOBE_SHELL_WORK;
 pub(crate) use convex_cylindrical_shell_proof::CONVEX_CYLINDRICAL_SHELL_WORK;
 #[cfg(test)]
 pub(crate) use mixed_profile_prism_proof::MIXED_PROFILE_PRISM_WORK;
+pub(crate) use revolution_shell_proof::certify_revolution_region;
 #[cfg(test)]
 pub(crate) use shell_surgery::SHELL_SURGERY_WORK;
 
@@ -179,6 +182,7 @@ fn certify_shell_impl(
         };
     }
     attempt!(certify_whole_closed_surface);
+    attempt!(revolution_shell_proof::certify_revolution_shell);
     attempt!(scoped shell_surgery::certify_shell_surgery);
     attempt!(scoped bounded_skew_lobe_shell_proof::certify_bounded_skew_lobe_shell);
     attempt!(scoped mixed_profile_prism_proof::certify_mixed_profile_prism);

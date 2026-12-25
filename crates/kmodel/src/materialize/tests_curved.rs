@@ -204,7 +204,7 @@ fn whole_sphere_torus_and_frustums_lower_and_round_trip() {
             let volume = PI * 3.0 * (base * base + base * top + top * top) / 3.0;
             let outcome = oracle(&frustum, volume, 2.0 * PI * 2.0 * 3.5);
             assert_eq!(outcome.tier, LoweringTier::General);
-            assert_eq!(outcome.full, CheckOutcome::Indeterminate);
+            assert_eq!(outcome.full, CheckOutcome::Valid);
         }
     }
 }

@@ -26,6 +26,10 @@ pub(crate) fn certify_region_in_scope(
     region_id: RegionId,
     scope: &mut OperationScope<'_, '_>,
 ) -> Result<RegionCertification> {
+    let revolution = crate::shell_proof::certify_revolution_region(store, region_id)?;
+    if revolution != RegionCertification::NotApplicable {
+        return Ok(revolution);
+    }
     match crate::mixed_region_proof::certify_mixed_convex_region_in_scope(store, region_id, scope)?
     {
         MixedConvexRegionCertification::Certified => {

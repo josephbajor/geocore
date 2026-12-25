@@ -236,7 +236,8 @@ fn rotated_plates_with_holes_materialize() {
 
 #[test]
 fn rotated_annuli_and_disks_materialize() {
-    assert_eq!(sweep("annulus"), [0, 40, 0, 0]);
+    // Annuli certify through the revolution-shell theorem.
+    assert_eq!(sweep("annulus"), [40, 0, 0, 0]);
     assert_eq!(sweep("disk"), [40, 0, 0, 0]);
 }
 

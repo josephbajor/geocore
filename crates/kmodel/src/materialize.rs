@@ -92,6 +92,8 @@ mod tests_negative_curved;
 #[cfg(test)]
 mod tests_orientation;
 #[cfg(test)]
+mod tests_revolution;
+#[cfg(test)]
 mod tests_sphere_arcs;
 #[cfg(test)]
 mod tests_winding;
