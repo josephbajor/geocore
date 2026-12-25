@@ -55,6 +55,7 @@ KERNEL_PACKAGE_FILES = {
     "src/boolean/realize.rs",
     "src/boolean/select.rs",
     "src/classify.rs",
+    "src/delete.rs",
     "src/classify/convex.rs",
     "src/classify/bounded.rs",
     "src/classify/curved.rs",

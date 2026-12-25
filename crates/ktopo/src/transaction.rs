@@ -693,6 +693,23 @@ impl<'a> Transaction<'a> {
         Ok(copied.body)
     }
 
+    /// Remove one complete body: its whole topology and the geometry that
+    /// only it used.
+    ///
+    /// The ownership closure is validated before the first removal, so a
+    /// refused request (stale body, stale member, topology shared with
+    /// another body) leaves the transaction unchanged. Geometry still
+    /// referenced by live topology or depended on by another geometry node is
+    /// retained. The journal records one `Deleted` lineage event for the
+    /// body; the raw removals are in its mutation list.
+    pub fn delete_body(&mut self, body: BodyId) -> Result<crate::DeletedBody> {
+        let deleted = crate::body_delete::delete_body(self.store, body)?;
+        self.lineage.push(LineageEvent::Deleted {
+            entity: EntityRef::Body(body),
+        });
+        Ok(deleted)
+    }
+
     /// Declare the aggregate tolerance growth available to one operation.
     ///
     /// The budget is transaction-owned: rollback discards both its usage and

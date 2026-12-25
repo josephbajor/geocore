@@ -262,6 +262,7 @@
 
 mod boolean;
 mod classify;
+mod delete;
 mod distance;
 mod edit;
 mod error;
@@ -290,6 +291,7 @@ pub use classify::{
     PointClassificationBudgetProfile, PointFaceClassification, PointFaceSite, PointFaceVerdict,
     RayParityWitness,
 };
+pub use delete::{BodyDeleted, DeleteBodyRequest};
 pub use distance::{
     BodyClashAssessment, BodyClashOutcome, BodyClashRequest, BodyClashVerdict,
     BodyDistanceBoundaryWitness, BodyDistanceOperand, BodyDistanceOutcome, BodyDistanceRefusal,

@@ -65,6 +65,7 @@ pub(crate) mod analytic_tangency;
 #[doc(hidden)]
 pub mod benchmark;
 pub(crate) mod body_copy;
+pub(crate) mod body_delete;
 pub mod body_distance;
 pub mod body_properties;
 pub mod bounded_trim;
@@ -105,4 +106,5 @@ pub mod tolerance;
 pub mod transaction;
 
 pub use body_copy::{BodyCopyError, BodyCopyResult};
+pub use body_delete::DeletedBody;
 pub use transaction::{FullBodyCheck, FullCommitDecision, FullCommitRequirement};
