@@ -47,6 +47,20 @@ a parametric part. The queue head is the next unfinished rung:
    `crates/kmodel/tests/fixtures/csg` pins its reference values.
 6. **Local features and carrier breadth.** Chamfer, fillet, shell, patterns;
    then ellipse edges and cone/sphere/torus faces in rung 1.
+7. **Non-conic intersection edges.** Faces whose carriers meet in a curve
+   that is not a line, circle or ellipse (crossing cylinders of unequal
+   radii, plane/cone hyperbolas, oblique torus sections) are refused today;
+   a cross hole in a shaft needs them. One edge class for such curves,
+   carried through the neutral form, the engine, the store boundary,
+   measurement, tessellation and STEP.
+
+Status 2026-12-25: rungs 1-5 cover planes, cylinders, cones, spheres and
+tori with line, circle and ellipse edges end to end (generators, revolve,
+Booleans, measurement, store boundary, STEP, feature history). Rung 6 is
+the queue head: edge blends landed (`docs/projects/local-features.md`);
+fillet corners and edge chains wait on tangency handling in the engine;
+shell, patterns, sweep, inquiry functions and Full proofs for curved
+shells are in flight. Rung 7 follows.
 
 The **first boolean ladder** (roadmap tranche 3) is paused at rung 4
 (block/cylinder). Its landed slices, evidence, and open strata are recorded in

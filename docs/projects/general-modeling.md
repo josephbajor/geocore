@@ -161,7 +161,7 @@ is Indeterminate and body properties are refused.
 - btess needs bit-exact collinear UV boundaries at ruling/arc corners
   (snapped here); a ~3e-16 mismatch gave a duplicate triangle.
 - Annulus/tube Full proof gaps (coaxial bands) belong to rung 2.
-- Carriers other than Line/Circle on Plane/Cylinder are out of scope.
+- Cone faces may not reach their apex; an inside-out curved shell lowers.
 
 ## General Full proofs (`crates/ktopo`, rung 2)
 
