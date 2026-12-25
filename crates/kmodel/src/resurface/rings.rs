@@ -28,7 +28,7 @@ use super::carrier::{curve_eval, decide, distance, project};
 use super::roots::continuation;
 use super::vanish::{Attempt, Meeting, Settling};
 use super::weave::Weave;
-use super::{FaceChange, ResurfaceError, general, outward, sample_parameters};
+use super::{FaceChange, ResurfaceError, edge_params, general, outward};
 use crate::brep::{BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
 use crate::numeric::{ANGLE_DISTINCT, Side};
 use crate::ssi;
@@ -161,7 +161,7 @@ impl Settling<'_> {
         }
         let first = edges[0];
         let old = &weave.brep.curves[first];
-        let start = curve_eval(old, sample_parameters(old, &weave.brep.edges[first])[1]).0;
+        let start = curve_eval(old, edge_params(old, &weave.brep.edges[first])[1]).0;
         let run = way(old, start, changes, false)?;
         let after = ssi::components(&changes[0].new, &changes[1].new).ok()?;
         if !after.is_transversal() {
@@ -197,10 +197,7 @@ impl Settling<'_> {
     /// their edge in the source (`±1`).
     fn side(&self, weave: &Weave, edge: EdgeIx, [face, other]: [FaceIx; 2]) -> Option<f64> {
         let curve = &weave.brep.curves[edge.0];
-        let (p, t) = curve_eval(
-            curve,
-            sample_parameters(curve, &weave.brep.edges[edge.0])[1],
-        );
+        let (p, t) = curve_eval(curve, edge_params(curve, &weave.brep.edges[edge.0])[1]);
         let (own, across) = (&self.changes[face.0], &self.changes[other.0]);
         let mut uses = weave.brep.faces[face.0].loops.iter().flat_map(|l| &l.uses);
         let along = match uses.find(|u| u.edge == edge)?.sense {

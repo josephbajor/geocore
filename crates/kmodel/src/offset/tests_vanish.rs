@@ -594,33 +594,46 @@ fn mitred_fillets_and_bent_rods_shell_along_their_pipes() {
 }
 
 /// Two bores 0.7 apart: from a thickness of 0.35 on, the walls around them
-/// run into each other, and the inner solid is refused before any sewing.
+/// run into each other. Offset faces alone are refused then; the wall of a
+/// shell is one body around both, compared with one cut from its parts. At
+/// 0.7 the grown end of one bore touches the other bore as it was.
 #[test]
-fn walls_that_reach_each_other_are_refused() {
+fn walls_that_reach_each_other_join() {
     for frame in frames() {
-        let block = block_at(&frame, [0.0; 3], [6.0, 6.0, 6.0]);
-        let bore = |o: [f64; 3], d: Vec3| {
+        let bore = |o: [f64; 3], d: Vec3, r: f64| {
             let at = Frame::from_z(frame.point_at(o[0], o[1], o[2]), d).unwrap();
-            build::cylinder(&at, 0.3, 9.0).unwrap()
+            build::cylinder(&at, r, 9.0).unwrap()
         };
         let cut = |a: &Brep, b: &Brep| boolean(a, b, BoolOp::Subtract).unwrap();
-        let once = cut(&block, &bore([3.0, 2.0, 2.0], frame.z()));
-        let solid = cut(&once, &bore([3.0, 3.0, 3.5], frame.y()));
+        // The bored block with all its faces a distance `t` further in.
+        let within = |t: f64| {
+            let block = block_at(&frame, [t; 3], [6.0 - t; 3]);
+            let once = cut(&block, &bore([3.0, 2.0, -1.0], frame.z(), 0.3 + t));
+            let second = bore([3.0, 3.0 - t, 3.5], frame.y(), 0.3 + t);
+            cut(&once, &second)
+        };
+        let solid = within(0.0);
         let inner = |t: f64| {
             let moves: Vec<_> = all_faces(&solid).into_iter().map(|f| (f, -t)).collect();
             offset_faces(&solid, &moves)
         };
+        let wall = |t: f64| measure::volume(&solid).unwrap() - measure::volume(&within(t)).unwrap();
         let thin = inner(0.2).unwrap();
-        let volume = measure::volume(&solid).unwrap() - measure::volume(&thin).unwrap();
-        assert_solid(&sew::sew(&solid, &thin, &[]).unwrap(), volume, "thin wall");
-        for t in [0.4, 0.7, 0.8] {
-            for refused in [inner(t), shell(&solid, &[], t)] {
-                assert!(
-                    matches!(refused, Err(OffsetError::NotEmbedded { .. })),
-                    "{t}: {:?}",
-                    refused.map(|_| ())
-                );
-            }
+        assert_solid(
+            &sew::sew(&solid, &thin, &[]).unwrap(),
+            wall(0.2),
+            "thin wall",
+        );
+        for t in [0.4, 0.65, 0.7, 0.8] {
+            let refused = inner(t);
+            assert!(
+                matches!(refused, Err(OffsetError::NotEmbedded { .. })),
+                "{t}: {:?}",
+                refused.map(|_| ())
+            );
+            let joined = shell(&solid, &[], t);
+            let joined = joined.unwrap_or_else(|e| panic!("{t}: {e:?}"));
+            assert_solid(&joined, wall(t), "joined walls");
         }
     }
 }

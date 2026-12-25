@@ -242,7 +242,7 @@ fn solve(
 /// plane of a circle or ellipse, or the plane through a line that `edge`
 /// crosses most squarely. Also its normal on the old curve; `(along,
 /// across)` are the unit tangents of the two curves at the vertex.
-fn plane_through(
+pub(super) fn plane_through(
     old: &BrepCurve,
     new: &BrepCurve,
     edge: &BrepCurve,

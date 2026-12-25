@@ -502,7 +502,7 @@ mod tests {
 
     /// The cavity of a closed shell has 6 - 2 t of room under the hole.
     #[test]
-    fn a_shell_whose_cavity_passes_through_itself_is_refused() {
+    fn a_shell_whose_walls_meet_under_a_hole_has_a_ring_for_a_cavity() {
         for frame in frames() {
             let mut session = Kernel::new().create_session();
             let id = session.create_part();
@@ -521,13 +521,13 @@ mod tests {
                 let volume = 32000.0 - PI * 25.0 * 14.0 - cavity;
                 close(measure(&session, &id, &made).0, volume, "shelled");
             }
-            let before = bodies(&session, &id);
-            let outcome = shell(&mut session, 4.0);
-            let Some(ShellRefusal::NotEmbedded(found)) = outcome.refusal() else {
-                panic!("{outcome:?}");
-            };
-            assert_named(found);
-            assert_eq!(bodies(&session, &id), before);
+            // At t = 4 the walls under the hole run into each other: the
+            // hole's wall stands on the bottom and the cavity is a ring.
+            let made = shell(&mut session, 4.0);
+            let made = made.created().expect("shelled").bodies()[0].clone();
+            let cavity = (32.0 * 32.0 - PI * 81.0) * 12.0;
+            let volume = 32000.0 - PI * 25.0 * 14.0 - cavity;
+            close(measure(&session, &id, &made).0, volume, "ring");
         }
     }
 

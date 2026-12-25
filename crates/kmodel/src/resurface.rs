@@ -11,7 +11,9 @@
 //! * [`draft_faces`]: walls parallel to a pull direction tilted about their
 //!   line on a neutral plane, cylinders along the pull turned into cones;
 //! * [`move_faces`]: carriers moved by one rigid motion;
-//! * [`replace_face`]: one carrier replaced by a given surface of any class.
+//! * [`replace_face`]: one carrier replaced by a given surface of any class;
+//! * [`delete_faces`]: no carrier replaced, the listed faces taken out and
+//!   the gaps closed by their neighbours (see `heal`).
 //!
 //! # Orientation convention
 //!
@@ -68,6 +70,13 @@
 //! is the first one the source topology met. Sizes within the guard band of
 //! vanishing are refused.
 //!
+//! # Features that leave their faces
+//!
+//! A hole moved or grown past the outline of its plate meets faces it had no
+//! edge with. Where the changed faces are the sides of a hole, a pocket or a
+//! boss of their own, it is cut anew (see `recut`): from the solid healed
+//! without it, by the Boolean engine. Otherwise such a change is refused.
+//!
 //! # Decisions and refusals
 //!
 //! Every metric decision is a guarded three-way comparison
@@ -112,10 +121,13 @@ use crate::transform::{Transform, TransformError};
 pub(crate) mod carrier;
 mod draft;
 mod embed;
+mod gap;
 mod general;
+pub(crate) mod heal;
 mod meet;
 mod motion;
 mod pipes;
+mod recut;
 mod rings;
 pub(crate) mod rolling;
 mod roots;
@@ -130,12 +142,15 @@ mod tests_draft;
 #[cfg(test)]
 mod tests_general;
 #[cfg(test)]
+mod tests_heal;
+#[cfg(test)]
 mod tests_motion;
 mod vanish;
 mod vertex;
 mod weave;
 
 pub use draft::draft_faces;
+pub use heal::delete_faces;
 pub use motion::{move_faces, replace_face};
 pub(crate) use vanish::layer;
 pub(crate) use weave::regroup;
@@ -254,6 +269,17 @@ pub enum ResurfaceError {
     /// A face's signed area is no longer positive: its loops reversed.
     FaceInverted {
         /// The inverted face.
+        face: FaceIx,
+    },
+    /// The faces around a deleted one, extended, do not close the gap it
+    /// leaves: they do not meet, or make no solid.
+    GapNotClosed {
+        /// A deleted face of the gap.
+        face: FaceIx,
+    },
+    /// The faces around a deleted one close the gap in more than one way.
+    GapAmbiguous {
+        /// A deleted face of the gap.
         face: FaceIx,
     },
     /// The result's enclosed volume is no longer positive.
@@ -407,7 +433,7 @@ pub(crate) fn edge_users(brep: &Brep) -> Vec<[FaceIx; 2]> {
 }
 
 /// Edge parameters to sample: its ends and middle, or a ring's thirds.
-fn sample_parameters(curve: &BrepCurve, edge: &BrepEdge) -> [f64; 3] {
+pub(crate) fn edge_params(curve: &BrepCurve, edge: &BrepEdge) -> [f64; 3] {
     match edge.span {
         EdgeSpan::Bounded { range, .. } => [range.0, 0.5 * (range.0 + range.1), range.1],
         EdgeSpan::Ring => {
@@ -420,7 +446,7 @@ fn sample_parameters(curve: &BrepCurve, edge: &BrepEdge) -> [f64; 3] {
 /// Three points along an old edge: its ends and middle, or a ring's thirds.
 pub(crate) fn edge_samples(brep: &Brep, edge: &BrepEdge) -> [Vec3; 3] {
     let curve = &brep.curves[edge.curve.0];
-    sample_parameters(curve, edge).map(|t| curve_eval(curve, t).0)
+    edge_params(curve, edge).map(|t| curve_eval(curve, t).0)
 }
 
 /// Outward normal of a face at `p` on its old carrier.
@@ -543,8 +569,25 @@ pub(crate) fn substitute(
 }
 
 /// [`substitute`], with the face of the result each input face became
-/// (`None` for one that vanished or was absorbed by a coincident one).
+/// (`None` for one that vanished or was absorbed by a coincident one, and
+/// for every face when the changed ones were cut anew, see [`recut`]).
 pub(crate) fn substitute_tracked(
+    brep: &Brep,
+    asked: &[Option<BrepSurface>],
+    collapsed: &[FaceIx],
+    motion: Option<&Transform>,
+) -> Result<(Brep, Vec<Option<FaceIx>>), ResurfaceError> {
+    in_place(brep, asked, collapsed, motion).or_else(|refusal| {
+        if !collapsed.is_empty() || !recut::left_its_faces(&refusal) {
+            return Err(refusal);
+        }
+        let out = recut::recut(brep, asked, motion).ok_or(refusal)?;
+        Ok((out, vec![None; brep.faces.len()]))
+    })
+}
+
+/// The substitution on the topology of the input.
+fn in_place(
     brep: &Brep,
     asked: &[Option<BrepSurface>],
     collapsed: &[FaceIx],
@@ -705,7 +748,7 @@ fn edge_curve(
     let faces = users.map(|(_, change)| change);
     let samples = edge_samples(brep, edge);
     let was_tangent = tangent_junction(edge_ix, &samples, faces)?;
-    let (old_point, old_tangent) = curve_eval(old, sample_parameters(old, edge)[1]);
+    let (old_point, old_tangent) = curve_eval(old, edge_params(old, edge)[1]);
     let at = hint.carried(old_point, faces);
     let found = meet::on_faces(edge_ix, users, scale, at)?;
     let chosen = meet::choose(edge_ix, found, scale, at)?;
@@ -842,7 +885,7 @@ fn boundary_points(brep: &Brep, face: &BrepFace) -> Vec<Vec3> {
         for edge_use in &boundary.uses {
             let edge = &brep.edges[edge_use.edge.0];
             let curve = &brep.curves[edge.curve.0];
-            points.push(curve_eval(curve, sample_parameters(curve, edge)[1]).0);
+            points.push(curve_eval(curve, edge_params(curve, edge)[1]).0);
             if let EdgeSpan::Bounded { vertices, .. } = edge.span {
                 points.push(brep.vertices[vertices[0].0].point);
             }

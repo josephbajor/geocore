@@ -357,8 +357,8 @@ pub use kmodel::build::{
     FaceSource as GeneratedFaceSource, OffsetOrigin as OutlineFeature,
 };
 pub use localop::{
-    DraftFacesRequest, LocalOpCreated, LocalOpOutcome, LocalOpRefusal, MoveFacesRequest,
-    ReplaceFaceRequest,
+    DeleteFacesRequest, DraftFacesRequest, LocalOpCreated, LocalOpOutcome, LocalOpRefusal,
+    MoveFacesRequest, ReplaceFaceRequest,
 };
 pub use lower::{LoweringFailure, LoweringReason};
 pub use measure::{

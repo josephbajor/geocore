@@ -292,7 +292,7 @@ fn refusals_are_typed_and_block_only_their_dependents() {
             Some(&wall),
         ),
         // The bore leaves the block.
-        (moved(&bore, ["18 mm", "0", "0"]), L::BoundaryCrosses, None),
+        (moved(&bore, ["80 mm", "0", "0"]), L::BoundaryCrosses, None),
     ];
     for (kind, reason, face) in refused {
         let text = format!("{kind:?}");

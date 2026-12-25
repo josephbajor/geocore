@@ -61,20 +61,25 @@ a parametric part. The queue head is the next unfinished rung:
 Status 2026-12-25: rungs 1-5 cover planes, cylinders, cones, spheres and
 tori with line, circle and ellipse edges end to end (generators, revolve,
 sweep, Booleans, measurement, store boundary, STEP, feature history).
-Rung 6 has landed as slices recorded in `docs/projects/local-features.md`:
-edge blends, face offsets and shell with vanishing faces, draft, face moves
-and replacement, mirror, scale and patterns, region generators with
-lineage, inquiry, chord-bounded meshes, and an embedding check that
-offsets, shells, moves, sweeps and blends call before returning a solid.
+Rung 6 has landed as slices recorded in `docs/projects/local-features.md`
+and `docs/projects/inquiry.md`: edge blends, face offsets and shell with
+vanishing faces, draft, face moves, replacement and deletion, mirror,
+scale and patterns, region generators with lineage, inquiry,
+chord-bounded meshes, sewing, and an embedding check that offsets,
+shells, moves, sweeps and blends call before returning a solid.
 Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form,
-the store boundary, meshes, STEP, queries and carrier substitution; the
-engine does not build such edges yet. The engine stage of rung 7 is the
-queue head. Rung 8 has its neutral form, certified primitives and
-generators (`docs/projects/free-form.md`, which lists the remaining
-stages); every other consumer refuses spline carriers by type. `examples/parametric-part` is the
-end-to-end check. A Full proof for whole-turn solids of revolution is held
-on branch `held/revolution-shell-proof`: it adds a shell certifier, which
-the spine freeze reserves for operator review.
+the store boundary, meshes, STEP, queries, carrier substitution and the
+embedding check; the engine does not build such edges yet. The engine
+stage of rung 7 is the queue head. Rung 8 has its neutral form, certified
+primitives and generators (`docs/projects/free-form.md`, which lists the
+remaining stages); every other consumer refuses spline carriers by type.
+`examples/parametric-part` is the end-to-end check; operation chains
+against OpenCascade (`docs/projects/quality-harness.md`) are the
+differential check, and their open defects are pinned in
+`examples/kernel-lifecycle/tests/fixtures/chain/wrong.txt`. A Full proof
+for whole-turn solids of revolution is held on branch
+`held/revolution-shell-proof`: it adds a shell certifier, which the spine
+freeze reserves for operator review.
 
 The **first boolean ladder** (roadmap tranche 3) is paused at rung 4
 (block/cylinder). Its landed slices, evidence, and open strata are recorded in

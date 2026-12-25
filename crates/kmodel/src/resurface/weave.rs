@@ -22,9 +22,13 @@
 //!   them;
 //! * [`Weave::pinch`] removes an edge and joins the edges on either side of
 //!   it past its two ends;
+//! * [`Weave::remove`], [`Weave::push_vertex`], [`Weave::push_edge`],
+//!   [`Weave::end_at`], [`Weave::insert_before`], [`Weave::ring`] and
+//!   [`Weave::absorb`] take a region out and put new edges in its place;
 //! * [`Weave::tidy`] drops faces left without boundary and joins edges
 //!   across vertices that lost their third face.
 
+use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 
 use crate::brep::{
@@ -65,7 +69,7 @@ pub(super) struct Weave {
     pub(super) edited: bool,
 }
 
-fn opposite(sense: Sense) -> Sense {
+pub(super) fn opposite(sense: Sense) -> Sense {
     match sense {
         Sense::Forward => Sense::Reversed,
         Sense::Reversed => Sense::Forward,
@@ -73,7 +77,7 @@ fn opposite(sense: Sense) -> Sense {
 }
 
 /// Start and end vertex of a use, `None` for a ring.
-fn ends(brep: &Brep, u: EdgeUse) -> Option<[VertexIx; 2]> {
+pub(super) fn ends(brep: &Brep, u: EdgeUse) -> Option<[VertexIx; 2]> {
     match brep.edges[u.edge.0].span {
         EdgeSpan::Ring => None,
         EdgeSpan::Bounded {
@@ -114,7 +118,7 @@ impl Weave {
     }
 
     /// The live faces' uses: face, loop and position.
-    fn find(&self, edge: EdgeIx, sense: Sense) -> Option<(usize, usize, usize)> {
+    pub(super) fn find(&self, edge: EdgeIx, sense: Sense) -> Option<(usize, usize, usize)> {
         let target = EdgeUse { edge, sense };
         for (f, face) in self.brep.faces.iter().enumerate() {
             if !self.faces[f] {
@@ -272,6 +276,109 @@ impl Weave {
             }
         }
         Ok(())
+    }
+
+    /// Take a region out: faces, and the edges in and around it. Loops keep
+    /// what is left of them, open where the region was.
+    pub(super) fn remove(&mut self, gone: &[bool], edges: &[EdgeIx]) {
+        self.edited = true;
+        for (f, _) in gone.iter().enumerate().filter(|(_, gone)| **gone) {
+            self.faces[f] = false;
+            self.brep.faces[f].loops.clear();
+        }
+        for &edge in edges {
+            self.unlink(edge);
+        }
+    }
+
+    pub(super) fn push_vertex(&mut self, point: Vec3) -> VertexIx {
+        self.brep.vertices.push(BrepVertex {
+            point,
+            source: None,
+        });
+        self.vertex_touched.push(true);
+        self.mass.push(1.0);
+        VertexIx(self.brep.vertices.len() - 1)
+    }
+
+    /// Open a slot for a new edge whose geometry is already the new one.
+    pub(super) fn push_edge(&mut self, curve: BrepCurve, span: EdgeSpan) -> EdgeIx {
+        let slot = EdgeIx(self.brep.edges.len());
+        self.brep.edges.push(BrepEdge {
+            curve: CurveIx(slot.0),
+            span,
+            sources: Vec::new(),
+        });
+        self.brep.curves.push(curve);
+        for (flags, value) in [
+            (&mut self.edges, true),
+            (&mut self.fresh, true),
+            (&mut self.flipped, false),
+            (&mut self.placed, true),
+            (&mut self.edge_touched, true),
+        ] {
+            flags.push(value);
+        }
+        slot
+    }
+
+    /// Move one end of an edge to another vertex.
+    pub(super) fn end_at(&mut self, edge: EdgeIx, end: usize, vertex: VertexIx) {
+        if let EdgeSpan::Bounded { vertices, .. } = &mut self.brep.edges[edge.0].span {
+            vertices[end] = vertex;
+            self.edge_touched[edge.0] = true;
+        }
+    }
+
+    /// Put edges into a face's loop just before one it uses.
+    pub(super) fn insert_before(
+        &mut self,
+        face: FaceIx,
+        next: EdgeUse,
+        path: Vec<EdgeUse>,
+    ) -> Result<(), Tangled> {
+        let (f, l, at) = self.find(next.edge, next.sense).ok_or(Tangled)?;
+        if f != face.0 {
+            return Err(Tangled);
+        }
+        let uses = &mut self.brep.faces[f].loops[l].uses;
+        uses.splice(at..at, path);
+        Ok(())
+    }
+
+    /// Bring back a removed ring as the edge between two other faces, the
+    /// first of which uses it the way `u` did.
+    pub(super) fn ring(&mut self, u: EdgeUse, faces: [FaceIx; 2]) {
+        self.edges[u.edge.0] = true;
+        self.fresh[u.edge.0] = true;
+        self.edge_touched[u.edge.0] = true;
+        self.brep.edges[u.edge.0].sources.clear();
+        for (face, sense) in faces.into_iter().zip([u.sense, opposite(u.sense)]) {
+            let edge = u.edge;
+            let uses = vec![EdgeUse { edge, sense }];
+            self.brep.faces[face.0].loops.push(BrepLoop { uses });
+        }
+    }
+
+    /// Make two faces on one carrier one.
+    pub(super) fn absorb(&mut self, kept: FaceIx, other: FaceIx) {
+        let moved = core::mem::take(&mut self.brep.faces[other.0].loops);
+        let sources = core::mem::take(&mut self.brep.faces[other.0].sources);
+        self.faces[other.0] = false;
+        let kept = &mut self.brep.faces[kept.0];
+        kept.loops.extend(moved);
+        for source in sources {
+            if !kept.sources.contains(&source) {
+                kept.sources.push(source);
+            }
+        }
+    }
+
+    /// [`Weave::tidy`] where no face may be lost: one left without boundary
+    /// is whole on a closed carrier and an error on another.
+    pub(super) fn tidied(&mut self) -> Result<(), Tangled> {
+        self.drop_faces(&[], &[])?;
+        self.tidy()
     }
 
     /// Remove an edge between `faces` whose ends lie on one third face, and
@@ -527,7 +634,7 @@ impl Weave {
     }
 
     /// The use following `u` in its loop.
-    fn after(&self, u: EdgeUse) -> Result<EdgeUse, Tangled> {
+    pub(super) fn after(&self, u: EdgeUse) -> Result<EdgeUse, Tangled> {
         let (f, l, at) = self.find(u.edge, u.sense).ok_or(Tangled)?;
         let uses = &self.brep.faces[f].loops[l].uses;
         Ok(uses[(at + 1) % uses.len()])
@@ -729,7 +836,7 @@ impl Weave {
     }
 
     /// The use preceding `u` in its loop.
-    fn before(&self, u: EdgeUse) -> Result<EdgeUse, Tangled> {
+    pub(super) fn before(&self, u: EdgeUse) -> Result<EdgeUse, Tangled> {
         let (f, l, at) = self.find(u.edge, u.sense).ok_or(Tangled)?;
         let uses = &self.brep.faces[f].loops[l].uses;
         Ok(uses[(at + uses.len() - 1) % uses.len()])

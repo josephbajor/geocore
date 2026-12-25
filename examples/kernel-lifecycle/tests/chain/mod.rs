@@ -264,7 +264,7 @@ fn known_wrong_chains_are_still_wrong() {
 
 /// Steps by class, exact.
 const EXPECTED: &str = "
-1761 agree
+1764 agree
 1 base InvalidRegion:RegionFault:SectionCollapses
 8 chamfer EngineRefused:NonRepresentableIntersection
 1 chamfer2 Interference
@@ -279,7 +279,6 @@ const EXPECTED: &str = "
 7 mirror General:NonRepresentableIntersection
 1 mirror General:OperandInvalid
 7 move BoundaryCrosses
-1 move NotEmbedded:BodyEmbeddingViolation:SelfIntersection
 13 no reference
 1 offset EdgeCollapses
 2 offset Inverted
@@ -290,11 +289,11 @@ const EXPECTED: &str = "
 3 pending fillet EngineRefused:NonRepresentableIntersection
 2 pending intersect General:NonRepresentableIntersection
 2 pending linear General:NonRepresentableIntersection
-2 pending move BoundaryCrosses
+1 pending move BoundaryCrosses
 47 pending subtract General:NonRepresentableIntersection
 32 pending tools General:NonRepresentableIntersection
 4 pending unite General:NonRepresentableIntersection
-15 refused as expected
+14 refused as expected
 23 refused by both
 2 shell BooleanRefused
 1 shell BoundaryCrosses

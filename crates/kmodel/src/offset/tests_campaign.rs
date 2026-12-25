@@ -3,13 +3,15 @@
 //! past their apex, and faces moved beside fillets.
 
 use kcore::math::{cos, sin};
+use kgeom::frame::Frame;
+use kgeom::vec::Point2;
 
-use super::tests::{PI, faces_where, facing, frames, polygon};
+use super::tests::{PI, all_faces, faces_where, facing, frames, polygon};
 use super::tests_vanish::{assert_solid, block_at, block_edges, edges_where, rounded_box, wall};
 use super::*;
 use crate::blend::{EdgeBlend, blend_edges};
 use crate::boolean::{BoolOp, boolean};
-use crate::brep::{BrepCurve, BrepSurface};
+use crate::brep::{BrepCurve, BrepSurface, EdgeIx};
 use crate::build::{self, Profile};
 use crate::resurface::{draft_faces, move_faces};
 use crate::ssi::solids::{BORES, Bore, bored_shaft, placements};
@@ -244,22 +246,90 @@ fn shells_of_a_cross_drilled_shaft_are_refused_or_right() {
     }
 }
 
-/// A hole that crosses the outline of its plate needs vertices the plate
-/// does not have; one wholly outside is refused all the same.
+/// The part of a disc of radius `r` beyond a chord at distance `d`.
+fn beyond(r: f64, d: f64) -> f64 {
+    let half = (r * r - d * d).sqrt();
+    r * r * kcore::math::atan2(half, d) - d * half
+}
+
+/// A hole that crosses the outline of its plate becomes a notch, moved or
+/// grown; one that leaves the plate altogether is refused.
 #[test]
-fn a_hole_moved_out_through_a_wall_is_refused() {
+fn a_hole_leaves_its_plate_through_a_wall() {
     for frame in frames() {
         let block = block_at(&frame, [-20.0, -20.0, -10.0], [20.0, 20.0, 10.0]);
-        let below = frame.with_origin(frame.point_at(0.0, 0.0, -20.0));
-        let holed = cut(&block, &build::cylinder(&below, 3.0, 40.0).unwrap());
-        for x in [18.0, 40.0] {
-            let out = Transform::translation(frame.x() * x).unwrap();
-            let got = move_faces(&holed, &side(&holed, false), &out);
-            assert!(
-                matches!(got, Err(OffsetError::BoundaryCrosses { .. })),
-                "{got:?}"
-            );
+        let rod = |x: f64, y: f64, r: f64| {
+            let below = frame.with_origin(frame.point_at(x, y, -20.0));
+            build::cylinder(&below, r, 40.0).unwrap()
+        };
+        let holed = cut(&block, &rod(0.0, 0.0, 3.0));
+        let round = side(&holed, false);
+        let to = |x: f64, y: f64| Transform::translation(frame.x() * x + frame.y() * y).unwrap();
+        let disc = PI * 9.0;
+        // A notch parts its wall in two, except at the corner.
+        for (x, y, gone, faces) in [
+            (18.0, 0.0, disc - beyond(3.0, 2.0), 8),
+            (0.0, -21.0, beyond(3.0, 1.0), 8),
+            (18.0, 5.0, disc - beyond(3.0, 2.0), 8),
+            (20.0, 20.0, 0.25 * disc, 7),
+        ] {
+            let out = move_faces(&holed, &round, &to(x, y));
+            let out = out.unwrap_or_else(|e| panic!("{x} {y}: {e:?}"));
+            assert_solid(&out, 32000.0 - 20.0 * gone, "notch");
+            assert_eq!(out.faces.len(), faces, "{x} {y}");
         }
+        let away = move_faces(&holed, &round, &to(40.0, 0.0));
+        assert!(
+            matches!(away, Err(OffsetError::BoundaryCrosses { .. })),
+            "{away:?}"
+        );
+        // Grown out of the side.
+        let near = cut(&block, &rod(16.0, 0.0, 3.0));
+        let out = offset_faces(&near, &[(side(&near, false)[0], -2.0)]).unwrap();
+        let gone = PI * 25.0 - beyond(5.0, 4.0);
+        assert_solid(&out, 32000.0 - 20.0 * gone, "grown out");
+        // Into another hole, which stays.
+        let two = cut(&holed, &rod(8.0, 0.0, 2.0));
+        let first = faces_where(
+            &two,
+            |s| matches!(s, BrepSurface::Cylinder(c) if c.radius() > 2.5),
+        );
+        let out = move_faces(&two, &first, &to(5.0, 0.0)).unwrap();
+        // Discs of radius 3 and 2, 3 apart: chords at 7/3 and 2/3.
+        let gone = disc + PI * 4.0 - beyond(3.0, 7.0 / 3.0) - beyond(2.0, 2.0 / 3.0);
+        assert_solid(&out, 32000.0 - 20.0 * gone, "two in one");
+
+        // A pocket through a wall, and a boss that would hang over it.
+        let tool = |lo: f64| block_at(&frame, [-4.0, -5.0, lo], [4.0, 5.0, lo + 9.0]);
+        let pocket = cut(&block, &tool(4.0));
+        let inside = |b: &Brep| -> Vec<FaceIx> {
+            let known = |f: &FaceIx| {
+                block.surfaces.iter().any(|s| {
+                    crate::resurface::layer(
+                        s,
+                        &b.surfaces[b.faces[f.0].surface.0],
+                        50.0,
+                        frame.origin(),
+                    )
+                    .is_ok_and(|l| l.is_some_and(|l| l.distance.abs() < 1e-9))
+                })
+            };
+            all_faces(b).into_iter().filter(|f| !known(f)).collect()
+        };
+        let faces = inside(&pocket);
+        assert_eq!(faces.len(), 5);
+        // The wall that ends up outside has nothing left to bound.
+        let out = move_faces(&pocket, &faces, &to(18.0, 0.0));
+        assert!(
+            matches!(out, Err(OffsetError::BoundaryCrosses { .. })),
+            "{out:?}"
+        );
+        let boss = boolean(&block, &tool(4.0), BoolOp::Unite).unwrap();
+        let out = move_faces(&boss, &inside(&boss), &to(18.0, 0.0));
+        assert!(
+            matches!(out, Err(OffsetError::BoundaryCrosses { .. })),
+            "{out:?}"
+        );
     }
 }
 
@@ -287,5 +357,113 @@ fn a_moved_rim_keeps_its_start() {
                 assert!(x.dist(old.frame().x()) < 1e-12, "{moves:?}");
             }
         }
+    }
+}
+
+/// A sector of a ring with its four corners rounded: radii `q` and `rr`,
+/// height `h` along the frame's `y`, which is the axis, and one end in the
+/// frame's `xy` plane, facing `z`.
+fn rounded_sector(frame: &Frame, [q, rr, h, turn, r]: [f64; 5]) -> Brep {
+    let outer = polygon(&[(q, 0.0), (rr, 0.0), (rr, h), (q, h)]);
+    let holes = Vec::new();
+    let axis = build::RevolveAxis {
+        origin: Point2::new(0.0, 0.0),
+        direction: Point2::new(0.0, 1.0),
+    };
+    let sweep = build::RevolveSweep::Angle(turn);
+    let ring = build::revolve_profile(frame, &Profile { outer, holes }, axis, sweep).unwrap();
+    let corners: Vec<EdgeIx> = (0..ring.edges.len())
+        .map(EdgeIx)
+        .filter(|e| match &ring.curves[ring.edges[e.0].curve.0] {
+            BrepCurve::Line(l) => l.dir().dot(frame.y()).abs() > 0.99,
+            _ => false,
+        })
+        .collect();
+    assert_eq!(corners.len(), 4);
+    blend_edges(&ring, &corners, EdgeBlend::Fillet { radius: r }).unwrap()
+}
+
+/// Campaign seed 2920: an end drafted between two fillets whose other
+/// neighbour is a cylinder. The ball rolling along both has its centre on
+/// an ellipse, and no carrier here is a pipe along one.
+#[test]
+fn a_draft_beside_a_fillet_with_an_elliptic_spine_is_refused() {
+    for frame in frames() {
+        let ring = rounded_sector(&frame, [36.75, 48.25, 5.75, 4.5, 3.8]);
+        let end = wall(&ring, &frame, frame.z(), 0.0);
+        let base = Frame::from_z(frame.origin(), frame.y()).unwrap();
+        let neutral = kgeom::surface::Plane::new(base);
+        for angle in [PI / 30.0, -PI / 30.0] {
+            let out = draft_faces(&ring, &[end], frame.y(), &neutral, angle);
+            assert!(
+                matches!(out, Err(OffsetError::TangencyLost { .. })),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+/// Campaign seed 2193: a boss on the rounded end, moved past the line where
+/// a fillet touches it. Moved as it is, its foot would hang in the air,
+/// which is no face of the source; carried on down to the fillet, its edge
+/// there would be an intersection curve. Neither is built.
+#[test]
+fn a_boss_moved_over_a_fillet_is_refused() {
+    for frame in frames() {
+        let ring = rounded_sector(&frame, [33.25, 52.75, 5.5, 1.0, 2.5]);
+        let rod = |x: f64, z: f64, half: f64| {
+            let at = frame.with_origin(frame.point_at(x, 2.15, z));
+            build::cylinder(&at, 1.7, half).unwrap()
+        };
+        let of = |b: &Brep| {
+            faces_where(
+                b,
+                |s| matches!(s, BrepSurface::Cylinder(c) if (c.radius() - 1.7).abs() < 1e-9),
+            )
+        };
+        let shift = Transform::translation(frame.x() * 2.8).unwrap();
+        let boss = boolean(&ring, &rod(47.6, 0.0, 4.25), BoolOp::Unite).unwrap();
+        let mut faces = of(&boss);
+        faces.push(wall(&boss, &frame, frame.z(), 4.25));
+        let out = move_faces(&boss, &faces, &shift);
+        assert!(
+            matches!(out, Err(OffsetError::BoundaryCrosses { .. })),
+            "{out:?}"
+        );
+    }
+}
+
+/// Campaign seed 2083: the bore of a slotted tube, moved until it breaks
+/// through the floor of the slot, which it parts in two.
+#[test]
+fn a_bore_moved_into_a_slot_opens_its_floor() {
+    for frame in frames() {
+        let rod = |x: f64, z: f64, r: f64, h: f64| {
+            let at = frame.with_origin(frame.point_at(x, 0.0, z));
+            build::cylinder(&at, r, h).unwrap()
+        };
+        let slot = block_at(&frame, [12.05, -3.45, 19.6], [22.45, 3.45, 62.1]);
+        let slotted = cut(&rod(0.0, 0.0, 17.25, 85.25), &slot);
+        let tube = cut(&slotted, &rod(0.0, -1.0, 10.75, 90.0));
+        let bore = faces_where(
+            &tube,
+            |s| matches!(s, BrepSurface::Cylinder(c) if c.radius() < 12.0),
+        );
+        let shift = Transform::translation(frame.x() * 1.5).unwrap();
+        let out = move_faces(&tube, &bore, &shift).unwrap();
+        // Along the slot the bore takes the segment beyond the floor from
+        // it, 10.55 from its own axis.
+        let segment = beyond(10.75, 10.55);
+        let across = |r: f64| {
+            let (y, d) = (3.45_f64, 12.05);
+            let x = (r * r - y * y).sqrt();
+            // The slot's section inside the rod.
+            r * r * kcore::math::atan2(y, x) + x * y - 2.0 * d * y
+        };
+        let whole = PI * (17.25_f64.powi(2) - 10.75_f64.powi(2)) * 85.25;
+        let volume = whole - 42.5 * (across(17.25) - segment);
+        assert!((volume - 47275.8455).abs() < 1e-3, "{volume}");
+        assert_solid(&out, volume, "slot opened");
+        assert_eq!(out.faces.len(), tube.faces.len() + 1);
     }
 }

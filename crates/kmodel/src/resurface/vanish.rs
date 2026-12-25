@@ -48,8 +48,8 @@ use super::rings::Rings;
 use super::vertex::{self, Extent, Solving};
 use super::weave::{Shortened, Weave};
 use super::{
-    FaceChange, Hint, ResurfaceError, edge_curve, meet, orient, outward_new, ring_carrier,
-    sample_parameters,
+    FaceChange, Hint, ResurfaceError, edge_curve, edge_params, meet, orient, outward_new,
+    ring_carrier,
 };
 use crate::brep::{Brep, BrepCurve, BrepSurface, BrepVertex, EdgeIx, EdgeSpan, FaceIx, VertexIx};
 use crate::numeric::{ANGLE_DISTINCT, Side};
@@ -82,7 +82,7 @@ pub(super) struct Attempt {
     pub(super) meetings: Vec<Option<Meeting>>,
     pub(super) curves: Vec<Option<BrepCurve>>,
     pub(super) vertices: Vec<Option<Result<BrepVertex, ResurfaceError>>>,
-    extents: Vec<Option<Extent>>,
+    pub(super) extents: Vec<Option<Extent>>,
     /// Bands whose rings met or passed each other.
     bands: Vec<FaceIx>,
     /// Pairs of faces whose closed edges change in number.
@@ -91,7 +91,7 @@ pub(super) struct Attempt {
 
 impl Attempt {
     /// The first obstacle: a curve, then a vertex, then a span, then a band.
-    fn obstacle(&self) -> Option<ResurfaceError> {
+    pub(super) fn obstacle(&self) -> Option<ResurfaceError> {
         let curve = self.meetings.iter().enumerate().find_map(|(e, m)| {
             let edge = EdgeIx(e);
             match m {
@@ -210,7 +210,7 @@ impl Settling<'_> {
 
     /// Solve curves, vertices and spans on the current topology. Undecided
     /// geometry refuses at once.
-    fn attempt(&self, weave: &Weave) -> Result<Attempt, ResurfaceError> {
+    pub(super) fn attempt(&self, weave: &Weave) -> Result<Attempt, ResurfaceError> {
         let users = weave.users();
         let mut meetings = Vec::with_capacity(users.len());
         for (index, &[a, b]) in users.iter().enumerate() {
@@ -299,7 +299,7 @@ impl Settling<'_> {
             let curve = edge_curve(edge, &weave.brep, record, pair, self.hint, self.scale);
             return decided(curve.map(|c| Meeting::Curve(Box::new(c))));
         }
-        let (old_point, old_tangent) = curve_eval(&old, sample_parameters(&old, record)[1]);
+        let (old_point, old_tangent) = curve_eval(&old, edge_params(&old, record)[1]);
         // The expected place, and the direction there.
         let (at, old_tangent) = if weave.placed[edge.0] {
             (old_point, old_tangent)
@@ -578,7 +578,7 @@ impl Settling<'_> {
     }
 
     /// The finished attempt, once nothing stands in its way.
-    fn settled(
+    pub(super) fn settled(
         &self,
         weave: Weave,
         attempt: Attempt,
@@ -636,7 +636,7 @@ pub(crate) struct Layers {
     /// natural normal.
     pub(crate) distance: f64,
     /// `+1` when their natural normals agree, `-1` when they oppose.
-    agree: f64,
+    pub(crate) agree: f64,
 }
 
 /// How far apart two carriers are when each is an offset of the other.

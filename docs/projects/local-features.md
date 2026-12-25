@@ -20,13 +20,17 @@ the facade's lowering path, like the general Boolean.
   motion.
 - Ends: flat, joined to a smooth neighbour, or cut by the third face's
   surface on a piece of its own (the surface may cross the tool again
-  elsewhere). A chain of smoothly joined edges is glued along shared
-  sections into one tool (cell by cell where the engine refuses it).
+  elsewhere). A blend wider than the face its edge ends on runs on to the
+  next faces along the boundary (`blend/walls.rs`); no tool end may leave
+  a new edge with a blended face (sliver gate). A chain of smoothly joined
+  edges is glued along shared sections into one tool (cell by cell, or
+  piece by piece in two orders, where the engine refuses it).
 - Vertices: two blends mitre, also beyond a reflex corner; three like
   fillets get the ball (`blend/corner.rs`); with mixed convexity the odd
   edge goes first and the others turn around its face.
 - Certified, for cut and filled edges alike: a tool moves its own volume
-  (`1e-9`); tools of separate edges do not overlap; each blend meets both
+  (`1e-9`); tools of separate edges overlap only where the tool between
+  them covers the overlap; each blend meets both
   its faces along its contact curves; the region between the edge and each
   contact curve belongs to the face the contact is with (no strip of a
   tool survives in the result). Otherwise `Interference`.
@@ -41,11 +45,12 @@ the facade's lowering path, like the general Boolean.
   `a_shaft_end_becomes_a_hemisphere`), `tests_corners.rs` (reflex, mixed,
   skew, 32 placements, swallowed faces, origins): closed forms to `1e-10`
   in world and tilted frames.
-- `blend::tests_occt::occt_blend_differential_ratchet`: 539 cases against
+- `blend::tests_occt::occt_blend_differential_ratchet`: 671 cases against
   OpenCascade (`crates/kmodel/tests/fixtures/blend`, grammar in its README;
-  regenerate with `scripts/oracle/occt/blend_{cases,reference}.py`): 467
-  agree (volume and area `1e-7`, centroid, `check_brep`), 44 refused, 0
-  wrong, 28 excluded. Every solid it produces is embedded, meshes to its
+  regenerate with `scripts/oracle/occt/blend_{cases,reference}.py`): 569
+  agree (volume and area `1e-7`, centroid, `check_brep`), 54 refused, 0
+  wrong, 48 excluded; `recipes_the_campaign_once_lost` (eight chain recipes
+  in two frames). Every solid it produces is embedded, meshes to its
   volume and round-trips through STEP (`meshes_of_blended_solids_*`, kstep
   `blended_solids_round_trip_*`, `embed::tests::valid`).
 - `blend::tests_campaign` (pocket rims, shoulders, holes under a fill,
@@ -62,8 +67,10 @@ the facade's lowering path, like the general Boolean.
 - Engine: rims ending on slot walls and eccentric tubes need non-conic
   edges; glued chain tools refused although representable (worked around);
   a tangent double root inside the guard band (one pinned case).
-- A chamfer that passes the end of a wall is refused, not trimmed; a fill
-  over a hole is refused.
+- A plane touching a torus in a point (fillet across fillet) and plane
+  sections of a torus parallel to its axis are engine refusals; a next
+  wall running along the edge, a blend deeper than a slot across it and a
+  fill over a hole are refused.
 
 ## Body transforms and patterns
 
@@ -98,16 +105,18 @@ the facade's lowering path, like the general Boolean.
   neighbours; sizes within the guard band of vanishing are refused, exact
   equality is not. Across a tangent junction the edge is the contact
   curve; a constant-radius fillet nobody listed rolls along the faces it
-  blends. Open faces of a shell stay in place. `shell` is the Boolean difference of the
-  solid and its inner offset; where the engine refuses, the wall is sewn
-  along planar open faces once outer and inner faces are certified clear
-  of each other. Typed `OffsetError`. Facade: `PartEdit::{offset_faces,
+  blends. Open faces of a shell stay in place. `shell` is the Boolean
+  difference of the solid and its inner offset; where the engine refuses,
+  the wall is sewn along planar open faces once outer and inner faces are
+  certified clear of each other; walls that run into each other are one
+  wall, built from parts that do not cross (`offset/parts.rs`). Typed
+  `OffsetError`. Facade: `PartEdit::{offset_faces,
   shell_body}` (`ShellSide::{Inward, Outward}`), new body, source live.
 - Evidence: `offset::tests::*`, `offset::tests_shell::*`,
   `offset::tests_vanish::*` (blends, holes, slots, bosses, bent rods:
   closed forms in two frames, worst relative error `2.3e-15`, meshes),
-  `resurface::{roots,pipes}::tests::*`; kernel `shell::tests::*` (Fast
-  check, STEP round trip).
+  `offset::tests_chain::*`, `resurface::{roots,pipes}::tests::*`; kernel
+  `shell::tests::*` (Fast check, STEP round trip).
 - Open: shells of bodies with intersection-curve edges (the engine
   refuses such operands); vertex splits (every edge of a face reversed,
   sides not concurrent), bosses pushed below their base, a cone past its
@@ -138,16 +147,26 @@ the facade's lowering path, like the general Boolean.
   or lost, a cone face reaching its apex, inverted faces, collapse, and
   planar loops that cross. Facade: `PartEdit::{draft_faces, move_faces,
   replace_face}`, new body, source live, typed `LocalOpRefusal`.
+- Deleting faces: `resurface::delete_faces` and `PartEdit::delete_faces`
+  remove faces and extend their neighbours until the gap closes; carriers
+  never change. The ways the neighbours can meet are searched nearest
+  first, solved and certified like any substitution; no closing, or
+  several, is refused (`GapNotClosed`, `GapAmbiguous`). Holes, pockets and
+  bosses moved or grown past their faces are cut anew from the healed
+  solid (`resurface/recut.rs`).
 - Evidence: `resurface::tests*::*` (prismatoids, frusta, rounded prisms
   with quarter-cone corners, wedges, domes against closed forms in world
   and tilted frames, Boolean identities, a 26-pair carrier table, STEP
   round trips); `resurface::tests_general` (13 intersection-edge fixtures
-  in 3 placements against rebuilt solids, `1e-10`), `offset::tests_campaign`;
+  in 3 placements against rebuilt solids, `1e-10`), `offset::tests_campaign`,
+  `resurface::tests_heal::*` (21 features, blends on eight solids, 19
+  solids against OpenCascade's defeaturing, `defeature_reference.py`);
   kernel `localop::{tests, section_tests}::*`.
 - Open: a torus against a cylinder, cone or torus in general position;
   edges that must split (`BoundaryCrosses`); fillets with a non-circular
-  spine; conic crossings on curved faces; no draft of faces on spheres or
-  tori; no parting-line draft.
+  spine (a draft beside end fillets); bosses pushed over a fillet; conic
+  crossings on curved faces; no draft of faces on spheres or tori; no
+  parting-line draft; deletion tries at most 24 closings per region.
 
 ## Sweep along a line and arc path
 
@@ -185,55 +204,6 @@ the facade's lowering path, like the general Boolean.
   wall edges carry no sources; the store tessellator and the Full check
   are far from linear in the holes of one face.
 
-## Inquiry: inertia, bounding boxes, plane sections
-
-- Contract: `kmodel::measure::MassProperties` (facade `BodyInertia`) adds
-  second moments, inertia about the origin and the centroid, and principal
-  moments; an axis is named only when its moment is separated by
-  `AXIS_SEPARATION`. A cone face is measured on whichever nappe of its
-  carrier it lies. `kmodel::query::{bounds, bounds_in}` and
-  `Part::body_bounds` give the tight box in any frame (exact edge extremes;
-  sphere and torus critical points located on their faces).
-  `kmodel::query::section` and `Part::section_body` return regions (outer
-  counter-clockwise, holes clockwise) of line, arc, ellipse-arc and
-  intersection-curve pieces with area, perimeter and centroid; a section
-  is traced on the solid, without a Boolean. Check and measures decide
-  independently of placement and scale (integrated about a point near the
-  form; edge incidence by Taylor models where expanded residuals do not
-  settle).
-- Evidence: `measure::tests_inertia::*` (closed forms moved rigidly,
-  Boolean additivity, worst relative error `3.4e-14`),
-  `query::tests_bounds::*` (support functions to `1e-12`),
-  `query::tests_section::*`, `check::tests_placement::*`,
-  `measure::tests_charts::*`; kernel `measure::tests::*`, `query::tests::*`.
-- Open: a plane in a face's plane is refused (`Coincident`), as are
-  planes tangent to the solid; an extreme inside the point-location guard
-  band is refused unless an edge attains it; incidence bounds exceed
-  `1e-8` for carriers of about `3e5` and larger. Values are floating-point
-  with tested error, not enclosures.
-
-## Rays, picking, nearest points, clearances, entity values
-
-- Contract: `kmodel::query::Inquiry` prepares a solid once; `ray_cast`,
-  `pick`, `closest_point`, `signed_distance`, `classify` and `distance` are
-  certified or refused at the kernel tolerance (on below `1e-8`, off above
-  `1e-7`). Contacts come from interval subdivision of the signed distance,
-  nearest pairs from the common normals of carrier skeletons, crossing
-  faces from `ssi::components`, nesting from one point per shell; contact
-  between face interiors needs no Boolean. Edges on intersection curves
-  are answered through a certified polynomial arc model (`ssi::model`).
-  Rays use a face tree. Entity values (length, area, curvature, chart
-  extent) are floating point.
-  Facade: `Part::inquire_body` returns an owned `BodyInquiry` that answers
-  with facade ids.
-- Evidence: `query::tests_{ray,nearest,distance,entity,occt,curved}`,
-  `kernel::inquiry::tests`, `kernel::curved_tests` (12 OpenCascade files).
-  OpenCascade: 840 points, 840 rays, 560 pairs, worst difference
-  `7.8e-11`; on intersection-edge solids 520 of each, `3.9e-8`.
-- Open: equidistant continua that do not cancel term by term (level chain
-  links); contact along edges of intersection-edge bodies
-  (`OverlapUndecided`, needs the engine).
-
 ## Embedding check and gate
 
 - Contract: `kmodel::embed::check_embedding(&Brep, Tolerances)`: `Ok`
@@ -241,51 +211,27 @@ the facade's lowering path, like the general Boolean.
   one region, cavities nest and solids share no volume (touching is
   allowed); otherwise a violation with entities and a witness, or an
   explicit indeterminate with its kind (guard band `1e-8`/`1e-7`,
-  unsupported pair, intersection-curve edge). Every edge is certified
-  against nearby foreign faces first; then one located point decides each
-  arc of a carrier intersection; pairs without a known carrier
-  intersection are decided by subdivision. Nothing is accepted by
-  sampling. Facade: `Part::check_body_embedding`.
+  unsupported pair, spline carrier). Every edge is certified against
+  nearby foreign faces first; then one located point decides each arc of
+  a carrier intersection; pairs without a known carrier intersection are
+  decided by subdivision. Edges on intersection curves enter through
+  certified Taylor models of their arcs; their faces are located by
+  plane-section walks. Nothing is accepted by sampling. Facade:
+  `Part::check_body_embedding`.
 - Gate: offset, shell (the offset solid, before the Boolean), move, draft,
   replace, sweep and blend return only solids certified as embedded;
   otherwise `NotEmbedded` (with witness) or `EmbeddingUndecided`, typed
-  through the facade and the feature layer. Results with an edge on an
-  intersection curve pass unchecked. Boolean results are not gated.
+  through the facade and the feature layer. Boolean results are not gated.
 - Evidence: `embed::tests::valid::*` (both Boolean corpora, the blend
   corpus, generators, sweeps, offsets, as built and tilted: none refused),
   `producers::*`, `corrupt::*`, `random::*` (750 cavity pairs against
   closed-form containment, all decided); kernel `embedding::tests::*`
   (`faces_moved_through_a_hole_floor_are_refused`,
-  `a_shell_whose_cavity_passes_through_itself_is_refused`); walls of 3e-7
-  and more still build to closed forms.
-- Open: angled meetings in curved edges without a known carrier
-  intersection are undecided; Boolean cuts that graze an edge are built
-  (the check reports them); solids with intersection-curve edges are not
-  checked.
-
-## Meshes of solids
-
-- Contract: `kmodel::tess::tessellate(&Brep, &TessOptions)` and
-  `Part::mesh_body` give a closed, outward, deterministic triangle mesh of
-  any `check_brep`-valid solid. Each edge is discretised once and shared by
-  its two faces; every facet and edge segment lies within `chord_tol` by
-  closed-form bounds per carrier class (derived in `tess/surface.rs` and
-  `tess/edges.rs`); optional angle and length limits; a triangle budget;
-  face, edge and vertex attribution; STL and OBJ writers; typed
-  `TessError`/`MeshRefusal`; `mesh_body` is charged to the operation's
-  work budget. `tessellate_body` (store tessellator) is unchanged.
-- Evidence: `tess::tests*::*` (26 shapes in world and tilted frames at
-  three tolerances: closedness, Euler characteristic, bounds, second-order
-  convergence of volume and area), kernel `tessellation::mesh_tests::*`.
-  Counts at equal tolerance: cylinder at the theoretical minimum, cone
-  about 1.3x, sphere about 1.4x, torus 1.7-2.5x a density estimate.
-- Intersection-curve edges are divided by equal certified size: chord
-  bound `h²/8 max|P'' × d|` across the chord, total curvature (at most a
-  third of a turn per segment) and the course of each periodic face
-  parameter, all in interval arithmetic (`tess/section.rs`,
-  `ssi::metric::bend`). Evidence: `tess::tests_section::*` (13 solids in 3
-  placements at three tolerances, oracle convergence, grazing openings,
-  Viviani's solid through a tangency node).
-- Open: facets of different faces are not proved disjoint (a wall thinner
-  than the chord tolerance); orientation is certified at facet corners
-  only; curves through a cone's apex are untested; coarse torus counts.
+  `a_cross_drilled_shaft_is_embedded_until_its_top_reaches_the_hole`);
+  `sections::*` (13 fixtures in 3 placements; five families against
+  closed-form clearance), `angled::*`, `campaign::*` (walls of 5e-6 and
+  2e-7, rings with a moved end).
+- Open (undecided): tangential continuation across an edge without a
+  known carrier intersection or a separating plane; edges tangent in a
+  shared vertex, one on an intersection curve; spline carriers. Boolean
+  cuts that graze an edge are built (the check reports them).

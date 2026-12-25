@@ -19,11 +19,14 @@ Recipes of several modelling steps, run at the facade by `tests/chain/mod.rs`
   carry the prefix `refuse`. When one is fixed the test fails: move the recipe
   to `recipes.txt` and pin again.
 
-Values come from OpenCascade, except the last rows of these two:
+Values come from OpenCascade, except the last rows of these three:
 
 - `shell-open-pocket-floor`, which OpenCascade returns unchanged:
   `V = 32000 - 3200 - (36² 16 - 24² 6) = 11520`, `A = 6640 + 5072`,
   `z = -1920 / 11520`.
+- `shell-pocket-near-wall`, whose cavity OpenCascade lets cross itself:
+  the hole's wall stands on the bottom, a ring `(32² - 81π) 12` is left,
+  `V = 32000 - 350π - 12288 + 972π`, `z = -1050π / V`.
 - `chamfer-past-corner-of-end-wall`, which OpenCascade fails:
   `V = 56680 - 45 - 1/6`; the row is its Boolean with the chamfer's prism cut
   from the boss first.
@@ -43,4 +46,4 @@ Values come from OpenCascade, except the last rows of these two:
     python3 $D/chain_campaign.py recipes.txt reference.tsv --pin \
         --runner target/release/examples/chain_runner --occt $P --work $T/w
 
-After pinning, restore those two rows (both in `reference.tsv`) by hand.
+After pinning, restore those three rows (all in `reference.tsv`) by hand.

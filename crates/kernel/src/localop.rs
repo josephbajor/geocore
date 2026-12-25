@@ -1,5 +1,6 @@
-//! Local operations through the neutral modeling layer: draft, move and
-//! replace faces. Faces and edges that vanish under one are taken out.
+//! Local operations through the neutral modeling layer: draft, move,
+//! replace and delete faces. Faces and edges that vanish under one are taken
+//! out.
 //!
 //! The source body is read into the neutral boundary form, the carriers of
 //! the chosen faces are substituted ([`kmodel::resurface`]), and the result
@@ -197,6 +198,47 @@ impl ReplaceFaceRequest {
     }
 }
 
+/// Typed request to delete faces of a body and heal it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeleteFacesRequest {
+    body: BodyId,
+    faces: Vec<FaceId>,
+    settings: OperationSettings,
+}
+
+impl DeleteFacesRequest {
+    /// Remove `faces` and close the gaps by extending the faces around them:
+    /// all faces of a hole, pocket, boss or groove, a chamfer or a fillet.
+    pub fn new(body: BodyId, faces: Vec<FaceId>) -> Self {
+        Self {
+            body,
+            faces,
+            settings: OperationSettings::default(),
+        }
+    }
+
+    /// Replace the contextual operation settings.
+    pub fn with_settings(mut self, settings: OperationSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Source body.
+    pub fn body(&self) -> BodyId {
+        self.body.clone()
+    }
+
+    /// Deleted faces.
+    pub fn faces(&self) -> &[FaceId] {
+        &self.faces
+    }
+
+    /// Contextual operation settings.
+    pub const fn settings(&self) -> &OperationSettings {
+        &self.settings
+    }
+}
+
 /// Why a local operation built nothing.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -285,6 +327,19 @@ pub enum LocalOpRefusal {
     /// leave its face.
     BoundaryCrosses {
         /// The face.
+        face: FaceId,
+    },
+    /// Every face of the body was to be deleted.
+    NothingLeft,
+    /// The faces around a deleted one, extended, do not close the gap it
+    /// leaves.
+    GapNotClosed {
+        /// A deleted face of the gap.
+        face: FaceId,
+    },
+    /// The faces around a deleted one close the gap in more than one way.
+    GapAmbiguous {
+        /// A deleted face of the gap.
         face: FaceId,
     },
     /// A face's loops reversed, or the volume is no longer positive.
@@ -552,6 +607,9 @@ fn refusal(located: &Located<'_>, error: ResurfaceError) -> LocalOpRefusal {
         E::FacesOtherWay { face } => on_face(face, |face| R::FacesOtherWay { face }),
         E::ApexInFace { face } => on_face(face, |face| R::ApexInFace { face }),
         E::BoundaryCrosses { face } => on_face(face, |face| R::BoundaryCrosses { face }),
+        E::NothingLeft => R::NothingLeft,
+        E::GapNotClosed { face } => on_face(face, |face| R::GapNotClosed { face }),
+        E::GapAmbiguous { face } => on_face(face, |face| R::GapAmbiguous { face }),
         E::EdgeCollapses { edge } => R::EdgeCollapses { at: at(edge) },
         E::EdgeReverses { edge } => R::EdgeReverses { at: at(edge) },
         E::TangencyLost { edge } => R::TangencyLost { at: at(edge) },
@@ -697,6 +755,26 @@ impl PartEdit<'_> {
         };
         self.rebuild_body(body, &[face], settings, build, outcome)
     }
+
+    /// Delete faces of a body and heal it, as a new body: the faces around
+    /// each gap grow on their surfaces until they meet.
+    ///
+    /// Deleting the faces of a hole, a pocket or a boss gives the body
+    /// without it, deleting a chamfer or a fillet the sharp edge. Refused
+    /// when the faces around a gap do not close it, or not in one way only;
+    /// otherwise the contract is that of [`PartEdit::draft_faces`].
+    pub fn delete_faces(
+        &mut self,
+        request: DeleteFacesRequest,
+    ) -> Result<OperationOutcome<LocalOpOutcome>> {
+        let DeleteFacesRequest {
+            body,
+            faces,
+            settings,
+        } = request;
+        let build = |source: &Brep, faces: &[_]| kmodel::resurface::delete_faces(source, faces);
+        self.rebuild_body(body, &faces, settings, build, outcome)
+    }
 }
 
 #[cfg(test)]
@@ -707,8 +785,8 @@ mod tests {
     use super::*;
     use crate::shell::tests::{PI, assert_body, close, facing, frames, measure};
     use crate::{
-        BlockRequest, CheckOutcome, CylinderRequest, ExtrudeRegionRequest, Kernel, PlanarRegion,
-        Point2, RegionSegment, Session,
+        BlockRequest, CheckOutcome, CylinderRequest, ExtrudeRegionRequest, JournalEntity, Kernel,
+        LineageView, PlanarRegion, Point2, RegionSegment, Session,
     };
     use kcore::math::{cos, sincos};
 
@@ -862,7 +940,7 @@ mod tests {
 
             // Refusals leave the part as it was.
             let count = body_count(&session, &part);
-            let request = MoveFacesRequest::new(source.clone(), hole.clone(), shift(2.0));
+            let request = MoveFacesRequest::new(source.clone(), hole.clone(), shift(6.0));
             let refused = run(&mut session, &part, |e| e.move_faces(request));
             assert!(matches!(
                 refused.refusal(),
@@ -978,6 +1056,103 @@ mod tests {
             let request = MoveFacesRequest::new(source, vec![top], Transform::identity());
             let error = session.edit_part(other).unwrap().move_faces(request);
             assert!(matches!(error, Err(Error::WrongPart { .. })));
+        }
+    }
+    #[test]
+    fn a_hole_moved_through_a_wall_commits_as_a_notch() {
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let source = plate(&mut session, &part, frame, [3.0, 2.0, 0.5, 0.75, 1.5]);
+            let hole = faces_on(
+                &session,
+                &part,
+                &source,
+                |s| matches!(s, AnalyticSurface::Cylinder { radius, .. } if *radius > 0.6),
+            );
+            let motion = Transform::translation(frame.x() * 2.0).unwrap();
+            let request = MoveFacesRequest::new(source, hole, motion);
+            let out = created(run(&mut session, &part, |e| e.move_faces(request)));
+            // The hole's axis comes to lie in the wall: half a disc is gone.
+            let section = 24.0 - (4.0 - PI) * 0.25 - 0.5 * PI * 0.75 * 0.75;
+            let around = 16.0 + PI - 1.5 + PI * 0.75;
+            let expected = (section * 1.5, 2.0 * section + around * 1.5);
+            assert_body(&mut session, &part, &out, expected);
+        }
+    }
+
+    #[test]
+    fn deleted_faces_heal_and_keep_their_lineage() {
+        let [a, b, r, q, h] = [3.0, 2.0, 0.5, 0.75, 1.5];
+        for frame in frames() {
+            let mut session = Kernel::new().create_session();
+            let part = session.create_part();
+            let source = plate(&mut session, &part, frame, [a, b, r, q, h]);
+            let round = |least: f64| move |s: &AnalyticSurface| matches!(s, AnalyticSurface::Cylinder { radius, .. } if *radius > least);
+            let hole = faces_on(&session, &part, &source, round(0.6));
+            let every = faces_on(&session, &part, &source, round(0.0));
+            assert_eq!((hole.len(), every.len()), (1, 5));
+            let outline = 4.0 * a * b - (4.0 - PI) * r * r;
+            let around = 4.0 * (a + b) - (8.0 - 2.0 * PI) * r;
+            for (gone, section, around, left) in [
+                (&hole, outline, around, 10),
+                (&every, 4.0 * a * b, 4.0 * (a + b), 6),
+            ] {
+                let request = DeleteFacesRequest::new(source.clone(), gone.clone());
+                assert_eq!(request.faces(), &gone[..]);
+                let outcome = run(&mut session, &part, |e| e.delete_faces(request));
+                let derived: Vec<FaceId> = outcome
+                    .created()
+                    .unwrap()
+                    .journal()
+                    .lineage()
+                    .filter_map(|event| match event {
+                        LineageView::DerivedFrom {
+                            derived: JournalEntity::Face(_),
+                            source: JournalEntity::Face(from),
+                        } => Some(from),
+                        _ => None,
+                    })
+                    .collect();
+                let out = created(outcome);
+                let mass = (section * h, 2.0 * section + around * h);
+                assert_body(&mut session, &part, &out, mass);
+                assert_eq!(faces_on(&session, &part, &out, |_| true).len(), left);
+                // Every face that stays comes from its own, none from a
+                // deleted one.
+                assert_eq!(derived.len(), left);
+                for face in faces_on(&session, &part, &source, |_| true) {
+                    let count = derived.iter().filter(|f| **f == face).count();
+                    assert_eq!(count, usize::from(!gone.contains(&face)));
+                }
+            }
+            let before = (outline - PI * q * q) * h;
+            close(measure(&session, &part, &source).0, before, "source");
+
+            let count = body_count(&session, &part);
+            let cube = block(&mut session, &part, frame, [2.0; 3]);
+            let top = facing(&session, &part, &cube, frame.z());
+            let all = faces_on(&session, &part, &cube, |_| true);
+            let twice = vec![top.clone(), top.clone()];
+            for (faces, expected) in [
+                (
+                    vec![top.clone()],
+                    LocalOpRefusal::GapNotClosed { face: top.clone() },
+                ),
+                (all, LocalOpRefusal::NothingLeft),
+                (twice, LocalOpRefusal::DuplicateFace { face: top }),
+                (
+                    hole.clone(),
+                    LocalOpRefusal::FaceNotInBody {
+                        face: hole[0].clone(),
+                    },
+                ),
+            ] {
+                let request = DeleteFacesRequest::new(cube.clone(), faces);
+                let refused = run(&mut session, &part, |e| e.delete_faces(request));
+                assert_eq!(refused.refusal(), Some(&expected));
+            }
+            assert_eq!(body_count(&session, &part), count + 1);
         }
     }
 }

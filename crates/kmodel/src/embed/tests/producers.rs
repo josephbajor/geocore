@@ -230,8 +230,7 @@ fn wall(solid: f64, inner: f64) -> f64 {
 }
 
 #[test]
-fn shells_whose_walls_cross_are_refused() {
-    let every = |b: &Brep| (0..b.faces.len()).map(FaceIx).collect::<Vec<_>>();
+fn shells_whose_walls_cross_join() {
     // Inner walls through each other: around two bores 1.0 apart (axes),
     // around a ball cavity 0.5 behind the outer wall; and a blind hole whose
     // wall grows through the inner bottom.
@@ -271,11 +270,13 @@ fn shells_whose_walls_cross_are_refused() {
             shell(&bored, &[], 0.15),
             wall(solid, inner(0.15)),
         );
-        let found = shell(&bored, &[], 0.25);
-        assert!(
-            matches!(found, Err(ResurfaceError::BoundaryCrosses { .. })),
-            "{:?}",
-            found.map(|_| ())
+        // The two inner bores overlap in a lens.
+        let half = (0.55_f64 * 0.55 - 0.25).sqrt();
+        let lens = 2.0 * (0.55 * 0.55 * kcore::math::atan2(half, 0.5) - 0.5 * half);
+        built(
+            "two bores in one",
+            shell(&bored, &[], 0.25),
+            wall(solid, inner(0.25) + lens * 5.5),
         );
 
         let solid = 1000.0 - ball_of(1.0);
@@ -283,12 +284,12 @@ fn shells_whose_walls_cross_are_refused() {
         for t in [0.2, 0.25 - 5e-7] {
             built("ball", shell(&hollowed, &[], t), wall(solid, inner(t)));
         }
-        refused(
-            "ball",
+        // The grown ball leaves the inner wall by a cap 0.1 high.
+        let cap = PI * 0.01 * (3.0 * 1.3 - 0.1) / 3.0;
+        built(
+            "ball in the wall",
             shell(&hollowed, &[], 0.3),
-            &place,
-            &every(&hollowed),
-            |p| near(p.x, 4.7) && near((p - v3(3.5, 0.0, 0.0)).norm(), 1.3),
+            wall(solid, inner(0.3) + cap),
         );
 
         let solid = 32000.0 - PI * 25.0 * 14.0;
@@ -299,19 +300,19 @@ fn shells_whose_walls_cross_are_refused() {
         for t in [2.0, 3.0 - 1e-6] {
             built("blind hole", shell(&drilled, &[], t), wall(solid, inner(t)));
         }
-        refused(
-            "blind hole",
+        // The hole's wall stands on the bottom: the cavity is a ring.
+        let ring = (32.0 * 32.0 - PI * 81.0) * 12.0;
+        built(
+            "blind hole to the bottom",
             shell(&drilled, &[], 4.0),
-            &place,
-            &every(&drilled),
-            |p| near(p.z, -6.0) && near((p.x * p.x + p.y * p.y).sqrt(), 9.0),
+            wall(solid, ring),
         );
 
         let outward = |t: f64| shell_outward(&boss, &[], t);
         built("boss", outward(0.4), wall(grown(0.4), grown(0.0)));
-        refused("boss", outward(0.6), &place, &every(&boss), |p| {
-            near(p.x, 7.4)
-        });
+        // The grown boss runs 0.2 into the grown far wall.
+        let short = PI * 0.9 * 0.9 * 0.2;
+        built("boss", outward(0.6), wall(grown(0.6) - short, grown(0.0)));
     }
 }
 

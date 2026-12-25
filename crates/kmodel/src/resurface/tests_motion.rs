@@ -415,19 +415,27 @@ fn a_flat_reaching_tangency_is_refused() {
     }
 }
 #[test]
-fn loops_that_leave_their_planar_face_are_refused() {
+fn loops_that_leave_their_planar_face_open_it_or_are_refused() {
     for frame in frames() {
         let shift = |x: f64, y: f64| Transform::translation(dir(&frame, x, y, 0.0)).unwrap();
-        // The hole of radius 0.75 at (2, 2) of an 8 × 4 plate: crossing the
-        // far edge, wholly outside, touching the edge, and just inside.
+        // The hole of radius 0.75 at (2, 2) of an 8 × 4 plate: wholly
+        // outside, touching the edge, crossing it 0.5 past the axis, and
+        // just inside.
         let plate = drilled_plate(&frame, (8.0, 4.0, 1.5), (2.0, 2.0, 0.75));
         let hole = faces_where(&plate, |s| matches!(s, BrepSurface::Cylinder(_)));
-        for (x, y) in [(5.5, 0.0), (8.0, 0.0), (5.25, 0.0), (0.0, -1.5)] {
+        for (x, y) in [(8.0, 0.0), (5.25, 0.0)] {
             let got = move_faces(&plate, &hole, &shift(x, y));
             assert!(
                 matches!(got, Err(ResurfaceError::BoundaryCrosses { .. })),
                 "{x} {y}: {got:?}"
             );
+        }
+        let half = (0.75_f64 * 0.75 - 0.25).sqrt();
+        let beyond = 0.75 * 0.75 * atan2(half, 0.5) - 0.5 * half;
+        let notched = 48.0 - (PI * 0.75 * 0.75 - beyond) * 1.5;
+        for (x, y) in [(5.5, 0.0), (0.0, -1.5)] {
+            let out = move_faces(&plate, &hole, &shift(x, y)).unwrap();
+            close(measure::volume(&out).unwrap(), notched, "notch");
         }
         let solid = 48.0 - PI * 0.75 * 0.75 * 1.5;
         for (x, y) in [(5.24, 1.24), (-1.24, 0.0)] {
@@ -463,7 +471,19 @@ fn loops_that_leave_their_planar_face_are_refused() {
             let out = move_faces(&disc, &[hole], &shift(x, y + 0.5)).unwrap();
             close(measure::volume(&out).unwrap(), section, "holed disc");
         }
-        for (x, y) in [(2.6, 0.0), (0.0, 3.6), (4.0, 0.0)] {
+        // Through the corner between the arcs, against a cut at the place.
+        let out = move_faces(&disc, &[hole], &shift(2.6, 0.5)).unwrap();
+        let whole = Profile {
+            outer: vec![arc(-3.0, 0.0), arc(3.0, 1.0)],
+            holes: Vec::new(),
+        };
+        let whole = build::extrude_profile(&frame, &whole, 1.0).unwrap();
+        let below = frame.with_origin(frame.point_at(2.6, 0.0, -1.0));
+        let rod = build::cylinder(&below, 0.5, 3.0).unwrap();
+        let cut = crate::boolean::boolean(&whole, &rod, crate::boolean::BoolOp::Subtract);
+        let cut = measure::volume(&cut.unwrap()).unwrap();
+        close(measure::volume(&out).unwrap(), cut, "opened corner");
+        for (x, y) in [(0.0, 3.6), (4.0, 0.0)] {
             assert!(matches!(
                 move_faces(&disc, &[hole], &shift(x, y + 0.5)),
                 Err(ResurfaceError::BoundaryCrosses { .. })

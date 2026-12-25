@@ -29,7 +29,9 @@
 //! solid. [`shell_outward`] adds the walls outside instead. Where the
 //! Boolean refuses, the two boundaries are sewn along the rims of the open
 //! faces, once every outer face is certified clear of every inner one it
-//! shares no edge with (see `sew` and `clear`).
+//! shares no edge with (see `sew` and `clear`). Where the walls around two
+//! features run into each other, the solid they leave is combined from parts
+//! whose own walls do not (see `parts`); [`offset_faces`] refuses there.
 //!
 //! # Decisions and refusals
 //!
@@ -67,11 +69,14 @@ use crate::resurface::{
 
 pub(crate) mod carrier;
 mod clear;
+mod parts;
 mod sew;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_campaign;
+#[cfg(test)]
+mod tests_chain;
 #[cfg(test)]
 mod tests_shell;
 #[cfg(test)]
@@ -194,12 +199,45 @@ fn kept(flags: &[bool], distance: f64) -> Vec<(FaceIx, f64)> {
 /// of each other.
 pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, OffsetError> {
     let flags = shell_faces(brep, open, thickness)?;
-    let (inner, to) = offset_tracked(brep, &kept(&flags, -thickness))?;
-    boolean(brep, &inner, BoolOp::Subtract).or_else(|refusal| {
-        let lids: Option<Vec<_>> = open.iter().map(|&f| Some((f, to[f.0]?))).collect();
-        lids.and_then(|lids| sew::sew(brep, &inner, &lids))
-            .ok_or(OffsetError::Boolean(refusal))
+    let (inner, to) = walled(brep, &kept(&flags, -thickness))?;
+    wall(brep, &inner, || {
+        let lids = open.iter().map(|&f| Some((f, to[f.0]?)));
+        sew::sew(brep, &inner, &lids.collect::<Option<Vec<_>>>()?)
     })
+}
+
+/// The solid with all of `moves` made, and the face of it each face became;
+/// where walls run into each other, combined from parts, which leaves no
+/// such correspondence.
+fn walled(
+    brep: &Brep,
+    moves: &[(FaceIx, f64)],
+) -> Result<(Brep, Vec<Option<FaceIx>>), OffsetError> {
+    offset_tracked(brep, moves).or_else(|refusal| {
+        let whole = parts::combined(brep, moves, &refusal).ok_or(refusal)?;
+        Ok((whole, vec![None; brep.faces.len()]))
+    })
+}
+
+/// The wall between two nested solids: their Boolean difference, or what
+/// `sewn` makes of them where the engine refuses. A difference that is not
+/// smaller by exactly the volume of `inner` says that `inner` is not inside.
+fn wall(
+    outer: &Brep,
+    inner: &Brep,
+    sewn: impl FnOnce() -> Option<Brep>,
+) -> Result<Brep, OffsetError> {
+    let wall = match boolean(outer, inner, BoolOp::Subtract) {
+        Ok(wall) => wall,
+        Err(refusal) => return sewn().ok_or(OffsetError::Boolean(refusal)),
+    };
+    let volume = |b: &Brep| crate::measure::volume(b).map_err(|_| OffsetError::VolumeNotPositive);
+    let (whole, hollow) = (volume(outer)?, volume(inner)?);
+    let gap = volume(&wall)? - (whole - hollow);
+    if gap.is_nan() || gap.abs() > 1e-9 * whole {
+        return Err(OffsetError::VolumeNotPositive);
+    }
+    Ok(wall)
 }
 
 /// Hollow-wall a solid outward: walls of `thickness` outside its boundary,
@@ -211,10 +249,9 @@ pub fn shell(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, Offse
 /// engine refuses, the wall is sewn as in [`shell`].
 pub fn shell_outward(brep: &Brep, open: &[FaceIx], thickness: f64) -> Result<Brep, OffsetError> {
     let flags = shell_faces(brep, open, thickness)?;
-    let (outer, to) = offset_tracked(brep, &kept(&flags, thickness))?;
-    boolean(&outer, brep, BoolOp::Subtract).or_else(|refusal| {
-        let lids: Option<Vec<_>> = open.iter().map(|&f| Some((to[f.0]?, f))).collect();
-        lids.and_then(|lids| sew::sew(&outer, brep, &lids))
-            .ok_or(OffsetError::Boolean(refusal))
+    let (outer, to) = walled(brep, &kept(&flags, thickness))?;
+    wall(&outer, brep, || {
+        let lids = open.iter().map(|&f| Some((to[f.0]?, f)));
+        sew::sew(&outer, brep, &lids.collect::<Option<Vec<_>>>()?)
     })
 }
