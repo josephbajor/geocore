@@ -699,3 +699,191 @@ fn fillets_that_meet_are_refused_by_the_engine() {
         refused(blend_edges(&rounded, &chain, blend));
     }
 }
+
+/// The corner cell less the ball, alone: a valid solid whose measures are
+/// the cell's (three pyramids from the centre, one on each face) less the
+/// ball's sector over the spherical triangle of the three feet.
+#[test]
+fn the_corner_patch_is_a_closed_solid_with_closed_form_measures() {
+    let unit = |v: Vec3| v.normalized().unwrap();
+    let radius = 0.4;
+    // Edge directions leaving the vertex: a box corner and a skew one.
+    let corners = [
+        [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ],
+        [
+            Vec3::new(1.0, 0.0, 0.0),
+            unit(Vec3::new(0.3, 1.0, 0.0)),
+            unit(Vec3::new(0.2, 0.3, 1.0)),
+        ],
+    ];
+    let vertex = Point3::new(0.5, -0.25, 2.0);
+    for leave in corners {
+        for convex in [true, false] {
+            // The face opposite edge `k` holds the other two; its outward
+            // normal points away from edge `k` when material fills the
+            // corner and toward it in a pocket.
+            let mut normals = [Vec3::new(0.0, 0.0, 0.0); 3];
+            for k in 0..3 {
+                let across = unit(leave[(k + 1) % 3].cross(leave[(k + 2) % 3]));
+                let inward = if across.dot(leave[k]) > 0.0 {
+                    across
+                } else {
+                    -across
+                };
+                normals[k] = if convex { -inward } else { inward };
+            }
+            let made = super::corner::corner(vertex, leave, normals, radius, convex).unwrap();
+            check_brep(&made.tool, Tolerances::default())
+                .unwrap_or_else(|e| panic!("{leave:?} {convex}: {e:?}"));
+            assert_eq!(made.tool.faces.len(), 7);
+
+            // Independently: the centre is `radius` from each face on the
+            // side the edges are on.
+            let det = normals[0].dot(normals[1].cross(normals[2]));
+            let h = if convex { -radius } else { radius };
+            let offset = (normals[1].cross(normals[2])
+                + normals[2].cross(normals[0])
+                + normals[0].cross(normals[1]))
+                * (h / det);
+            let mut cell = 0.0;
+            let mut flats = 0.0;
+            let mut sections = 0.0;
+            for k in 0..3 {
+                // Feet of the centre on the two edges of face `k` and on it.
+                let foot = offset - normals[k] * h;
+                let mut kite = 0.0;
+                for j in [(k + 1) % 3, (k + 2) % 3] {
+                    let along = offset.dot(leave[j]);
+                    assert!((made.setback[j] - along).abs() <= 1e-12);
+                    kite += 0.5 * along * (foot - leave[j] * along).norm();
+                }
+                cell += kite * radius / 3.0;
+                flats += kite;
+                // Cross-section of edge `k`: a kite with two right angles
+                // at the feet on its faces, less the ball's sector.
+                let on_edge = leave[k] * offset.dot(leave[k]);
+                let (a, b) = (
+                    offset - normals[(k + 1) % 3] * h - on_edge,
+                    offset - normals[(k + 2) % 3] * h - on_edge,
+                );
+                let to_centre = offset - on_edge;
+                let angle = kcore::math::atan2(
+                    (a - to_centre).cross(b - to_centre).norm(),
+                    (a - to_centre).dot(b - to_centre),
+                );
+                sections += 0.5 * radius * (a.norm() + b.norm()) - 0.5 * radius * radius * angle;
+            }
+            // Solid angle of the triangle of unit normals (Van Oosterom
+            // and Strackee).
+            let solid_angle = 2.0
+                * kcore::math::atan2(
+                    det.abs(),
+                    1.0 + normals[0].dot(normals[1])
+                        + normals[1].dot(normals[2])
+                        + normals[2].dot(normals[0]),
+                );
+            let expected_volume = cell - radius.powi(3) * solid_angle / 3.0;
+            let expected_area = flats + sections + radius * radius * solid_angle;
+            let (v, a) = (volume(&made.tool).unwrap(), area(&made.tool).unwrap());
+            assert!(
+                (v - expected_volume).abs() <= 1e-12,
+                "{leave:?} {convex}: volume {v} vs {expected_volume}"
+            );
+            assert!(
+                (a - expected_area).abs() <= 1e-12,
+                "{leave:?} {convex}: area {a} vs {expected_area}"
+            );
+        }
+    }
+    // The box corner in numbers: r³(1 − π/6) and r²(6 − π/4).
+    let made =
+        super::corner::corner(vertex, corners[0], corners[0].map(|d| -d), radius, true).unwrap();
+    let v = volume(&made.tool).unwrap();
+    assert!((v - radius.powi(3) * (1.0 - PI / 6.0)).abs() <= 1e-13);
+    let a = area(&made.tool).unwrap();
+    assert!((a - radius * radius * (6.0 - 0.25 * PI)).abs() <= 1e-13);
+}
+
+/// Three fillets at a corner: the edge tools start at the ball's
+/// cross-sections and the corner patch joins them. Known refusal: the
+/// patch's sphere touches each face of the block at one point (a vertex of
+/// the patch), which the engine reports as a tangent contact. Flip to the
+/// closed forms when the engine decides contacts confined to boundary
+/// vertices.
+#[test]
+fn three_fillets_meeting_at_a_corner_wait_for_the_engine() {
+    let (dx, dy, dz, r) = (4.0, 3.0, 2.0, 0.4);
+    let frame = Frame::world();
+    let solid = block(&frame, [dx, dy, dz]).unwrap();
+    let refused = |result: Result<Brep, BlendError>| {
+        assert!(
+            matches!(
+                result,
+                Err(BlendError::Boolean {
+                    error: BooleanError::TangentContact { .. },
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+    };
+    // One corner. Expected: the block less the patch `r³(1 − π/6)` and
+    // three spandrel prisms `(1 − π/4) r²` long `dx − r`, `dy − r`, `dz − r`;
+    // 6 + 3 + 1 faces.
+    let three = pick(&solid, &frame, |p, _| {
+        (near(p[0], 2.0) && near(p[1], 1.5))
+            || (near(p[0], 2.0) && near(p[2], 1.0))
+            || (near(p[1], 1.5) && near(p[2], 1.0))
+    });
+    assert_eq!(three.len(), 3);
+    refused(blend_edges(&solid, &three, EdgeBlend::Fillet { radius: r }));
+    // Every edge. Expected: the box `A × B × C` with `A = dx − 2r`, ...
+    // grown by a ball: `ABC + 2r(AB + BC + CA) + πr²(A + B + C) + 4πr³/3`,
+    // area `2(AB + BC + CA) + 2πr(A + B + C) + 4πr²`; 6 + 12 + 8 faces.
+    let all: Vec<EdgeIx> = (0..solid.edges.len()).map(EdgeIx).collect();
+    refused(blend_edges(&solid, &all, EdgeBlend::Fillet { radius: r }));
+
+    // Three fillets at a vertex with edges of both kinds: the top of the
+    // inner corner of an L prism joins one concave and two convex edges,
+    // where no single ball fits.
+    let outline = [
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 3.0],
+        [0.0, 3.0],
+    ];
+    let bracket = extrude_profile(&frame, &polygon(&outline), 1.5).unwrap();
+    let mixed = pick(&bracket, &frame, |p, _| {
+        (near(p[0], 1.0) && near(p[1], 1.0))
+            || (near(p[2], 1.5) && near(p[1], 1.0) && near(p[0], 2.5))
+            || (near(p[2], 1.5) && near(p[0], 1.0) && near(p[1], 2.0))
+    });
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(
+        blend_edges(&bracket, &mixed, EdgeBlend::Fillet { radius: 0.2 }),
+        Err(BlendError::OutsideDomain {
+            edge: mixed[0],
+            reason: BlendDomain::Corner
+        })
+    );
+    // Chamfers are made independently; at this vertex the piece added in
+    // the inner corner and the two pieces cut beside it would meet along a
+    // line, which is not a solid.
+    let result = blend_edges(&bracket, &mixed, EdgeBlend::Chamfer { distance: 0.2 });
+    assert!(
+        matches!(
+            result,
+            Err(BlendError::Boolean {
+                error: BooleanError::NonManifoldResult { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}

@@ -101,6 +101,9 @@ pub enum BlendEdgeFault {
     Sharp,
     /// The faces at an end of the edge are outside the supported layouts.
     End,
+    /// Three fillets meet at a vertex that is not a corner of three planar
+    /// faces with all three edges convex or all three concave.
+    Corner,
 }
 
 /// Why a blend built nothing.
@@ -314,6 +317,7 @@ impl PartEdit<'_> {
                                     BlendDomain::Smooth => BlendEdgeFault::Smooth,
                                     BlendDomain::Sharp => BlendEdgeFault::Sharp,
                                     BlendDomain::End => BlendEdgeFault::End,
+                                    BlendDomain::Corner => BlendEdgeFault::Corner,
                                 },
                             }
                         }

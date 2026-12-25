@@ -33,9 +33,13 @@
 //! geometry. The test is exact in volume: applying the tool to the input
 //! must change its volume by the tool's own.
 //!
-//! Edges that meet at a vertex are blended independently: chamfers mitre;
-//! fillets meeting at a corner need a corner patch and are refused by the
-//! Boolean engine (crossing cylinders).
+//! Chamfers of edges that meet at a vertex are made independently and
+//! mitre. Three fillets that meet at a corner of three planes, all convex
+//! or all concave, get the rolling ball's spherical patch (see
+//! [`corner`](self::corner)): each fillet starts at the ball's cross-section
+//! and the corner cell less the ball is one more tool. Two fillets meeting
+//! at a vertex are made independently; their cylinders cross, which the
+//! Boolean engine refuses today.
 
 use kcore::math::sincos;
 use kgeom::curve::Curve;
@@ -50,6 +54,7 @@ use crate::build::{
     revolve_profile,
 };
 
+mod corner;
 #[cfg(test)]
 mod tests;
 
@@ -94,6 +99,9 @@ pub enum BlendDomain {
     /// face is planar or continues one of the two smoothly; or an arc ends on
     /// a plane that does not hold its axis.
     End,
+    /// Three fillets meet at a vertex that is not a corner of three planar
+    /// faces with all three edges convex or all three concave.
+    Corner,
 }
 
 /// Typed refusal of a blend.
@@ -362,6 +370,8 @@ fn profile(section: &Section, corner: Point2, leave: [Vec2; 2]) -> Profile {
 enum Stop {
     /// A flat cap through the vertex.
     Flat,
+    /// A flat cap this far inside the edge, where a corner patch takes over.
+    Inset(f64),
     /// The plane through the vertex with unit normal `keep` pointing to the
     /// side of the edge, reached after extending the tool by `beyond`.
     Plane { keep: Vec3, beyond: f64 },
@@ -434,6 +444,7 @@ fn straight_tool(
     edge: EdgeIx,
     sides: [Side; 2],
     blend: EdgeBlend,
+    insets: [Option<f64>; 2],
 ) -> Result<(Brep, bool), BlendError> {
     let data = &brep.edges[edge.0];
     let (BrepCurve::Line(line), EdgeSpan::Bounded { range, vertices }) =
@@ -461,12 +472,14 @@ fn straight_tool(
     let wedge = wedge(brep, edge, sides, middle, along)?;
     let section = section(blend, wedge.cos)?;
     let reach = section.first;
-    let stops = [
-        stop(brep, edge, sides, vertices[0], -along, reach)?,
-        stop(brep, edge, sides, vertices[1], along, reach)?,
-    ];
+    let stop_at = |end: usize, outgoing: Vec3| match insets[end] {
+        Some(inset) => Ok(Stop::Inset(inset)),
+        None => stop(brep, edge, sides, vertices[end], outgoing, reach),
+    };
+    let stops = [stop_at(0, -along)?, stop_at(1, along)?];
     let beyond = |stop: &Stop| match stop {
         Stop::Flat => 0.0,
+        Stop::Inset(inset) => -*inset,
         Stop::Plane { beyond, .. } => *beyond,
     };
     let (before, after) = (beyond(&stops[0]), beyond(&stops[1]));
@@ -592,6 +605,106 @@ fn ring_tool(
     Ok((tool, wedge.convex))
 }
 
+/// A corner patch and the edges it joins.
+struct Patch {
+    vertex: VertexIx,
+    edges: [EdgeIx; 3],
+    setback: [f64; 3],
+    tool: Brep,
+    convex: bool,
+}
+
+/// Find the vertices where three of the straight `edges` meet and build a
+/// corner patch of `radius` at each.
+fn corners(brep: &Brep, edges: &[EdgeIx], radius: f64) -> Result<Vec<Patch>, BlendError> {
+    // Straight edges by end vertex, in the order given.
+    let mut meeting: Vec<(VertexIx, Vec<EdgeIx>)> = Vec::new();
+    for &edge in edges {
+        let data = &brep.edges[edge.0];
+        let (Some(BrepCurve::Line(_)), EdgeSpan::Bounded { vertices, .. }) =
+            (brep.curves.get(data.curve.0), data.span)
+        else {
+            continue;
+        };
+        for vertex in vertices {
+            match meeting.iter_mut().find(|(at, _)| *at == vertex) {
+                Some((_, members)) => members.push(edge),
+                None => meeting.push((vertex, vec![edge])),
+            }
+        }
+    }
+    let mut patches = Vec::new();
+    for (vertex, members) in meeting {
+        if members.len() < 3 {
+            continue;
+        }
+        let refuse = BlendError::OutsideDomain {
+            edge: members[0],
+            reason: BlendDomain::Corner,
+        };
+        let around = faces_at(brep, vertex);
+        let (Ok(members), Ok([f0, f1, f2])) = (
+            <[EdgeIx; 3]>::try_from(members),
+            <[usize; 3]>::try_from(around),
+        ) else {
+            return Err(refuse);
+        };
+        let point = brep
+            .vertices
+            .get(vertex.0)
+            .ok_or(BlendError::InvalidIndex)?
+            .point;
+        let mut leave = [Vec3::new(0.0, 0.0, 0.0); 3];
+        let mut normals = leave;
+        let mut convex = [false; 3];
+        for (slot, &edge) in members.iter().enumerate() {
+            let data = &brep.edges[edge.0];
+            let (BrepCurve::Line(line), EdgeSpan::Bounded { range, vertices }) =
+                (&brep.curves[data.curve.0], data.span)
+            else {
+                return Err(refuse);
+            };
+            let sides = sides(brep, edge).ok_or(BlendError::InvalidIndex)?;
+            leave[slot] = if vertices[0] == vertex {
+                line.dir()
+            } else {
+                -line.dir()
+            };
+            // The face opposite this edge is the one it does not bound.
+            let Some(opposite) = [f0, f1, f2]
+                .into_iter()
+                .find(|face| sides.iter().all(|side| side.face != *face))
+            else {
+                return Err(refuse);
+            };
+            let planar = |face: usize| {
+                matches!(
+                    brep.surfaces.get(brep.faces[face].surface.0),
+                    Some(BrepSurface::Plane(_))
+                )
+            };
+            if !planar(opposite) || !sides.iter().all(|side| planar(side.face)) {
+                return Err(refuse);
+            }
+            normals[slot] = outward(brep, opposite, point).ok_or(refuse.clone())?;
+            let middle = line.eval(0.5 * (range.0 + range.1));
+            convex[slot] = wedge(brep, edge, sides, middle, line.dir())?.convex;
+        }
+        if convex[1] != convex[0] || convex[2] != convex[0] {
+            return Err(refuse);
+        }
+        let made = corner::corner(point, leave, normals, radius, convex[0]).ok_or(refuse)?;
+        patches.push(Patch {
+            vertex,
+            edges: members,
+            setback: made.setback,
+            tool: made.tool,
+            convex: convex[0],
+        });
+    }
+    Ok(patches)
+}
+
 /// Blend `edges` of `brep`.
 ///
 /// Every edge is named by its index in the input; all tools are generated
@@ -606,11 +719,23 @@ pub fn blend_edges(brep: &Brep, edges: &[EdgeIx], blend: EdgeBlend) -> Result<Br
             }
         }
     }
-    let mut tools = Vec::with_capacity(edges.len());
     for (position, &edge) in edges.iter().enumerate() {
         if edges[..position].contains(&edge) {
             return Err(BlendError::DuplicateEdge { edge });
         }
+        if edge.0 >= brep.edges.len() {
+            return Err(BlendError::InvalidIndex);
+        }
+    }
+    let corners = match blend {
+        EdgeBlend::Fillet { radius } => corners(brep, edges, radius)?,
+        EdgeBlend::Chamfer { .. } => Vec::new(),
+    };
+    let mut tools = Vec::with_capacity(edges.len() + corners.len());
+    for patch in &corners {
+        tools.push((patch.edges[0], (patch.tool.clone(), patch.convex)));
+    }
+    for &edge in edges {
         let data = brep.edges.get(edge.0).ok_or(BlendError::InvalidIndex)?;
         let curve = brep
             .curves
@@ -618,8 +743,16 @@ pub fn blend_edges(brep: &Brep, edges: &[EdgeIx], blend: EdgeBlend) -> Result<Br
             .ok_or(BlendError::InvalidIndex)?;
         let sides = sides(brep, edge).ok_or(BlendError::InvalidIndex)?;
         let tool = match (curve, data.span) {
-            (BrepCurve::Line(_), EdgeSpan::Bounded { .. }) => {
-                straight_tool(brep, edge, sides, blend)?
+            (BrepCurve::Line(_), EdgeSpan::Bounded { vertices, .. }) => {
+                // Where a corner patch sits at an end, start at its setback.
+                let inset = |vertex: VertexIx| {
+                    corners.iter().find_map(|patch| {
+                        let slot = patch.edges.iter().position(|member| *member == edge)?;
+                        (patch.vertex == vertex).then_some(patch.setback[slot])
+                    })
+                };
+                let insets = [inset(vertices[0]), inset(vertices[1])];
+                straight_tool(brep, edge, sides, blend, insets)?
             }
             (BrepCurve::Circle(_), _) => ring_tool(brep, edge, sides, blend)?,
             _ => {

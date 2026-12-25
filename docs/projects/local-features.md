@@ -24,7 +24,13 @@ the facade's lowering path, like the general Boolean.
 - Interference is decided exactly in volume: applied to the input alone, a
   tool must change the volume by its own, to `1e-9` of the solid. A blend
   wider than a neighbouring face, or running into a hole, is refused.
-- Edges meeting at a vertex are blended independently: chamfers mitre.
+- Chamfers of edges meeting at a vertex are made independently and mitre.
+- Three fillets meeting at a corner of three planes, all convex or all
+  concave: the rolling ball's centre `c` is `r` from each face; each edge
+  tool starts at the foot of `c` on its edge, and a seven-face corner tool
+  (`blend/corner.rs`: the cell between the faces and the three
+  cross-sections, less the ball) supplies the spherical patch. Other
+  three-fillet vertices are refused (`BlendDomain::Corner`).
 - Facade: `PartEdit::blend_edges(BlendEdgesRequest::new(body, edges,
   EdgeBlendShape))` creates a new body (source stays live) and returns its
   Full reports; store edges map to neutral edges through `sources`.
@@ -47,8 +53,15 @@ the facade's lowering path, like the general Boolean.
 
 ### Open items
 
-- Fillets that meet at a vertex need a spherical corner patch; today the
-  engine refuses the crossing cylinders (`fillets_that_meet_are_refused_by_the_engine`).
+- Corner patches are generated and verified alone
+  (`the_corner_patch_is_a_closed_solid_with_closed_form_measures`, box and
+  skew corners, filled and pocket, `1e-12`), but applying one is refused by
+  the engine: its sphere touches each face at a vertex (`TangentContact`;
+  `three_fillets_meeting_at_a_corner_wait_for_the_engine` holds the closed
+  forms to flip to).
+- Two fillets meeting at a vertex cross as equal cylinders; the engine
+  refuses (`fillets_that_meet_are_refused_by_the_engine`). Their meeting
+  curve is an ellipse (common inscribed sphere) and could be represented.
 - Chains of smoothly joined edges (the top loop of a rounded prism): a tool
   touches the next face at one point where the carriers meet in a curve the
   engine does not represent (same test). Needs the engine's touching-faces
