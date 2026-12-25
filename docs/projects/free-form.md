@@ -64,8 +64,6 @@ listed below.
     they cross the seam of a closed surface, and cuts whole closed surfaces
     open along seam edges; extraction removes all three. A loop around a
     closed direction is not closed in parameter space across the seam;
-  - an edge that crosses a seam within about `1e-7` m of its end is refused,
-    already by `check_brep` or `check_orientation`;
   - Fast is `Valid`; Full has no fault but is `Indeterminate`;
   - a rational seam is stored closed, not periodic: `kgeom`'s periodicity
     certificate wants equal weight derivatives, which a full turn lacks.
@@ -74,6 +72,13 @@ listed below.
   Drafts, walls, offsets, strokes and path sweeps refuse them as
   `RegionFaultKind::FreeFormSegment`; a corner in a spline is
   `SplineCorner`.
+- `freeform::meet`: the complete meeting of two spline surfaces. Pairs of
+  pieces are certified apart, held by a certified chart, or split; a tube
+  holds exactly one arc. Curves carry traces on both surfaces (`1e-9`) and
+  a bound of their distance from the exact component. Contacts (isolated,
+  node, along a curve) are typed: up to `1e-8` a contact, to `1e-7`
+  `Ambiguous`. Overlap, budgets and carrier failures are typed errors.
+  Branches at a node come as arcs between contacts.
 
 ## Evidence
 
@@ -94,11 +99,19 @@ listed below.
   closed forms over parameter edits with stable names. Catalogue part `cam`.
 - `consumers_without_spline_support_refuse`: Booleans, offsets and blends each refuse by type.
 
+- `freeform::meet_tests`, `meet_free_tests`: 36 analytic pairs against
+  `ssi` (36 world, 34 tilted, 33 at `1e2`, the rest refused by type); 36 of
+  38 free-form pairs against OpenCascade
+  (`scripts/oracle/occt/ssx_reference.py`) and marching squares; loops that
+  vanish or merge (never wrong; undecided inside the band, wider than
+  nominal in one tilted case). Long sweeps: `cargo test --release -p kmodel
+  --lib freeform::meet_ -- --ignored`.
+
 ## Stages still to land
 
 | Stage | Work | Files |
 |---|---|---|
-| 7 | Booleans: spline × analytic from `section`, then spline × spline (four unknowns, certified continuation tubes, complete seeding) | `crates/kmodel/src/boolean/**`, new files in `freeform/` |
+| 7 | Booleans on spline faces: spline × analytic from `section`, spline × spline from `meet` | `crates/kmodel/src/boolean/**` |
 | 8 | Offset, carrier substitution and blends on spline carriers | `crates/kmodel/src/{offset,resurface,blend}/**` |
 
 ## Open items
@@ -117,7 +130,15 @@ listed below.
   import (measured, not landed).
 - A fitted section curve is certified close to both surfaces but not
   proven to stay within its own component's tube.
-- Spline × spline surface intersection is not implemented.
+- `meet` refuses: contacts and nodes at a pole in some placements, a touch
+  along a curve through a pole, meetings along a border or through a
+  corner, closed curves far from the origin (`joins_smoothly` is not
+  centred), and many nearly parallel nodes (budget; OpenCascade reports no
+  intersection for that pair, wrongly). Its budgets do not bound the time
+  inside `trace_curve`; times are from an optimised test build, not release.
+- `trace::attempt` with an aim below the tolerance halves spans down to
+  `1e-4` of their length (13,981 panels for a 120-node curve); a curve that
+  misses a pole by about `1e-12` is `Ambiguous`.
 - `section` refuses a curve that reaches the open rim of a surface with a
   pole on the other side of that direction (a dome cut through its base
   circle), and `section::fit` is slow (an oblique plane through a vase did

@@ -17,6 +17,7 @@
 //!   and of any edge curve with a spline surface;
 //! * [`section`]: the complete meeting of a spline surface with an analytic
 //!   surface;
+//! * [`meet`]: the complete meeting of two spline surfaces;
 //! * [`quad2`]: area, volume and moments of a face with an error bound.
 
 use kgeom::vec::Point3;
@@ -30,6 +31,14 @@ pub mod expand;
 pub mod form;
 pub mod invert;
 pub mod make;
+pub mod meet;
+mod meet_chart;
+mod meet_fit;
+#[cfg(test)]
+mod meet_free_tests;
+mod meet_sheet;
+#[cfg(test)]
+mod meet_tests;
 pub mod quad2;
 pub mod ring;
 pub mod roots;
