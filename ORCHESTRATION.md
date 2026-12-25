@@ -62,16 +62,16 @@ Status 2026-12-25: rungs 1-5 cover planes, cylinders, cones, spheres and
 tori with line, circle and ellipse edges end to end (generators, revolve,
 sweep, Booleans, measurement, store boundary, STEP, feature history).
 Rung 6 has landed as slices recorded in `docs/projects/local-features.md`:
-edge blends (chains, curved neighbours, reflex and mixed corners), face
-offsets and shell with vanishing faces, draft, face moves and replacement,
-mirror, scale and patterns, region generators with lineage, inquiry (rays,
-picking, clearance), a certified embedding check, chord-bounded meshes.
-Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form
-(check, measure, transform), the store boundary, meshes and STEP; the
-engine does not build such edges yet, and queries and carrier substitution
-refuse them. The engine stage of rung 7 is the queue head, with rung 6's
-open items (interference refusal in producers, lowering gaps); rung 8 has
-started with its neutral-form stage. `examples/parametric-part` is the
+edge blends, face offsets and shell with vanishing faces, draft, face moves
+and replacement, mirror, scale and patterns, region generators with
+lineage, inquiry, chord-bounded meshes, and an embedding check that
+offsets, shells, moves, sweeps and blends call before returning a solid.
+Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form,
+the store boundary, meshes and STEP; the engine does not build such edges
+yet, and queries and carrier substitution refuse them. The engine stage of
+rung 7 is the queue head; rung 8 has started with its neutral-form stage,
+and the sketcher already solves ellipses and splines that the feature
+layer refuses until that stage lands. `examples/parametric-part` is the
 end-to-end check. A Full proof for whole-turn solids of revolution is held
 on branch `held/revolution-shell-proof`: it adds a shell certifier, which
 the spine freeze reserves for operator review.
