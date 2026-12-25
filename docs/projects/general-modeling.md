@@ -83,9 +83,8 @@ seeded generic rigid frames extruded line/arc shapes split between the
 certified and general tiers and their Full verdicts between Valid and
 Indeterminate (per-shape counts pinned in
 `materialize::tests_general::rotated_*` and `*_materialize`). Winding
-loops lower in the general tier; Fast,
-tessellation, extraction and X_T round trip pass; Full is Indeterminate
-and body properties are refused.
+loops lower in the general tier; Fast, tessellation, extraction and X_T
+round trip pass; Full is Indeterminate and body properties are refused.
 
 Intersection-curve edges (rung 7): `BrepCurve::Intersection` carries one
 connected component of a surface/surface intersection that is not a
@@ -94,12 +93,14 @@ open domain. Check: incidence by construction or by the certified bound
 `ssi::metric::surface_distance`, self-crossing edges refused, loop roles
 decided by the orientation gate. Measure: boundary integrals with
 certified angle lifts (1e-13 relative, 1e-12 inertia). Transform maps the
-definition; normalize rejoins arcs through `ssi::canon`. Evidence:
-`ssi::edge_tests::*` over the 13 solids of `ssi/solids.rs` (quadrature
-oracle, OpenCascade via `scripts/oracle/occt/section_solids.py`, 38
-corruptions). Booleans, lowering, meshes, queries, carrier substitution
-and STEP refuse these edges by type; no solid with a vertex at a tangency
-node has been tested.
+definition; normalize rejoins arcs through `ssi::canon`. The store carries
+such an edge as a cubic B-spline with pcurves, each proven within 1e-9 m
+of the exact curve; `extract` recovers the exact curve (`ssi::recover`);
+Fast is Valid, Full Indeterminate. Evidence: `ssi::edge_tests::*` over the
+13 solids of `ssi/solids.rs` (quadrature oracle, OpenCascade, 38
+corruptions), `materialize::tests_section::*`, `kernel::lower::tests`.
+Meshes and STEP carry these edges; Booleans, queries and carrier
+substitution refuse them by type.
 
 ### Evidence
 
@@ -157,8 +158,7 @@ node has been tested.
   contradicts its loops, folded faces, an overcovered closed carrier and a
   shell whose volume sign contradicts its role; a closed-carrier face read
   as a complement that is itself a valid form is not detected.
-- btess needs bit-exact collinear UV boundaries at ruling/arc corners
-  (snapped here); a ~3e-16 mismatch gave a duplicate triangle.
+- btess needs bit-exact collinear UV boundaries at ruling/arc corners (snapped).
 - Annulus/tube Full proof gaps (coaxial bands) belong to rung 2.
 - No cone face reaches its apex; pierced torus faces do not tessellate.
 
@@ -243,7 +243,7 @@ sharing an apex; quadrics of revolution about one inscribed sphere (two
 plane conics); contact along a circle; coincident supports of every class.
 Decisions do not depend on placement. Engine-level OpenCascade
 differential, 0 disagree: v1 set 315/319 agree (1e-7), 4 refuse; revolved
-set 406/413 agree (1e-6), 7 refuse; blend set 330 agree, 24 refuse.
+set 406/413 agree (1e-6), 7 refuse; blend set 437 agree, 24 refuse.
 
 Facade: `BooleanBodiesRequest::with_strategy(BooleanStrategy::{Certified,
 General, CertifiedThenGeneral})` in `crates/kernel/src/boolean/general.rs`.
@@ -263,12 +263,10 @@ agreement at 1e-7 relative, 0 disagree under every strategy):
 | `general` | 222 | 93 | 4 |
 | `fallback` | 244 | 67 | 8 |
 
-`general` refuses exactly the engine's ratcheted four (3 non-representable,
-1 non-manifold). A Full proof that exhausts its work budget no longer
-fails the operation: `crates/kernel/src/lower.rs` commits on the Fast
-check and returns no report, and neutral-path operations raise the graph
-visit ceiling (`general_budget_defaults`) so solids of hundreds of faces
-commit (`a_solid_with_many_faces_takes_holes_one_at_a_time`).
+`general` refuses exactly the engine's ratcheted four. A Full proof that
+exhausts its work budget does not fail the operation: `lower.rs` commits
+on the Fast check without a report, and neutral-path operations raise the
+graph visit ceiling (`a_solid_with_many_faces_takes_holes_one_at_a_time`).
 
 ### Evidence
 
@@ -286,9 +284,12 @@ operands), `smoke::fixtures_are_valid_with_closed_form_measures`.
 - Ratcheted refusals: crossing cylinders of unequal radii (3) and
   `grid_blocks_chain_25` (non-manifold); revolved: hyperbolic plane/cone,
   sphere off a revolution axis, oblique plane/torus, `tilted_hole_10`
-  (all rung 7: `kmodel::ssi` has the curves, nothing consumes them yet).
-- Cost grows faster than linearly in the larger operand (512 holes one at
-  a time: 108 s release); no engine work is charged to the budget.
+  (all rung 7: the engine does not yet build intersection-curve edges).
+- One Boolean is close to linear in the faces involved (`boolean/cull.rs`,
+  results bit-identical to the all-pairs scan) but copies and validates the
+  whole body: apply many tools with `subtract_all`/`unite_all` or
+  `PartEdit::boolean_tools` (512 holes in 0.23 s; `many`, `random_chains`
+  tests). No engine work is charged to the budget.
 - Smooth (G1) junctions: a cap edge ending tangent to a coincident support
   is refused as `AmbiguousGeometry` (pinned in
   `build::tests_revolve::two_half_turns_unite_into_the_whole_turn`).

@@ -53,21 +53,28 @@ a parametric part. The queue head is the next unfinished rung:
    a cross hole in a shaft needs them. One edge class for such curves,
    carried through the neutral form, the engine, the store boundary,
    measurement, tessellation and STEP.
+8. **Free-form carriers.** Spline and ellipse segments in sketches and
+   profiles and the surfaces they generate (extruded, revolved, lofted,
+   swept), staged like rung 7: neutral form on certified enclosures,
+   generators, then engine, store boundary, meshes, STEP and queries.
 
 Status 2026-12-25: rungs 1-5 cover planes, cylinders, cones, spheres and
 tori with line, circle and ellipse edges end to end (generators, revolve,
 sweep, Booleans, measurement, store boundary, STEP, feature history).
 Rung 6 has landed as slices recorded in `docs/projects/local-features.md`:
-edge blends (spherical corners, smooth chains), face offsets and shell,
-draft, face moves and replacement, mirror, scale and patterns, inquiry,
-chord-bounded meshes. Rung 7 has its curve class (`kmodel::ssi`, certified
-surface/surface intersection branches) but no consumer yet; the order is
-neutral form (check, measure, transform), engine, store boundary, mesh,
-STEP. Rung 6's open items and rung 7 are the queue head;
-`examples/parametric-part` is the end-to-end check. A Full proof for
-whole-turn solids of revolution is held on branch
-`held/revolution-shell-proof`: it adds a shell certifier, which the spine
-freeze reserves for operator review.
+edge blends (chains, curved neighbours, reflex and mixed corners), face
+offsets and shell with vanishing faces, draft, face moves and replacement,
+mirror, scale and patterns, region generators with lineage, inquiry (rays,
+picking, clearance), a certified embedding check, chord-bounded meshes.
+Rung 7 has its curve class (`kmodel::ssi`) carried by the neutral form
+(check, measure, transform), the store boundary, meshes and STEP; the
+engine does not build such edges yet, and queries and carrier substitution
+refuse them. The engine stage of rung 7 is the queue head, with rung 6's
+open items (interference refusal in producers, lowering gaps); rung 8 has
+started with its neutral-form stage. `examples/parametric-part` is the
+end-to-end check. A Full proof for whole-turn solids of revolution is held
+on branch `held/revolution-shell-proof`: it adds a shell certifier, which
+the spine freeze reserves for operator review.
 
 The **first boolean ladder** (roadmap tranche 3) is paused at rung 4
 (block/cylinder). Its landed slices, evidence, and open strata are recorded in
