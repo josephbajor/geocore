@@ -24,6 +24,7 @@ use crate::expr::Scope;
 use crate::failure::FeatureFailure;
 use crate::feature::{BodyRef, BodyUse, Feature, FeatureId};
 use crate::geom::GeomError;
+use crate::naming::edges::{EdgeRef, EdgeRefError, edges_between, resolve_edge_ref};
 use crate::naming::topology::{edge_names, resolve_unique, vertex_names};
 use crate::naming::{EdgeName, FaceName, FaceNames, NameError, VertexName};
 use crate::params::ParamError;
@@ -75,6 +76,8 @@ pub enum QueryError {
     NotLive(BodyRef),
     /// Closed-form measurement was refused.
     MeasureRefused(BodyMeasureRefusal),
+    /// An edge reference did not resolve.
+    Edge(EdgeRefError),
 }
 
 /// Closed-form measurement of one body (no Full proof needed).
@@ -489,6 +492,22 @@ impl RegenResult {
     /// Resolve an edge name within one body.
     pub fn resolve_edge(&self, body: BodyRef, name: &EdgeName) -> Result<EdgeId, QueryError> {
         resolve_unique(&self.edge_names(body)?, name).map_err(QueryError::Name)
+    }
+
+    /// Resolve a persistent edge reference (two face names plus an
+    /// optional ordinal) to the facade edge of a live body.
+    pub fn resolve_edge_ref(&self, body: BodyRef, edge: &EdgeRef) -> Result<EdgeId, QueryError> {
+        let built = self.built(body)?;
+        let part = self.session.part(self.part.clone())?;
+        resolve_edge_ref(&part, &built.body, &built.names, edge).map_err(QueryError::Edge)
+    }
+
+    /// Every edge between the two faces of `edge` (its `nth` ignored), in
+    /// the geometric order an ordinal counts in.
+    pub fn edges_between(&self, body: BodyRef, edge: &EdgeRef) -> Result<Vec<EdgeId>, QueryError> {
+        let built = self.built(body)?;
+        let part = self.session.part(self.part.clone())?;
+        edges_between(&part, &built.body, &built.names, edge).map_err(QueryError::Edge)
     }
 
     /// Names of every vertex of a body.

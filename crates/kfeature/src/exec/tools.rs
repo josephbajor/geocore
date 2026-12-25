@@ -1,6 +1,9 @@
 //! Construction of primitive and tool bodies through the facade.
 
-use kernel::{BlockRequest, CylinderRequest, ExtrudeProfileRequest, Frame, Point2};
+use kernel::{
+    BlockRequest, ConeRequest, CylinderRequest, ExtrudeProfileRequest, Frame, Point2,
+    SphereRequest, TorusRequest,
+};
 
 use super::{BuiltBody, Context};
 use crate::failure::{FeatureFailure, InputError, kernel};
@@ -42,6 +45,22 @@ pub(super) fn build_tools(
             motion,
             (feature, instance),
         );
+    }
+    if let FeatureKind::Revolve {
+        placement,
+        profile,
+        axis,
+        extent,
+        ..
+    } = kind
+    {
+        let inputs = super::revolve::RevolveInputs {
+            placement,
+            profile,
+            axis,
+            extent,
+        };
+        return super::revolve::revolve(ctx, &inputs, motion, (feature, instance));
     }
     build_tool(ctx, kind, feature, instance, motion, target).map(|tool| vec![tool])
 }
@@ -101,6 +120,70 @@ pub(super) fn build_tool(
             let height = ctx.positive(height, "cylinder height")?;
             cylinder(ctx, frame, radius, height, feature, instance)
         }
+        FeatureKind::Sphere { placement, radius } => {
+            let frame = moved(ctx.frame(placement)?)?;
+            let radius = ctx.positive(radius, "sphere radius")?;
+            let request = SphereRequest::new(frame, radius);
+            let construction = Construction::Sphere { radius };
+            primitive(
+                ctx,
+                frame,
+                construction,
+                (feature, instance),
+                "create_sphere",
+                |edit| edit.create_sphere(request),
+            )
+        }
+        FeatureKind::Cone {
+            placement,
+            base_radius,
+            top_radius,
+            height,
+        } => {
+            let frame = moved(ctx.frame(placement)?)?;
+            let base = ctx.positive(base_radius, "cone base radius")?;
+            let top = ctx.positive(top_radius, "cone top radius")?;
+            let height = ctx.positive(height, "cone height")?;
+            if base == top {
+                return Err(InputError::EqualConeRadii(base).into());
+            }
+            let request = ConeRequest::new(frame, base, top, height);
+            let construction = Construction::Cone {
+                size: base.max(top).max(height),
+            };
+            primitive(
+                ctx,
+                frame,
+                construction,
+                (feature, instance),
+                "create_cone",
+                |edit| edit.create_cone(request),
+            )
+        }
+        FeatureKind::Torus {
+            placement,
+            major_radius,
+            minor_radius,
+        } => {
+            let frame = moved(ctx.frame(placement)?)?;
+            let major = ctx.positive(major_radius, "torus major radius")?;
+            let minor = ctx.positive(minor_radius, "torus minor radius")?;
+            if minor >= major {
+                return Err(InputError::TorusTubeTooThick { major, minor }.into());
+            }
+            let request = TorusRequest::new(frame, major, minor);
+            let construction = Construction::Torus {
+                size: major + minor,
+            };
+            primitive(
+                ctx,
+                frame,
+                construction,
+                (feature, instance),
+                "create_torus",
+                |edit| edit.create_torus(request),
+            )
+        }
         FeatureKind::Extrude {
             placement,
             profile,
@@ -138,6 +221,39 @@ pub(super) fn build_tool(
         }
         _ => Err(InputError::NotAToolFeature.into()),
     }
+}
+
+/// Create one sphere, cone, or torus with `create` and name its faces.
+fn primitive(
+    ctx: &mut Context<'_>,
+    frame: Frame,
+    construction: Construction<'_>,
+    (feature, instance): (FeatureId, u32),
+    operation: &'static str,
+    create: impl FnOnce(
+        &mut kernel::PartEdit<'_>,
+    ) -> kernel::Result<kernel::OperationOutcome<kernel::BodyCreated>>,
+) -> Result<BuiltBody, FeatureFailure> {
+    let mut edit = ctx
+        .session
+        .edit_part(ctx.part.clone())
+        .map_err(kernel("edit_part"))?;
+    let created = create(&mut edit)
+        .map_err(kernel(operation))?
+        .into_result()
+        .map_err(kernel(operation))?;
+    let names = classify(
+        &edit.as_part(),
+        &created.body(),
+        &frame,
+        construction,
+        feature,
+        instance,
+    )?;
+    Ok(BuiltBody {
+        body: created.body(),
+        names,
+    })
 }
 
 fn cylinder(

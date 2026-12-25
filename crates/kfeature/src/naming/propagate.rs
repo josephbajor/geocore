@@ -12,11 +12,12 @@
 //! `Split`, `Merge`, and `Replaced` face events are honored as well. When a
 //! result face has no face lineage at all, a documented geometric fallback
 //! matches it to the operand faces whose supporting surface coincides with
-//! its own (same plane up to orientation, or same cylinder axis line and
-//! radius); a unique match supplies the name, otherwise the face stays
+//! its own (same plane up to orientation; same axis line and radius for
+//! cylinders; same axis, widening direction, and meridian line for cones;
+//! same center and radii for spheres and tori); a unique match supplies the name, otherwise the face stays
 //! unnamed and resolving it reports a dangling name.
 
-use kernel::{BodyId, ChangeJournal, FaceId, JournalEntity, LineageView, Part};
+use kernel::{BodyId, ChangeJournal, FaceId, JournalEntity, LineageView, Part, Point3, Vec3};
 
 use super::{FaceName, FaceNames, NameStep};
 use crate::geom::{GeomError, Support, face_sort_key, face_support, lexicographic, tolerance};
@@ -93,6 +94,13 @@ fn lookup<'a>(operands: &[&'a FaceNames], face: &FaceId) -> Option<&'a FaceName>
 }
 
 fn same_support(a: Support, b: Support, tol: f64) -> bool {
+    let same_point = |p: Point3, q: Point3| (p - q).norm() <= tol;
+    // Same axis line (either direction).
+    let same_axis = |pa: Point3, aa: Vec3, pb: Point3, ab: Vec3| {
+        let offset = pb - pa;
+        let off_axis = offset - aa * offset.dot(aa);
+        aa.dot(ab).abs() > 1.0 - tol && off_axis.norm() <= tol
+    };
     match (a, b) {
         (
             Support::Plane {
@@ -115,23 +123,61 @@ fn same_support(a: Support, b: Support, tol: f64) -> bool {
                 axis: ab,
                 radius: rb,
             },
+        ) => same_axis(pa, aa, pb, ab) && (ra - rb).abs() <= tol,
+        (
+            Support::Cone {
+                axis_point: pa,
+                axis: aa,
+                radius: ra,
+                half_angle: ha,
+            },
+            Support::Cone {
+                axis_point: pb,
+                axis: ab,
+                radius: rb,
+                half_angle: hb,
+            },
         ) => {
-            let offset = pb - pa;
-            let off_axis = offset - aa * offset.dot(aa);
-            aa.dot(ab).abs() > 1.0 - tol && off_axis.norm() <= tol && (ra - rb).abs() <= tol
+            // Same widening direction and half-angle, and `b`'s reference
+            // circle on `a`'s cone.
+            let (sin, cos) = kcore::math::sincos(ha);
+            let along = (pb - pa).dot(aa);
+            same_axis(pa, aa, pb, ab)
+                && aa.dot(ab) > 0.0
+                && (ha - hb).abs() <= tol
+                && (ra + along * sin / cos - rb).abs() <= tol
+        }
+        (
+            Support::Sphere {
+                center: ca,
+                radius: ra,
+            },
+            Support::Sphere {
+                center: cb,
+                radius: rb,
+            },
+        ) => same_point(ca, cb) && (ra - rb).abs() <= tol,
+        (
+            Support::Torus {
+                center: ca,
+                axis: aa,
+                major_radius: ma,
+                minor_radius: na,
+            },
+            Support::Torus {
+                center: cb,
+                axis: ab,
+                major_radius: mb,
+                minor_radius: nb,
+            },
+        ) => {
+            same_point(ca, cb)
+                && aa.dot(ab).abs() > 1.0 - tol
+                && (ma - mb).abs() <= tol
+                && (na - nb).abs() <= tol
         }
         _ => false,
     }
-}
-
-fn support_scale(support: Support) -> f64 {
-    let p = match support {
-        Support::Plane { point, .. } => point,
-        Support::Cylinder {
-            axis_point, radius, ..
-        } => axis_point + kernel::Vec3::new(radius, 0.0, 0.0),
-    };
-    p.x.abs().max(p.y.abs()).max(p.z.abs())
 }
 
 fn geometric_match(
@@ -142,7 +188,7 @@ fn geometric_match(
     let Ok(target) = face_support(part, face) else {
         return Ok(None);
     };
-    let tol = tolerance(support_scale(target));
+    let tol = tolerance(target.scale());
     let mut found: Option<FaceName> = None;
     for names in operands {
         for (source, name) in names.entries() {

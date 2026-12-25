@@ -24,6 +24,15 @@ pub(super) struct Sketcher {
 /// Lines of a rectangle: bottom, right, top, left.
 pub(super) type Rect = [LineId; 4];
 
+/// How an [`Sketcher::outline`] vertex connects to the next one.
+#[derive(Clone, Copy)]
+pub(super) enum Join<'a> {
+    /// Straight line.
+    Line,
+    /// Arc about the center `(x, y)`, counter-clockwise or clockwise.
+    Arc(&'a str, &'a str, bool),
+}
+
 /// A stadium slot: bottom and top lines, right and left arcs, and the
 /// bound length and radius constraints.
 pub(super) struct Slot {
@@ -240,6 +249,47 @@ impl Sketcher {
             lines: [bottom, top],
             arcs: [right, left],
         }
+    }
+
+    /// Closed outline through located vertices `(x, y)`, each joined to the
+    /// next (cyclically) as given; arc centers are located points too.
+    /// Returns the entity of every segment in outline order.
+    pub fn outline(&mut self, vertices: &[(&str, &str, Join<'_>)]) -> Vec<ksketch::ProfileSource> {
+        let points: Vec<PointId> = vertices
+            .iter()
+            .map(|(x, y, _)| {
+                let p = self.point(x, y);
+                self.locate(p, x, y);
+                p
+            })
+            .collect();
+        let mut out = Vec::with_capacity(points.len());
+        for (i, (_, _, join)) in vertices.iter().enumerate() {
+            let (a, b) = (points[i], points[(i + 1) % points.len()]);
+            out.push(match *join {
+                Join::Line => {
+                    ksketch::ProfileSource::Line(self.sketch.add_line(a, b, false).expect("line"))
+                }
+                Join::Arc(cx, cy, ccw) => {
+                    let c = self.point(cx, cy);
+                    self.locate(c, cx, cy);
+                    let (start, end) = if ccw { (a, b) } else { (b, a) };
+                    ksketch::ProfileSource::Arc(
+                        self.sketch.add_arc(c, start, end, false).expect("arc"),
+                    )
+                }
+            });
+        }
+        out
+    }
+
+    /// Construction line between two located points.
+    pub fn construction_line(&mut self, a: (&str, &str), b: (&str, &str)) -> LineId {
+        let p = self.point(a.0, a.1);
+        self.locate(p, a.0, a.1);
+        let q = self.point(b.0, b.1);
+        self.locate(q, b.0, b.1);
+        self.sketch.add_line(p, q, true).expect("line")
     }
 
     /// Finish into a sketch definition on `placement`.

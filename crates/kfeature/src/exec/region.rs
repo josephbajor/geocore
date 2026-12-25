@@ -18,7 +18,7 @@ fn point(p: [f64; 2]) -> Point2 {
 
 /// Facade boundary loop of one sketch loop (each segment ends where the
 /// next starts, so only end points are passed).
-fn lower(profile_loop: &ProfileLoop) -> Vec<RegionSegment> {
+pub(super) fn lower(profile_loop: &ProfileLoop) -> Vec<RegionSegment> {
     profile_loop
         .segments
         .iter()
@@ -39,6 +39,16 @@ fn lower(profile_loop: &ProfileLoop) -> Vec<RegionSegment> {
         .collect()
 }
 
+/// The regenerated sketch feature `sketch`.
+pub(super) fn solved_sketch<'a>(
+    ctx: &Context<'a>,
+    sketch: FeatureId,
+) -> Result<&'a crate::sketch::SolvedSketch, FeatureFailure> {
+    ctx.sketches
+        .get(&sketch)
+        .ok_or(FeatureFailure::Reference(IssueKind::NotASketch(sketch)))
+}
+
 /// Sweep the selected profiles of a solved sketch by `distance` along the
 /// sketch-relative `placement`'s `z`, one named body per profile in
 /// selection order.
@@ -53,12 +63,7 @@ pub(super) fn sweep(
     if matches!(placement.base, PlacementBase::OnFace(_)) {
         return Err(InputError::OnFaceRelativeToSketch.into());
     }
-    let solved = ctx
-        .sketches
-        .get(&selected.sketch)
-        .ok_or(FeatureFailure::Reference(IssueKind::NotASketch(
-            selected.sketch,
-        )))?;
+    let solved = solved_sketch(ctx, selected.sketch)?;
     let degenerate = || FeatureFailure::InvalidInput(InputError::DegenerateFrame);
     let local = ctx.frame(placement)?;
     let mut plane = compose_frames(&solved.frame, &local).ok_or_else(degenerate)?;

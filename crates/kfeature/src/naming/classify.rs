@@ -1,16 +1,19 @@
 //! Role assignment for faces of freshly constructed primitive bodies.
 //!
-//! The facade's block, cylinder, and profile-extrusion constructors journal
+//! The facade's primitive, extrusion, and revolve constructors journal
 //! created entities but no lineage, so roles are assigned from the
 //! construction geometry the feature itself requested: outward normals in
-//! the construction frame for caps and block sides, and profile-edge
-//! endpoints among a side face's vertices for extrusion sides. Every face
+//! the construction frame for caps and block sides, carrier class for the
+//! curved faces of cylinders, cones, spheres, and tori, profile-edge
+//! endpoints among a side face's vertices for extrusion sides, and
+//! meridian-plane carriers for revolved faces ([`super::revolve`]). Every face
 //! must receive exactly one role and every role at most one face, otherwise
 //! classification fails closed.
 
 use kernel::{BodyId, FaceId, Frame, Part, Point2};
 use ksketch::{ProfileSegment, ProfileSource};
 
+use super::revolve::{RevolveGeometry, revolve_role};
 use super::{BlockSide, FaceName, FaceNames, FaceRole};
 use crate::feature::FeatureId;
 use crate::geom::{GeomError, Support, face_support, face_vertex_positions, tolerance};
@@ -55,6 +58,23 @@ pub enum Construction<'a> {
         /// Local `z` of the far cap.
         end: f64,
     },
+    /// Sphere centered on `frame`.
+    Sphere {
+        /// Radius (tolerance scale).
+        radius: f64,
+    },
+    /// Cone frustum based at `frame` along `+z`.
+    Cone {
+        /// Largest dimension (tolerance scale).
+        size: f64,
+    },
+    /// Torus about `frame`'s `z`.
+    Torus {
+        /// Outer radius (tolerance scale).
+        size: f64,
+    },
+    /// Profile revolved about an axis in `frame`'s `(x, y)` plane.
+    Revolve(RevolveGeometry<'a>),
     /// Polygon extrusion from local `z = start` to `z = end`.
     Extrude {
         /// Outer profile points in local `(x, y)`.
@@ -119,10 +139,16 @@ pub fn classify(
                         .collect();
                     side_role(&local, outer, holes, tol)
                 }
-                Support::Cylinder { .. } => None,
+                _ => None,
             },
             Construction::Region { loops, start, end } => {
                 region_role(part, &face, frame, support, loops, [start, end], tol)?
+            }
+            Construction::Sphere { .. }
+            | Construction::Cone { .. }
+            | Construction::Torus { .. } => primitive_role(frame, support, construction, tol),
+            Construction::Revolve(geometry) => {
+                revolve_role(part, &face, frame, support, geometry, tol)?
             }
         }
         .ok_or(ClassifyError::Unmatched { face: index })?;
@@ -149,6 +175,20 @@ fn scale_of(frame: &Frame, construction: Construction<'_>) -> f64 {
     match construction {
         Construction::Block => {}
         Construction::Cylinder { height } => scale = scale.max(height.abs()),
+        Construction::Sphere { radius: size }
+        | Construction::Cone { size }
+        | Construction::Torus { size } => scale = scale.max(size.abs()),
+        Construction::Revolve(geometry) => {
+            for segment in geometry.segments {
+                let (points, radius) = segment.shape.extent_points();
+                for p in points {
+                    scale = scale.max(p[0].abs() + radius).max(p[1].abs() + radius);
+                }
+            }
+            for p in geometry.axis {
+                scale = scale.max(p[0].abs()).max(p[1].abs());
+            }
+        }
         Construction::Extrude {
             outer,
             holes,
@@ -261,7 +301,7 @@ fn region_role(
                 })
                 .collect()
         }
-        Support::Cylinder { .. } => Vec::new(),
+        _ => Vec::new(),
     };
     let chosen: Vec<ProfileSource> = if candidates.len() > 1 {
         let vertices = local_vertices()?;
@@ -279,6 +319,40 @@ fn region_role(
         [source] => Some(FaceRole::SketchSide(*source)),
         _ => None,
     })
+}
+
+/// Roles of sphere, cone, and torus faces: the single closed face of a
+/// sphere or torus, a cone's lateral face and its caps by normal.
+fn primitive_role(
+    frame: &Frame,
+    support: Support,
+    construction: Construction<'_>,
+    tol: f64,
+) -> Option<FaceRole> {
+    let coaxial = |point: kernel::Point3, axis: kernel::Vec3| {
+        let v = point - frame.origin();
+        axis.dot(frame.z()).abs() > 1.0 - tol && (v - frame.z() * v.dot(frame.z())).norm() <= tol
+    };
+    match (construction, support) {
+        (Construction::Sphere { .. }, Support::Sphere { center, .. })
+            if (center - frame.origin()).norm() <= tol =>
+        {
+            Some(FaceRole::SphereFace)
+        }
+        (Construction::Torus { .. }, Support::Torus { center, axis, .. })
+            if coaxial(center, axis) =>
+        {
+            Some(FaceRole::TorusFace)
+        }
+        (
+            Construction::Cone { .. },
+            Support::Cone {
+                axis_point, axis, ..
+            },
+        ) if coaxial(axis_point, axis) => Some(FaceRole::ConeSide),
+        (Construction::Cone { .. }, Support::Plane { .. }) => cylinder_role(frame, support, tol),
+        _ => None,
+    }
 }
 
 fn block_role(frame: &Frame, support: Support, tol: f64) -> Option<FaceRole> {
@@ -317,7 +391,7 @@ fn cylinder_role(frame: &Frame, support: Support, tol: f64) -> Option<FaceRole> 
                 None
             }
         }
-        Support::Cylinder { .. } => None,
+        _ => None,
     }
 }
 

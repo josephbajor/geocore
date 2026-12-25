@@ -1,7 +1,7 @@
 //! Canonical, versioned s-expression text format for whole documents.
 //!
 //! ```text
-//! kfeature-document 2
+//! kfeature-document 3
 //! (settings (combine-strategy general))
 //! (parameters (param "L" "40 mm") ...)
 //! (features (feature 1 "plate" false (extrude ...)) ...)
@@ -16,10 +16,23 @@
 //! with line and column and never panics.
 //!
 //! Versions: 2 adds the `settings` list, sketch features, sketch profiles,
-//! and sketch face roles (see [`sketch`](self) for their syntax). Version
-//! 1 texts still parse; they have no settings and regenerate with
-//! [`CombineStrategy::Certified`], the only Boolean behavior version 1
-//! had. The writer always emits the current version.
+//! and sketch face roles (see [`sketch`](self) for their syntax). 3 adds
+//!
+//! ```text
+//! (sphere (placement ...) "R")
+//! (cone (placement ...) "R1" "R2" "H")
+//! (torus (placement ...) "R" "r")
+//! (revolve (placement ...) <profile>
+//!   (axis-points ("x0" "y0") ("x1" "y1")) | (axis-line <sketch line id>)
+//!   (full-turn) | (angle "270 deg")
+//!   <combine mode>)
+//! ```
+//!
+//! and the face roles `(cone-side)`, `(sphere-face)`, `(torus-face)`.
+//! Version 2 texts parse unchanged. Version 1 texts still parse; they have
+//! no settings and regenerate with [`CombineStrategy::Certified`], the
+//! only Boolean behavior version 1 had. The writer always emits the
+//! current version.
 
 mod decode;
 mod encode;
@@ -39,7 +52,7 @@ use crate::params::ParamError;
 /// Format magic on the first line.
 pub const MAGIC: &str = "kfeature-document";
 /// Current format version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 /// Oldest version this reader accepts.
 pub const OLDEST_VERSION: u32 = 1;
 

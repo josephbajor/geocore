@@ -3,12 +3,16 @@
 //! Wall-time budget: the whole module runs in well under 10 s in debug.
 
 mod chain;
+mod edges;
 mod failures;
 mod features;
 mod plate;
+mod primitives;
+mod revolve;
 mod sketch;
 mod sketch_failures;
 mod sketcher;
+mod turned;
 
 use kernel::{FaceId, Point3, Vec3};
 
@@ -37,6 +41,69 @@ pub(super) fn rect(x0: &str, y0: &str, x1: &str, y1: &str) -> Profile {
         ],
         holes: vec![],
     })
+}
+
+/// Polygon profile through `(x, y)` expression pairs.
+pub(super) fn poly(points: &[(&str, &str)]) -> Profile {
+    Profile::Polygon(PolygonProfile {
+        outer: points.iter().map(|(x, y)| [e(x), e(y)]).collect(),
+        holes: vec![],
+    })
+}
+
+/// The world XZ plane as a placement whose local `x` is world `+X` and
+/// local `y` world `+Z` (normal `-Y`), so profile `(x, y)` reads as
+/// `(radius, height)` about the world `z` axis.
+pub(super) fn xz() -> Placement {
+    Placement::on(PlacementBase::Explicit {
+        origin: e3("0", "0", "0"),
+        normal: e3("0", "-1", "0"),
+        x_dir: e3("1", "0", "0"),
+    })
+}
+
+/// How a meridian outline vertex joins the next one.
+#[derive(Clone, Copy)]
+pub(super) enum MJoin {
+    /// Straight segment.
+    Line,
+    /// Arc about the center, counter-clockwise or not.
+    Arc([f64; 2], bool),
+}
+
+/// First moment `integral of rho dA` of a closed meridian outline
+/// `(rho, h)`, by Green's theorem as the boundary integral of
+/// `rho^2 / 2 dh`: lines `(h1 - h0) (r0^2 + r0 r1 + r1^2) / 6`, arcs
+/// `rho = cx + r cos t, h = cy + r sin t` integrated in closed form. The
+/// magnitude is returned, so either orientation works. Pappus: a revolve
+/// by angle `a` encloses `|a|` times this.
+pub(super) fn first_moment(outline: &[([f64; 2], MJoin)]) -> f64 {
+    let mut total = 0.0;
+    for (i, &(a, join)) in outline.iter().enumerate() {
+        let b = outline[(i + 1) % outline.len()].0;
+        total += match join {
+            MJoin::Line => (b[1] - a[1]) * (a[0] * a[0] + a[0] * b[0] + b[0] * b[0]) / 6.0,
+            MJoin::Arc(c, ccw) => {
+                let r = ((a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1])).sqrt();
+                let ta = kcore::math::atan2(a[1] - c[1], a[0] - c[0]);
+                let tb = kcore::math::atan2(b[1] - c[1], b[0] - c[0]);
+                let turn = 2.0 * core::f64::consts::PI;
+                let tb = if ccw {
+                    ta + (tb - ta).rem_euclid(turn)
+                } else {
+                    ta - (ta - tb).rem_euclid(turn)
+                };
+                let cx = c[0];
+                let primitive = |t: f64| {
+                    let (s, co) = kcore::math::sincos(t);
+                    // integral of (cx + r cos t)^2 cos t dt
+                    cx * cx * s + cx * r * (t + s * co) + r * r * (s - s * s * s / 3.0)
+                };
+                0.5 * r * (primitive(tb) - primitive(ta))
+            }
+        };
+    }
+    total.abs()
 }
 
 /// Assert the closed-form volume of a live body matches `expected` to a

@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use kernel::{BooleanOperand, BooleanRefusal, GeneralBooleanRefusal, Point3, SolidRefusal};
+use kernel::{
+    BooleanOperand, BooleanRefusal, GeneralBooleanRefusal, Point3, RegionFaultKind, SolidRefusal,
+};
 use ksketch::ProfileSource;
 
 use crate::document::IssueKind;
@@ -46,6 +48,82 @@ pub enum InputError {
         /// Number of selected profiles.
         count: usize,
     },
+    /// A revolve angle evaluated to zero.
+    ZeroAngle,
+    /// A revolve angle's magnitude exceeds a whole turn (beyond
+    /// [`crate::feature::REVOLVE_FULL_TURN_TOLERANCE`]), or is not finite.
+    AngleBeyondFullTurn(f64),
+    /// A revolve axis given by a sketch line needs a sketch profile (the
+    /// line is read from the profile's sketch).
+    AxisLineNeedsSketchProfile,
+    /// The revolve axis line is not a line of the profile's sketch.
+    AxisLineNotInSketch(ksketch::LineId),
+    /// A cone's base and top radii are equal (that is a cylinder).
+    EqualConeRadii(f64),
+    /// A torus tube radius is not below its spine radius.
+    TorusTubeTooThick {
+        /// Spine radius.
+        major: f64,
+        /// Tube radius.
+        minor: f64,
+    },
+}
+
+/// Rule a `revolve_region` refusal names; one variant per facade
+/// refusal kind, so callers can react without unpacking the facade value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevolveReason {
+    /// The axis points coincide or are not finite.
+    InvalidAxis,
+    /// The profile has points on both sides of the axis.
+    CrossesAxis,
+    /// The profile touches the axis at an isolated point (the solid would
+    /// pinch to a point there).
+    AxisContact,
+    /// A slanted profile line ends on the axis, so its cone would reach
+    /// the apex.
+    ConeApex,
+    /// An arc not centred on the axis lies on a circle reaching the axis
+    /// (horn or spindle torus).
+    SpindleTorus,
+    /// The angle is outside what the facade turns (zero-like or a whole
+    /// turn after snapping) or another sweep dimension is invalid.
+    InvalidDimension,
+    /// Another region rule (self-intersection, loops touching, ...).
+    InvalidRegion(RegionFaultKind),
+    /// The swept boundary could not be lowered into checked topology.
+    AssemblyRejected,
+    /// The assembled candidate failed Fast validation.
+    CandidateTopologyInvalid {
+        /// Proven topology fault count.
+        fault_count: usize,
+    },
+    /// A refusal kind this crate does not know yet.
+    Unrecognized,
+}
+
+impl RevolveReason {
+    /// Reason of a facade refusal.
+    pub fn of(refusal: &SolidRefusal) -> RevolveReason {
+        match refusal {
+            SolidRefusal::InvalidRegion(fault) => match fault.kind() {
+                RegionFaultKind::InvalidAxis => RevolveReason::InvalidAxis,
+                RegionFaultKind::CrossesAxis => RevolveReason::CrossesAxis,
+                RegionFaultKind::AxisContact => RevolveReason::AxisContact,
+                RegionFaultKind::ConeApex => RevolveReason::ConeApex,
+                RegionFaultKind::SpindleTorus => RevolveReason::SpindleTorus,
+                RegionFaultKind::InvalidDimension => RevolveReason::InvalidDimension,
+                other => RevolveReason::InvalidRegion(other),
+            },
+            SolidRefusal::AssemblyRejected => RevolveReason::AssemblyRejected,
+            SolidRefusal::CandidateTopologyInvalid { fault_count } => {
+                RevolveReason::CandidateTopologyInvalid {
+                    fault_count: *fault_count,
+                }
+            }
+            _ => RevolveReason::Unrecognized,
+        }
+    }
 }
 
 /// Reason the general Boolean engine gave for building nothing; one
@@ -182,6 +260,16 @@ pub enum FeatureFailure {
         /// Profile index in selection order.
         profile: usize,
         /// Facade refusal.
+        refusal: SolidRefusal,
+    },
+    /// `revolve_region` refused to turn profile `profile` (0-based, in
+    /// selection order).
+    RevolveRefused {
+        /// Profile index in selection order.
+        profile: usize,
+        /// Refusal kind.
+        reason: RevolveReason,
+        /// Facade refusal (with the loop and segment it names).
         refusal: SolidRefusal,
     },
     /// Faces of a constructed body could not be named.

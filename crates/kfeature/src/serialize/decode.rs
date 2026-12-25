@@ -6,7 +6,8 @@ use crate::document::{CombineStrategy, Document};
 use crate::expr::Expr;
 use crate::feature::{
     BodyRef, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
-    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RigidMotion,
+    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RevolveAxis, RevolveExtent,
+    RigidMotion,
 };
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
 use crate::params::ParameterTable;
@@ -158,6 +159,9 @@ fn face_name(node: &SExpr) -> R<FaceName> {
         "cap-start" => FaceRole::CapStart,
         "cap-end" => FaceRole::CapEnd,
         "cylinder-side" => FaceRole::CylinderSide,
+        "cone-side" => FaceRole::ConeSide,
+        "sphere-face" => FaceRole::SphereFace,
+        "torus-face" => FaceRole::TorusFace,
         "side" => FaceRole::Side(small(role_items.next("edge index")?, "edge index")?),
         "hole-side" => FaceRole::HoleSide {
             hole: small(role_items.next("hole index")?, "hole index")?,
@@ -264,6 +268,34 @@ fn mode(node: &SExpr) -> R<CombineMode> {
     Ok(mode)
 }
 
+fn revolve_axis(node: &SExpr) -> R<RevolveAxis> {
+    let (head, mut items) = tagged(node, "revolve axis")?;
+    let axis = match head {
+        "axis-points" => RevolveAxis::Points([
+            exprs(items.next("axis start")?)?,
+            exprs(items.next("axis end")?)?,
+        ]),
+        "axis-line" => RevolveAxis::SketchLine(ksketch::LineId::from_raw(small(
+            items.next("sketch line id")?,
+            "sketch line id",
+        )?)),
+        _ => return Err(expected("revolve axis", node)),
+    };
+    items.finish()?;
+    Ok(axis)
+}
+
+fn revolve_extent(node: &SExpr) -> R<RevolveExtent> {
+    let (head, mut items) = tagged(node, "revolve extent")?;
+    let extent = match head {
+        "full-turn" => RevolveExtent::Full,
+        "angle" => RevolveExtent::Angle(expr(items.next("angle")?)?),
+        _ => return Err(expected("revolve extent", node)),
+    };
+    items.finish()?;
+    Ok(extent)
+}
+
 fn op(node: &SExpr) -> R<BooleanOp> {
     match node {
         SExpr::Symbol(text, _) if text == "unite" => Ok(BooleanOp::Unite),
@@ -305,6 +337,28 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
             placement: placement(items.next("placement")?)?,
             radius: expr(items.next("radius")?)?,
             height: expr(items.next("height")?)?,
+        },
+        "sphere" => FeatureKind::Sphere {
+            placement: placement(items.next("placement")?)?,
+            radius: expr(items.next("radius")?)?,
+        },
+        "cone" => FeatureKind::Cone {
+            placement: placement(items.next("placement")?)?,
+            base_radius: expr(items.next("base radius")?)?,
+            top_radius: expr(items.next("top radius")?)?,
+            height: expr(items.next("height")?)?,
+        },
+        "torus" => FeatureKind::Torus {
+            placement: placement(items.next("placement")?)?,
+            major_radius: expr(items.next("major radius")?)?,
+            minor_radius: expr(items.next("minor radius")?)?,
+        },
+        "revolve" => FeatureKind::Revolve {
+            placement: placement(items.next("placement")?)?,
+            profile: profile(items.next("profile")?)?,
+            axis: revolve_axis(items.next("revolve axis")?)?,
+            extent: revolve_extent(items.next("revolve extent")?)?,
+            mode: mode(items.next("combine mode")?)?,
         },
         "extrude" => FeatureKind::Extrude {
             placement: placement(items.next("placement")?)?,

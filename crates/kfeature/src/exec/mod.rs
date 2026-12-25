@@ -1,6 +1,6 @@
 //! The execution seam: every feature kind maps to facade calls here.
 //!
-//! Adding a feature kind (revolve, fillet, ...) means one new match arm in
+//! Adding a feature kind (fillet, ...) means one new match arm in
 //! [`execute`] plus, for tool-producing kinds, one arm in
 //! [`tools::build_tools`]. Nothing else in the crate calls the modeling
 //! facade.
@@ -14,6 +14,7 @@
 
 mod placement;
 mod region;
+mod revolve;
 mod tools;
 
 use std::collections::BTreeMap;
@@ -86,18 +87,24 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
                 Err(SolveError::Sketch(failure)) => Err(FeatureFailure::Sketch(failure)),
             };
         }
-        FeatureKind::Block { .. } | FeatureKind::Cylinder { .. } => {
+        FeatureKind::Block { .. }
+        | FeatureKind::Cylinder { .. }
+        | FeatureKind::Sphere { .. }
+        | FeatureKind::Cone { .. }
+        | FeatureKind::Torus { .. } => {
             vec![tools::build_tool(ctx, &feature.kind, id, 0, None, None)?]
         }
-        FeatureKind::Extrude { mode, .. } => match (mode.op(), mode.target()) {
-            (Some(op), Some(target)) => {
-                let target_body = ctx.input(target)?.clone();
-                let tools =
-                    tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
-                apply_tools(ctx, op, (target_body, false), tools, 0)?
+        FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => {
+            match (mode.op(), mode.target()) {
+                (Some(op), Some(target)) => {
+                    let target_body = ctx.input(target)?.clone();
+                    let tools =
+                        tools::build_tools(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
+                    apply_tools(ctx, op, (target_body, false), tools, 0)?
+                }
+                _ => tools::build_tools(ctx, &feature.kind, id, 0, None, None)?,
             }
-            _ => tools::build_tools(ctx, &feature.kind, id, 0, None, None)?,
-        },
+        }
         FeatureKind::Hole { target, .. } => {
             let target_body = ctx.input(*target)?.clone();
             let tool = tools::build_tool(ctx, &feature.kind, id, 0, None, Some(&target_body))?;
@@ -352,7 +359,7 @@ fn pattern(
         .kind;
     let op = match seed_kind {
         FeatureKind::Hole { .. } => BooleanOp::Subtract,
-        FeatureKind::Extrude { mode, .. } => mode
+        FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => mode
             .op()
             .ok_or(FeatureFailure::InvalidInput(InputError::NotAToolFeature))?,
         _ => return Err(InputError::NotAToolFeature.into()),

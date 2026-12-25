@@ -18,11 +18,18 @@
 //!   surface); see [`propagate`].
 //! - Through a rigid copy, faces follow the copy's exact `DerivedFrom`
 //!   lineage; a copy that keeps its original appends [`NameStep::Copy`].
+//! - Faces of a revolved profile are classified in the meridian half plane
+//!   of the axis: each face's carrier (plane, cylinder, cone, sphere,
+//!   torus) is matched to the profile segment that sweeps it
+//!   ([`revolve`]), so they get the same roles as extrusion sides.
 //! - Edges and vertices are named by the sorted names of their adjacent
-//!   faces plus a deterministic ordinal ([`topology`]).
+//!   faces plus a deterministic ordinal ([`topology`]); blend features
+//!   reference edges by the two faces they separate ([`edges::EdgeRef`]).
 
 pub mod classify;
+pub mod edges;
 pub mod propagate;
+pub mod revolve;
 pub mod topology;
 
 use std::fmt;
@@ -80,12 +87,15 @@ impl BlockSide {
 /// Construction role of a face within its creating feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FaceRole {
-    /// Cap at the start of a sweep (profile plane, cylinder base, the end
-    /// of a hole tool at its placement plane).
+    /// Cap at the start of a sweep (profile plane, cylinder or cone base,
+    /// the end of a hole tool at its placement plane, the profile-plane
+    /// face of a partial revolve).
     CapStart,
-    /// Cap at the end of a sweep (extrusion end, cylinder top, hole floor).
+    /// Cap at the end of a sweep (extrusion end, cylinder or cone top, hole
+    /// floor, the turned face of a partial revolve).
     CapEnd,
-    /// Side swept by outer profile edge `i` (from point `i` to `i + 1`).
+    /// Side swept (extruded or revolved) by outer profile edge `i` (from
+    /// point `i` to `i + 1`).
     Side(u32),
     /// Side swept by edge `edge` of profile hole `hole`.
     HoleSide {
@@ -96,6 +106,12 @@ pub enum FaceRole {
     },
     /// Cylindrical side of a cylinder or hole.
     CylinderSide,
+    /// Lateral face of a cone frustum.
+    ConeSide,
+    /// The single face of a sphere.
+    SphereFace,
+    /// The single face of a torus.
+    TorusFace,
     /// Block face.
     BlockFace(BlockSide),
     /// Side swept by one sketch entity (a line's planar side, an arc's
@@ -159,6 +175,9 @@ impl fmt::Display for FaceName {
             FaceRole::Side(i) => write!(f, ":side{i}")?,
             FaceRole::HoleSide { hole, edge } => write!(f, ":hole{hole}-side{edge}")?,
             FaceRole::CylinderSide => f.write_str(":cylinder")?,
+            FaceRole::ConeSide => f.write_str(":cone")?,
+            FaceRole::SphereFace => f.write_str(":sphere")?,
+            FaceRole::TorusFace => f.write_str(":torus")?,
             FaceRole::BlockFace(side) => write!(f, ":block{}", side.name())?,
             FaceRole::SketchSide(source) => match source {
                 ksketch::ProfileSource::Line(id) => write!(f, ":sketch-line{}", id.raw())?,

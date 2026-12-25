@@ -2,7 +2,8 @@
 //!
 //! This crate owns named parameters and expressions ([`expr`], [`params`]),
 //! the ordered feature history ([`feature`], [`document`]), constrained
-//! sketches whose solved profiles drive extrusions ([`sketch`]), persistent
+//! sketches whose solved profiles drive extrusions and revolves
+//! ([`sketch`]), primitives (block, cylinder, sphere, cone, torus), persistent
 //! topological naming ([`naming`]), deterministic from-scratch
 //! regeneration ([`regen`]), and a canonical text format ([`serialize`]).
 //! It reaches modeling operations only through the supported `kernel`
@@ -79,11 +80,13 @@ mod tests;
 pub use document::{CombineStrategy, DocError, Document, IssueKind, ReferenceIssue};
 pub use exec::{BuiltBody, MAX_PATTERN_COUNT};
 pub use expr::{EvalError, Expr, ExprError, ExprErrorKind, Scope};
-pub use failure::{FeatureFailure, GeneralBooleanReason, InputError};
+pub use failure::{FeatureFailure, GeneralBooleanReason, InputError, RevolveReason};
 pub use feature::{
     BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
-    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RigidMotion,
+    PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, REVOLVE_FULL_TURN_TOLERANCE,
+    RevolveAxis, RevolveExtent, RigidMotion,
 };
+pub use naming::edges::{EdgeRef, EdgeRefError};
 pub use naming::{
     BlockSide, EdgeName, FaceName, FaceNames, FaceRole, NameError, NameStep, VertexName,
 };

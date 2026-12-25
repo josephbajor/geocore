@@ -6,7 +6,7 @@ use crate::document::Document;
 use crate::expr::Expr;
 use crate::feature::{
     BodyRef, BooleanOp, CombineMode, Feature, FeatureKind, HoleDepth, PatternLayout, Placement,
-    PlacementBase, Profile, RigidMotion,
+    PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
 };
 use crate::naming::{FaceName, FaceRole, NameStep};
 
@@ -69,6 +69,9 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
         FaceRole::Side(i) => list(vec![sym("side"), small(i)]),
         FaceRole::HoleSide { hole, edge } => list(vec![sym("hole-side"), small(hole), small(edge)]),
         FaceRole::CylinderSide => list(vec![sym("cylinder-side")]),
+        FaceRole::ConeSide => list(vec![sym("cone-side")]),
+        FaceRole::SphereFace => list(vec![sym("sphere-face")]),
+        FaceRole::TorusFace => list(vec![sym("torus-face")]),
         FaceRole::BlockFace(side) => list(vec![sym("block-face"), sym(side.name())]),
         FaceRole::SketchSide(source) => list(
             std::iter::once(sym("sketch-side"))
@@ -179,6 +182,52 @@ fn kind(k: &FeatureKind) -> SExpr {
             placement(p),
             expr(radius),
             expr(height),
+        ]),
+        FeatureKind::Sphere {
+            placement: p,
+            radius,
+        } => list(vec![sym("sphere"), placement(p), expr(radius)]),
+        FeatureKind::Cone {
+            placement: p,
+            base_radius,
+            top_radius,
+            height,
+        } => list(vec![
+            sym("cone"),
+            placement(p),
+            expr(base_radius),
+            expr(top_radius),
+            expr(height),
+        ]),
+        FeatureKind::Torus {
+            placement: p,
+            major_radius,
+            minor_radius,
+        } => list(vec![
+            sym("torus"),
+            placement(p),
+            expr(major_radius),
+            expr(minor_radius),
+        ]),
+        FeatureKind::Revolve {
+            placement: p,
+            profile: pr,
+            axis,
+            extent,
+            mode: m,
+        } => list(vec![
+            sym("revolve"),
+            placement(p),
+            profile(pr),
+            match axis {
+                RevolveAxis::Points([a, b]) => list(vec![sym("axis-points"), exprs(a), exprs(b)]),
+                RevolveAxis::SketchLine(line) => list(vec![sym("axis-line"), small(line.raw())]),
+            },
+            match extent {
+                RevolveExtent::Full => list(vec![sym("full-turn")]),
+                RevolveExtent::Angle(angle) => list(vec![sym("angle"), expr(angle)]),
+            },
+            mode(*m),
         ]),
         FeatureKind::Extrude {
             placement: p,

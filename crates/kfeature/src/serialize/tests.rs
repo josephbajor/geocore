@@ -131,14 +131,82 @@ fn every_kind() -> Document {
             mode: CombineMode::Cut(BodyRef::first(moved)),
         },
     );
-    add_sketches(&mut doc, block);
+    let sketch = add_sketches(&mut doc, block);
+    add_revolved(&mut doc, block, sketch);
     doc
+}
+
+/// Version-3 constructs: sphere, cone, and torus features placed on faces
+/// with the new roles, and revolves with both axis forms and both extents.
+fn add_revolved(doc: &mut Document, block: FeatureId, sketch: FeatureId) {
+    use crate::feature::{RevolveAxis, RevolveExtent};
+    let on = |feature: FeatureId, role: FaceRole| {
+        Placement::on(PlacementBase::OnFace(FaceRef {
+            body: BodyRef::first(block),
+            face: FaceName {
+                feature,
+                instance: 3,
+                role,
+                path: vec![NameStep::Split(2)],
+            },
+        }))
+    };
+    let ball = doc.add_feature(
+        "ball",
+        FeatureKind::Sphere {
+            placement: on(block, FaceRole::TorusFace),
+            radius: e("L / 4"),
+        },
+    );
+    let cone = doc.add_feature(
+        "cone",
+        FeatureKind::Cone {
+            placement: on(ball, FaceRole::SphereFace).with_rotation(e("-1.5e-3")),
+            base_radius: e("3 mm"),
+            top_radius: e("1e-3"),
+            height: e("L"),
+        },
+    );
+    doc.add_feature(
+        "torus",
+        FeatureKind::Torus {
+            placement: on(cone, FaceRole::ConeSide),
+            major_radius: e("2 * L"),
+            minor_radius: Expr::number(0.25),
+        },
+    );
+    let turned = doc.add_feature(
+        "turned polygon",
+        FeatureKind::Revolve {
+            placement: Placement::on(PlacementBase::WorldZX).with_offset(e3("1", "0", "-2")),
+            profile: Profile::Polygon(PolygonProfile {
+                outer: vec![[e("1"), e("0")], [e("2"), e("0")], [e("2"), e("L")]],
+                holes: vec![],
+            }),
+            axis: RevolveAxis::Points([[e("0"), e("-1")], [e("1e-3"), e("L")]]),
+            extent: RevolveExtent::Angle(e("-270 deg")),
+            mode: CombineMode::NewBody,
+        },
+    );
+    doc.add_feature(
+        "turned sketch",
+        FeatureKind::Revolve {
+            placement: Placement::world(),
+            profile: Profile::Sketch(crate::SketchProfile {
+                sketch,
+                selection: crate::ProfileSelection::All,
+            }),
+            axis: RevolveAxis::SketchLine(ksketch::LineId::from_raw(2)),
+            extent: RevolveExtent::Full,
+            mode: CombineMode::Cut(BodyRef::first(turned)),
+        },
+    );
 }
 
 /// A sketch using every entity and constraint kind (it need not solve:
 /// the format stores it as data), placed on a sketch-generated face, and
 /// extrusions of its profiles with both selection kinds.
-fn add_sketches(doc: &mut Document, block: FeatureId) {
+fn add_sketches(doc: &mut Document, block: FeatureId) -> FeatureId {
     use ksketch::{Constraint as C, CurveId, ProfileSource, Sketch, TangencyKind};
     doc.set_combine_strategy(crate::CombineStrategy::CertifiedThenGeneral);
     let mut s = Sketch::new();
@@ -294,6 +362,7 @@ fn add_sketches(doc: &mut Document, block: FeatureId) {
             },
         );
     }
+    sketch
 }
 
 #[test]
@@ -311,7 +380,7 @@ fn version_1_documents_still_parse_with_the_certified_strategy() {
     old.set_combine_strategy(crate::CombineStrategy::Certified);
     let text = write_document(&old);
     let v1 = text
-        .replacen("kfeature-document 2", "kfeature-document 1", 1)
+        .replacen("kfeature-document 3", "kfeature-document 1", 1)
         .replacen("(settings (combine-strategy certified))\n", "", 1);
     let parsed = parse_document(&v1).expect("version 1 parses");
     assert_eq!(parsed, old);
@@ -342,11 +411,63 @@ fn version_1_documents_still_parse_with_the_certified_strategy() {
     ));
 }
 
+/// A version-2 text (every construct that version knew) still loads, to
+/// the same document the current writer would describe; version-3 tokens
+/// in a corrupted revolve are typed errors.
+#[test]
+fn version_2_documents_still_load() {
+    let mut doc = Document::new();
+    doc.add_parameter("L", "100 mm").expect("param");
+    let block = doc.add_feature(
+        "block",
+        FeatureKind::Block {
+            placement: Placement::world(),
+            size: e3("L", "L", "L"),
+        },
+    );
+    add_sketches(&mut doc, block);
+    let v2 = write_document(&doc).replacen("kfeature-document 3", "kfeature-document 2", 1);
+    assert_eq!(parse_document(&v2).expect("version 2 parses"), doc);
+    let current = write_document(&every_kind());
+    for (from, to, expected) in [
+        ("(full-turn)", "(half-turn)", "revolve extent"),
+        ("(axis-line 2)", "(axis-ray 2)", "revolve axis"),
+        ("(torus-face)", "(donut-face)", "face role"),
+    ] {
+        let broken = current.replacen(from, to, 1);
+        assert!(
+            matches!(
+                parse_document(&broken).map_err(|e| e.kind),
+                Err(ParseErrorKind::Expected { expected: found, .. }) if found == expected
+            ),
+            "{from}"
+        );
+    }
+}
+
 #[test]
 fn round_trip_is_exact_and_canonical() {
     let doc = every_kind();
     let text = write_document(&doc);
-    assert!(text.starts_with("kfeature-document 2\n"));
+    assert!(text.starts_with("kfeature-document 3\n"));
+    let headed = |head: &str| {
+        [' ', '\n']
+            .iter()
+            .any(|next| text.contains(&format!("({head}{next}")))
+    };
+    for head in ["sphere", "cone", "torus", "revolve", "axis-points"] {
+        assert!(headed(head), "{head}");
+    }
+    for token in [
+        "(axis-line 2)",
+        "(full-turn)",
+        "(angle \"-270 deg\")",
+        "(cone-side)",
+        "(sphere-face)",
+        "(torus-face)",
+    ] {
+        assert!(text.contains(token), "{token}");
+    }
     let parsed = parse_document(&text).expect("parses");
     assert_eq!(parsed, doc);
     assert_eq!(write_document(&parsed), text);

@@ -12,6 +12,8 @@ use kernel::{
 pub const PLANE_CLASS: &str = "kernel.surface.plane.v1";
 /// Supporting-surface class key of facade cylinders.
 pub const CYLINDER_CLASS: &str = "kernel.surface.cylinder.v1";
+/// Supporting-surface class key of facade cones.
+pub const CONE_CLASS: &str = "kernel.surface.cone.v1";
 
 /// Why a geometric query could not be answered.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +53,61 @@ pub enum Support {
         /// Radius.
         radius: f64,
     },
+    /// Cone about an axis line: radius `radius` in the plane through
+    /// `axis_point` perpendicular to the axis, widening along `axis` at
+    /// `half_angle` (radians, strictly between zero and a right angle).
+    Cone {
+        /// Point on the axis where the cross-section radius is `radius`.
+        axis_point: Point3,
+        /// Unit axis direction the cone widens toward.
+        axis: Vec3,
+        /// Cross-section radius at `axis_point`.
+        radius: f64,
+        /// Angle between the axis and the rulings.
+        half_angle: f64,
+    },
+    /// Sphere.
+    Sphere {
+        /// Center.
+        center: Point3,
+        /// Radius.
+        radius: f64,
+    },
+    /// Ring torus about an axis line.
+    Torus {
+        /// Center (on the axis, in the spine circle's plane).
+        center: Point3,
+        /// Unit axis direction.
+        axis: Vec3,
+        /// Distance from the axis to the tube center.
+        major_radius: f64,
+        /// Tube radius.
+        minor_radius: f64,
+    },
+}
+
+impl Support {
+    /// Largest coordinate magnitude of the support's defining data, used to
+    /// scale tolerances.
+    pub fn scale(self) -> f64 {
+        let (p, extra) = match self {
+            Support::Plane { point, .. } => (point, 0.0),
+            Support::Cylinder {
+                axis_point, radius, ..
+            }
+            | Support::Cone {
+                axis_point, radius, ..
+            } => (axis_point, radius),
+            Support::Sphere { center, radius } => (center, radius),
+            Support::Torus {
+                center,
+                major_radius,
+                minor_radius,
+                ..
+            } => (center, major_radius + minor_radius),
+        };
+        p.x.abs().max(p.y.abs()).max(p.z.abs()) + extra
+    }
 }
 
 /// Linear scale used for relative tolerances.
@@ -96,6 +153,36 @@ pub fn face_support(part: &Part<'_>, face: &FaceId) -> Result<Support, GeomError
                 axis_point: frame.origin(),
                 axis: frame.z(),
                 radius,
+            });
+        }
+        Some(AnalyticSurface::Cone {
+            frame,
+            radius,
+            half_angle,
+        }) if radius > 0.0 => {
+            return Ok(Support::Cone {
+                axis_point: frame.origin(),
+                axis: frame.z(),
+                radius,
+                half_angle,
+            });
+        }
+        Some(AnalyticSurface::Sphere { frame, radius }) if radius > 0.0 => {
+            return Ok(Support::Sphere {
+                center: frame.origin(),
+                radius,
+            });
+        }
+        Some(AnalyticSurface::Torus {
+            frame,
+            major_radius,
+            minor_radius,
+        }) if minor_radius > 0.0 => {
+            return Ok(Support::Torus {
+                center: frame.origin(),
+                axis: frame.z(),
+                major_radius,
+                minor_radius,
             });
         }
         _ => {}
@@ -183,11 +270,12 @@ pub fn lexicographic(a: &[f64; 3], b: &[f64; 3]) -> core::cmp::Ordering {
 }
 
 /// Conservative interval of `dot(p - origin, direction)` over a body made of
-/// plane and cylinder faces.
+/// plane, cylinder, cone, sphere, and torus faces.
 ///
-/// Planes use the corners of their conservative parameter box; cylinders use
-/// their axis segment widened by the radius. Other surface classes are
-/// reported as unsupported.
+/// Planes use the corners of their conservative parameter box; cylinders and
+/// cones the end cross-sections of their parameter box (center widened by
+/// the radius); spheres and tori their bounding sphere. Other surface
+/// classes are reported as unsupported.
 pub fn body_extent(
     part: &Part<'_>,
     body: &BodyId,
@@ -203,7 +291,23 @@ pub fn body_extent(
     };
     for face in part.body(body.clone())?.faces()? {
         let view = part.face(face.clone())?;
-        let class = part.surface(view.surface())?.class_key().as_str();
+        let surface = part.surface(view.surface())?;
+        match surface.analytic() {
+            Some(AnalyticSurface::Sphere { frame, radius }) => {
+                include(frame.origin(), radius.abs());
+                continue;
+            }
+            Some(AnalyticSurface::Torus {
+                frame,
+                major_radius,
+                minor_radius,
+            }) => {
+                include(frame.origin(), major_radius.abs() + minor_radius.abs());
+                continue;
+            }
+            _ => {}
+        }
+        let class = surface.class_key().as_str();
         let domain = view.domain().ok_or(GeomError::MissingDomain)?;
         let (u, v) = (domain.u(), domain.v());
         match class {
@@ -215,7 +319,9 @@ pub fn body_extent(
                     );
                 }
             }
-            CYLINDER_CLASS => {
+            // A cone face between two cross-sections lies in the convex
+            // hull of their circles, like a cylinder's.
+            CYLINDER_CLASS | CONE_CLASS => {
                 for v_end in [v.lo, v.hi] {
                     let d = evaluate(
                         part,

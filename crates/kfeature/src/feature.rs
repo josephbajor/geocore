@@ -264,6 +264,41 @@ impl RigidMotion {
     }
 }
 
+/// Axis of a [`FeatureKind::Revolve`], in the coordinates of the revolve's
+/// profile plane (the placement's `(x, y)`; for a sketch profile, the
+/// sketch's own coordinates).
+// One axis per revolve; boxing the points would only complicate
+// construction and pattern matching.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevolveAxis {
+    /// The line through two points, directed from the first to the second.
+    Points([[Expr; 2]; 2]),
+    /// A line of the profile's sketch (usually construction geometry),
+    /// directed from its start point to its end point, read at the solved
+    /// sketch. Referenced by its stable sketch id, so it survives sketch
+    /// edits that keep the line; only valid with a [`Profile::Sketch`].
+    SketchLine(ksketch::LineId),
+}
+
+/// How far a [`FeatureKind::Revolve`] turns its profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevolveExtent {
+    /// A whole turn.
+    Full,
+    /// A signed angle in radians (write `deg` for degrees), right-handed
+    /// about the axis direction when positive. A magnitude within
+    /// [`REVOLVE_FULL_TURN_TOLERANCE`] of a whole turn regenerates as
+    /// [`RevolveExtent::Full`]; zero and magnitudes beyond a whole turn are
+    /// invalid inputs.
+    Angle(Expr),
+}
+
+/// Distance in radians from a whole turn within which a revolve angle is
+/// treated as a whole turn, so a parameter sweep through 360 degrees is
+/// seamless.
+pub const REVOLVE_FULL_TURN_TOLERANCE: f64 = 1e-8;
+
 /// One feature kind and its inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -286,6 +321,35 @@ pub enum FeatureKind {
         /// Height.
         height: Expr,
     },
+    /// Solid sphere centered on the placement origin, poles on local `z`.
+    Sphere {
+        /// Center frame.
+        placement: Placement,
+        /// Radius.
+        radius: Expr,
+    },
+    /// Solid cone frustum with its base center at the placement origin,
+    /// extending along local `+z`; the radii must differ and both be
+    /// positive.
+    Cone {
+        /// Base frame.
+        placement: Placement,
+        /// Radius of the base disc (local `z = 0`).
+        base_radius: Expr,
+        /// Radius of the top disc (local `z = height`).
+        top_radius: Expr,
+        /// Height.
+        height: Expr,
+    },
+    /// Solid ring torus centered on the placement origin about local `z`.
+    Torus {
+        /// Center frame; the spine circle lies in its `(x, y)` plane.
+        placement: Placement,
+        /// Spine radius.
+        major_radius: Expr,
+        /// Tube radius, below the spine radius.
+        minor_radius: Expr,
+    },
     /// Profile extruded along local `z` by a signed distance.
     Extrude {
         /// Profile plane.
@@ -294,6 +358,21 @@ pub enum FeatureKind {
         profile: Profile,
         /// Signed extrusion distance along local `z`.
         distance: Expr,
+        /// Combination with an earlier body.
+        mode: CombineMode,
+    },
+    /// Profile turned about an axis in its plane, through
+    /// `revolve_region`. Placement and profile follow [`FeatureKind::Extrude`]
+    /// (a sketch profile's placement is relative to the sketch frame).
+    Revolve {
+        /// Profile plane.
+        placement: Placement,
+        /// Closed profile on one side of the axis.
+        profile: Profile,
+        /// Axis in the profile plane.
+        axis: RevolveAxis,
+        /// Whole or partial turn.
+        extent: RevolveExtent,
         /// Combination with an earlier body.
         mode: CombineMode,
     },
@@ -359,7 +438,11 @@ impl FeatureKind {
         match self {
             FeatureKind::Block { .. } => "block",
             FeatureKind::Cylinder { .. } => "cylinder",
+            FeatureKind::Sphere { .. } => "sphere",
+            FeatureKind::Cone { .. } => "cone",
+            FeatureKind::Torus { .. } => "torus",
             FeatureKind::Extrude { .. } => "extrude",
+            FeatureKind::Revolve { .. } => "revolve",
             FeatureKind::Hole { .. } => "hole",
             FeatureKind::Boolean { .. } => "boolean",
             FeatureKind::Pattern { .. } => "pattern",
@@ -373,7 +456,11 @@ impl FeatureKind {
         match self {
             FeatureKind::Block { placement, .. }
             | FeatureKind::Cylinder { placement, .. }
+            | FeatureKind::Sphere { placement, .. }
+            | FeatureKind::Cone { placement, .. }
+            | FeatureKind::Torus { placement, .. }
             | FeatureKind::Extrude { placement, .. }
+            | FeatureKind::Revolve { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&def.placement),
             _ => None,
@@ -384,7 +471,7 @@ impl FeatureKind {
     /// feature is suppressed.
     pub const fn primary_target(&self) -> Option<BodyRef> {
         match self {
-            FeatureKind::Extrude { mode, .. } => mode.target(),
+            FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => mode.target(),
             FeatureKind::Hole { target, .. }
             | FeatureKind::Boolean { target, .. }
             | FeatureKind::Pattern { target, .. } => Some(*target),
@@ -402,7 +489,9 @@ impl FeatureKind {
     pub const fn is_tool_feature(&self) -> bool {
         match self {
             FeatureKind::Hole { .. } => true,
-            FeatureKind::Extrude { mode, .. } => mode.target().is_some(),
+            FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => {
+                mode.target().is_some()
+            }
             _ => false,
         }
     }
@@ -418,7 +507,9 @@ impl FeatureKind {
     /// Sketch feature whose profiles this feature sweeps, if any.
     pub const fn sketch_ref(&self) -> Option<FeatureId> {
         match self {
-            FeatureKind::Extrude { profile, .. } => profile.sketch(),
+            FeatureKind::Extrude { profile, .. } | FeatureKind::Revolve { profile, .. } => {
+                profile.sketch()
+            }
             _ => None,
         }
     }
@@ -441,7 +532,7 @@ impl FeatureKind {
             refs.push((face.body, BodyUse::Read));
         }
         match self {
-            FeatureKind::Extrude { mode, .. } => {
+            FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => {
                 if let Some(target) = mode.target() {
                     refs.push((target, BodyUse::Consume));
                 }
@@ -465,7 +556,12 @@ impl FeatureKind {
                     BodyUse::Consume
                 },
             )),
-            FeatureKind::Block { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Sketch(_) => {}
+            FeatureKind::Block { .. }
+            | FeatureKind::Cylinder { .. }
+            | FeatureKind::Sphere { .. }
+            | FeatureKind::Cone { .. }
+            | FeatureKind::Torus { .. }
+            | FeatureKind::Sketch(_) => {}
         }
         refs
     }
@@ -479,15 +575,37 @@ impl FeatureKind {
         match self {
             FeatureKind::Block { size, .. } => out.extend(size.iter()),
             FeatureKind::Cylinder { radius, height, .. } => out.extend([radius, height]),
+            FeatureKind::Sphere { radius, .. } => out.push(radius),
+            FeatureKind::Cone {
+                base_radius,
+                top_radius,
+                height,
+                ..
+            } => out.extend([base_radius, top_radius, height]),
+            FeatureKind::Torus {
+                major_radius,
+                minor_radius,
+                ..
+            } => out.extend([major_radius, minor_radius]),
             FeatureKind::Extrude {
                 profile, distance, ..
             } => {
-                if let Profile::Polygon(polygon) = profile {
-                    for point in polygon.outer.iter().chain(polygon.holes.iter().flatten()) {
-                        out.extend(point.iter());
-                    }
-                }
+                profile_exprs(profile, &mut out);
                 out.push(distance);
+            }
+            FeatureKind::Revolve {
+                profile,
+                axis,
+                extent,
+                ..
+            } => {
+                profile_exprs(profile, &mut out);
+                if let RevolveAxis::Points(points) = axis {
+                    out.extend(points.iter().flatten());
+                }
+                if let RevolveExtent::Angle(angle) = extent {
+                    out.push(angle);
+                }
             }
             FeatureKind::Sketch(def) => out.extend(def.bindings.iter().map(|b| &b.value)),
             FeatureKind::Hole {
@@ -541,19 +659,44 @@ impl FeatureKind {
                 f(radius);
                 f(height);
             }
+            FeatureKind::Sphere { radius, .. } => f(radius),
+            FeatureKind::Cone {
+                base_radius,
+                top_radius,
+                height,
+                ..
+            } => {
+                f(base_radius);
+                f(top_radius);
+                f(height);
+            }
+            FeatureKind::Torus {
+                major_radius,
+                minor_radius,
+                ..
+            } => {
+                f(major_radius);
+                f(minor_radius);
+            }
             FeatureKind::Extrude {
                 profile, distance, ..
             } => {
-                if let Profile::Polygon(polygon) = profile {
-                    for point in polygon
-                        .outer
-                        .iter_mut()
-                        .chain(polygon.holes.iter_mut().flatten())
-                    {
-                        point.iter_mut().for_each(&mut *f);
-                    }
-                }
+                profile_exprs_mut(profile, f);
                 f(distance);
+            }
+            FeatureKind::Revolve {
+                profile,
+                axis,
+                extent,
+                ..
+            } => {
+                profile_exprs_mut(profile, f);
+                if let RevolveAxis::Points(points) = axis {
+                    points.iter_mut().flatten().for_each(&mut *f);
+                }
+                if let RevolveExtent::Angle(angle) = extent {
+                    f(angle);
+                }
             }
             FeatureKind::Sketch(def) => def.bindings.iter_mut().for_each(|b| f(&mut b.value)),
             FeatureKind::Hole {
@@ -608,10 +751,34 @@ impl FeatureKind {
         match self {
             FeatureKind::Block { placement, .. }
             | FeatureKind::Cylinder { placement, .. }
+            | FeatureKind::Sphere { placement, .. }
+            | FeatureKind::Cone { placement, .. }
+            | FeatureKind::Torus { placement, .. }
             | FeatureKind::Extrude { placement, .. }
+            | FeatureKind::Revolve { placement, .. }
             | FeatureKind::Hole { placement, .. } => Some(placement),
             FeatureKind::Sketch(def) => Some(&mut def.placement),
             _ => None,
+        }
+    }
+}
+
+fn profile_exprs<'a>(profile: &'a Profile, out: &mut Vec<&'a Expr>) {
+    if let Profile::Polygon(polygon) = profile {
+        for point in polygon.outer.iter().chain(polygon.holes.iter().flatten()) {
+            out.extend(point.iter());
+        }
+    }
+}
+
+fn profile_exprs_mut(profile: &mut Profile, f: &mut dyn FnMut(&mut Expr)) {
+    if let Profile::Polygon(polygon) = profile {
+        for point in polygon
+            .outer
+            .iter_mut()
+            .chain(polygon.holes.iter_mut().flatten())
+        {
+            point.iter_mut().for_each(&mut *f);
         }
     }
 }

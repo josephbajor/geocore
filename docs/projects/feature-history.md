@@ -1,15 +1,15 @@
 # Feature history (`crates/kfeature`)
 
-Critical-path rung 4: parameters and expressions, ordered features,
-constrained sketches driving extrusions, persistent naming from lineage
-journals, deterministic regeneration, and a document format, reaching
-modeling only through the `kernel` facade.
+Critical-path rungs 3-4: parameters and expressions, ordered features,
+constrained sketches driving extrusions and revolves, persistent naming
+from lineage journals, deterministic regeneration, and a document format,
+reaching modeling only through the `kernel` facade.
 
-Status: sketch-driven modeler landed. Sketch features solve with `ksketch`,
-their profiles (lines, arcs, whole circles, holes) sweep through
-`extrude_region`, combines run the general Boolean engine by default,
-consumed bodies are deleted, and results are measured in closed form.
-Kernel refusals surface as typed per-feature failures.
+Status: sketch-driven modeler with revolve and curved primitives landed.
+Sketch profiles extrude (`extrude_region`) and revolve (`revolve_region`);
+sphere, cone, and torus features combine through the general Boolean
+engine; edge references for blends resolve; no chamfer/fillet feature yet
+(no facade blend operation on `main`).
 
 ## Contract
 
@@ -33,8 +33,11 @@ Kernel refusals surface as typed per-feature failures.
   document-level `CombineStrategy` (`Certified | General |
   CertifiedThenGeneral`, default `General`) selects the facade Boolean of
   every combining feature.
-- **Feature kinds**: `Block`, `Cylinder`, `Sketch`, `Extrude` (profile,
-  signed distance, `NewBody | Add | Cut | Intersect`), `Hole` (blind or
+- **Feature kinds**: `Block`, `Cylinder`, `Sphere` (radius), `Cone`
+  (frustum: base radius, top radius, height; equal radii are
+  `EqualConeRadii`), `Torus` (major, minor; minor below major else
+  `TorusTubeTooThick`), `Sketch`, `Extrude` (profile, signed distance,
+  `NewBody | Add | Cut | Intersect`), `Revolve` (below), `Hole` (blind or
   through-all along placement `-z`; the tool starts a quarter diameter above
   the plane and through-all length comes from a conservative plane/cylinder
   body extent), `Boolean`, `Pattern` (linear/circular repeats of a hole or
@@ -46,6 +49,18 @@ Kernel refusals surface as typed per-feature failures.
   with `extrude_region`, one tool per selected profile. A sketch-profile
   extrude's placement is relative to the sketch frame (`Placement::world()`
   is the sketch plane); an `OnFace` base there is refused.
+- **Revolve**: `Revolve { placement, profile, axis, extent, mode }` with
+  placement and profile as for `Extrude`. `RevolveAxis::Points([[Expr;
+  2]; 2])` (profile-plane coordinates, first to second) or
+  `RevolveAxis::SketchLine(LineId)` (read at the solved sketch; needs a
+  sketch profile). `RevolveExtent::Full | Angle(Expr)`: radians (`deg`
+  converts), right-handed about the axis when positive; `|a|` within
+  `REVOLVE_FULL_TURN_TOLERANCE` (1e-8 rad) of a turn is a whole turn;
+  zero is `ZeroAngle`, beyond a turn `AngleBeyondFullTurn`. Facade
+  refusals are `RevolveRefused { profile, reason, refusal }` with
+  `RevolveReason::{InvalidAxis, CrossesAxis, AxisContact, ConeApex,
+  SpindleTorus, InvalidDimension, InvalidRegion(kind), AssemblyRejected,
+  CandidateTopologyInvalid, Unrecognized}`. Revolves seed patterns.
 - **Sketches** (`sketch`): `SketchDef { placement, sketch, bindings, rule }`
   stores a `ksketch::Sketch` (starting coordinates in meters), its plane
   (any placement, `OnFace` included), and `DimensionBinding { constraint,
@@ -71,7 +86,8 @@ Kernel refusals surface as typed per-feature failures.
   reason, at, refusal }` with one `GeneralBooleanReason` per refusal kind and
   the model-space point when the engine names one; certified refusals stay
   `BooleanRefused`; `extrude_region` refusals are `SweepRefused { profile,
-  refusal }`.
+  refusal }`. Through-all extents bound cones by their end sections and
+  spheres and tori by their bounding spheres.
 - **Body lifecycle**: tool bodies built inside a feature (hole cylinders,
   extrusion tools, pattern intermediates) are deleted with `delete_body`
   once the combine consuming them commits. Consumed document bodies may
@@ -93,14 +109,22 @@ Kernel refusals surface as typed per-feature failures.
   centroid via `measure_body`, no proof needed), `final_measurements`,
   `total_volume`, tessellation, X_T export, and name resolution.
 - **Naming** (`naming`): `FaceName { feature, instance, role, path }` with
-  roles `CapStart CapEnd Side(i) HoleSide{hole,edge} CylinderSide
-  BlockFace(±x/±y/±z) SketchSide(entity)` and steps `Split(k)`,
+  roles `CapStart CapEnd Side(i) HoleSide{hole,edge} CylinderSide ConeSide
+  SphereFace TorusFace BlockFace(±x/±y/±z) SketchSide(entity)` and steps
+  `Split(k)`,
   `Copy(feature)`. Primitive roles come from construction geometry (normals in
   the build frame, profile-edge endpoints among side-face vertices), fail
   closed on unmatched/duplicate roles. Sketch sweeps: caps by plane height,
   line sides by both endpoints among the face's vertices, arc and circle
   sides by carrier center and radius (arcs on one carrier by endpoints), each
-  named by the generating sketch line/arc/circle id. Pattern instances are
+  named by the generating sketch line/arc/circle id. Revolved faces
+  (`naming::revolve`) get the same roles (`Side`/`HoleSide` for polygons,
+  `SketchSide` for sketches, `CapStart` = profile-plane cap and `CapEnd` =
+  turned cap of a partial turn), matched in the meridian half plane by
+  carrier: plane at height `h`, coaxial cylinder/cone through the
+  segment's endpoints, sphere/torus with the arc's circle; segments on one
+  carrier are told apart by off-axis endpoints among the face's vertices
+  and coaxial ring edges. Pattern instances are
   named by the pattern feature and instance. Several swept profiles share
   the cap roles, told apart by `Split(k)`. Booleans propagate names through
   journal face lineage (`DerivedFrom`, `Split`, `Merge`, `Replaced`); pieces
@@ -110,11 +134,22 @@ Kernel refusals surface as typed per-feature failures.
   `SurfaceView::analytic()` when available. Edges/vertices are named by
   sorted adjacent face names plus an ordinal. `resolve` reports `Dangling` or
   `Ambiguous`; `resolve_pieces` returns all split pieces of a name.
-- **Text format** (`serialize`): `kfeature-document 2` header,
+- **Edge references** (`naming::edges`): `EdgeRef { faces: [FaceName; 2],
+  nth: Option<u32> }` (`between`, `nth`); each face name matches its face
+  and split pieces; shared edges are ordered lexicographically by a
+  model-space key (vertex midpoint, else ring-circle center).
+  `RegenResult::{resolve_edge_ref, edges_between}` fail with
+  `QueryError::Edge(EdgeRefError::{NoSuchFace, NoSuchEdge, Ambiguous,
+  Geometry})`; coincident keys are `Ambiguous`.
+- **Text format** (`serialize`): `kfeature-document 3` header,
   `(settings (combine-strategy ...))`, then s-expressions; expressions are
   verbatim strings, sketch numbers use shortest round-trip formatting, and
   sketches are rebuilt with `Sketch::from_snapshot` (invalid data is
-  `ParseErrorKind::Sketch`). Version 1 texts still parse and get the
+  `ParseErrorKind::Sketch`). Version 3 adds `(sphere ..)`, `(cone ..)`,
+  `(torus ..)`, `(revolve placement profile (axis-points p q)|(axis-line
+  id) (full-turn)|(angle "e") mode)`, and roles `(cone-side)`,
+  `(sphere-face)`, `(torus-face)`; version 2 texts load unchanged.
+  Version 1 texts still parse and get the
   `Certified` strategy they were written for. `write` is canonical;
   `parse(write(d)) == d`; errors carry line and column.
 
@@ -123,6 +158,7 @@ Kernel refusals surface as typed per-feature failures.
 | Operation | Lineage emitted |
 | --- | --- |
 | `create_block`, `create_cylinder`, `extrude_profile`, `extrude_region` | none (creations only) |
+| `revolve_region`, `create_sphere`, `create_cone`, `create_torus` | created topology only (no segment-to-face map); names come from geometric classification |
 | `copy_body_rigid` | exact `DerivedFrom` for every entity |
 | `boolean_bodies`, `Certified` | `DerivedFrom` face-to-face for every result face; no edge/vertex lineage |
 | `boolean_bodies`, `General` | observed: `DerivedFrom` for faces and edges, binary `Split` for faces; `materialize` also declares two-source `Merge`, and a source shared by more than two pieces gets `DerivedFrom` on each |
@@ -133,11 +169,28 @@ Kernel refusals surface as typed per-feature failures.
 | --- | --- | --- |
 | Two side cylinders with perpendicular crossing axes, united | `General(NonRepresentableIntersection { at })` | `crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate` |
 | Face-to-face union under `Certified` | `BoundaryContact` (built by `General` and `CertifiedThenGeneral`) | `refused_feature_fails_dependents_skip_and_suppression_restores` |
+| Torus bead (spine `Rc + r`) resting on a shaft, united | `General(TangentContact { at })` on the touching circle; flip to `pi Rc^2 L + 2 pi^2 (Rc + r) r^2` | `tests::primitives::tangent_junctions_on_a_shaft` |
 
 ## Evidence
 
-- `kfeature` lib tests (46, whole binary about 6 s debug; the chain tests
-  dominate through facade Full checks):
+- `kfeature` lib tests (64, whole binary about 6.5 s debug; the chain
+  tests dominate through facade Full checks):
+  `tests::revolve::{polygon_revolves_match_pappus_in_any_frame_on_either_side_of_the_axis,
+  angle_sweep_through_a_whole_turn_is_seamless,
+  revolve_failures_are_typed_and_atomic,
+  revolve_cuts_and_adds_on_blocks_match_closed_form}`;
+  `tests::turned::{stepped_shaft_with_groove_dome_and_o_ring_groove_follows_its_parameters,
+  flanged_bushing_on_a_tilted_plane_left_of_its_axis,
+  pulley_with_a_v_groove_about_a_horizontal_sketch_line,
+  sketch_revolve_refusals_are_typed}`;
+  `tests::primitives::{primitives_match_closed_form_and_name_their_faces,
+  primitives_combine_by_booleans_in_closed_form,
+  torus_handle_on_a_block_top_matches_closed_form,
+  tangent_junctions_on_a_shaft, invalid_primitive_dimensions_are_typed}`;
+  `tests::edges::{block_edges_resolve_by_their_two_faces,
+  drilled_plate_hole_rims_follow_the_holes,
+  arc_extrusion_edges_follow_the_sketch,
+  revolved_body_edges_survive_parameter_changes}`;
   `expr::tests::*` (8); `params::tests::*` (5);
   `geom::tests::quarter_turn_rotation_and_composition`;
   `tests::plate::{drilled_plate_matches_closed_form_volume_and_names_every_face,
@@ -170,10 +223,17 @@ Kernel refusals surface as typed per-feature failures.
   `serialize::tests::{round_trip_is_exact_and_canonical,
   malformed_input_reports_typed_positions,
   truncations_and_corruptions_never_panic,
-  version_1_documents_still_parse_with_the_certified_strategy}`.
+  version_1_documents_still_parse_with_the_certified_strategy,
+  version_2_documents_still_load}` (the fuzz document carries every
+  version-3 construct).
 - Closed forms are hand-derived: the bracket's slot is a rectangle plus two
   90-degree circular segments `r^2 (pi/4 - 1/2)`; the chain is
-  `L W T - n pi r^2 T + pi R^2 HB - C^2 T`.
+  `L W T - n pi r^2 T + pi R^2 HB - C^2 T`. Revolves use Pappus with the
+  first moment computed in the test as the boundary integral of
+  `rho^2/2 dh` (lines and arcs in closed form), or per-part sums of
+  cylinders, frusta, hemispheres, and Pappus triangles; Boolean primitives
+  use sphere caps, lenses `2/3 pi (Rs^3 - (Rs^2 - Rc^2)^(3/2))`, and
+  half tori.
 - `ksketch::tests::diagnose::per_circle_radius_freedom` covers the additive
   `Diagnostics::circles` used by the `ProfileDetermined` rule.
 - Crate doctest: minimal parametric plate with one through hole.
@@ -193,7 +253,13 @@ Kernel refusals surface as typed per-feature failures.
 - Split discriminators follow geometry order and can renumber when a
   parameter change alters the split pattern; multi-body output order
   follows centroids and can swap when pieces trade places.
-- Sketch side faces are classified geometrically because `extrude_region`
-  journals no segment-to-face map.
-- No revolve, fillet/chamfer, or incremental regeneration (per-feature cache
-  keyed by evaluated inputs).
+- Sketch side and revolved faces are classified geometrically because
+  `extrude_region`/`revolve_region` journal no segment-to-face map; a
+  facade map (loop, segment) -> created faces per body would make it
+  exact.
+- `RevolveReason::{AssemblyRejected, CandidateTopologyInvalid}` are mapped
+  but no test input reaches them.
+- The reader accepts version-3 tokens under a version-2 header.
+- No chamfer/fillet feature (waits for a facade blend operation), shell,
+  or incremental regeneration (per-feature cache keyed by evaluated
+  inputs).
