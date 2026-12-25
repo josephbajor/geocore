@@ -1,8 +1,15 @@
-//! Facade-safe, operation-accounted whole-body tessellation.
+//! Facade-safe whole-body meshes.
+//!
+//! [`Part::tessellate_body`] is the operation-accounted tessellation of any
+//! body; [`Part::mesh_body`] meshes solids through the neutral form with a
+//! certified tolerance and few triangles ([`kmodel::tess`]).
 
 use core::ops::Range;
+use std::collections::{HashMap, HashSet};
 
 use kcore::operation::OperationScope;
+use kmodel::brep::{Brep, FaceIx};
+use kmodel::tess::TessError;
 
 use crate::error::{Error, Result};
 use crate::operation::{OperationOutcome, OperationSettings};
@@ -235,6 +242,308 @@ impl Part<'_> {
             .map(|mesh| adapt_body_mesh(&self.id, body, mesh))
             .map_err(Error::from_tessellation);
         Ok(scope.finish_typed(result))
+    }
+}
+
+/// Quality and resource limits of [`Part::mesh_body`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshOptions {
+    lower: kmodel::tess::TessOptions,
+}
+
+impl MeshOptions {
+    /// Triangles no farther than `chord_tol` from their faces and polyline
+    /// segments no farther than that from their edges; no other limit but
+    /// the default triangle budget.
+    pub const fn new(chord_tol: f64) -> Self {
+        Self {
+            lower: kmodel::tess::TessOptions::new(chord_tol),
+        }
+    }
+
+    /// Also bound the angle, in radians, between the face normals at the
+    /// corners of a triangle and between the tangents of an edge segment.
+    pub const fn with_angle_tol(mut self, angle_tol: f64) -> Self {
+        self.lower.angle_tol = Some(angle_tol);
+        self
+    }
+
+    /// Also bound the length of every mesh edge.
+    pub const fn with_max_edge_len(mut self, max_edge_len: f64) -> Self {
+        self.lower.max_edge_len = Some(max_edge_len);
+        self
+    }
+
+    /// Replace the number of triangles beyond which the request is refused.
+    pub const fn with_max_triangles(mut self, max_triangles: usize) -> Self {
+        self.lower.max_triangles = max_triangles;
+        self
+    }
+
+    /// Largest distance from the exact geometry.
+    pub const fn chord_tol(&self) -> f64 {
+        self.lower.chord_tol
+    }
+
+    /// Largest normal or tangent angle, if bounded.
+    pub const fn angle_tol(&self) -> Option<f64> {
+        self.lower.angle_tol
+    }
+
+    /// Largest mesh edge length, if bounded.
+    pub const fn max_edge_len(&self) -> Option<f64> {
+        self.lower.max_edge_len
+    }
+
+    /// Triangle budget.
+    pub const fn max_triangles(&self) -> usize {
+        self.lower.max_triangles
+    }
+}
+
+/// Typed request for a display or export mesh of one solid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshBodyRequest {
+    body: BodyId,
+    options: MeshOptions,
+    settings: OperationSettings,
+}
+
+impl MeshBodyRequest {
+    /// Mesh `body` within the limits of `options`.
+    pub fn new(body: BodyId, options: MeshOptions) -> Self {
+        Self {
+            body,
+            options,
+            settings: OperationSettings::default(),
+        }
+    }
+
+    /// Replace contextual operation settings.
+    pub fn with_settings(mut self, settings: OperationSettings) -> Self {
+        self.settings = settings;
+        self
+    }
+
+    /// Body being meshed.
+    pub fn body(&self) -> BodyId {
+        self.body.clone()
+    }
+
+    /// Requested limits.
+    pub const fn options(&self) -> MeshOptions {
+        self.options
+    }
+
+    /// Contextual operation settings.
+    pub const fn settings(&self) -> &OperationSettings {
+        &self.settings
+    }
+}
+
+/// Mesh of a solid by [`Part::mesh_body`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MeshedBody {
+    mesh: BodyMesh,
+    seam_edges: Vec<EdgeId>,
+}
+
+impl MeshedBody {
+    /// The mesh: closed, outward oriented, with a triangle range for every
+    /// face and a polyline for every edge that is not a seam.
+    pub const fn mesh(&self) -> &BodyMesh {
+        &self.mesh
+    }
+
+    /// Edges without a polyline, because they are parametric seams inside
+    /// one face rather than borders between faces.
+    pub fn seam_edges(&self) -> &[EdgeId] {
+        &self.seam_edges
+    }
+
+    /// Take the mesh.
+    pub fn into_mesh(self) -> BodyMesh {
+        self.mesh
+    }
+}
+
+/// Why a body was not meshed.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum MeshRefusal {
+    /// The body is not a solid of the neutral form's carrier classes.
+    OutsideDomain,
+    /// An option is not positive and finite, the angle exceeds a half turn,
+    /// or the triangle budget is zero or beyond 32-bit indexing.
+    InvalidOptions,
+    /// More triangles are needed than the budget allows.
+    TriangleBudget {
+        /// The budget.
+        limit: usize,
+    },
+    /// The polylines bounding a face cross even when finely divided, or do
+    /// not bound a region.
+    FaceBoundary {
+        /// The face.
+        face: FaceId,
+    },
+    /// A sphere face leaves too little of the sphere to project it from.
+    FaceNotProjectable {
+        /// The face.
+        face: FaceId,
+    },
+    /// No division of a face meets the limits, as when its boundary lies
+    /// farther from its surface than the chord tolerance.
+    FaceUnresolved {
+        /// The face.
+        face: FaceId,
+    },
+    /// No division of an edge meets the limits, as when its vertex lies
+    /// farther from its curve than the chord tolerance.
+    EdgeUnresolved {
+        /// The edge.
+        edge: EdgeId,
+    },
+}
+
+/// Complete value outcome of [`Part::mesh_body`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum BodyMeshOutcome {
+    /// The body was meshed.
+    Meshed(MeshedBody),
+    /// Nothing was produced; the reason is explicit.
+    Refused(MeshRefusal),
+}
+
+impl BodyMeshOutcome {
+    /// The mesh, absent after a refusal.
+    pub const fn meshed(&self) -> Option<&MeshedBody> {
+        match self {
+            Self::Meshed(meshed) => Some(meshed),
+            Self::Refused(_) => None,
+        }
+    }
+
+    /// Refusal, absent after success.
+    pub const fn refusal(&self) -> Option<&MeshRefusal> {
+        match self {
+            Self::Meshed(_) => None,
+            Self::Refused(refusal) => Some(refusal),
+        }
+    }
+}
+
+impl Part<'_> {
+    /// Mesh one solid for display or export with a certified chord
+    /// tolerance and close to the fewest triangles it admits.
+    ///
+    /// Unlike [`Part::tessellate_body`], which also takes sheets and other
+    /// carriers, this reads the body into the neutral form, so it covers
+    /// solids bounded by planes, cylinders, cones, spheres and tori along
+    /// lines, circles and ellipses; everything else is refused. The
+    /// guarantees are those of [`kmodel::tess`].
+    pub fn mesh_body(&self, request: MeshBodyRequest) -> Result<OperationOutcome<BodyMeshOutcome>> {
+        let MeshBodyRequest {
+            body,
+            options,
+            settings,
+        } = request;
+        let view = self.body(body.clone())?;
+        let context = settings.context(self.policy)?;
+        let scope = OperationScope::new(&context);
+        let result = (|| -> Result<BodyMeshOutcome> {
+            let Ok(brep) = kmodel::extract::extract_solid(&self.state.store, body.raw()) else {
+                return Ok(BodyMeshOutcome::Refused(MeshRefusal::OutsideDomain));
+            };
+            let mesh = match kmodel::tess::Mesh::of(&brep, &options.lower) {
+                Ok(mesh) => mesh,
+                Err(error) => {
+                    return Ok(BodyMeshOutcome::Refused(mesh_refusal(
+                        &self.id, &brep, error,
+                    )));
+                }
+            };
+            let mesh = adapt_neutral_mesh(&self.id, body, &brep, mesh);
+            let drawn: HashSet<EdgeId> = mesh.edge_polylines.iter().map(|l| l.edge()).collect();
+            let seam_edges = view.edges()?.filter(|edge| !drawn.contains(edge)).collect();
+            Ok(BodyMeshOutcome::Meshed(MeshedBody { mesh, seam_edges }))
+        })();
+        Ok(scope.finish_typed(result))
+    }
+}
+
+/// The facade refusal of a neutral one, located by lineage.
+fn mesh_refusal(part: &PartId, brep: &Brep, error: TessError) -> MeshRefusal {
+    let face = |ix: FaceIx| {
+        let raw = brep.faces.get(ix.0)?.sources.first()?;
+        Some(FaceId::new(part.clone(), *raw))
+    };
+    let located = match error {
+        TessError::InvalidOption(_) => Some(MeshRefusal::InvalidOptions),
+        TessError::TriangleBudget { limit } => Some(MeshRefusal::TriangleBudget { limit }),
+        TessError::FaceBoundary { face: ix } => {
+            face(ix).map(|face| MeshRefusal::FaceBoundary { face })
+        }
+        TessError::NoProjection { face: ix } => {
+            face(ix).map(|face| MeshRefusal::FaceNotProjectable { face })
+        }
+        TessError::FaceUnresolved { face: ix } => {
+            face(ix).map(|face| MeshRefusal::FaceUnresolved { face })
+        }
+        TessError::EdgeUnresolved { edge } => brep
+            .edges
+            .get(edge.0)
+            .and_then(|edge| edge.sources.first())
+            .map(|raw| MeshRefusal::EdgeUnresolved {
+                edge: EdgeId::new(part.clone(), *raw),
+            }),
+        _ => None,
+    };
+    located.unwrap_or(MeshRefusal::OutsideDomain)
+}
+
+/// Attribute a neutral mesh to the store entities its form was read from.
+/// Extraction gives every face and edge exactly one source, and splits a
+/// closed edge into consecutive pieces when its vertex is shared.
+fn adapt_neutral_mesh(
+    part: &PartId,
+    body: BodyId,
+    brep: &Brep,
+    mesh: kmodel::tess::Mesh,
+) -> BodyMesh {
+    let ranges = brep.faces.iter().zip(mesh.face_triangles);
+    let mut edge_polylines: Vec<EdgePolyline> = Vec::with_capacity(brep.edges.len());
+    // Lookup only: the order of the output is that of the form.
+    let mut place: HashMap<EdgeId, usize> = HashMap::new();
+    for (edge, line) in brep.edges.iter().zip(mesh.edge_polylines) {
+        let Some(raw) = edge.sources.first() else {
+            continue;
+        };
+        let edge = EdgeId::new(part.clone(), *raw);
+        if let Some(&index) = place.get(&edge) {
+            let whole = &mut edge_polylines[index].vertex_indices;
+            debug_assert_eq!(whole.last(), line.first());
+            whole.extend(line.into_iter().skip(1));
+        } else {
+            place.insert(edge.clone(), edge_polylines.len());
+            edge_polylines.push(EdgePolyline {
+                edge,
+                vertex_indices: line,
+            });
+        }
+    }
+    BodyMesh {
+        body,
+        positions: mesh.positions,
+        triangles: mesh.triangles,
+        face_triangle_ranges: ranges
+            .filter_map(|(face, range)| {
+                let face = FaceId::new(part.clone(), *face.sources.first()?);
+                Some(FaceTriangleRange { face, range })
+            })
+            .collect(),
+        edge_polylines,
     }
 }
 
@@ -546,5 +855,303 @@ mod tests {
         assert_eq!(error.class(), ErrorClass::InvalidInput);
         assert_eq!(error.code(), kcore::error::code::INVALID_TOLERANCE);
         assert!(matches!(error, KernelError::BodyTessellation { .. }));
+    }
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use std::collections::{HashMap, HashSet};
+
+    use kcore::math::atan2;
+
+    use super::*;
+    use crate::{
+        BlockRequest, BooleanBodiesRequest, BooleanOperation, BooleanOutcome, BooleanResult,
+        BooleanStrategy, ConeRequest, CylinderRequest, ExtrudeRegionRequest, Frame, Kernel,
+        KernelError, PartEdit, PlanarRegion, Point2, RevolveExtent, RevolveRegionRequest,
+        SphereRequest, TorusRequest, Vec3,
+    };
+
+    const PI: f64 = core::f64::consts::PI;
+
+    fn frames() -> [Frame; 2] {
+        let tilted = Frame::new(
+            Vec3::new(0.3, -0.2, 0.1),
+            Vec3::new(0.36, 0.48, 0.8),
+            Vec3::new(0.8, -0.6, 0.0),
+        );
+        [Frame::world(), tilted.unwrap()]
+    }
+
+    fn polygon(points: &[(f64, f64)]) -> PlanarRegion {
+        let points: Vec<Point2> = points.iter().map(|p| Point2::new(p.0, p.1)).collect();
+        PlanarRegion::polygon(&points)
+    }
+
+    fn solid(outcome: OperationOutcome<crate::SolidOutcome>) -> BodyId {
+        outcome.into_result().unwrap().body().unwrap()
+    }
+
+    /// Turn a polygon of `(radius, height)` about the frame's `z` axis.
+    fn turn(edit: &mut PartEdit<'_>, f: &Frame, points: &[(f64, f64)]) -> BodyId {
+        let upright = Frame::new(f.origin(), -f.y(), f.x()).unwrap();
+        let axis = [Point2::new(0.0, 0.0), Point2::new(0.0, 1.0)];
+        let request =
+            RevolveRegionRequest::new(upright, polygon(points), axis, RevolveExtent::Full);
+        solid(edit.revolve_region(request).unwrap())
+    }
+
+    fn cut(edit: &mut PartEdit<'_>, target: BodyId, tool: BodyId) -> BodyId {
+        let request = BooleanBodiesRequest::new(BooleanOperation::Subtract, target, tool)
+            .with_strategy(BooleanStrategy::General);
+        let outcome = edit.boolean_bodies(request).unwrap().into_result().unwrap();
+        let BooleanOutcome::Success(BooleanResult::Created(created)) = outcome else {
+            panic!("cut: {outcome:?}");
+        };
+        created.bodies()[0].clone()
+    }
+
+    /// Drill along local `z` from `base`.
+    fn drill(edit: &mut PartEdit<'_>, target: BodyId, base: Frame, r: f64, h: f64) -> BodyId {
+        let tool = edit.create_cylinder(CylinderRequest::new(base, r, h));
+        let tool = tool.unwrap().into_result().unwrap().body();
+        cut(edit, target, tool)
+    }
+
+    fn disc(d: f64) -> f64 {
+        0.25 * PI * d * d
+    }
+
+    fn flange(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let mut body = turn(
+            edit,
+            f,
+            &[
+                (0.015, 0.0),
+                (0.06, 0.0),
+                (0.06, 0.012),
+                (0.03, 0.012),
+                (0.03, 0.04),
+                (0.015, 0.04),
+            ],
+        );
+        for k in 0..6 {
+            let (s, c) = kcore::math::sincos(f64::from(k) * PI / 3.0);
+            let base = f.with_origin(f.point_at(0.045 * c, 0.045 * s, -0.01));
+            body = drill(edit, body, base, 0.0045, 0.04);
+        }
+        let volume = (disc(0.12) - disc(0.03)) * 0.012 + (disc(0.06) - disc(0.03)) * 0.028
+            - 6.0 * disc(0.009) * 0.012;
+        (body, volume)
+    }
+
+    fn bracket(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let (a, b, t, w) = (0.08, 0.06, 0.006, 0.05);
+        let region = polygon(&[(0.0, 0.0), (a, 0.0), (a, t), (t, t), (t, b), (0.0, b)]);
+        let mut body = solid(
+            edit.extrude_region(ExtrudeRegionRequest::new(*f, region, w))
+                .unwrap(),
+        );
+        for k in 1..=2 {
+            let z = f64::from(k) * w / 3.0;
+            let base = Frame::new(f.point_at(0.5 * (a + t), -0.01, z), f.y(), f.x()).unwrap();
+            body = drill(edit, body, base, 0.0035, 0.03);
+            let base = Frame::new(f.point_at(-0.01, 0.5 * (b + t), z), f.x(), f.y()).unwrap();
+            body = drill(edit, body, base, 0.0035, 0.03);
+        }
+        (body, (a * t + (b - t) * t) * w - 4.0 * disc(0.007) * t)
+    }
+
+    fn shaft(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let turned = turn(
+            edit,
+            f,
+            &[
+                (0.004, 0.0),
+                (0.01, 0.0),
+                (0.01, 0.03),
+                (0.016, 0.03),
+                (0.016, 0.0485),
+                (0.014, 0.0485),
+                (0.014, 0.0515),
+                (0.016, 0.0515),
+                (0.016, 0.07),
+                (0.012, 0.07),
+                (0.012, 0.095),
+                (0.004, 0.095),
+            ],
+        );
+        let beside = f.with_origin(f.point_at(0.0, 0.0, 0.03));
+        let region = polygon(&[
+            (0.012, -0.032),
+            (0.032, -0.032),
+            (0.032, 0.032),
+            (0.012, 0.032),
+        ]);
+        let tool = ExtrudeRegionRequest::new(beside, region, 0.015);
+        let tool = solid(edit.extrude_region(tool).unwrap());
+        let body = cut(edit, turned, tool);
+        let bar = (disc(0.02) - disc(0.008)) * 0.03
+            + (disc(0.032) - disc(0.008)) * 0.04
+            + (disc(0.024) - disc(0.008)) * 0.025
+            - (disc(0.032) - disc(0.028)) * 0.003;
+        let (r, h) = (0.016_f64, 0.004);
+        let chord = (2.0 * r * h - h * h).sqrt();
+        let segment = r * r * atan2(chord, r - h) - (r - h) * chord;
+        (body, bar - segment * 0.015)
+    }
+
+    fn cylinder(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let made = edit.create_cylinder(CylinderRequest::new(*f, 0.03, 0.08));
+        let body = made.unwrap().into_result().unwrap().body();
+        (body, disc(0.06) * 0.08)
+    }
+
+    fn frustum(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let made = edit.create_cone(ConeRequest::new(*f, 0.03, 0.01, 0.06));
+        let body = made.unwrap().into_result().unwrap().body();
+        (body, PI * 0.06 / 3.0 * (9e-4 + 3e-4 + 1e-4))
+    }
+
+    fn ball(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let made = edit.create_sphere(SphereRequest::new(*f, 0.02));
+        let body = made.unwrap().into_result().unwrap().body();
+        (body, 4.0 / 3.0 * PI * 8e-6)
+    }
+
+    fn ring(edit: &mut PartEdit<'_>, f: &Frame) -> (BodyId, f64) {
+        let made = edit.create_torus(TorusRequest::new(*f, 0.04, 0.01));
+        let body = made.unwrap().into_result().unwrap().body();
+        (body, 2.0 * PI * PI * 0.04 * 1e-4)
+    }
+
+    /// Closed, consistently oriented, and attributed in full.
+    fn assert_attributed(part: &Part<'_>, body: &BodyId, meshed: &MeshedBody) {
+        let mesh = meshed.mesh();
+        assert_eq!(&mesh.body(), body);
+        let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in mesh.triangles() {
+            for side in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *uses.entry(side).or_default() += 1;
+            }
+        }
+        for (&(a, b), &count) in &uses {
+            assert!(count == 1 && uses.contains_key(&(b, a)));
+        }
+
+        let view = part.body(body.clone()).unwrap();
+        let faces: Vec<FaceId> = view.faces().unwrap().collect();
+        let ranges = mesh.face_triangle_ranges();
+        assert_eq!(ranges.iter().map(|r| r.face()).collect::<Vec<_>>(), faces);
+        let mut end = 0;
+        for range in ranges.iter().map(FaceTriangleRange::range) {
+            assert!(range.start == end && range.end > end);
+            end = range.end;
+        }
+        assert_eq!(end, mesh.triangles().len());
+
+        // Every edge has a polyline of mesh edges or is a seam.
+        let edges: HashSet<EdgeId> = view.edges().unwrap().collect();
+        let mut seen: HashSet<EdgeId> = meshed.seam_edges().iter().cloned().collect();
+        for line in mesh.edge_polylines() {
+            assert!(seen.insert(line.edge()));
+            assert!(line.vertex_indices().len() >= 2);
+            for pair in line.vertex_indices().windows(2) {
+                assert!(uses.contains_key(&(pair[0], pair[1])));
+            }
+        }
+        assert_eq!(seen, edges);
+    }
+
+    #[test]
+    fn parts_and_primitives_mesh_from_coarse_to_fine() {
+        type Builder = fn(&mut PartEdit<'_>, &Frame) -> (BodyId, f64);
+        // Largest extent and builder.
+        let cases: [(&str, f64, Builder); 7] = [
+            ("flange", 0.12, flange),
+            ("bracket", 0.08, bracket),
+            ("shaft", 0.095, shaft),
+            ("cylinder", 0.08, cylinder),
+            ("frustum", 0.06, frustum),
+            ("ball", 0.04, ball),
+            ("torus", 0.1, ring),
+        ];
+        for (name, size, build) in cases {
+            for frame in frames() {
+                let mut session = Kernel::new().create_session();
+                let part_id = session.create_part();
+                let (body, volume) =
+                    build(&mut session.edit_part(part_id.clone()).unwrap(), &frame);
+                let part = session.part(part_id).unwrap();
+                let mut last = f64::INFINITY;
+                for relative in [1e-3, 1e-4, 1e-5, 1e-6] {
+                    // Doubly curved solids need millions of triangles at the
+                    // finest tolerance: left to optimized builds.
+                    let round = matches!(name, "ball" | "torus");
+                    if cfg!(debug_assertions) && round && relative < 5e-6 {
+                        continue;
+                    }
+                    let chord = relative * size;
+                    let request = MeshBodyRequest::new(body.clone(), MeshOptions::new(chord));
+                    let outcome = part.mesh_body(request).unwrap().into_result().unwrap();
+                    let meshed = outcome
+                        .meshed()
+                        .unwrap_or_else(|| panic!("{name} {chord}: {:?}", outcome.refusal()));
+                    assert_attributed(&part, &body, meshed);
+                    let error = (meshed.mesh().enclosed_volume() - volume).abs() / volume;
+                    assert!(error < last && error < 60.0 * relative, "{name}: {error}");
+                    last = error;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_mesh_has_twelve_triangles_and_refusals_are_typed() {
+        let mut session = Kernel::new().create_session();
+        let part_id = session.create_part();
+        let other = session.create_part();
+        let mut edit = session.edit_part(part_id.clone()).unwrap();
+        let block = edit
+            .create_block(BlockRequest::new(frames()[1], [1.0, 2.0, 3.0]))
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .body();
+        let (torus, _) = ring(&mut edit, &Frame::world());
+        let part = session.part(part_id).unwrap();
+        let run = |body: &BodyId, options: MeshOptions| {
+            part.mesh_body(MeshBodyRequest::new(body.clone(), options))
+                .unwrap()
+                .into_result()
+                .unwrap()
+        };
+
+        let outcome = run(&block, MeshOptions::new(1e-9));
+        let meshed = outcome.meshed().unwrap();
+        assert_eq!(meshed.mesh().triangles().len(), 12);
+        assert!(meshed.seam_edges().is_empty());
+        assert_eq!(meshed.mesh().edge_polylines().len(), 12);
+        assert_eq!(outcome, run(&block, MeshOptions::new(1e-9)));
+
+        let refusal = |options| run(&torus, options).refusal().cloned().unwrap();
+        for bad in [0.0, -1.0, f64::NAN] {
+            assert_eq!(refusal(MeshOptions::new(bad)), MeshRefusal::InvalidOptions);
+            let good = MeshOptions::new(1e-3);
+            for options in [good.with_angle_tol(bad), good.with_max_edge_len(bad)] {
+                assert_eq!(refusal(options), MeshRefusal::InvalidOptions);
+            }
+        }
+        assert_eq!(
+            refusal(MeshOptions::new(1e-5).with_max_triangles(50)),
+            MeshRefusal::TriangleBudget { limit: 50 }
+        );
+        assert!(matches!(
+            session
+                .part(other)
+                .unwrap()
+                .mesh_body(MeshBodyRequest::new(block, MeshOptions::new(0.1))),
+            Err(KernelError::WrongPart { .. })
+        ));
     }
 }

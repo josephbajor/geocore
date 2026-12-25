@@ -24,4 +24,5 @@ pub mod offset;
 pub mod query;
 pub mod resurface;
 pub mod ssi;
+pub mod tess;
 pub mod transform;

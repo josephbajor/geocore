@@ -402,7 +402,10 @@ pub use step::{
 pub use sweep::{
     SweepOutcome, SweepPathFaultKind, SweepPathSegment, SweepRefusal, SweepRegionRequest,
 };
-pub use tessellation::{BodyMesh, EdgePolyline, FaceTriangleRange, TessellateBodyRequest};
+pub use tessellation::{
+    BodyMesh, BodyMeshOutcome, EdgePolyline, FaceTriangleRange, MeshBodyRequest, MeshOptions,
+    MeshRefusal, MeshedBody, TessellateBodyRequest,
+};
 pub use transform::{
     CircularPatternRequest, LinearPatternRequest, MAX_PATTERN_INSTANCES, MirrorBodyRequest,
     PatternFault, ScaleBodyRequest, Transform, TransformBodyRequest, TransformCreated,

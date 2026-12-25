@@ -278,6 +278,13 @@ Pin: `crates/kernel/src/localop.rs` owner tests and `crates/kmodel/src/resurface
 - [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::LocalOpRefusal::NotParallelToPull --> `variant::LocalOpRefusal::NotParallelToPull` @ `crates/kernel/src/localop.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::LocalOpRefusal::NotRigid --> `variant::LocalOpRefusal::NotRigid` @ `crates/kernel/src/localop.rs`; [open] <!-- frontier-key: variant::LocalOpRefusal::OutsideDomain --> `variant::LocalOpRefusal::OutsideDomain` @ `crates/kernel/src/localop.rs`
 - [open] <!-- frontier-key: variant::LocalOpRefusal::TangencyGained --> `variant::LocalOpRefusal::TangencyGained` @ `crates/kernel/src/localop.rs`; [open] <!-- frontier-key: variant::LocalOpRefusal::TangencyLost --> `variant::LocalOpRefusal::TangencyLost` @ `crates/kernel/src/localop.rs`; [open] <!-- frontier-key: variant::LocalOpRefusal::VertexUnresolved --> `variant::LocalOpRefusal::VertexUnresolved` @ `crates/kernel/src/localop.rs`
 
+### MESH
+
+Pin: `crates/kernel/src/tessellation.rs` and `crates/kmodel/src/tess/tests*.rs` owner tests. Missing: carriers beyond the neutral form, sheets, sphere faces covering all but a point, boundaries closer together than chart rounding. Dependencies: `crates/kmodel` extraction breadth.
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::MeshRefusal::EdgeUnresolved --> `variant::MeshRefusal::EdgeUnresolved` @ `crates/kernel/src/tessellation.rs`; [open] <!-- frontier-key: variant::MeshRefusal::FaceBoundary --> `variant::MeshRefusal::FaceBoundary` @ `crates/kernel/src/tessellation.rs`; [open] <!-- frontier-key: variant::MeshRefusal::FaceNotProjectable --> `variant::MeshRefusal::FaceNotProjectable` @ `crates/kernel/src/tessellation.rs`
+- [open] <!-- frontier-key: variant::MeshRefusal::FaceUnresolved --> `variant::MeshRefusal::FaceUnresolved` @ `crates/kernel/src/tessellation.rs`; [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::MeshRefusal::InvalidOptions --> `variant::MeshRefusal::InvalidOptions` @ `crates/kernel/src/tessellation.rs`; [open] <!-- frontier-key: variant::MeshRefusal::OutsideDomain --> `variant::MeshRefusal::OutsideDomain` @ `crates/kernel/src/tessellation.rs`
+- [blocked:docs/status/input-policy-refusals-blocker.md] <!-- frontier-key: variant::MeshRefusal::TriangleBudget --> `variant::MeshRefusal::TriangleBudget` @ `crates/kernel/src/tessellation.rs`
+
 ## Audited exclusions
 
 These are generic status/cause/error wrappers whose concrete producers are entries above, or ledger rows outside the implemented-path campaign. They are inventoried so a concrete boundary cannot hide behind them.
