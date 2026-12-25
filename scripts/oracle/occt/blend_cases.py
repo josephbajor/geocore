@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Generate the edge-blend differential case file shared by geocore and OpenCascade.
+
+The format is the CSG stack program of `csg_cases.py` (blocks, cylinders,
+cones, Booleans) plus a polygon prism and blend stages; see
+`crates/kmodel/tests/fixtures/blend/README.md`:
+
+    case <name>
+    class <family>
+    block | cylinder | cone ...           (as in csg_cases.py)
+    prism ox oy oz zx zy zz xx xy xz height x1 y1 ... xn yn
+    unite | subtract | intersect
+    chamfer <distance> | fillet <radius>  (opens a blend stage)
+    line ax ay az bx by bz                (straight edges on segment a-b)
+    circle cx cy cz nx ny nz r            (every edge on this circle)
+    arc cx cy cz nx ny nz r mx my mz      (the edge on the circle through m)
+    end
+
+All selector coordinates are world coordinates. The program is generated in a
+local frame and placed either in the world frame or in a tilted general
+position frame. Output is deterministic (fixed seeds, `repr` floats).
+
+Usage: blend_cases.py OUTPUT
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from csg_cases import Lcg, fmt  # noqa: E402
+
+
+def _cross(a, b):
+    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+
+
+def _unit(v):
+    n = math.sqrt(sum(c * c for c in v))
+    return tuple(c / n for c in v)
+
+
+class Fr:
+    """A placement: origin and orthonormal axes (z, x hint as in the grammar)."""
+
+    def __init__(self, origin, z, x):
+        self.o = tuple(float(c) for c in origin)
+        self.z = _unit(z)
+        d = sum(a * b for a, b in zip(x, self.z))
+        self.x = _unit(tuple(a - d * b for a, b in zip(x, self.z)))
+        self.y = _cross(self.z, self.x)
+
+    def p(self, local):
+        return tuple(self.o[i] + local[0] * self.x[i] + local[1] * self.y[i] + local[2] * self.z[i] for i in range(3))
+
+    def v(self, local):
+        return tuple(local[0] * self.x[i] + local[1] * self.y[i] + local[2] * self.z[i] for i in range(3))
+
+
+WORLD = Fr((0, 0, 0), (0, 0, 1), (1, 0, 0))
+TILTED = Fr((0.3, -1.2, 2.5), (0.36, 0.48, 0.8), (0.8, -0.6, 0.0))
+FRAMES = [("", WORLD), ("_tilted", TILTED)]
+
+Z, X, Y = (0, 0, 1), (1, 0, 0), (0, 1, 0)
+
+
+def nums(*values) -> str:
+    return " ".join(fmt(v) for v in values)
+
+
+# Primitives, given in the local frame `fr`.
+def block(fr, centre, extents, z=Z, x=X):
+    return "block " + nums(*fr.p(centre), *fr.v(z), *fr.v(x), *extents)
+
+
+def cylinder(fr, base, radius, height, z=Z, x=X):
+    return "cylinder " + nums(*fr.p(base), *fr.v(z), *fr.v(x), radius, height)
+
+
+def cone(fr, base, base_radius, top_radius, height):
+    return "cone " + nums(*fr.p(base), *fr.v(Z), *fr.v(X), base_radius, top_radius, height)
+
+
+def prism(fr, points, height, base=(0, 0, 0)):
+    flat = [c for p in points for c in p]
+    return "prism " + nums(*fr.p(base), *fr.v(Z), *fr.v(X), height, *flat)
+
+
+# Selectors, given in the local frame `fr`.
+def line(fr, a, b):
+    return "line " + nums(*fr.p(a), *fr.p(b))
+
+
+def circle(fr, centre, radius, axis=Z):
+    return "circle " + nums(*fr.p(centre), *fr.v(axis), radius)
+
+
+def arc(fr, centre, radius, mid, axis=Z):
+    return "arc " + nums(*fr.p(centre), *fr.v(axis), radius, *fr.p(mid))
+
+
+def stage(kind, size, selectors):
+    return [f"{kind} {fmt(size)}", *selectors]
+
+
+def r6(value: float) -> float:
+    """Round sizes so the case file stays readable."""
+    return float(f"{value:.6g}")
+
+
+KINDS = ["chamfer", "fillet"]
+
+
+class Cases:
+    def __init__(self):
+        self.entries: list[list[str]] = []
+
+    def add(self, name, family, program, *stages):
+        lines = [f"case {name}", f"class {family}", *program]
+        for s in stages:
+            lines += s
+        lines.append("end")
+        self.entries.append(lines)
+
+
+# Blocks ------------------------------------------------------------------
+
+def block_edges(ext):
+    """The twelve edges of a centred block: (axis, signs of the other two, a, b)."""
+    h = [e / 2 for e in ext]
+    out = []
+    for axis in range(3):
+        others = [i for i in range(3) if i != axis]
+        for s1 in (-1, 1):
+            for s2 in (-1, 1):
+                a, b = [0.0] * 3, [0.0] * 3
+                a[axis], b[axis] = -h[axis], h[axis]
+                for o, s in zip(others, (s1, s2)):
+                    a[o] = b[o] = s * h[o]
+                out.append((axis, {others[0]: s1, others[1]: s2}, tuple(a), tuple(b)))
+    return out
+
+
+def edge_width(ext, edge):
+    axis, signs, _, _ = edge
+    return min(ext[o] for o in signs)
+
+
+def edges_at_corner(ext, corner):
+    """Edges of a block meeting at the corner with signs `corner`."""
+    return [e for e in block_edges(ext) if all(corner[o] == s for o, s in e[1].items())]
+
+
+def block_families(c: Cases):
+    rng = Lcg(0xB1E0D001)
+    fractions = [0.04, 0.2, 0.45, 0.7, 0.95]
+    for index in range(40):
+        tag, fr = FRAMES[index % 2]
+        ext = tuple(r6(1.5 + 3.5 * rng.unit()) for _ in range(3))
+        edge = rng.pick(block_edges(ext))
+        kind = KINDS[(index // 2) % 2]
+        size = r6(fractions[index % 5] * edge_width(ext, edge))
+        c.add(f"block_one_{index:02d}{tag}", "block_one", [block(fr, (0, 0, 0), ext)],
+              stage(kind, size, [line(fr, edge[2], edge[3])]))
+    # Too large for a neighbouring face: OpenCascade's verdict is recorded.
+    for index, factor in enumerate([1.05, 1.5]):
+        for kind in KINDS:
+            ext = (4.0, 3.0, 2.0)
+            edge = block_edges(ext)[3]
+            c.add(f"block_too_large_{index}_{kind}", "block_too_large", [block(WORLD, (0, 0, 0), ext)],
+                  stage(kind, r6(factor * edge_width(ext, edge)), [line(WORLD, edge[2], edge[3])]))
+
+    # Several disjoint edges: no two share a vertex.
+    rng = Lcg(0xB1E0D002)
+    for index in range(20):
+        tag, fr = FRAMES[index % 2]
+        ext = tuple(r6(2.0 + 3.0 * rng.unit()) for _ in range(3))
+        edges = block_edges(ext)
+        chosen = []
+        order = list(range(12))
+        for k in range(11, 0, -1):
+            j = rng.below(k + 1)
+            order[k], order[j] = order[j], order[k]
+        want = 2 + rng.below(3)
+        for i in order:
+            e = edges[i]
+            if all(not ({e[2], e[3]} & {f[2], f[3]}) for f in chosen):
+                chosen.append(e)
+            if len(chosen) == want:
+                break
+        # Two chosen edges may bound the same face from opposite sides.
+        size = r6((0.05 + 0.4 * rng.unit()) * min(ext) * 0.98)
+        kind = KINDS[(index // 2) % 2]
+        c.add(f"block_disjoint_{index:02d}{tag}", "block_disjoint", [block(fr, (0, 0, 0), ext)],
+              stage(kind, size, [line(fr, e[2], e[3]) for e in chosen]))
+
+    # Edges meeting at a vertex: two of the three, then all three.
+    rng = Lcg(0xB1E0D003)
+    for count in (2, 3):
+        for index in range(12):
+            tag, fr = FRAMES[index % 2]
+            ext = tuple(r6(2.0 + 3.0 * rng.unit()) for _ in range(3))
+            corner = {0: rng.pick([-1, 1]), 1: rng.pick([-1, 1]), 2: rng.pick([-1, 1])}
+            edges = edges_at_corner(ext, corner)
+            skip = rng.below(3)
+            if count == 2:
+                edges = [e for i, e in enumerate(edges) if i != skip]
+            size = r6((0.05 + 0.4 * rng.unit()) * min(ext))
+            kind = KINDS[(index // 2) % 2]
+            c.add(f"block_vertex{count}_{index:02d}{tag}", f"block_vertex{count}", [block(fr, (0, 0, 0), ext)],
+                  stage(kind, size, [line(fr, e[2], e[3]) for e in edges]))
+
+    # Loops: the four top edges, the four upright edges, all twelve.
+    for index, (ext, frac) in enumerate([((4.0, 3.0, 2.0), 0.1), ((3.0, 3.0, 3.0), 0.3), ((5.0, 2.5, 1.5), 0.45)]):
+        for tag, fr in FRAMES:
+            for kind in KINDS:
+                top = [e for e in block_edges(ext) if e[1].get(2) == 1]
+                upright = [e for e in block_edges(ext) if e[0] == 2]
+                size = r6(frac * min(ext))
+                c.add(f"block_top_loop_{index}_{kind}{tag}", "block_top_loop", [block(fr, (0, 0, 0), ext)],
+                      stage(kind, size, [line(fr, e[2], e[3]) for e in top]))
+                c.add(f"block_uprights_{index}_{kind}{tag}", "block_disjoint", [block(fr, (0, 0, 0), ext)],
+                      stage(kind, size, [line(fr, e[2], e[3]) for e in upright]))
+                c.add(f"block_all_{index}_{kind}{tag}", "block_all", [block(fr, (0, 0, 0), ext)],
+                      stage(kind, size, [line(fr, e[2], e[3]) for e in block_edges(ext)]))
+
+
+# Prisms ------------------------------------------------------------------
+
+def interior_angles(points):
+    n = len(points)
+    out = []
+    for i in range(n):
+        p, q, r = points[i - 1], points[i], points[(i + 1) % n]
+        a = (p[0] - q[0], p[1] - q[1])
+        b = (r[0] - q[0], r[1] - q[1])
+        cross = b[0] * a[1] - b[1] * a[0]
+        angle = math.atan2(cross, a[0] * b[0] + a[1] * b[1])
+        if angle < 0:
+            angle += 2 * math.pi
+        out.append(angle)
+    return out
+
+
+def side(points, i):
+    n = len(points)
+    p, q = points[i], points[(i + 1) % n]
+    return math.hypot(q[0] - p[0], q[1] - p[1])
+
+
+def wedge(angle):
+    """Angle between the two faces measured through the blend's side."""
+    return angle if angle < math.pi else 2 * math.pi - angle
+
+
+def size_for(kind, reach, angle):
+    """Blend size whose tangent points lie `reach` from the edge."""
+    if kind == "chamfer":
+        return reach
+    return reach * math.tan(wedge(angle) / 2)
+
+
+def regular(n, radius, phase=0.0):
+    return [(radius * math.cos(phase + 2 * math.pi * k / n), radius * math.sin(phase + 2 * math.pi * k / n)) for k in range(n)]
+
+
+CONVEX_PROFILES = {
+    "triangle_right": [(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)],
+    "triangle_acute": [(0.0, 0.0), (4.0, 0.0), (1.5, 3.2)],
+    "triangle_obtuse": [(0.0, 0.0), (5.0, 0.0), (3.8, 1.6)],
+    "trapezoid": [(0.0, 0.0), (5.0, 0.0), (3.8, 2.4), (1.0, 2.4)],
+    "parallelogram": [(0.0, 0.0), (4.0, 0.0), (5.2, 2.5), (1.2, 2.5)],
+    "pentagon": [(round(x, 6), round(y, 6)) for x, y in regular(5, 2.2, 0.3)],
+    "hexagon": [(round(x, 6), round(y, 6)) for x, y in regular(6, 2.0, 0.1)],
+    "kite": [(0.0, -2.0), (1.6, 0.0), (0.0, 3.0), (-1.6, 0.0)],
+}
+
+CONCAVE_PROFILES = {
+    "l": [(0.0, 0.0), (4.0, 0.0), (4.0, 1.2), (1.2, 1.2), (1.2, 3.0), (0.0, 3.0)],
+    "t": [(0.0, 0.0), (1.2, 0.0), (1.2, 2.0), (3.0, 2.0), (3.0, 3.2), (-1.8, 3.2), (-1.8, 2.0), (0.0, 2.0)],
+    "chevron": [(0.0, 0.0), (2.0, 1.2), (4.0, 0.0), (4.0, 2.4), (2.0, 3.6), (0.0, 2.4)],
+    "notch": [(0.0, 0.0), (5.0, 0.0), (5.0, 3.0), (3.2, 3.0), (2.5, 1.6), (1.8, 3.0), (0.0, 3.0)],
+}
+
+
+def prism_families(c: Cases):
+    height = 2.0
+    rng = Lcg(0xB1E0D004)
+    # Upright edges of convex prisms: profile angles other than 90 degrees.
+    index = 0
+    for name, points in CONVEX_PROFILES.items():
+        angles = interior_angles(points)
+        for k in range(4):
+            tag, fr = FRAMES[k % 2]
+            i = rng.below(len(points))
+            kind = KINDS[k % 2] if k < 2 else KINDS[(k + 1) % 2]
+            limit = min(side(points, i - 1), side(points, i))
+            reach = (0.05 + 0.4 * rng.unit()) * limit
+            size = r6(size_for(kind, reach, angles[i]))
+            p = points[i]
+            c.add(f"prism_upright_{name}_{k}{tag}", "prism_upright", [prism(fr, points, height)],
+                  stage(kind, size, [line(fr, (p[0], p[1], 0.0), (p[0], p[1], height))]))
+            index += 1
+    # Top edges: the end faces (neighbouring sides) are oblique to the edge.
+    rng = Lcg(0xB1E0D005)
+    for name, points in CONVEX_PROFILES.items():
+        n = len(points)
+        for k in range(4):
+            tag, fr = FRAMES[k % 2]
+            i = rng.below(n)
+            kind = KINDS[k % 2] if k < 2 else KINDS[(k + 1) % 2]
+            p, q = points[i], points[(i + 1) % n]
+            limit = min(height, 0.4 * side(points, i), 0.4 * min(side(points, j) for j in range(n)))
+            size = r6((0.05 + 0.45 * rng.unit()) * limit)
+            top = k % 3 != 2
+            z = height if top else 0.0
+            c.add(f"prism_oblique_{name}_{k}{tag}", "prism_oblique", [prism(fr, points, height)],
+                  stage(kind, size, [line(fr, (p[0], p[1], z), (q[0], q[1], z))]))
+    # Concave edges, alone and with convex neighbours.
+    rng = Lcg(0xB1E0D006)
+    for name, points in CONCAVE_PROFILES.items():
+        angles = interior_angles(points)
+        reflex = [i for i, a in enumerate(angles) if a > math.pi]
+        for k in range(6):
+            tag, fr = FRAMES[k % 2]
+            kind = KINDS[(k // 2) % 2] if k < 4 else KINDS[k % 2]
+            i = reflex[k % len(reflex)]
+            limit = min(side(points, i - 1), side(points, i))
+            reach = (0.05 + 0.35 * rng.unit()) * limit
+            p = points[i]
+            selectors = [line(fr, (p[0], p[1], 0.0), (p[0], p[1], height))]
+            family = "prism_concave"
+            if k >= 4:
+                # Every reflex upright edge at once.
+                family = "prism_concave_many"
+                reach = min(reach, 0.3 * min(side(points, j) for j in range(len(points))))
+                selectors = [line(fr, (points[j][0], points[j][1], 0.0), (points[j][0], points[j][1], height)) for j in reflex]
+            size = r6(size_for(kind, reach, angles[i]))
+            c.add(f"prism_concave_{name}_{k}{tag}", family, [prism(fr, points, height)], stage(kind, size, selectors))
+        # Convex top edges of a non-convex prism (one of them ends on a
+        # concave upright edge).
+        for tag, fr in FRAMES:
+            for kind in KINDS:
+                i = reflex[0]
+                n = len(points)
+                p, q = points[i], points[(i + 1) % n]
+                size = r6(0.15 * min(side(points, j) for j in range(n)))
+                c.add(f"prism_top_at_concave_{name}_{kind}{tag}", "prism_top_at_concave", [prism(fr, points, height)],
+                      stage(kind, size, [line(fr, (p[0], p[1], height), (q[0], q[1], height))]))
+
+
+# Faces of revolution -----------------------------------------------------
+
+def rim_families(c: Cases):
+    rng = Lcg(0xB1E0D007)
+    fractions = [0.05, 0.25, 0.5, 0.85]
+    for k in range(16):
+        tag, fr = FRAMES[k % 2]
+        radius, height = r6(1.0 + 1.5 * rng.unit()), r6(1.0 + 2.0 * rng.unit())
+        kind = KINDS[(k // 2) % 2]
+        which = ["top", "bottom", "both"][k % 3]
+        size = r6(fractions[k % 4] * min(radius, height) * (0.5 if which == "both" else 1.0))
+        rims = {"top": [circle(fr, (0, 0, height), radius)], "bottom": [circle(fr, (0, 0, 0), radius)]}
+        sel = rims["top"] + rims["bottom"] if which == "both" else rims[which]
+        c.add(f"cylinder_rim_{which}_{k:02d}{tag}", "cylinder_rim", [cylinder(fr, (0, 0, 0), radius, height)], stage(kind, size, sel))
+
+    # Frusta, narrowing and widening.
+    rng = Lcg(0xB1E0D008)
+    for k in range(16):
+        tag, fr = FRAMES[k % 2]
+        base, top = r6(1.0 + 1.5 * rng.unit()), r6(0.6 + 1.5 * rng.unit())
+        height = r6(1.0 + 1.5 * rng.unit())
+        kind = KINDS[(k // 2) % 2]
+        which = ["top", "base"][k % 2 if k < 8 else (k // 8 + k) % 2]
+        slant = math.hypot(height, base - top)
+        rim_radius = top if which == "top" else base
+        # Wedge at the rim between the disc and the conical face, in the
+        # meridian plane (distance from the axis, height).
+        along_cone = (base - top, -height) if which == "top" else (top - base, height)
+        disc_angle = math.atan2(abs(along_cone[1]), -along_cone[0])
+        limit = min(rim_radius, slant) * fractions[k % 4]
+        size = r6(size_for(kind, limit, disc_angle))
+        z = height if which == "top" else 0.0
+        c.add(f"cone_rim_{which}_{k:02d}{tag}", "cone_rim", [cone(fr, (0, 0, 0), base, top, height)],
+              stage(kind, size, [circle(fr, (0, 0, z), rim_radius)]))
+
+    plate = (6.0, 5.0, 1.5)
+    # Drilled plates: rims of a through hole.
+    rng = Lcg(0xB1E0D009)
+    for k in range(12):
+        tag, fr = FRAMES[k % 2]
+        radius = r6(0.6 + 1.2 * rng.unit())
+        kind = KINDS[(k // 2) % 2]
+        which = ["top", "bottom", "both"][k % 3]
+        limit = min(plate[1] / 2 - radius, plate[2] * (0.45 if which == "both" else 0.9))
+        size = r6(fractions[k % 4] * limit)
+        top, bottom = circle(fr, (0, 0, plate[2] / 2), radius), circle(fr, (0, 0, -plate[2] / 2), radius)
+        sel = {"top": [top], "bottom": [bottom], "both": [top, bottom]}[which]
+        c.add(f"hole_rim_{which}_{k:02d}{tag}", "hole_rim",
+              [block(fr, (0, 0, 0), plate), cylinder(fr, (0, 0, -2.0), radius, 4.0), "subtract"], stage(kind, size, sel))
+
+    # Bosses on plates: the boss's top rim (convex) and its foot (concave).
+    rng = Lcg(0xB1E0D00A)
+    for k in range(12):
+        tag, fr = FRAMES[k % 2]
+        radius, boss = r6(0.6 + 1.2 * rng.unit()), r6(0.8 + 1.2 * rng.unit())
+        kind = KINDS[(k // 2) % 2]
+        which = ["top", "foot", "both"][k % 3]
+        limit = min(radius, boss * 0.45, plate[1] / 2 - radius)
+        size = r6(fractions[k % 4] * limit)
+        top = circle(fr, (0, 0, plate[2] / 2 + boss), radius)
+        foot = circle(fr, (0, 0, plate[2] / 2), radius)
+        sel = {"top": [top], "foot": [foot], "both": [top, foot]}[which]
+        c.add(f"boss_{which}_{k:02d}{tag}", "boss_rim",
+              [block(fr, (0, 0, 0), plate), cylinder(fr, (0, 0, plate[2] / 2 - 0.5), radius, boss + 0.5), "unite"],
+              stage(kind, size, sel))
+
+    # Stepped shafts: the step's outer rim, its foot, and the end rims.
+    rng = Lcg(0xB1E0D00B)
+    for k in range(16):
+        tag, fr = FRAMES[k % 2]
+        big, small = r6(1.6 + 0.8 * rng.unit()), r6(0.6 + 0.6 * rng.unit())
+        low, high = r6(1.0 + rng.unit()), r6(1.0 + rng.unit())
+        kind = KINDS[(k // 2) % 2]
+        which = ["step", "foot", "end", "all"][(k // 4) % 4]
+        limit = min(big - small, small, low, high) * (0.4 if which == "all" else 0.8)
+        size = r6(fractions[(k + 1) % 4] * limit)
+        sel = {
+            "step": [circle(fr, (0, 0, low), big)],
+            "foot": [circle(fr, (0, 0, low), small)],
+            "end": [circle(fr, (0, 0, low + high), small)],
+        }
+        sel["all"] = sel["step"] + sel["foot"] + sel["end"] + [circle(fr, (0, 0, 0), big)]
+        c.add(f"stepped_shaft_{which}_{k:02d}{tag}", "shaft_rim",
+              [cylinder(fr, (0, 0, 0), big, low), cylinder(fr, (0, 0, low - 0.5), small, high + 0.5), "unite"],
+              stage(kind, size, sel[which]))
+
+    # Tubes and counterbores.
+    for k, (kind, (tag, fr)) in enumerate((kind, frame) for kind in KINDS * 2 for frame in FRAMES):
+        outer, inner, height = 2.0, 1.1, 2.5
+        size = r6([0.2, 0.35][k // 4])
+        sel = [circle(fr, (0, 0, height), outer), circle(fr, (0, 0, height), inner)]
+        c.add(f"tube_rims_{k}{tag}", "tube_rim",
+              [cylinder(fr, (0, 0, 0), outer, height), cylinder(fr, (0, 0, -1.0), inner, height + 2.0), "subtract"],
+              stage(kind, size, sel))
+    for k, (kind, (tag, fr)) in enumerate((kind, frame) for kind in KINDS * 2 for frame in FRAMES):
+        base = [block(fr, (0, 0, 0), (6.0, 6.0, 2.0)), cylinder(fr, (0, 0, -2.0), 0.6, 4.0), "subtract",
+                cylinder(fr, (0, 0, 0.2), 1.4, 2.0), "subtract"]
+        sel = [circle(fr, (0, 0, 1.0), 1.4), circle(fr, (0, 0, 0.2), 1.4), circle(fr, (0, 0, 0.2), 0.6)]
+        chosen = sel if k < 4 else [sel[(k // 2) % 2], sel[2]]
+        c.add(f"counterbore_{k}{tag}", "counterbore_rim", base, stage(kind, r6([0.1, 0.25][k // 4]), chosen))
+
+
+def arc_families(c: Cases):
+    # Half and quarter cylinders: arcs ending on planes through the axis.
+    rng = Lcg(0xB1E0D00C)
+    for k in range(8):
+        tag, fr = FRAMES[k % 2]
+        radius, height = r6(1.2 + rng.unit()), r6(1.5 + rng.unit())
+        kind = KINDS[(k // 2) % 2]
+        size = r6((0.1 + 0.3 * rng.unit()) * min(radius, height))
+        if k < 4:
+            cut = block(fr, (0, radius, height / 2), (3 * radius, 2 * radius, 2 * height))
+            mid = (0.0, radius, height)
+        else:
+            cut = block(fr, (radius, radius, height / 2), (2 * radius, 2 * radius, 2 * height))
+            s = radius / math.sqrt(2)
+            mid = (s, s, height)
+        name = "half" if k < 4 else "quarter"
+        sel = [arc(fr, (0, 0, height), radius, mid)]
+        c.add(f"arc_{name}_cylinder_{k}{tag}", "arc", [cylinder(fr, (0, 0, 0), radius, height), cut, "intersect"],
+              stage(kind, size, sel))
+    # A flat on a shaft: the arc ends on a plane that misses the axis, the
+    # flat's edges run beside the cylinder.
+    for k, kind in enumerate(KINDS):
+        fr = WORLD
+        base = [cylinder(fr, (0, 0, 0), 2.0, 3.0), block(fr, (2.5, 0, 1.5), (2.0, 6.0, 6.0)), "subtract"]
+        mid = (-2.0, 0.0, 3.0)
+        c.add(f"shaft_flat_arc_{kind}", "arc_off_axis", base, stage(kind, 0.2, [arc(fr, (0, 0, 3.0), 2.0, mid)]))
+        y = math.sqrt(4.0 - 1.5 * 1.5)
+        c.add(f"shaft_flat_top_line_{kind}", "line_beside_cylinder", base,
+              stage(kind, 0.2, [line(fr, (1.5, -y, 3.0), (1.5, y, 3.0))]))
+        c.add(f"shaft_flat_upright_{kind}", "line_beside_cylinder", base,
+              stage(kind, 0.2, [line(fr, (1.5, y, 0.0), (1.5, y, 3.0))]))
+
+
+# Chains and staged blends ------------------------------------------------
+
+def rounded_top_loop(fr, ext, r):
+    hx, hy, hz = (e / 2 for e in ext)
+    sel = [
+        line(fr, (-hx + r, -hy, hz), (hx - r, -hy, hz)),
+        line(fr, (-hx + r, hy, hz), (hx - r, hy, hz)),
+        line(fr, (-hx, -hy + r, hz), (-hx, hy - r, hz)),
+        line(fr, (hx, -hy + r, hz), (hx, hy - r, hz)),
+    ]
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            centre = (sx * (hx - r), sy * (hy - r), hz)
+            s = r / math.sqrt(2)
+            sel.append(arc(fr, centre, r, (centre[0] + sx * s, centre[1] + sy * s, hz)))
+    return sel
+
+
+def chain_families(c: Cases):
+    ext = (4.0, 3.0, 2.0)
+    hx, hy, hz = (e / 2 for e in ext)
+    uprights = [e for e in block_edges(ext) if e[0] == 2]
+    for tag, fr in FRAMES:
+        for r1, r2 in [(0.6, 0.2), (0.8, 0.5), (0.4, 0.4)]:
+            for kind in KINDS:
+                c.add(f"rounded_top_loop_{kind}_{fmt(r1)}_{fmt(r2)}{tag}".replace(".", "p"), "chain_smooth",
+                      [block(fr, (0, 0, 0), ext)],
+                      stage("fillet", r1, [line(fr, e[2], e[3]) for e in uprights]),
+                      stage(kind, r2, rounded_top_loop(fr, ext, r1)))
+        # One straight edge of the smooth chain alone (OpenCascade blends
+        # the whole tangent chain).
+        for kind in KINDS:
+            c.add(f"rounded_one_edge_{kind}{tag}", "chain_partial", [block(fr, (0, 0, 0), ext)],
+                  stage("fillet", 0.6, [line(fr, e[2], e[3]) for e in uprights]),
+                  stage(kind, 0.2, rounded_top_loop(fr, ext, 0.6)[:1]))
+        # Chamfered uprights, then the octagonal top loop: a chain whose
+        # joints are corners of 135 degrees.
+        for d1, d2 in [(0.5, 0.2), (0.8, 0.3)]:
+            for kind in KINDS:
+                sel = []
+                w = d1
+                pts = [(-hx + w, -hy), (hx - w, -hy), (hx, -hy + w), (hx, hy - w), (hx - w, hy), (-hx + w, hy), (-hx, hy - w), (-hx, -hy + w)]
+                for i in range(8):
+                    a, b = pts[i], pts[(i + 1) % 8]
+                    sel.append(line(fr, (a[0], a[1], hz), (b[0], b[1], hz)))
+                c.add(f"chamfered_top_loop_{kind}_{fmt(d1)}{tag}".replace(".", "p"), "chain_corners",
+                      [block(fr, (0, 0, 0), ext)],
+                      stage("chamfer", d1, [line(fr, e[2], e[3]) for e in uprights]),
+                      stage(kind, d2, sel))
+        # Edges of an earlier chamfer (135 degrees).
+        for kind in KINDS:
+            d = 0.5
+            flanks = [line(fr, (hx - d, hy, -hz), (hx - d, hy, hz)), line(fr, (hx, hy - d, -hz), (hx, hy - d, hz))]
+            c.add(f"chamfer_flanks_{kind}{tag}", "staged_flanks", [block(fr, (0, 0, 0), ext)],
+                  stage("chamfer", d, [line(fr, (hx, hy, -hz), (hx, hy, hz))]),
+                  stage(kind, 0.1, flanks))
+        # A drilled plate: its four top edges and the hole's rim together.
+        for kind in KINDS:
+            plate = (6.0, 5.0, 1.5)
+            top = [e for e in block_edges(plate) if e[1].get(2) == 1]
+            c.add(f"plate_top_and_hole_{kind}{tag}", "mixed",
+                  [block(fr, (0, 0, 0), plate), cylinder(fr, (0, 0, -2.0), 1.0, 4.0), "subtract"],
+                  stage(kind, 0.3, [line(fr, e[2], e[3]) for e in top] + [circle(fr, (0, 0, 0.75), 1.0)]))
+        # The L prism's concave upright edge with the convex top edges that
+        # meet it.
+        points = CONCAVE_PROFILES["l"]
+        for kind in KINDS:
+            sel = [line(fr, (1.2, 1.2, 0.0), (1.2, 1.2, 2.0)), line(fr, (4.0, 1.2, 2.0), (1.2, 1.2, 2.0)), line(fr, (1.2, 1.2, 2.0), (1.2, 3.0, 2.0))]
+            c.add(f"l_concave_and_top_{kind}{tag}", "mixed_convex_concave", [prism(fr, points, 2.0)], stage(kind, 0.25, sel))
+
+
+def all_cases() -> list[list[str]]:
+    c = Cases()
+    block_families(c)
+    prism_families(c)
+    rim_families(c)
+    arc_families(c)
+    chain_families(c)
+    return c.entries
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(__doc__, file=sys.stderr)
+        return 2
+    entries = all_cases()
+    names = [entry[0] for entry in entries]
+    assert len(names) == len(set(names)), "duplicate case names"
+    lines = ["# geocore edge-blend differential cases v1 (generated by scripts/oracle/occt/blend_cases.py)"]
+    for entry in entries:
+        lines.extend(entry)
+    with open(argv[1], "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(lines) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

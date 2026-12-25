@@ -50,6 +50,15 @@ the facade's lowering path, like the general Boolean.
   and tessellated volume; drilled plate with chamfered rims, then filleted
   corners, then STEP export and import with equal measures; refusals leave
   the part unchanged.
+- `blend::tests_occt::occt_blend_differential_ratchet`: 366 cases referenced
+  to OpenCascade (`crates/kmodel/tests/fixtures/blend`, grammar in its
+  README): block, prism (oblique, concave), rim, arc, chain and staged
+  blends. 284 agree (volume and area `1e-7`, centroid, `check_brep`), 70
+  refusals pinned by class, 0 wrong, 12 excluded (no comparable reference).
+  Three or more chamfers at a vertex are compared with the plane-extended
+  mitre (OpenCascade adds a corner face, `d³/12` per block corner).
+  Regenerate with `scripts/oracle/occt/blend_cases.py` and
+  `blend_reference.py`.
 
 ### Open items
 
@@ -69,6 +78,10 @@ the facade's lowering path, like the general Boolean.
 - A fillet over an arc that ends on a face through the axis is refused by
   the engine (tangency at a smooth junction of the tool; pinned in
   `an_arc_edge_is_blended_through_its_angle`).
+- Rim fillets whose radius exceeds the rim's (the tool would be a spindle
+  torus), one large world-frame cylinder rim fillet (`TangentContact`) and
+  three very small tilted shaft-rim fillets (`AmbiguousGeometry`) are
+  refused where OpenCascade completes them (pinned in the ratchet).
 - Neighbours on spheres or tori, straight edges beside cylinders, curved
   third faces at an edge's end, variable radius, setbacks: not supported.
 - The interference test does not detect a blend that stays inside the
