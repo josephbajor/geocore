@@ -228,6 +228,8 @@ fn corrupt(brep: &mut Brep, lcg: &mut Lcg) {
                     Cylinder::new(*cylinder.frame(), cylinder.radius() * (1.0 + magnitude))
                         .unwrap(),
                 ),
+                // The corrupted forms hold planes and cylinders only.
+                other => other,
             };
         }
         9 => {

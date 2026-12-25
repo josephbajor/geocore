@@ -22,6 +22,9 @@ use crate::brep::{
 };
 
 mod profile;
+mod revolved;
+
+pub use revolved::{cone, sphere, torus};
 #[cfg(test)]
 mod tests;
 

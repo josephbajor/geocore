@@ -253,7 +253,7 @@ fn every_convention_violation_has_its_specific_error() {
             "ring on a line",
             unit(),
             |b| b.edges[0].span = EdgeSpan::Ring,
-            E::RingRequiresCircle(EdgeIx(0)),
+            E::RingRequiresClosedCarrier(EdgeIx(0)),
         ),
         (
             "vertex off carrier",

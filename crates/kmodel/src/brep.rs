@@ -19,7 +19,8 @@
 //! agree.
 //!
 //! * **Surface normal.** A plane's natural normal is its frame `z`. A
-//!   cylinder's natural normal points radially away from its axis.
+//!   cylinder's and a cone's natural normal point away from the axis, a
+//!   sphere's away from its center, and a torus's away from its spine circle.
 //! * **Face sense.** [`BrepFace::sense`] is `Forward` when the outward normal
 //!   of the solid (pointing away from material) equals the natural surface
 //!   normal, and `Reversed` when it is the opposite. A cylindrical hole is a
@@ -27,10 +28,11 @@
 //! * **Edge direction.** An edge runs in the direction of increasing carrier
 //!   parameter. A bounded edge has `range.0 < range.1`, starts at
 //!   `vertices[0]` (parameter `range.0`), and ends at `vertices[1]`. For a
-//!   circle carrier the range is one continuous window that is strictly
-//!   shorter than a full turn; it may extend past `2π` to cross the parameter
-//!   origin. A bounded edge whose two vertices are the same vertex is not
-//!   allowed; a complete circle is a [`EdgeSpan::Ring`] with no vertex.
+//!   circle or ellipse carrier the range is one continuous window that is
+//!   strictly shorter than a full turn; it may extend past `2π` to cross the
+//!   parameter origin. A bounded edge whose two vertices are the same vertex
+//!   is not allowed; a complete circle or ellipse is a [`EdgeSpan::Ring`]
+//!   with no vertex.
 //! * **Loop orientation.** A loop is a closed chain of edge uses. Walking the
 //!   uses in order, with the solid's outward normal pointing at the viewer,
 //!   the face interior lies on the left. Outer boundaries are therefore
@@ -42,15 +44,21 @@
 //! * **Manifold solids.** Within one solid every edge is used exactly twice,
 //!   once in each direction, by faces of the same shell. Faces of one shell
 //!   are connected through shared edges.
-//! * **Cylinder faces have no seam edge.** A complete cylindrical band is one
-//!   face with two ring loops. Partial bands are bounded by circular arcs and
-//!   straight rulings.
+//! * **No seam edges.** No edge is used twice by one face. A complete
+//!   cylindrical or conical band is one face with two ring loops; partial
+//!   bands are bounded by arcs and straight rulings. A spherical cap is one
+//!   face with one ring loop.
+//! * **Closed faces.** A face has at least one loop, except a face that
+//!   covers a whole sphere or a whole torus, which has none.
+//! * **Regular faces.** A cone face does not contain or touch the cone's
+//!   apex. Sphere poles and the parameter origins of periodic surfaces have
+//!   no topological meaning: a face may contain or cross them freely.
 //! * **Shared geometry.** Faces on the same carrier surface may reference the
 //!   same [`SurfaceIx`], and edges on the same carrier curve the same
 //!   [`CurveIx`], but equal geometry is not required to be shared.
 
-use kgeom::curve::{Circle, Line};
-use kgeom::surface::{Cylinder, Plane};
+use kgeom::curve::{Circle, Ellipse, Line};
+use kgeom::surface::{Cone, Cylinder, Plane, Sphere, Torus};
 use kgeom::vec::Point3;
 use ktopo::entity::{EdgeId, FaceId, Sense, VertexId};
 
@@ -82,6 +90,12 @@ pub enum BrepSurface {
     Plane(Plane),
     /// An infinite right circular cylinder.
     Cylinder(Cylinder),
+    /// An infinite right circular cone (both nappes).
+    Cone(Cone),
+    /// A sphere.
+    Sphere(Sphere),
+    /// A ring torus.
+    Torus(Torus),
 }
 
 /// Carrier curve classes representable in the neutral form.
@@ -92,6 +106,8 @@ pub enum BrepCurve {
     Line(Line),
     /// A full circle parameterized by angle.
     Circle(Circle),
+    /// A full ellipse parameterized by its parametric angle.
+    Ellipse(Ellipse),
 }
 
 /// A vertex position with optional source lineage.
@@ -113,7 +129,7 @@ pub enum EdgeSpan {
         /// Start and end vertices at `range.0` and `range.1`.
         vertices: [VertexIx; 2],
     },
-    /// A complete closed carrier (a full circle) with no vertex.
+    /// A complete closed carrier (a full circle or ellipse) with no vertex.
     Ring,
 }
 
@@ -151,7 +167,7 @@ pub struct BrepFace {
     pub surface: SurfaceIx,
     /// Outward normal relative to the natural surface normal.
     pub sense: Sense,
-    /// Boundary loops; a face has at least one loop.
+    /// Boundary loops; empty only for a whole sphere or a whole torus.
     pub loops: Vec<BrepLoop>,
     /// Source faces this face derives from; empty for a newly created face.
     pub sources: Vec<FaceId>,

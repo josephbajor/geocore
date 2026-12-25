@@ -266,6 +266,21 @@ impl Xf {
                 BrepSurface::Cylinder(c) => {
                     BrepSurface::Cylinder(Cylinder::new(self.frame(c.frame()), c.radius()).unwrap())
                 }
+                BrepSurface::Cone(c) => BrepSurface::Cone(
+                    kgeom::surface::Cone::new(self.frame(c.frame()), c.radius(), c.half_angle())
+                        .unwrap(),
+                ),
+                BrepSurface::Sphere(k) => BrepSurface::Sphere(
+                    kgeom::surface::Sphere::new(self.frame(k.frame()), k.radius()).unwrap(),
+                ),
+                BrepSurface::Torus(t) => BrepSurface::Torus(
+                    kgeom::surface::Torus::new(
+                        self.frame(t.frame()),
+                        t.major_radius(),
+                        t.minor_radius(),
+                    )
+                    .unwrap(),
+                ),
             };
         }
         for c in &mut o.curves {
@@ -276,6 +291,14 @@ impl Xf {
                 BrepCurve::Circle(k) => {
                     BrepCurve::Circle(Circle::new(self.frame(k.frame()), k.radius()).unwrap())
                 }
+                BrepCurve::Ellipse(e) => BrepCurve::Ellipse(
+                    kgeom::curve::Ellipse::new(
+                        self.frame(e.frame()),
+                        e.major_radius(),
+                        e.minor_radius(),
+                    )
+                    .unwrap(),
+                ),
             };
         }
         o

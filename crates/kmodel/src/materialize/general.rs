@@ -376,6 +376,9 @@ fn surface_node(
     let descriptor = match brep.surfaces.get(surface.0) {
         Some(BrepSurface::Plane(plane)) => SurfaceGeom::Plane(*plane),
         Some(BrepSurface::Cylinder(cylinder)) => SurfaceGeom::Cylinder(*cylinder),
+        Some(BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_)) => {
+            return Err(missing("surface class is not lowered"));
+        }
         None => return Err(missing("surface index")),
     };
     let handle = store.insert_surface(descriptor)?;
@@ -395,6 +398,7 @@ fn curve_node(
     let descriptor = match brep.curves.get(curve.0) {
         Some(BrepCurve::Line(line)) => CurveGeom::Line(*line),
         Some(BrepCurve::Circle(circle)) => CurveGeom::Circle(*circle),
+        Some(BrepCurve::Ellipse(_)) => return Err(missing("curve class is not lowered")),
         None => return Err(missing("curve index")),
     };
     let handle = store.insert_curve(descriptor)?;

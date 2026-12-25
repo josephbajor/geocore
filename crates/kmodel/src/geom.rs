@@ -87,11 +87,14 @@ pub enum Surf {
 }
 
 impl Surf {
-    /// Convert a neutral-form surface; `None` for non-finite data.
+    /// Convert a neutral-form surface; `None` for non-finite data and for
+    /// classes the engine does not handle.
     pub fn of(s: &BrepSurface) -> Option<Surf> {
         let out = match s {
             BrepSurface::Plane(p) => Surf::Plane(Fr::of(p.frame())),
             BrepSurface::Cylinder(c) => Surf::Cyl(Fr::of(c.frame()), c.radius()),
+            // Not handled by the engine yet.
+            BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_) => return None,
         };
         out.is_finite().then_some(out)
     }
@@ -171,7 +174,8 @@ pub enum Curv {
 }
 
 impl Curv {
-    /// Convert a neutral-form curve; `None` for non-finite data.
+    /// Convert a neutral-form curve; `None` for non-finite data and for
+    /// classes the engine does not handle.
     pub fn of(c: &BrepCurve) -> Option<Curv> {
         let out = match c {
             BrepCurve::Line(l) => Curv::Line {
@@ -179,6 +183,8 @@ impl Curv {
                 d: l.dir(),
             },
             BrepCurve::Circle(c) => Curv::Circle(Fr::of(c.frame()), c.radius()),
+            // Not handled by the engine yet.
+            BrepCurve::Ellipse(_) => return None,
         };
         let ok = match &out {
             Curv::Line { o, d } => [o, d]

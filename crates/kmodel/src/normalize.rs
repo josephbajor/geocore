@@ -95,6 +95,12 @@ pub enum NormalizeError {
         /// Its vertex.
         vertex: VertexIx,
     },
+    /// An edge lies on a carrier class normalization does not rewrite yet
+    /// (an ellipse).
+    CarrierClass {
+        /// The edge.
+        edge: EdgeIx,
+    },
     /// A bounded circle arc (after merging) spans a full turn or more.
     ArcTooLong {
         /// The edge.
@@ -159,6 +165,13 @@ impl fmt::Display for NormalizeError {
                 "closed edge {} shares its vertex {} with other edges",
                 edge.0, vertex.0
             ),
+            Self::CarrierClass { edge } => {
+                write!(
+                    f,
+                    "edge {} lies on a carrier class that is not normalized",
+                    edge.0
+                )
+            }
             Self::ArcTooLong { edge } => write!(f, "arc edge {} spans a full turn", edge.0),
             Self::UseCount { edge, uses } => {
                 write!(f, "edge {} is used {uses} times, expected 2", edge.0)
@@ -354,6 +367,7 @@ impl Work<'_> {
                 let distance = match &curve {
                     BrepCurve::Line(l) => line_distance(l, p),
                     BrepCurve::Circle(c) => circle_distance(c, p),
+                    BrepCurve::Ellipse(_) => return Err(NormalizeError::CarrierClass { edge }),
                 };
                 if distance > self.tol {
                     return Err(NormalizeError::VertexOffCurve {
@@ -366,6 +380,7 @@ impl Work<'_> {
             let (span, flip) = match &curve {
                 BrepCurve::Line(l) => self.line_span(edge, l, range, vertices)?,
                 BrepCurve::Circle(c) => self.circle_span(edge, c, range, vertices)?,
+                BrepCurve::Ellipse(_) => return Err(NormalizeError::CarrierClass { edge }),
             };
             self.edges[ix].span = span;
             flipped[ix] = flip;

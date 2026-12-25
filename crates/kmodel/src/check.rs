@@ -3,16 +3,20 @@
 //! [`check_brep`] verifies every convention stated in [`crate::brep`] that can
 //! be decided from the plain-value tables: index ranges, bounded-edge ranges
 //! and endpoint incidence, loop closure, manifold edge use, shell partition
-//! and connectivity, and edge-on-surface incidence for the admitted
-//! Line/Circle × Plane/Cylinder classes. It never panics, whatever the input.
+//! and connectivity, and edge-on-surface incidence for the admitted carrier
+//! classes. It never panics, whatever the input.
 //!
-//! Metric decisions compare a closed-form residual bound against the linear
-//! tolerance after adding a scale-aware floating-point guard, so rounding in
-//! the bound itself cannot admit an incidence that exact arithmetic would
-//! refuse by more than the guard.
+//! Metric decisions compare a residual bound against the linear tolerance
+//! after adding a scale-aware floating-point guard, so rounding in the bound
+//! itself cannot admit an incidence that exact arithmetic would refuse by
+//! more than the guard. Line/Circle × Plane/Cylinder use closed-form bounds.
+//! Every other admitted pair samples the edge span: a line or conic that
+//! meets an algebraic surface of degree `d` in more than `2d` points lies on
+//! it, so nine samples decide incidence on quadrics and on the torus.
 
 use core::fmt;
 
+use kcore::math::sincos;
 use kcore::tolerance::Tolerances;
 use kgeom::curve::{Circle, Curve, Line};
 use kgeom::surface::{Cylinder, Plane};
@@ -82,8 +86,8 @@ pub enum BrepCheckError {
     EdgeVerticesNotDistinct(EdgeIx),
     /// A circular arc range is not strictly shorter than a full turn.
     ArcRangeNotBelowFullTurn(EdgeIx),
-    /// A ring edge has a carrier that is not a circle.
-    RingRequiresCircle(EdgeIx),
+    /// A ring edge has a carrier that is not a circle or an ellipse.
+    RingRequiresClosedCarrier(EdgeIx),
     /// A bounded edge vertex is not on the carrier at its range end.
     VertexOffCarrier {
         /// Offending edge.
@@ -91,7 +95,7 @@ pub enum BrepCheckError {
         /// `0` for the start vertex, `1` for the end vertex.
         end: usize,
     },
-    /// A face has no boundary loop.
+    /// A face without a boundary loop is not a whole sphere or torus.
     FaceWithoutLoop(FaceIx),
     /// A loop has no edge use.
     EmptyLoop {
@@ -261,6 +265,22 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
             BrepSurface::Cylinder(cylinder) => {
                 finite_frame(cylinder.frame()) && positive_radius(cylinder.radius())
             }
+            BrepSurface::Cone(cone) => {
+                let half_angle = cone.half_angle();
+                finite_frame(cone.frame())
+                    && positive_radius(cone.radius())
+                    && half_angle > 0.0
+                    && half_angle < core::f64::consts::FRAC_PI_2
+            }
+            BrepSurface::Sphere(sphere) => {
+                finite_frame(sphere.frame()) && positive_radius(sphere.radius())
+            }
+            BrepSurface::Torus(torus) => {
+                finite_frame(torus.frame())
+                    && positive_radius(torus.minor_radius())
+                    && torus.major_radius().is_finite()
+                    && torus.major_radius() > torus.minor_radius()
+            }
         };
         if !valid {
             return Err(BrepCheckError::InvalidSurface(SurfaceIx(index)));
@@ -271,6 +291,12 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
             BrepCurve::Line(line) => finite_point(line.origin()) && finite_point(line.dir()),
             BrepCurve::Circle(circle) => {
                 finite_frame(circle.frame()) && positive_radius(circle.radius())
+            }
+            BrepCurve::Ellipse(ellipse) => {
+                finite_frame(ellipse.frame())
+                    && positive_radius(ellipse.minor_radius())
+                    && ellipse.major_radius().is_finite()
+                    && ellipse.major_radius() >= ellipse.minor_radius()
             }
         };
         if !valid {
@@ -288,7 +314,13 @@ pub(crate) fn eval_curve(curve: &BrepCurve, parameter: f64) -> Point3 {
     match curve {
         BrepCurve::Line(line) => line.eval(parameter),
         BrepCurve::Circle(circle) => circle.eval(parameter),
+        BrepCurve::Ellipse(ellipse) => ellipse.eval(parameter),
     }
+}
+
+/// Whether a carrier closes on itself after one full turn of its parameter.
+pub(crate) fn is_closed_carrier(curve: &BrepCurve) -> bool {
+    matches!(curve, BrepCurve::Circle(_) | BrepCurve::Ellipse(_))
 }
 
 /// Largest absolute coordinate among points, used to scale rounding guards.
@@ -311,8 +343,8 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
         let curve = &brep.curves[edge.curve.0];
         match edge.span {
             EdgeSpan::Ring => {
-                if !matches!(curve, BrepCurve::Circle(_)) {
-                    return Err(BrepCheckError::RingRequiresCircle(edge_ix));
+                if !is_closed_carrier(curve) {
+                    return Err(BrepCheckError::RingRequiresClosedCarrier(edge_ix));
                 }
             }
             EdgeSpan::Bounded { range, vertices } => {
@@ -323,7 +355,7 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
                 if vertices[0] == vertices[1] {
                     return Err(BrepCheckError::EdgeVerticesNotDistinct(edge_ix));
                 }
-                if matches!(curve, BrepCurve::Circle(_)) && hi - lo >= FULL_TURN {
+                if is_closed_carrier(curve) && hi - lo >= FULL_TURN {
                     return Err(BrepCheckError::ArcRangeNotBelowFullTurn(edge_ix));
                 }
                 for (end, parameter) in [lo, hi].into_iter().enumerate() {
@@ -354,7 +386,11 @@ pub(crate) fn directed_ends(brep: &Brep, edge: EdgeIx, sense: Sense) -> Option<[
 fn check_loops(brep: &Brep) -> Result<(), BrepCheckError> {
     for (index, face) in brep.faces.iter().enumerate() {
         let face_ix = FaceIx(index);
-        if face.loops.is_empty() {
+        let closed_surface = matches!(
+            brep.surfaces.get(face.surface.0),
+            Some(BrepSurface::Sphere(_) | BrepSurface::Torus(_))
+        );
+        if face.loops.is_empty() && !closed_surface {
             return Err(BrepCheckError::FaceWithoutLoop(face_ix));
         }
         for (loop_index, loop_) in face.loops.iter().enumerate() {
@@ -556,6 +592,75 @@ pub(crate) fn edge_on_surface(
             circle_on_cylinder(circle, cylinder, tolerance)
         }
         (BrepCurve::Line(_), _, None) => false,
+        // No straight line lies on a sphere or a ring torus.
+        (BrepCurve::Line(_), BrepSurface::Sphere(_) | BrepSurface::Torus(_), _) => false,
+        _ => sampled_on_surface(curve, range, surface, tolerance),
+    }
+}
+
+/// Samples deciding incidence of a line or conic on a surface of degree at
+/// most four (more than twice the degree).
+const INCIDENCE_SAMPLES: usize = 9;
+
+/// Whether evenly spaced points of the span (or of one full turn for `None`)
+/// all lie on `surface` within tolerance.
+fn sampled_on_surface(
+    curve: &BrepCurve,
+    range: Option<(f64, f64)>,
+    surface: &BrepSurface,
+    tolerance: f64,
+) -> bool {
+    let (lo, hi, steps) = match range {
+        Some((lo, hi)) => (lo, hi, INCIDENCE_SAMPLES - 1),
+        // The last sample of a full turn would repeat the first.
+        None => (0.0, FULL_TURN, INCIDENCE_SAMPLES),
+    };
+    (0..INCIDENCE_SAMPLES).all(|sample| {
+        let point = eval_curve(curve, lo + (hi - lo) * sample as f64 / steps as f64);
+        let (distance, scale) = distance_to_surface(surface, point);
+        within(distance, scale, tolerance)
+    })
+}
+
+/// Distance from `point` to `surface` and the coordinate scale of the
+/// computation. For a cone the value is exact away from the apex, where
+/// regular faces lie.
+fn distance_to_surface(surface: &BrepSurface, point: Point3) -> (f64, f64) {
+    let axial = |frame: &kgeom::frame::Frame| {
+        let offset = point - frame.origin();
+        let height = offset.dot(frame.z());
+        (radial(offset, frame.z()).norm(), height)
+    };
+    match surface {
+        BrepSurface::Plane(plane) => {
+            let frame = plane.frame();
+            let distance = (point - frame.origin()).dot(frame.z()).abs();
+            (distance, magnitude(&[point, frame.origin()]))
+        }
+        BrepSurface::Cylinder(cylinder) => {
+            let (rho, _) = axial(cylinder.frame());
+            let scale = magnitude(&[point, cylinder.frame().origin()]).max(cylinder.radius());
+            ((rho - cylinder.radius()).abs(), scale)
+        }
+        BrepSurface::Cone(cone) => {
+            let (rho, height) = axial(cone.frame());
+            let (sin, cos) = sincos(cone.half_angle());
+            // In the meridian half-plane the cone is `rho = |r + h tan a|`.
+            let radius = (cone.radius() + height * sin / cos).abs();
+            let scale = magnitude(&[point, cone.frame().origin()]).max(radius);
+            ((rho - radius).abs() * cos, scale)
+        }
+        BrepSurface::Sphere(sphere) => {
+            let center = sphere.frame().origin();
+            let scale = magnitude(&[point, center]).max(sphere.radius());
+            (((point - center).norm() - sphere.radius()).abs(), scale)
+        }
+        BrepSurface::Torus(torus) => {
+            let (rho, height) = axial(torus.frame());
+            let tube = Vec3::new(rho - torus.major_radius(), height, 0.0).norm();
+            let scale = magnitude(&[point, torus.frame().origin()]).max(torus.major_radius());
+            ((tube - torus.minor_radius()).abs(), scale)
+        }
     }
 }
 

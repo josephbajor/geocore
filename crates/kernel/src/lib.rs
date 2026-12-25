@@ -337,7 +337,7 @@ pub use operation::{
     MutationKind, MutationView, OperationOutcome, OperationSettings, SurfaceEvaluation,
     SurfaceEvaluationRequest, ToleranceBudgetId, ToleranceBudgetView, ToleranceEventView,
 };
-pub use primitive::CylinderRequest;
+pub use primitive::{ConeRequest, CylinderRequest, SphereRequest, TorusRequest};
 pub use properties::{
     BodyProperties, BodyPropertiesOutcome, BodyPropertiesRefusal, BodyPropertiesRequest,
     Point3Enclosure, ScalarEnclosure, SymmetricTensor3Enclosure,

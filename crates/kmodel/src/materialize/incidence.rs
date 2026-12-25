@@ -95,6 +95,8 @@ pub(super) fn edge_surface_bound(
         (BrepCurve::Circle(circle), BrepSurface::Cylinder(cylinder)) => {
             circle_cylinder(circle, cylinder)
         }
+        // No certified bound yet for cones, spheres, tori, or ellipses.
+        _ => None,
     }
 }
 
@@ -158,6 +160,8 @@ fn circle_cylinder(circle: &Circle, cylinder: &Cylinder) -> Option<f64> {
 pub(super) fn vertex_curve_bound(curve: &BrepCurve, parameter: f64, point: Point3) -> Option<f64> {
     let t = exact(parameter)?;
     let on_curve = match curve {
+        // No certified bound yet.
+        BrepCurve::Ellipse(_) => return None,
         BrepCurve::Line(line) => Box3::of(line.origin())?.add(Box3::of(line.dir())?.scale(t)),
         BrepCurve::Circle(circle) => {
             let (sin, cos) = kcore::math::sincos(parameter);

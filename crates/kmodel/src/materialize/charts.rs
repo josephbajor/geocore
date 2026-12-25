@@ -73,10 +73,11 @@ struct Use {
     ruling_rate: Option<f64>,
 }
 
-fn carrier(curve: BrepCurve) -> AnalyticShellCurve {
+fn carrier(curve: BrepCurve) -> Option<AnalyticShellCurve> {
     match curve {
-        BrepCurve::Line(line) => AnalyticShellCurve::Line(line),
-        BrepCurve::Circle(circle) => AnalyticShellCurve::Circle(circle),
+        BrepCurve::Line(line) => Some(AnalyticShellCurve::Line(line)),
+        BrepCurve::Circle(circle) => Some(AnalyticShellCurve::Circle(circle)),
+        BrepCurve::Ellipse(_) => None,
     }
 }
 
@@ -121,7 +122,9 @@ pub(super) fn plan_face(brep: &Brep, face: FaceIx) -> Result<FacePlan, Materiali
                 EdgeSpan::Bounded { range, .. } => Some(range),
                 EdgeSpan::Ring => None,
             };
-            let pcurve = use_pcurve(surface, carrier(curve), range, use_.sense)
+            let carrier = carrier(curve)
+                .ok_or_else(|| geometry(face, Some(use_.edge), "curve class is not lowered"))?;
+            let pcurve = use_pcurve(surface, carrier, range, use_.sense)
                 .map_err(|reason| geometry(face, Some(use_.edge), reason))?;
             let ruling_rate = match (surface, curve) {
                 (BrepSurface::Cylinder(cylinder), BrepCurve::Line(line)) => {
@@ -164,6 +167,9 @@ pub(super) fn plan_face(brep: &Brep, face: FaceIx) -> Result<FacePlan, Materiali
                 snap_rulings(face, &mut snaps)?;
             }
             (shifts, domain)
+        }
+        BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_) => {
+            return Err(geometry(face, None, "surface class is not lowered"));
         }
     };
     let mut planned = Vec::with_capacity(loops.len());

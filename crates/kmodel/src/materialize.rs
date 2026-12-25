@@ -60,7 +60,9 @@ use ktopo::check::{CheckLevel, check_body_report};
 use ktopo::entity::{BodyId, EntityRef, FaceDomain, PcurveChart, Sense};
 use ktopo::transaction::{LineageEvent, Transaction};
 
-use crate::brep::{Brep, BrepCurve, BrepShell, BrepSurface, EdgeIx, EdgeSpan, FaceIx, VertexIx};
+use crate::brep::{
+    Brep, BrepCurve, BrepShell, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx, VertexIx,
+};
 use crate::check::{BrepCheckError, FULL_TURN, check_brep};
 
 pub(crate) mod charts;
@@ -100,6 +102,14 @@ pub enum MaterializeError {
         edge: EdgeIx,
         /// Face whose surface the span leaves.
         face: FaceIx,
+    },
+    /// The form uses a carrier class this lowering does not build yet: a
+    /// cone, sphere, or torus surface, or an ellipse curve.
+    CarrierClass {
+        /// First such surface, if any.
+        surface: Option<SurfaceIx>,
+        /// First such curve, if any.
+        curve: Option<CurveIx>,
     },
     /// A pcurve, carrier, or face domain could not be constructed.
     Geometry {
@@ -192,6 +202,20 @@ pub fn materialize_with_report(
     tolerances: Tolerances,
 ) -> Result<Vec<MaterializedBody>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
+    let surface = brep
+        .surfaces
+        .iter()
+        .position(|surface| !matches!(surface, BrepSurface::Plane(_) | BrepSurface::Cylinder(_)));
+    let curve = brep
+        .curves
+        .iter()
+        .position(|curve| !matches!(curve, BrepCurve::Line(_) | BrepCurve::Circle(_)));
+    if surface.is_some() || curve.is_some() {
+        return Err(MaterializeError::CarrierClass {
+            surface: surface.map(SurfaceIx),
+            curve: curve.map(CurveIx),
+        });
+    }
     let tolerance = tolerances.linear();
     let tier = match certified_plan(transaction, brep, tolerance) {
         Some(plan) => {
@@ -354,6 +378,7 @@ fn assembled_carrier(
         EdgeSpan::Ring => None,
     };
     match curve {
+        BrepCurve::Ellipse(_) => None,
         BrepCurve::Circle(circle) => Some((AnalyticShellCurve::Circle(circle), range)),
         BrepCurve::Line(line) => {
             let range = range?;
@@ -475,6 +500,12 @@ fn face_input(
     let (analytic, periodic) = match surface {
         BrepSurface::Plane(plane) => (AnalyticShellSurface::Plane(plane), false),
         BrepSurface::Cylinder(cylinder) => (AnalyticShellSurface::Cylinder(cylinder), true),
+        BrepSurface::Cone(_) | BrepSurface::Sphere(_) | BrepSurface::Torus(_) => {
+            return Err(MaterializeError::CarrierClass {
+                surface: Some(record.surface),
+                curve: None,
+            });
+        }
     };
     let mut loops = Vec::with_capacity(record.loops.len());
     let mut extent: Option<(Point2, Point2)> = None;
