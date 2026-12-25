@@ -252,7 +252,7 @@ pub fn propagate(
 /// Append [`NameStep::Split`] to names carried by several faces: the
 /// journal's split order when every piece has one, else the faces'
 /// geometric sort key order.
-fn discriminate(
+pub(crate) fn discriminate(
     part: &Part<'_>,
     base: Vec<(FaceId, Option<FaceName>, Option<u32>)>,
     step: Option<NameStep>,

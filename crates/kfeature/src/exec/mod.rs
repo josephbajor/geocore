@@ -1,6 +1,6 @@
 //! The execution seam: every feature kind maps to facade calls here.
 //!
-//! Adding a feature kind (fillet, ...) means one new match arm in
+//! Adding a feature kind means one new match arm in
 //! [`execute`] plus, for tool-producing kinds, one arm in
 //! [`tools::build_tools`]. Nothing else in the crate calls the modeling
 //! facade.
@@ -12,6 +12,7 @@
 //! them, and anything a failed feature left behind, once history is done
 //! ([`sweep_part`]).
 
+mod blend;
 mod placement;
 mod region;
 mod revolve;
@@ -127,6 +128,22 @@ pub(crate) fn execute(ctx: &mut Context<'_>, feature: &Feature) -> Result<Built,
             target,
             layout,
         } => pattern(ctx, id, *seed, *target, layout)?,
+        FeatureKind::Chamfer {
+            target,
+            edges,
+            distance,
+        } => {
+            let size = ctx.positive(distance, "chamfer distance")?;
+            blend::blend(ctx, id, *target, edges, blend::Shape::Chamfer(size))?
+        }
+        FeatureKind::Fillet {
+            target,
+            edges,
+            radius,
+        } => {
+            let size = ctx.positive(radius, "fillet radius")?;
+            blend::blend(ctx, id, *target, edges, blend::Shape::Fillet(size))?
+        }
         FeatureKind::Transform {
             source,
             motion,

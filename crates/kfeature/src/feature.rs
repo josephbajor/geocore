@@ -2,6 +2,7 @@
 
 use crate::expr::Expr;
 use crate::naming::FaceName;
+use crate::naming::edges::EdgeRef;
 use crate::sketch::{SketchDef, SketchProfile};
 
 /// Stable feature identity: allocated once per document, never reused, and
@@ -421,6 +422,28 @@ pub enum FeatureKind {
         /// Whether the source remains a separate body.
         keep_original: bool,
     },
+    /// Flat chamfer of edges of an earlier body: each edge is replaced by
+    /// a face meeting both neighbouring faces at `distance` from it.
+    Chamfer {
+        /// Body whose edges are chamfered (consumed).
+        target: BodyRef,
+        /// Edges, by the persistent names of the faces they separate; the
+        /// blend face of `edges[i]` gets the role
+        /// [`crate::naming::FaceRole::Blend`]`(i)`.
+        edges: Vec<EdgeRef>,
+        /// Distance from each edge along both neighbouring faces.
+        distance: Expr,
+    },
+    /// Constant-radius fillet of edges of an earlier body: each edge is
+    /// replaced by a circular face tangent to both neighbouring faces.
+    Fillet {
+        /// Body whose edges are filleted (consumed).
+        target: BodyRef,
+        /// Edges, as for [`FeatureKind::Chamfer`].
+        edges: Vec<EdgeRef>,
+        /// Blend radius.
+        radius: Expr,
+    },
 }
 
 /// How a feature uses a referenced body.
@@ -448,6 +471,8 @@ impl FeatureKind {
             FeatureKind::Pattern { .. } => "pattern",
             FeatureKind::Transform { .. } => "transform",
             FeatureKind::Sketch(_) => "sketch",
+            FeatureKind::Chamfer { .. } => "chamfer",
+            FeatureKind::Fillet { .. } => "fillet",
         }
     }
 
@@ -474,7 +499,9 @@ impl FeatureKind {
             FeatureKind::Extrude { mode, .. } | FeatureKind::Revolve { mode, .. } => mode.target(),
             FeatureKind::Hole { target, .. }
             | FeatureKind::Boolean { target, .. }
-            | FeatureKind::Pattern { target, .. } => Some(*target),
+            | FeatureKind::Pattern { target, .. }
+            | FeatureKind::Chamfer { target, .. }
+            | FeatureKind::Fillet { target, .. } => Some(*target),
             FeatureKind::Transform {
                 source,
                 keep_original: false,
@@ -537,7 +564,10 @@ impl FeatureKind {
                     refs.push((target, BodyUse::Consume));
                 }
             }
-            FeatureKind::Hole { target, .. } | FeatureKind::Pattern { target, .. } => {
+            FeatureKind::Hole { target, .. }
+            | FeatureKind::Pattern { target, .. }
+            | FeatureKind::Chamfer { target, .. }
+            | FeatureKind::Fillet { target, .. } => {
                 refs.push((*target, BodyUse::Consume));
             }
             FeatureKind::Boolean { target, tool, .. } => {
@@ -644,6 +674,8 @@ impl FeatureKind {
                 out.extend(motion.translation.iter().chain(motion.axis.iter()));
                 out.push(&motion.angle);
             }
+            FeatureKind::Chamfer { distance: size, .. }
+            | FeatureKind::Fillet { radius: size, .. } => out.push(size),
         }
         out
     }
@@ -744,6 +776,8 @@ impl FeatureKind {
                     .for_each(&mut *f);
                 f(&mut motion.angle);
             }
+            FeatureKind::Chamfer { distance: size, .. }
+            | FeatureKind::Fillet { radius: size, .. } => f(size),
         }
     }
 

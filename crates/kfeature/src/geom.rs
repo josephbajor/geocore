@@ -215,6 +215,19 @@ pub fn face_support(part: &Part<'_>, face: &FaceId) -> Result<Support, GeomError
     }
 }
 
+/// The surface point at a face's parameter-domain center.
+pub fn face_point(part: &Part<'_>, face: &FaceId) -> Result<Point3, GeomError> {
+    let view = part.face(face.clone())?;
+    let domain = view.domain().ok_or(GeomError::MissingDomain)?;
+    Ok(evaluate(
+        part,
+        face,
+        domain.center(),
+        SurfaceDerivativeOrder::Position,
+    )?
+    .p)
+}
+
 /// Distinct vertices bounding a face, in loop/fin order.
 pub fn face_vertices(part: &Part<'_>, face: &FaceId) -> Result<Vec<VertexId>, GeomError> {
     let view = part.face(face.clone())?;

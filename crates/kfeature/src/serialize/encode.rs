@@ -8,6 +8,7 @@ use crate::feature::{
     BodyRef, BooleanOp, CombineMode, Feature, FeatureKind, HoleDepth, PatternLayout, Placement,
     PlacementBase, Profile, RevolveAxis, RevolveExtent, RigidMotion,
 };
+use crate::naming::edges::EdgeRef;
 use crate::naming::{FaceName, FaceRole, NameStep};
 
 pub(super) fn write(document: &Document) -> String {
@@ -72,6 +73,7 @@ pub(super) fn face_name(name: &FaceName) -> SExpr {
         FaceRole::ConeSide => list(vec![sym("cone-side")]),
         FaceRole::SphereFace => list(vec![sym("sphere-face")]),
         FaceRole::TorusFace => list(vec![sym("torus-face")]),
+        FaceRole::Blend(i) => list(vec![sym("blend"), small(i)]),
         FaceRole::BlockFace(side) => list(vec![sym("block-face"), sym(side.name())]),
         FaceRole::SketchSide(source) => list(
             std::iter::once(sym("sketch-side"))
@@ -307,7 +309,35 @@ fn kind(k: &FeatureKind) -> SExpr {
             motion(m),
             sym(if *keep_original { "true" } else { "false" }),
         ]),
+        FeatureKind::Chamfer {
+            target,
+            edges,
+            distance: size,
+        }
+        | FeatureKind::Fillet {
+            target,
+            edges,
+            radius: size,
+        } => list(vec![
+            sym(k.label()),
+            body(*target),
+            list(
+                std::iter::once(sym("edges"))
+                    .chain(edges.iter().map(edge_ref))
+                    .collect(),
+            ),
+            expr(size),
+        ]),
     }
+}
+
+fn edge_ref(edge: &EdgeRef) -> SExpr {
+    let [a, b] = &edge.faces;
+    let mut items = vec![sym("edge"), face_name(a), face_name(b)];
+    if let Some(nth) = edge.nth {
+        items.push(small(nth));
+    }
+    list(items)
 }
 
 fn feature(f: &Feature) -> SExpr {

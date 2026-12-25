@@ -5,11 +5,11 @@ constrained sketches driving extrusions and revolves, persistent naming
 from lineage journals, deterministic regeneration, and a document format,
 reaching modeling only through the `kernel` facade.
 
-Status: sketch-driven modeler with revolve and curved primitives landed.
-Sketch profiles extrude (`extrude_region`) and revolve (`revolve_region`);
-sphere, cone, and torus features combine through the general Boolean
-engine; edge references for blends resolve; no chamfer/fillet feature yet
-(no facade blend operation on `main`).
+Status: sketch-driven modeler with revolve, curved primitives, chamfer
+and fillet. Sketch profiles extrude (`extrude_region`) and revolve
+(`revolve_region`); sphere, cone, and torus features combine through the
+general Boolean engine; chamfers and fillets (`blend_edges`) take edges
+by persistent `EdgeRef` and name their blend faces.
 
 ## Contract
 
@@ -42,7 +42,7 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
   the plane and through-all length comes from a conservative plane/cylinder
   body extent), `Boolean`, `Pattern` (linear/circular repeats of a hole or
   combining extrude, sketch profiles included), `Transform` (rigid copy or
-  move). Every numeric input is an `Expr`.
+  move), `Chamfer`/`Fillet` (below). Every numeric input is an `Expr`.
 - **Profiles**: `Profile::Polygon` (expression points, polygon holes, swept
   with `extrude_profile`) or `Profile::Sketch(SketchProfile { sketch,
   selection })` with `ProfileSelection::{All, Containing(entity)}`, swept
@@ -61,6 +61,20 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
   `RevolveReason::{InvalidAxis, CrossesAxis, AxisContact, ConeApex,
   SpindleTorus, InvalidDimension, InvalidRegion(kind), AssemblyRejected,
   CandidateTopologyInvalid, Unrecognized}`. Revolves seed patterns.
+- **Blends** (`exec::blend`, `naming::blend`): `Chamfer { target, edges:
+  Vec<EdgeRef>, distance }`, `Fillet { target, edges, radius }`; the
+  target is consumed (suppression passes it through). Each `EdgeRef`
+  resolves on the regenerated target (`EdgeUnresolved { index, edge,
+  error: EdgeRefError }`), then one `blend_edges` call; a size `<= 0` is
+  `NonPositive`. Facade refusals are `BlendRefused { index, edge, reason,
+  at, refusal }`: one `BlendReason` per `BlendRefusal` kind
+  (`EdgeOutsideDomain(BlendEdgeFault)`, `EngineRefused(GeneralBooleanReason)`
+  with `at`, ...) and the offending reference when the facade names an
+  edge (a duplicate at its later position). Refusals change nothing; the
+  target is swept like a Boolean operand. Trimmed faces keep their names
+  (lineage, else geometric fallback); each other face gets `Blend(i)` of
+  the feature for the reference `i` whose two faces it borders (nearest
+  edge when several do; `Split(k)` if split), else stays unnamed.
 - **Sketches** (`sketch`): `SketchDef { placement, sketch, bindings, rule }`
   stores a `ksketch::Sketch` (starting coordinates in meters), its plane
   (any placement, `OnFace` included), and `DimensionBinding { constraint,
@@ -110,9 +124,8 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
   `total_volume`, tessellation, X_T export, and name resolution.
 - **Naming** (`naming`): `FaceName { feature, instance, role, path }` with
   roles `CapStart CapEnd Side(i) HoleSide{hole,edge} CylinderSide ConeSide
-  SphereFace TorusFace BlockFace(±x/±y/±z) SketchSide(entity)` and steps
-  `Split(k)`,
-  `Copy(feature)`. Primitive roles come from construction geometry (normals in
+  SphereFace TorusFace BlockFace(±x/±y/±z) SketchSide(entity) Blend(i)`
+  and steps `Split(k)`, `Copy(feature)`. Primitive roles come from construction geometry (normals in
   the build frame, profile-edge endpoints among side-face vertices), fail
   closed on unmatched/duplicate roles. Sketch sweeps: caps by plane height,
   line sides by both endpoints among the face's vertices, arc and circle
@@ -147,8 +160,10 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
   sketches are rebuilt with `Sketch::from_snapshot` (invalid data is
   `ParseErrorKind::Sketch`). Version 3 adds `(sphere ..)`, `(cone ..)`,
   `(torus ..)`, `(revolve placement profile (axis-points p q)|(axis-line
-  id) (full-turn)|(angle "e") mode)`, and roles `(cone-side)`,
-  `(sphere-face)`, `(torus-face)`; version 2 texts load unchanged.
+  id) (full-turn)|(angle "e") mode)`, `(chamfer|fillet (body f o) (edges
+  (edge face face [n]) ..) "size")`, and roles `(cone-side)`,
+  `(sphere-face)`, `(torus-face)`, `(blend i)`; version 2 texts load
+  unchanged.
   Version 1 texts still parse and get the
   `Certified` strategy they were written for. `write` is canonical;
   `parse(write(d)) == d`; errors carry line and column.
@@ -160,6 +175,7 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
 | `create_block`, `create_cylinder`, `extrude_profile`, `extrude_region` | none (creations only) |
 | `revolve_region`, `create_sphere`, `create_cone`, `create_torus` | created topology only (no segment-to-face map); names come from geometric classification |
 | `copy_body_rigid` | exact `DerivedFrom` for every entity |
+| `blend_edges` | face lineage from the source: in the `tests::blends` models every trimmed face was named by lineage, none by geometry |
 | `boolean_bodies`, `Certified` | `DerivedFrom` face-to-face for every result face; no edge/vertex lineage |
 | `boolean_bodies`, `General` | observed: `DerivedFrom` for faces and edges, binary `Split` for faces; `materialize` also declares two-source `Merge`, and a source shared by more than two pieces gets `DerivedFrom` on each |
 
@@ -169,12 +185,28 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
 | --- | --- | --- |
 | Two side cylinders with perpendicular crossing axes, united | `General(NonRepresentableIntersection { at })` | `crossing_cylinders_are_a_typed_general_refusal_and_later_features_regenerate` |
 | Face-to-face union under `Certified` | `BoundaryContact` (built by `General` and `CertifiedThenGeneral`) | `refused_feature_fails_dependents_skip_and_suppression_restores` |
-| Torus bead (spine `Rc + r`) resting on a shaft, united | `General(TangentContact { at })` on the touching circle; flip to `pi Rc^2 L + 2 pi^2 (Rc + r) r^2` | `tests::primitives::tangent_junctions_on_a_shaft` |
+| Torus bead (spine `Rc + r`) resting on a shaft, united | `General(AmbiguousGeometry { at })` on the touching circle; flip to `pi Rc^2 L + 2 pi^2 (Rc + r) r^2` | `tests::primitives::tangent_junctions_on_a_shaft` |
+| Fillets on two block edges meeting at a corner | `EngineRefused(NonRepresentableIntersection)`; flip `LWH - (L+W)(1-pi/4)r^2 + (5/3-pi/2)r^3` | `tests::blend_failures::fillets_that_meet_at_a_vertex_are_pinned` |
+| Fillet of a rounded plate's top loop, one parameter set of three (the others and every chamfer build) | `EngineRefused(AmbiguousGeometry)`; flip `(LW-(4-pi)r^2)T - A(s)(2(L-2r)+2(W-2r)) - 2pi(r-c(s))A(s)` | `tests::blend_failures::smooth_edge_chains_are_blended` |
 
 ## Evidence
 
-- `kfeature` lib tests (64, whole binary about 6.5 s debug; the chain
-  tests dominate through facade Full checks):
+- `kfeature` lib tests (77; the blend tests take about 3 s debug):
+  `tests::blends::{block_edges_are_chamfered_and_filleted,
+  rounded_plate_with_a_chamfered_hole,
+  stepped_shaft_rims_are_chamfered_and_its_shoulder_filleted,
+  l_bracket_inner_corner_filleted_outer_corners_chamfered,
+  blend_after_a_pattern_of_holes}` (section times length: `d^2/2`,
+  `(1-pi/4) r^2`, 135 degrees `e^2 sin(135)/2`; rims by Pappus with
+  centroid offsets `d/3` and `r(10-3pi)/(12-3pi)`; the mitred cube
+  `s^3 - 6sd^2 + 6d^3`; three parameter sets each, names equal across
+  them and a text round trip);
+  `tests::blend_failures::{inputs_and_edge_references_fail_typed,
+  edges_outside_the_domain_are_refused_by_fault,
+  growing_blends_and_vanishing_edges_isolate_their_dependents,
+  every_facade_refusal_class_maps_to_a_reason,
+  an_arc_ending_on_the_axis_plane_is_chamfered_and_filleted,
+  a_second_chamfer_on_a_chamfered_rim}` and the pins above;
   `tests::revolve::{polygon_revolves_match_pappus_in_any_frame_on_either_side_of_the_axis,
   angle_sweep_through_a_whole_turn_is_seamless,
   revolve_failures_are_typed_and_atomic,
@@ -260,6 +292,9 @@ engine; edge references for blends resolve; no chamfer/fillet feature yet
 - `RevolveReason::{AssemblyRejected, CandidateTopologyInvalid}` are mapped
   but no test input reaches them.
 - The reader accepts version-3 tokens under a version-2 header.
-- No chamfer/fillet feature (waits for a facade blend operation), shell,
-  or incremental regeneration (per-feature cache keyed by evaluated
-  inputs).
+- Blends inherit the facade's limits (see `local-features.md`): convex
+  rim fillets are `ToolRejected` from `r = R/2` (the torus would reach
+  the axis). `BodyOutsideDomain`, `EdgeNotOnBody`, `InvalidSize`,
+  `LoweringRejected`, `CandidateTopologyInvalid`, `FullValidationRejected`
+  and the `Smooth`/`Sharp` faults are mapped but not reached by a model.
+- No shell or incremental regeneration (per-feature input cache).

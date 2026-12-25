@@ -9,6 +9,7 @@ use crate::feature::{
     PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, RevolveAxis, RevolveExtent,
     RigidMotion,
 };
+use crate::naming::edges::EdgeRef;
 use crate::naming::{BlockSide, FaceName, FaceRole, NameStep};
 use crate::params::ParameterTable;
 
@@ -163,6 +164,7 @@ fn face_name(node: &SExpr) -> R<FaceName> {
         "sphere-face" => FaceRole::SphereFace,
         "torus-face" => FaceRole::TorusFace,
         "side" => FaceRole::Side(small(role_items.next("edge index")?, "edge index")?),
+        "blend" => FaceRole::Blend(small(role_items.next("edge index")?, "edge index")?),
         "hole-side" => FaceRole::HoleSide {
             hole: small(role_items.next("hole index")?, "hole index")?,
             edge: small(role_items.next("edge index")?, "edge index")?,
@@ -413,10 +415,39 @@ fn kind(node: &SExpr) -> R<FeatureKind> {
                 keep_original: boolean(items.next("keep-original flag")?)?,
             }
         }
+        "chamfer" => FeatureKind::Chamfer {
+            target: body(items.next("target")?)?,
+            edges: edge_refs(items.next("edge list")?)?,
+            distance: expr(items.next("chamfer distance")?)?,
+        },
+        "fillet" => FeatureKind::Fillet {
+            target: body(items.next("target")?)?,
+            edges: edge_refs(items.next("edge list")?)?,
+            radius: expr(items.next("fillet radius")?)?,
+        },
         _ => return Err(expected("feature kind", node)),
     };
     items.finish()?;
     Ok(kind)
+}
+
+fn edge_refs(node: &SExpr) -> R<Vec<EdgeRef>> {
+    let mut items = tagged_as(node, "edges")?;
+    let mut out = Vec::new();
+    for edge in items.rest() {
+        let mut parts = tagged_as(edge, "edge")?;
+        let a = face_name(parts.next("face name")?)?;
+        let b = face_name(parts.next("face name")?)?;
+        let rest = parts.rest();
+        let reference = match rest {
+            [] => EdgeRef::between(a, b),
+            [nth] => EdgeRef::nth(a, b, small(nth, "edge ordinal")?),
+            [_, extra, ..] => return Err(expected("end of edge reference", extra)),
+        };
+        out.push(reference);
+    }
+    items.finish()?;
+    Ok(out)
 }
 
 fn feature(node: &SExpr) -> R<Feature> {

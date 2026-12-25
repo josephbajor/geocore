@@ -2,6 +2,8 @@
 //!
 //! Wall-time budget: the whole module runs in well under 10 s in debug.
 
+mod blend_failures;
+mod blends;
 mod chain;
 mod edges;
 mod failures;
@@ -145,7 +147,11 @@ pub(super) fn assert_plane(model: &RegenResult, face: &FaceId, normal: Vec3, off
         panic!("expected a plane");
     };
     assert!((n - normal).norm() < 1e-12, "normal {n:?} != {normal:?}");
-    assert!((point.dot(n) - offset).abs() < 1e-12, "plane offset");
+    assert!(
+        (point.dot(n) - offset).abs() < 1e-12,
+        "plane offset {} != {offset}",
+        point.dot(n)
+    );
 }
 
 pub(super) fn assert_cylinder(

@@ -3,7 +3,8 @@
 use std::fmt;
 
 use kernel::{
-    BooleanOperand, BooleanRefusal, GeneralBooleanRefusal, Point3, RegionFaultKind, SolidRefusal,
+    BlendEdgeFault, BlendRefusal, BooleanOperand, BooleanRefusal, EdgeId, GeneralBooleanRefusal,
+    Point3, RegionFaultKind, SolidRefusal,
 };
 use ksketch::ProfileSource;
 
@@ -13,6 +14,7 @@ use crate::feature::{BodyRef, BooleanOp, FaceRef};
 use crate::geom::GeomError;
 use crate::naming::NameError;
 use crate::naming::classify::ClassifyError;
+use crate::naming::edges::{EdgeRef, EdgeRefError};
 use crate::sketch::SketchFailure;
 
 /// Invalid evaluated feature input.
@@ -177,6 +179,77 @@ impl GeneralBooleanReason {
     }
 }
 
+/// Why the facade's edge blend built nothing; one variant per
+/// [`BlendRefusal`] kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendReason {
+    /// The feature names no edge.
+    NoEdges,
+    /// The blend size is not finite and positive.
+    InvalidSize,
+    /// The target has a carrier or boundary form the blend cannot read.
+    BodyOutsideDomain,
+    /// A resolved edge is not an edge of the target.
+    EdgeNotOnBody,
+    /// Two edge references resolve to the same edge.
+    DuplicateEdge,
+    /// The edge is outside the supported configurations.
+    EdgeOutsideDomain(BlendEdgeFault),
+    /// The blend's own geometry cannot be generated at this size (it
+    /// would reach the axis of a circular edge).
+    ToolRejected,
+    /// The general Boolean engine refused to apply the edge's blend.
+    EngineRefused(GeneralBooleanReason),
+    /// The blend is larger than a neighbouring face or runs into other
+    /// geometry.
+    Interference,
+    /// The result boundary could not be lowered into checked topology.
+    LoweringRejected,
+    /// The lowered candidate failed Fast validation.
+    CandidateTopologyInvalid {
+        /// Proven topology fault count.
+        fault_count: usize,
+    },
+    /// Full checking proved a fault in the candidate.
+    FullValidationRejected,
+    /// A refusal kind this crate does not know yet.
+    Unrecognized,
+}
+
+impl BlendReason {
+    /// Reason of a facade refusal, the edge it names (when it names one),
+    /// and the engine's model-space point (for engine refusals naming one).
+    pub fn of(refusal: &BlendRefusal) -> (BlendReason, Option<&EdgeId>, Option<Point3>) {
+        use BlendReason as R;
+        match refusal {
+            BlendRefusal::NoEdges => (R::NoEdges, None, None),
+            BlendRefusal::InvalidSize => (R::InvalidSize, None, None),
+            BlendRefusal::BodyOutsideDomain => (R::BodyOutsideDomain, None, None),
+            BlendRefusal::EdgeNotOnBody { edge } => (R::EdgeNotOnBody, Some(edge), None),
+            BlendRefusal::DuplicateEdge { edge } => (R::DuplicateEdge, Some(edge), None),
+            BlendRefusal::EdgeOutsideDomain { edge, fault } => {
+                (R::EdgeOutsideDomain(*fault), Some(edge), None)
+            }
+            BlendRefusal::ToolRejected { edge } => (R::ToolRejected, Some(edge), None),
+            BlendRefusal::EngineRefused { edge, reason } => {
+                let (reason, at) = GeneralBooleanReason::of(reason);
+                (R::EngineRefused(reason), Some(edge), at)
+            }
+            BlendRefusal::Interference { edge } => (R::Interference, Some(edge), None),
+            BlendRefusal::LoweringRejected => (R::LoweringRejected, None, None),
+            BlendRefusal::CandidateTopologyInvalid { fault_count } => (
+                R::CandidateTopologyInvalid {
+                    fault_count: *fault_count,
+                },
+                None,
+                None,
+            ),
+            BlendRefusal::FullValidationRejected { .. } => (R::FullValidationRejected, None, None),
+            _ => (R::Unrecognized, None, None),
+        }
+    }
+}
+
 /// Why one feature could not be built.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FeatureFailure {
@@ -271,6 +344,31 @@ pub enum FeatureFailure {
         reason: RevolveReason,
         /// Facade refusal (with the loop and segment it names).
         refusal: SolidRefusal,
+    },
+    /// Edge reference `index` of a chamfer or fillet did not resolve on
+    /// the regenerated target.
+    EdgeUnresolved {
+        /// Position in the feature's edge list.
+        index: u32,
+        /// The reference (boxed: it holds two face names).
+        edge: Box<EdgeRef>,
+        /// Resolver error.
+        error: Box<EdgeRefError>,
+    },
+    /// The facade refused a chamfer or fillet: the reason, the edge
+    /// reference it names (when the facade names an edge), and the facade
+    /// refusal.
+    BlendRefused {
+        /// Position of the named edge in the feature's edge list.
+        index: Option<u32>,
+        /// The named edge's reference (boxed: it holds two face names).
+        edge: Option<Box<EdgeRef>>,
+        /// Refusal kind.
+        reason: BlendReason,
+        /// Model-space point near the problem, when the engine names one.
+        at: Option<Point3>,
+        /// Facade refusal.
+        refusal: BlendRefusal,
     },
     /// Faces of a constructed body could not be named.
     Naming(ClassifyError),

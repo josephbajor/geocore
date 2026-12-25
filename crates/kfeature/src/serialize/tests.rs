@@ -132,13 +132,47 @@ fn every_kind() -> Document {
         },
     );
     let sketch = add_sketches(&mut doc, block);
-    add_revolved(&mut doc, block, sketch);
+    let turned = add_revolved(&mut doc, block, sketch);
+    add_blends(&mut doc, block, turned);
     doc
+}
+
+/// Chamfer and fillet with edge references in both forms, one naming a
+/// blend face with a split step.
+fn add_blends(doc: &mut Document, block: FeatureId, turned: FeatureId) {
+    use crate::EdgeRef;
+    let side = |role| FaceName::new(turned, role);
+    let chamfer = doc.add_feature(
+        "chamfer",
+        FeatureKind::Chamfer {
+            target: BodyRef::first(turned),
+            edges: vec![
+                EdgeRef::between(side(FaceRole::Side(2)), side(FaceRole::CapEnd)),
+                EdgeRef::nth(
+                    side(FaceRole::Side(0)),
+                    FaceName::new(block, FaceRole::BlockFace(crate::BlockSide::NegY)),
+                    3,
+                ),
+            ],
+            distance: e("L / 20"),
+        },
+    );
+    doc.add_feature(
+        "fillet",
+        FeatureKind::Fillet {
+            target: BodyRef::first(chamfer),
+            edges: vec![EdgeRef::between(
+                FaceName::new(chamfer, FaceRole::Blend(1)).with_step(NameStep::Split(1)),
+                side(FaceRole::Side(1)),
+            )],
+            radius: e("2 mm"),
+        },
+    );
 }
 
 /// Version-3 constructs: sphere, cone, and torus features placed on faces
 /// with the new roles, and revolves with both axis forms and both extents.
-fn add_revolved(doc: &mut Document, block: FeatureId, sketch: FeatureId) {
+fn add_revolved(doc: &mut Document, block: FeatureId, sketch: FeatureId) -> FeatureId {
     use crate::feature::{RevolveAxis, RevolveExtent};
     let on = |feature: FeatureId, role: FaceRole| {
         Placement::on(PlacementBase::OnFace(FaceRef {
@@ -200,7 +234,7 @@ fn add_revolved(doc: &mut Document, block: FeatureId, sketch: FeatureId) {
             extent: RevolveExtent::Full,
             mode: CombineMode::Cut(BodyRef::first(turned)),
         },
-    );
+    )
 }
 
 /// A sketch using every entity and constraint kind (it need not solve:
@@ -433,6 +467,8 @@ fn version_2_documents_still_load() {
         ("(full-turn)", "(half-turn)", "revolve extent"),
         ("(axis-line 2)", "(axis-ray 2)", "revolve axis"),
         ("(torus-face)", "(donut-face)", "face role"),
+        ("(blend 1)", "(blend x)", "edge index"),
+        ("(edges", "(edgez", "edges"),
     ] {
         let broken = current.replacen(from, to, 1);
         assert!(
@@ -455,7 +491,17 @@ fn round_trip_is_exact_and_canonical() {
             .iter()
             .any(|next| text.contains(&format!("({head}{next}")))
     };
-    for head in ["sphere", "cone", "torus", "revolve", "axis-points"] {
+    for head in [
+        "sphere",
+        "cone",
+        "torus",
+        "revolve",
+        "axis-points",
+        "chamfer",
+        "fillet",
+        "edges",
+        "edge",
+    ] {
         assert!(headed(head), "{head}");
     }
     for token in [
@@ -465,6 +511,8 @@ fn round_trip_is_exact_and_canonical() {
         "(cone-side)",
         "(sphere-face)",
         "(torus-face)",
+        "(blend 1)",
+        "\"L / 20\"",
     ] {
         assert!(text.contains(token), "{token}");
     }

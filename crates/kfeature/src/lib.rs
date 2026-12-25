@@ -80,7 +80,7 @@ mod tests;
 pub use document::{CombineStrategy, DocError, Document, IssueKind, ReferenceIssue};
 pub use exec::{BuiltBody, MAX_PATTERN_COUNT};
 pub use expr::{EvalError, Expr, ExprError, ExprErrorKind, Scope};
-pub use failure::{FeatureFailure, GeneralBooleanReason, InputError, RevolveReason};
+pub use failure::{BlendReason, FeatureFailure, GeneralBooleanReason, InputError, RevolveReason};
 pub use feature::{
     BodyRef, BodyUse, BooleanOp, CombineMode, FaceRef, Feature, FeatureId, FeatureKind, HoleDepth,
     PatternLayout, Placement, PlacementBase, PolygonProfile, Profile, REVOLVE_FULL_TURN_TOLERANCE,

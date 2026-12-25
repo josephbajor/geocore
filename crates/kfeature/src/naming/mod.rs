@@ -22,10 +22,15 @@
 //!   of the axis: each face's carrier (plane, cylinder, cone, sphere,
 //!   torus) is matched to the profile segment that sweeps it
 //!   ([`revolve`]), so they get the same roles as extrusion sides.
+//! - A chamfer or fillet keeps the names of the faces it trims (lineage,
+//!   else the geometric fallback) and names each blend face
+//!   [`FaceRole::Blend`]`(i)` after the edge reference it replaced
+//!   ([`blend`]).
 //! - Edges and vertices are named by the sorted names of their adjacent
 //!   faces plus a deterministic ordinal ([`topology`]); blend features
 //!   reference edges by the two faces they separate ([`edges::EdgeRef`]).
 
+pub mod blend;
 pub mod classify;
 pub mod edges;
 pub mod propagate;
@@ -118,6 +123,9 @@ pub enum FaceRole {
     /// partial cylinder, a whole circle's band), named by the entity's
     /// stable sketch id so it survives edits that keep the entity.
     SketchSide(ksketch::ProfileSource),
+    /// Face of a chamfer or fillet that replaced the feature's edge
+    /// reference `i` (index in the feature's edge list).
+    Blend(u32),
 }
 
 /// One provenance step appended to a face name after its creation.
@@ -178,6 +186,7 @@ impl fmt::Display for FaceName {
             FaceRole::ConeSide => f.write_str(":cone")?,
             FaceRole::SphereFace => f.write_str(":sphere")?,
             FaceRole::TorusFace => f.write_str(":torus")?,
+            FaceRole::Blend(i) => write!(f, ":blend{i}")?,
             FaceRole::BlockFace(side) => write!(f, ":block{}", side.name())?,
             FaceRole::SketchSide(source) => match source {
                 ksketch::ProfileSource::Line(id) => write!(f, ":sketch-line{}", id.raw())?,

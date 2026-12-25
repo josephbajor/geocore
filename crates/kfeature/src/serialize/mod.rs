@@ -26,9 +26,13 @@
 //!   (axis-points ("x0" "y0") ("x1" "y1")) | (axis-line <sketch line id>)
 //!   (full-turn) | (angle "270 deg")
 //!   <combine mode>)
+//! (chamfer (body f o) (edges <edge> ...) "d")
+//! (fillet (body f o) (edges <edge> ...) "r")
 //! ```
 //!
-//! and the face roles `(cone-side)`, `(sphere-face)`, `(torus-face)`.
+//! where `<edge>` is `(edge <face name> <face name>)` or, with an ordinal,
+//! `(edge <face name> <face name> n)`, and the face roles `(cone-side)`,
+//! `(sphere-face)`, `(torus-face)`, `(blend i)`.
 //! Version 2 texts parse unchanged. Version 1 texts still parse; they have
 //! no settings and regenerate with [`CombineStrategy::Certified`], the
 //! only Boolean behavior version 1 had. The writer always emits the
