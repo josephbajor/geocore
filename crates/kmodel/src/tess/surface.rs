@@ -57,6 +57,7 @@ use super::TessOptions;
 use crate::brep::BrepSurface;
 use crate::geom::Fr;
 use crate::numeric::{IVec3, ipt, isqrt};
+use crate::ssi::metric::Angle;
 
 pub(super) const TAU: f64 = core::f64::consts::TAU;
 const PI: f64 = core::f64::consts::PI;
@@ -72,7 +73,7 @@ const AIM: f64 = 0.995;
 /// largest for which that triangle is admissible too.
 const FILL: f64 = 0.985;
 /// Widest arc one segment or triangle may span about an axis.
-const WIDEST: f64 = TAU / 3.0;
+pub(super) const WIDEST: f64 = TAU / 3.0;
 /// Angle from a seam within which a point is on it, in radians.
 const ON_SEAM: f64 = 1.0e-11;
 /// Seam positions tried around a periodic direction.
@@ -203,6 +204,57 @@ fn seam(loops: &[Vec<[f64; 2]>], corners: &[[f64; 2]], axis: usize) -> f64 {
     best.1
 }
 
+/// Class, dimensions and frame of a carrier.
+fn carrier(surface: &BrepSurface) -> (Kind, Fr) {
+    match surface {
+        BrepSurface::Plane(plane) => (Kind::Plane, Fr::of(plane.frame())),
+        BrepSurface::Cylinder(cylinder) => (
+            Kind::Cone {
+                radius: cylinder.radius(),
+                sin: 0.0,
+                cos: 1.0,
+            },
+            Fr::of(cylinder.frame()),
+        ),
+        BrepSurface::Cone(cone) => {
+            let (sin, cos) = sincos(cone.half_angle());
+            let radius = cone.radius();
+            (Kind::Cone { radius, sin, cos }, Fr::of(cone.frame()))
+        }
+        BrepSurface::Sphere(sphere) => {
+            let radius = sphere.radius();
+            (Kind::Sphere { radius }, Fr::of(sphere.frame()))
+        }
+        BrepSurface::Torus(torus) => (
+            Kind::Torus {
+                major: torus.major_radius(),
+                minor: torus.minor_radius(),
+            },
+            Fr::of(torus.frame()),
+        ),
+    }
+}
+
+/// The angles that are periodic parameters of a surface.
+pub(super) fn angles_of(surface: &BrepSurface) -> [Option<Angle>; 2] {
+    let (kind, fr) = carrier(surface);
+    angles(&kind, &fr)
+}
+
+fn angles(kind: &Kind, fr: &Fr) -> [Option<Angle>; 2] {
+    let (o, z) = (fr.o, fr.z);
+    let longitude = Some(Angle::Longitude {
+        o,
+        x: fr.x,
+        y: fr.y,
+    });
+    match *kind {
+        Kind::Plane | Kind::Sphere { .. } => [None; 2],
+        Kind::Cone { .. } => [longitude, None],
+        Kind::Torus { major, .. } => [longitude, Some(Angle::Tube { o, z, major })],
+    }
+}
+
 impl Chart {
     /// The chart of a face on `surface` bounded by densely sampled `loops`,
     /// with the positions of its vertices in `corners`. `None` when a
@@ -215,33 +267,7 @@ impl Chart {
         limits: Limits,
     ) -> Option<Chart> {
         let outward = if sense == Sense::Forward { 1.0 } else { -1.0 };
-        let (kind, mut fr) = match surface {
-            BrepSurface::Plane(plane) => (Kind::Plane, Fr::of(plane.frame())),
-            BrepSurface::Cylinder(cylinder) => (
-                Kind::Cone {
-                    radius: cylinder.radius(),
-                    sin: 0.0,
-                    cos: 1.0,
-                },
-                Fr::of(cylinder.frame()),
-            ),
-            BrepSurface::Cone(cone) => {
-                let (sin, cos) = sincos(cone.half_angle());
-                let radius = cone.radius();
-                (Kind::Cone { radius, sin, cos }, Fr::of(cone.frame()))
-            }
-            BrepSurface::Sphere(sphere) => {
-                let radius = sphere.radius();
-                (Kind::Sphere { radius }, Fr::of(sphere.frame()))
-            }
-            BrepSurface::Torus(torus) => (
-                Kind::Torus {
-                    major: torus.major_radius(),
-                    minor: torus.minor_radius(),
-                },
-                Fr::of(torus.frame()),
-            ),
-        };
+        let (kind, mut fr) = carrier(surface);
         if let (BrepSurface::Cone(cone), Some(p)) = (surface, loops.iter().flatten().next()) {
             let apex = cone.apex();
             if (*p - apex).dot(fr.z) < 0.0 {
@@ -324,6 +350,11 @@ impl Chart {
             half.spread = 0.5 * PI;
             half
         })
+    }
+
+    /// The periodic parameters as angles along a curve.
+    pub fn angles(&self) -> [Option<Angle>; 2] {
+        angles(&self.kind, &self.fr)
     }
 
     /// Whether the solid lies on the side of the natural normal.

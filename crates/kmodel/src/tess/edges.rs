@@ -8,12 +8,15 @@
 //! chord's linear interpolation differs from the curve point of the same
 //! parameter by at most `w^2/8 max|C''| <= a w^2/8`. Where a segment ends at
 //! a vertex, the distance of the stored vertex from the curve is added.
+//! General intersection curves have their own division and bounds; see
+//! [`super::section`].
 
 use kcore::math::sincos;
 use kgeom::vec::Vec3;
 
+use super::section::Section;
 use super::surface::{Chart, Corner, Limits, TAU, arc_limit};
-use crate::brep::{BrepCurve, BrepEdge, EdgeSpan};
+use crate::brep::{BrepCurve, BrepEdge, BrepSurface, EdgeSpan};
 use crate::geom::Fr;
 
 /// Samples per turn of a conic when choosing charts and counts.
@@ -21,11 +24,20 @@ const DENSITY: f64 = 128.0;
 /// Parameter distance within which two division points are one.
 const SAME: f64 = 1.0e-12;
 /// Halvings allowed when a uniform division is too coarse somewhere.
-const HALVINGS: usize = 24;
+pub(super) const HALVINGS: usize = 24;
 
 /// A carrier curve in evaluated form.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum Path {
+    /// A curve with closed-form bounds.
+    Plain(Plain),
+    /// A general intersection curve.
+    Section(Box<Section>),
+}
+
+/// A line, circle or ellipse.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Plain {
     /// `o + d t`.
     Line { o: Vec3, d: Vec3 },
     /// `o + x cos t + y sin t`, `|x| = a >= |y| = b`.
@@ -39,27 +51,56 @@ pub(super) enum Path {
 }
 
 impl Path {
-    /// `None` for a general intersection curve, which is not divided yet.
-    pub fn of(curve: &BrepCurve) -> Option<Path> {
-        Some(match curve {
-            BrepCurve::Line(line) => Path::Line {
+    /// The carrier of `edge` between faces on `surfaces`; `None` for an
+    /// intersection curve whose course cannot be certified.
+    pub fn of(curve: &BrepCurve, edge: &BrepEdge, surfaces: &[&BrepSurface]) -> Option<Path> {
+        Some(Path::Plain(match curve {
+            BrepCurve::Line(line) => Plain::Line {
                 o: line.origin(),
                 d: line.dir(),
             },
             BrepCurve::Circle(circle) => {
-                Self::conic(&Fr::of(circle.frame()), circle.radius(), circle.radius())
+                Plain::conic(&Fr::of(circle.frame()), circle.radius(), circle.radius())
             }
-            BrepCurve::Ellipse(ellipse) => Self::conic(
+            BrepCurve::Ellipse(ellipse) => Plain::conic(
                 &Fr::of(ellipse.frame()),
                 ellipse.major_radius(),
                 ellipse.minor_radius(),
             ),
-            BrepCurve::Intersection(_) => return None,
-        })
+            BrepCurve::Intersection(curve) => {
+                let range = match edge.span {
+                    EdgeSpan::Bounded { range, .. } => range,
+                    EdgeSpan::Ring => (0.0, curve.period()?),
+                };
+                return Section::of(curve, range, surfaces).map(|s| Path::Section(Box::new(s)));
+            }
+        }))
     }
 
-    fn conic(fr: &Fr, a: f64, b: f64) -> Path {
-        Path::Conic {
+    pub fn eval(&self, t: f64) -> Vec3 {
+        match self {
+            Path::Plain(plain) => plain.eval(t),
+            Path::Section(section) => section.eval(t),
+        }
+    }
+
+    /// Whether the curve differs from its chords.
+    pub fn is_curved(&self) -> bool {
+        !matches!(self, Path::Plain(Plain::Line { .. }))
+    }
+
+    /// Parameter length of a ring.
+    fn period(&self) -> f64 {
+        match self {
+            Path::Plain(_) => TAU,
+            Path::Section(section) => section.period(),
+        }
+    }
+}
+
+impl Plain {
+    fn conic(fr: &Fr, a: f64, b: f64) -> Plain {
+        Plain::Conic {
             o: fr.o,
             x: fr.x * a,
             y: fr.y * b,
@@ -68,10 +109,10 @@ impl Path {
         }
     }
 
-    pub fn eval(&self, t: f64) -> Vec3 {
+    fn eval(&self, t: f64) -> Vec3 {
         match *self {
-            Path::Line { o, d } => o + d * t,
-            Path::Conic { o, x, y, .. } => {
+            Plain::Line { o, d } => o + d * t,
+            Plain::Conic { o, x, y, .. } => {
                 let (s, c) = sincos(t);
                 o + x * c + y * s
             }
@@ -81,8 +122,8 @@ impl Path {
     /// Segments needed over parameter length `w` by the curve alone.
     fn count(&self, w: f64, limits: &Limits) -> f64 {
         match *self {
-            Path::Line { .. } => w / limits.length,
-            Path::Conic { a, b, .. } => {
+            Plain::Line { .. } => w / limits.length,
+            Plain::Conic { a, b, .. } => {
                 let chord = 0.995 * limits.chord;
                 let step = if a == b {
                     arc_limit(a, chord)
@@ -99,37 +140,45 @@ impl Path {
     fn chord_bound(&self, s: f64, t: f64) -> f64 {
         let w = (t - s).abs();
         match *self {
-            Path::Line { .. } => 0.0,
-            Path::Conic { a, b, .. } if a == b => {
+            Plain::Line { .. } => 0.0,
+            Plain::Conic { a, b, .. } if a == b => {
                 let h = kcore::math::sin(0.25 * w);
                 2.0 * a * h * h * (1.0 + 1e-12)
             }
-            Path::Conic { a, .. } => a * w * w / 8.0 * (1.0 + 1e-12),
+            Plain::Conic { a, .. } => a * w * w / 8.0 * (1.0 + 1e-12),
         }
     }
 
     /// Bound of the angle the tangent turns over parameter length `w`.
     fn turn_bound(&self, w: f64) -> f64 {
         match *self {
-            Path::Line { .. } => 0.0,
-            Path::Conic { a, b, .. } => w * (a / b),
+            Plain::Line { .. } => 0.0,
+            Plain::Conic { a, b, .. } => w * (a / b),
         }
     }
 }
 
-/// Parameter interval of an edge; a full turn for a ring.
-pub(super) fn span(edge: &BrepEdge) -> (f64, f64) {
+/// Parameter interval of an edge on `path`; a full period for a ring.
+pub(super) fn span(edge: &BrepEdge, path: &Path) -> (f64, f64) {
     match edge.span {
         EdgeSpan::Bounded { range, .. } => range,
-        EdgeSpan::Ring => (0.0, TAU),
+        EdgeSpan::Ring => (0.0, path.period()),
     }
 }
 
-/// Even samples of `path` over `s..=t`, ends included.
+/// Samples of `path` over `s..=t`, ends included, close enough together to
+/// follow its course in any chart.
 pub(super) fn samples(path: &Path, s: f64, t: f64) -> Vec<(f64, Vec3)> {
+    match path {
+        Path::Plain(plain) => even_samples(plain, s, t),
+        Path::Section(section) => section.samples(s, t),
+    }
+}
+
+fn even_samples(path: &Plain, s: f64, t: f64) -> Vec<(f64, Vec3)> {
     let n = match path {
-        Path::Line { .. } => 2,
-        Path::Conic { .. } => ((t - s) / TAU * DENSITY).ceil().clamp(8.0, DENSITY) as usize,
+        Plain::Line { .. } => 2,
+        Plain::Conic { .. } => ((t - s) / TAU * DENSITY).ceil().clamp(8.0, DENSITY) as usize,
     };
     (0..=n)
         .map(|k| {
@@ -211,7 +260,7 @@ pub(super) fn divide(
     ends: Option<[Vec3; 2]>,
     demand: &Demand<'_>,
 ) -> Result<Vec<Vec3>, EdgeError> {
-    let (t0, t1) = span(edge);
+    let (t0, t1) = span(edge, path);
     let dense = samples(path, t0, t1);
     let mut cuts = Vec::new();
     for chart in demand.charts {
@@ -223,7 +272,7 @@ pub(super) fn divide(
     if ring && !cuts.is_empty() {
         // Start a ring at a seam, so that the seam adds no point.
         nodes.extend(cuts.iter().copied());
-        nodes.push(cuts[0] + TAU);
+        nodes.push(cuts[0] + path.period());
     } else {
         nodes.push(t0);
         nodes.extend(
@@ -239,11 +288,31 @@ pub(super) fn divide(
         *last = end;
     }
 
+    let parameters = match path {
+        Path::Plain(plain) => divide_plain(plain, &nodes, ends, demand)?,
+        Path::Section(section) => section.divide(&nodes, ends, demand)?,
+    };
+    let inner = if ring {
+        &parameters[..parameters.len() - 1]
+    } else {
+        &parameters[1..parameters.len() - 1]
+    };
+    Ok(inner.iter().map(|t| path.eval(*t)).collect())
+}
+
+/// Division points of a plain curve between consecutive `nodes`, which are
+/// among them.
+fn divide_plain(
+    path: &Plain,
+    nodes: &[f64],
+    ends: Option<[Vec3; 2]>,
+    demand: &Demand<'_>,
+) -> Result<Vec<f64>, EdgeError> {
     let mut parameters = vec![nodes[0]];
     for pair in nodes.windows(2) {
         let (s, t) = (pair[0], pair[1]);
         let mut need = path.count(t - s, demand.limits);
-        let dense = samples(path, s, t);
+        let dense = even_samples(path, s, t);
         for chart in demand.charts {
             let mut last = corner(chart, None, dense[0].1);
             let mut total = 0.0;
@@ -271,16 +340,10 @@ pub(super) fn divide(
             parameters.push(at);
         }
     }
-    let parameters = refine(path, ends, parameters, demand)?;
-    let inner = if ring {
-        &parameters[..parameters.len() - 1]
-    } else {
-        &parameters[1..parameters.len() - 1]
-    };
-    Ok(inner.iter().map(|t| path.eval(*t)).collect())
+    refine(path, ends, parameters, demand)
 }
 
-fn corner(chart: &Chart, from: Option<&Corner>, p: Vec3) -> Corner {
+pub(super) fn corner(chart: &Chart, from: Option<&Corner>, p: Vec3) -> Corner {
     let uv = chart.param(p);
     Corner {
         p,
@@ -290,7 +353,7 @@ fn corner(chart: &Chart, from: Option<&Corner>, p: Vec3) -> Corner {
 
 /// Halve segments until each meets the limits of the curve and the faces.
 fn refine(
-    path: &Path,
+    path: &Plain,
     ends: Option<[Vec3; 2]>,
     mut parameters: Vec<f64>,
     demand: &Demand<'_>,

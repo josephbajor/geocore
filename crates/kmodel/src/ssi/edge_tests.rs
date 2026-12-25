@@ -825,7 +825,6 @@ fn other_operations_refuse_with_their_own_errors() {
     use crate::materialize::{MaterializeError, materialize};
     use crate::query::QueryError;
     use crate::resurface::{ResurfaceError, resurface};
-    use crate::tess::{TessError, TessOptions, tessellate};
     let world = Frame::world();
     let hole = fixture("cross hole, off axis", &world);
     let cone = fixture("cone cut parallel to its axis", &world);
@@ -833,11 +832,6 @@ fn other_operations_refuse_with_their_own_errors() {
         let result = boolean(brep, brep, BoolOp::Unite);
         assert!(
             matches!(result, Err(BooleanError::InvalidOperand { .. })),
-            "{result:?}"
-        );
-        let result = tessellate(brep, &TessOptions::new(0.01));
-        assert!(
-            matches!(result, Err(TessError::EdgeUnresolved { .. })),
             "{result:?}"
         );
         let result = crate::query::bounds(brep);

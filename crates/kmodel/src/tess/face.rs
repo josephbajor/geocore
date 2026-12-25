@@ -283,16 +283,18 @@ impl<'a, 'b> Builder<'a, 'b> {
                 }
                 line.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
             }
-            // Close gaps too wide for a triangle: the constraint cannot be
-            // split later.
+            // Close gaps too wide for a triangle, and those whose ends must
+            // not be joined: the constraint cannot be split later.
             for k in 1..line.len() {
                 let ends = [line[k - 1], line[k]].map(|x| {
                     let mut uv = origin;
                     uv[along] = x.0;
                     Corner { p: x.2, uv }
                 });
+                let parted = self.job.apart.contains(&key(line[k - 1].1, line[k].1));
                 let count =
                     self.checked((chart.measure(&ends[0], &ends[1]) * (1.0 + 1e-6)).ceil())?;
+                let count = if parted { count.max(2) } else { count };
                 for j in 1..count {
                     let part = j as f64 / count as f64;
                     let mut uv = origin;

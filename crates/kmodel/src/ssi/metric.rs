@@ -1,6 +1,6 @@
 //! Certified metric bounds of an arc of an intersection curve: how far it
 //! strays from any surface, how close it comes to a point, how far it
-//! reaches, and how far an angle turns along it.
+//! reaches, how far it bends, and how far an angle turns along it.
 //!
 //! Every bound is a bound on the curve that [`Prepared::eval`] computes, at
 //! every parameter of the arc. The parameter interval is cut into cells and
@@ -295,6 +295,113 @@ pub fn turning(prep: &Prepared, range: (f64, f64), angle: Angle) -> Option<(f64,
         Some(true)
     })?;
     Some((change, variation))
+}
+
+/// Certified bounds of how far a short arc bends away from its chord.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bend {
+    /// Largest distance of a point of the chord from the arc.
+    pub deviation: f64,
+    /// Total curvature `∫ |P' × P''| / |P'|² dt`: no two tangents of the arc
+    /// differ by more.
+    pub turning: f64,
+}
+
+/// Certified upper bounds of the bend of the arc over `range`, each at most
+/// about a tenth, or its `slack` (deviation, turning), above what the
+/// curve's derivatives give; `None` when no bound resolves in a few hundred
+/// cells.
+///
+/// With `h` the length of the interval and `d` the unit vector along the
+/// chord, the part `F` of `P(t) − P(t0)` across `d` vanishes at both ends,
+/// so each component of it, and hence `|F|`, is at most
+/// `h²/8 · max |P'' × d|`. The component along `d` runs continuously over
+/// the chord's length, so every chord point has an arc point straight across
+/// from it, `|F|` away. Unlike `h²/8 · max |P''|` the bound does not see how
+/// unevenly the parameter runs along the curve. An arc whose ends coincide
+/// within rounding has no chord direction and gets that weaker bound.
+pub fn bend(prep: &Prepared, range: (f64, f64), slack: (f64, f64)) -> Option<Bend> {
+    cells(prep.curve(), range, 1)?;
+    let (p, q) = (
+        prep.enclose::<1>(Iv::pt(range.0)),
+        prep.enclose::<1>(Iv::pt(range.1)),
+    );
+    let chord = [0, 1, 2].map(|i| q[i].v() - p[i].v());
+    let length = norm(&chord);
+    let directed = length.is_finite() && length.lo() > 0.0;
+    let along = Vec3::from_array(chord.map(Iv::mid)) / length.mid();
+    let h = (range.1 - range.0).next_up();
+    let scale = 0.125 * h * h;
+    let (mut across, mut seen, mut turning) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let mut visits = 0;
+    sweep(prep, range, 1, |a, b| {
+        visits += 1;
+        if visits > SHORT {
+            return None;
+        }
+        let (bow, rate) = bending(prep, a, b, directed.then_some(&chord));
+        let bow = if directed { bow.div(length) } else { bow }.mag();
+        let rate = rate.mag();
+        let at = prep.derivs(0.5 * (a + b), 2).d;
+        seen = seen.max(if directed {
+            at[2].cross(along).norm()
+        } else {
+            at[2].norm()
+        });
+        let sampled = at[1].cross(at[2]).norm() / at[1].norm_sq();
+        let close = |bound: f64, value: f64, slack: f64| {
+            bound.is_finite() && (bound <= 1.1 * value || bound - value <= slack)
+        };
+        if !(close(bow, seen, slack.0 / scale) && close(rate, sampled, slack.1 / h)) {
+            return Some(false);
+        }
+        across = across.max(bow);
+        turning += rate * (b - a);
+        Some(true)
+    })?;
+    let guard = 1.0 + 1024.0 * f64::EPSILON;
+    Some(Bend {
+        deviation: scale * across * guard,
+        turning: turning * guard,
+    })
+}
+
+/// Cells the bend of one short arc may use.
+const SHORT: usize = 512;
+
+/// Enclosures over a cell of `|P'' × chord|` (`|P''|` without a chord) and
+/// of `|P' × P''| / |P'|²`.
+///
+/// The products are expanded about the cell's middle, with the slopes
+/// `P''' × chord` and `P' × P'''` enclosed over the whole cell. Expanding
+/// the products and not their factors keeps the common part of `P'` and
+/// `P''` out of the width: it is large wherever the parameter runs unevenly,
+/// as towards the asymptotes of a hyperbola.
+fn bending(prep: &Prepared, a: f64, b: f64, chord: Option<&[Iv; 3]>) -> (Iv, Iv) {
+    let m = 0.5 * (a + b);
+    let at = prep.enclose::<3>(Iv::pt(m));
+    let over = prep.enclose::<4>(Iv::new(a, b));
+    let s = Iv::new(a, b) - Iv::pt(m);
+    let expand = |value: [Iv; 3], slope: [Iv; 3]| [0, 1, 2].map(|i| value[i] + slope[i] * s);
+    let (first, second) = (at.map(|x| x.c[1]), at.map(|x| Iv::pt(2.0) * x.c[2]));
+    let third = over.map(|x| Iv::pt(6.0) * x.c[3]);
+    let across = match chord {
+        Some(chord) => expand(cross(&second, chord), cross(&third, chord)),
+        None => expand(second, third),
+    };
+    let form = expand(first, over.map(|x| Iv::pt(2.0) * x.c[2]));
+    let velocity = [0, 1, 2].map(|i| form[i].meet(over[i].c[1]).unwrap_or(form[i]));
+    let turn = expand(cross(&first, &second), cross(&velocity, &third));
+    let square = velocity.iter().fold(Iv::pt(0.0), |sum, v| sum + v.sqr());
+    (norm(&across), norm(&turn).div(square))
+}
+
+fn norm(v: &[Iv; 3]) -> Iv {
+    v.iter().fold(Iv::pt(0.0), |sum, v| sum + v.sqr()).sqrt()
+}
+
+fn cross(a: &[Iv; 3], b: &[Iv; 3]) -> [Iv; 3] {
+    [(1, 2), (2, 0), (0, 1)].map(|(i, j)| a[i] * b[j] - a[j] * b[i])
 }
 
 impl SsiCurve {

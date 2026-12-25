@@ -306,26 +306,31 @@ pub(super) fn shapes() -> Vec<Shape> {
     all
 }
 
-/// Distance of a point from a carrier, from its implicit form.
+/// Distance of a point from a carrier.
 fn distance(surface: &BrepSurface, p: Vec3) -> f64 {
+    signed_distance(surface, p).abs()
+}
+
+/// Signed distance of a point from a carrier, from its implicit form.
+fn signed_distance(surface: &BrepSurface, p: Vec3) -> f64 {
     let radial = |f: &Frame| {
         let l = f.to_local(p);
         ((l.x * l.x + l.y * l.y).sqrt(), l.z)
     };
     match surface {
-        BrepSurface::Plane(s) => s.frame().to_local(p).z.abs(),
-        BrepSurface::Cylinder(s) => (radial(s.frame()).0 - s.radius()).abs(),
+        BrepSurface::Plane(s) => s.frame().to_local(p).z,
+        BrepSurface::Cylinder(s) => radial(s.frame()).0 - s.radius(),
         BrepSurface::Cone(s) => {
             let (sin, cos) = sincos(s.half_angle());
             let (rho, _) = radial(s.frame());
             let h = (p - s.apex()).dot(s.frame().z()).abs();
-            (rho * cos - h * sin).abs()
+            rho * cos - h * sin
         }
-        BrepSurface::Sphere(s) => ((p - s.frame().origin()).norm() - s.radius()).abs(),
+        BrepSurface::Sphere(s) => (p - s.frame().origin()).norm() - s.radius(),
         BrepSurface::Torus(s) => {
             let (rho, z) = radial(s.frame());
             let w = rho - s.major_radius();
-            ((w * w + z * z).sqrt() - s.minor_radius()).abs()
+            (w * w + z * z).sqrt() - s.minor_radius()
         }
     }
 }
@@ -437,8 +442,46 @@ fn curve_distance(curve: &BrepCurve, p: Vec3) -> f64 {
             let (s, c) = sincos(t);
             v3(a * c - l.x, b * s - l.y, l.z).norm()
         }
-        BrepCurve::Intersection(_) => panic!("no such fixture"),
+        BrepCurve::Intersection(c) => {
+            let (a, b) = c.surfaces();
+            meeting_distance(&a, &b, p)
+        }
     }
+}
+
+/// Unit normal of a carrier near it, by differences of its implicit form.
+pub(super) fn gradient(s: &BrepSurface, x: Vec3) -> Vec3 {
+    let h = 1e-6;
+    let along = |d: Vec3| signed_distance(s, x + d * h) - signed_distance(s, x - d * h);
+    v3(
+        along(v3(1.0, 0.0, 0.0)),
+        along(v3(0.0, 1.0, 0.0)),
+        along(v3(0.0, 0.0, 1.0)),
+    ) / (2.0 * h)
+}
+
+/// Distance from the common points of two surfaces, from their implicit
+/// forms alone: steps to the nearest point of the meeting of the two tangent
+/// planes, which is on both surfaces in the limit.
+fn meeting_distance(a: &BrepSurface, b: &BrepSurface, p: Vec3) -> f64 {
+    let mut x = p;
+    let mut best = f64::INFINITY;
+    for _ in 0..60 {
+        let (f, g) = (signed_distance(a, x), signed_distance(b, x));
+        if f.abs().max(g.abs()) < 1e-13 {
+            let found = (x - p).norm();
+            if found >= best - 1e-14 {
+                break;
+            }
+            best = found;
+        }
+        let (m, n) = (gradient(a, x), gradient(b, x));
+        let along = m.cross(n);
+        let square = along.norm_sq();
+        let back = (n.cross(along) * -f + along.cross(m) * -g) / square;
+        x = x + back + along * ((p - x).dot(along) / square);
+    }
+    best
 }
 
 #[test]

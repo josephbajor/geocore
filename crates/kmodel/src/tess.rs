@@ -12,11 +12,14 @@
 //! * **Certified tolerance.** Every triangle satisfies a closed-form upper
 //!   bound of its distance to the face's surface, every polyline segment one
 //!   of its distance to the edge's curve, both including the distance of the
-//!   mesh points themselves; the bounds are derived in [`surface`] and
-//!   [`edges`]. The angle and length limits hold for every triangle too.
+//!   mesh points themselves; the bounds are derived in [`surface`],
+//!   [`edges`] and, for intersection curves, [`section`]. The angle and length limits hold for every triangle too.
 //! * **No more points than curvature asks for.** Planes get no interior
 //!   points, cylinders and cones are divided only around their axis, and
 //!   spheres and tori receive a lattice matched to their radii.
+//! * **Any edge curve.** Lines, circles, ellipses and general intersection
+//!   curves; the latter are divided evenly by what each part of the curve
+//!   needs, not by their parameter.
 //! * **Any admissible face.** Loops are handled in the surface's chart by an
 //!   exact constrained triangulation whatever their number, nesting, or
 //!   winding; see [`face`].
@@ -29,12 +32,15 @@ mod cdt;
 mod edges;
 mod export;
 mod face;
+mod section;
 mod surface;
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_rate;
+#[cfg(test)]
+mod tests_section;
 
 use core::fmt;
 use core::ops::Range;
@@ -118,7 +124,8 @@ pub enum TessError {
         face: FaceIx,
     },
     /// No division certifies the limits on an edge, as when a vertex is
-    /// farther from the curve than the chord tolerance.
+    /// farther from the curve than the chord tolerance or the course of an
+    /// intersection curve cannot be certified.
     EdgeUnresolved {
         /// Offending edge.
         edge: EdgeIx,
@@ -241,14 +248,24 @@ struct Work<'a> {
 impl<'a> Work<'a> {
     fn new(brep: &'a Brep, options: &'a TessOptions) -> Result<Work<'a>, TessError> {
         let limits = Limits::of(options);
+        let sides: Vec<Vec<usize>> = edge_uses(brep)
+            .into_iter()
+            .map(|uses| uses.into_iter().map(|(face, _)| face.0).collect())
+            .collect();
         let paths: Vec<Path> = brep
             .edges
             .iter()
             .enumerate()
             .map(|(index, edge)| {
-                Path::of(&brep.curves[edge.curve.0]).ok_or(TessError::EdgeUnresolved {
-                    edge: EdgeIx(index),
-                })
+                let surfaces: Vec<_> = sides[index]
+                    .iter()
+                    .map(|&f| &brep.surfaces[brep.faces[f].surface.0])
+                    .collect();
+                Path::of(&brep.curves[edge.curve.0], edge, &surfaces).ok_or(
+                    TessError::EdgeUnresolved {
+                        edge: EdgeIx(index),
+                    },
+                )
             })
             .collect::<Result<_, _>>()?;
         let mut charts = Vec::with_capacity(brep.faces.len());
@@ -259,8 +276,9 @@ impl<'a> Work<'a> {
                 let mut samples = Vec::new();
                 for use_ in uses {
                     let edge = &brep.edges[use_.edge.0];
-                    let (s, t) = edges::span(edge);
-                    let mut piece: Vec<Vec3> = edges::samples(&paths[use_.edge.0], s, t)
+                    let path = &paths[use_.edge.0];
+                    let (s, t) = edges::span(edge, path);
+                    let mut piece: Vec<Vec3> = edges::samples(path, s, t)
                         .into_iter()
                         .map(|(_, p)| p)
                         .collect();
@@ -300,13 +318,12 @@ impl<'a> Work<'a> {
                 let shared = ends(index).is_some_and(|pair| {
                     pairs.partition_point(|x| *x <= pair) - pairs.partition_point(|x| *x < pair) > 1
                 });
-                let curved = matches!(paths[index], Path::Conic { .. });
-                if shared && curved { 2 } else { 1 }
+                if shared && paths[index].is_curved() {
+                    2
+                } else {
+                    1
+                }
             })
-            .collect();
-        let sides = edge_uses(brep)
-            .into_iter()
-            .map(|uses| uses.into_iter().map(|(face, _)| face.0).collect())
             .collect();
         Ok(Work {
             brep,
