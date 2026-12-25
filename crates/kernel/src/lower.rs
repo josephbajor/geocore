@@ -115,3 +115,31 @@ pub(crate) fn commit_lowered(
         }
     }
 }
+
+/// Test entry: commit one neutral solid as a body of `part`, under the
+/// budgets and the commit policy of the operations above.
+///
+/// The facade has no operation that takes a neutral solid, by design. Tests
+/// of bodies no facade operation builds yet come in here; it exists only in
+/// this crate's test build and is not public.
+#[cfg(test)]
+pub(crate) fn commit_neutral(
+    session: &mut crate::Session,
+    part: &crate::PartId,
+    brep: &Brep,
+) -> Result<Lowered> {
+    let settings = crate::OperationSettings::new();
+    let mut edit = session.edit_part(part.clone())?;
+    let defaults = general_budget_defaults(&ktopo::check::CheckBudgetProfile::v1_defaults(
+        ktopo::check::CheckLevel::Full,
+    ));
+    let context = settings
+        .context(edit.policy)?
+        .with_family_budget_defaults(defaults);
+    let mut scope = OperationScope::new(&context);
+    commit_lowered(&mut edit, &[brep], settings.tolerances(), &mut scope)
+}
+
+#[cfg(test)]
+#[path = "lower_tests.rs"]
+mod tests;

@@ -1,7 +1,9 @@
-//! Planning faces on cones, spheres, and tori, and faces that use ellipses.
+//! Planning faces on cones, spheres, and tori, and faces that use ellipses
+//! or intersection curves.
 //!
 //! Every fin gets the exact pcurve of its carrier when one exists
-//! ([`pcurves`]); on a periodic surface a face with any fin lacking one is
+//! ([`pcurves`]), and on an intersection curve a spline within a proven
+//! bound of it ([`section`]); on a periodic surface a face with any fin lacking one is
 //! lowered entirely without pcurves (the store then inverts the surface;
 //! the tessellator refuses mixed periodic loops). On a plane only the
 //! ellipse fins lack a pcurve.
@@ -32,7 +34,7 @@
 //! `a` exists the face declares no domain, as the plane/cylinder planner
 //! does. Other directions get the padded box of the aligned loops.
 
-use kgeom::curve::Circle;
+use kgeom::curve::{Circle, Curve};
 use kgeom::curve2d::Line2d;
 use kgeom::param::ParamRange;
 use kgeom::surface::{Cone, Sphere};
@@ -46,6 +48,7 @@ use crate::brep::{Brep, BrepCurve, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
 use crate::check::{FULL_TURN, eval_curve};
 
 pub(super) mod pcurves;
+pub(super) mod section;
 mod sphere_frame;
 
 use pcurves::{Chart, Exact};
@@ -64,7 +67,9 @@ pub(super) fn applies(brep: &Brep, face: FaceIx) -> bool {
             brep.edges
                 .get(use_.edge.0)
                 .and_then(|edge| brep.curves.get(edge.curve.0))
-                .is_some_and(|curve| matches!(curve, BrepCurve::Ellipse(_)))
+                .is_some_and(|curve| {
+                    matches!(curve, BrepCurve::Ellipse(_) | BrepCurve::Intersection(_))
+                })
         })
 }
 
@@ -82,6 +87,8 @@ struct Piece {
     sense: Sense,
     curve: BrepCurve,
     ring: bool,
+    /// A bounded edge through one vertex: the whole of a closed carrier.
+    closed: bool,
     /// Edge parameter window (a ring's chosen full period).
     range: (f64, f64),
     exact: Option<Exact>,
@@ -237,7 +244,7 @@ fn spherical_exact(
     range: (f64, f64),
     tolerance: f64,
 ) -> Option<Exact> {
-    let samples = pcurves::sphere_samples(sphere, circle, range, 256);
+    let samples = pcurves::sphere_samples(sphere, |t| circle.eval(t), range, 256);
     let (first, last) = (*samples.first()?, *samples.last()?);
     let longitudes = [first.x, last.x];
     let mut step = 0.0_f64;
@@ -277,6 +284,16 @@ fn pieces_of(
     tolerance: f64,
 ) -> Result<Vec<Vec<Piece>>, MaterializeError> {
     let record = &brep.faces[face.0];
+    // A section image is always declared; the circles beside it on a cylinder
+    // are then declared too, as a periodic face declares all pcurves or none.
+    // (Without section edges those circles keep their undeclared form.)
+    let sectioned = record.loops.iter().flat_map(|l| &l.uses).any(|use_| {
+        let curve = brep.edges.get(use_.edge.0).map(|edge| edge.curve.0);
+        matches!(
+            curve.and_then(|curve| brep.curves.get(curve)),
+            Some(BrepCurve::Intersection(_))
+        )
+    });
     let mut loops = Vec::with_capacity(record.loops.len());
     for loop_ in &record.loops {
         let mut pieces = Vec::with_capacity(loop_.uses.len());
@@ -290,12 +307,20 @@ fn pieces_of(
                 Some(use_.edge),
                 "curve index",
             ))?;
-            let (range, ring) = match edge.span {
-                EdgeSpan::Bounded { range, .. } => (range, false),
-                EdgeSpan::Ring => ((0.0, FULL_TURN), true),
+            let (range, ends) = match edge.span {
+                EdgeSpan::Bounded { range, vertices } => (range, Some(vertices)),
+                EdgeSpan::Ring => ((0.0, FULL_TURN), None),
             };
+            let ring = ends.is_none();
             let bounded = (!ring).then_some(range);
             let exact = match (chart, &curve) {
+                (_, BrepCurve::Intersection(curve)) => Some(
+                    section::pcurve(chart, curve, range, ends)
+                        .map_err(|reason| geometry(face, Some(use_.edge), reason))?,
+                ),
+                (Chart::Cylinder(cylinder), BrepCurve::Circle(circle)) if sectioned => {
+                    pcurves::cylinder_circle(cylinder, circle, tolerance)
+                }
                 (Chart::Sphere(sphere), BrepCurve::Circle(circle)) => {
                     pcurves::exact(chart, &curve, bounded, tolerance)
                         .or_else(|| spherical_exact(sphere, circle, range, tolerance))
@@ -307,6 +332,7 @@ fn pieces_of(
                 sense: use_.sense,
                 curve,
                 ring,
+                closed: ends.is_some_and(|[a, b]| a == b),
                 range,
                 exact,
                 samples: Vec::new(),
@@ -756,7 +782,7 @@ pub(super) fn plan_face(
         let phase = winding_loops
             .iter()
             .flat_map(|&index| &loops[index])
-            .find(|piece| piece.ring)
+            .find(|piece| piece.ring || piece.closed)
             .map(|piece| piece.extent(k).0);
         let cap = matches!(shape, Layout::Cap { .. });
         // When no window keeps every bounded use inside one period (two
@@ -910,6 +936,6 @@ fn fin_plan(face: FaceIx, piece: Piece) -> Result<FinPlan, MaterializeError> {
         map: exact.map,
         range: ParamRange::new(q0.min(q1), q0.max(q1)),
         chart,
-        closure: piece.ring.then_some(exact.turn),
+        closure: (piece.ring || piece.closed).then_some(exact.turn),
     })
 }

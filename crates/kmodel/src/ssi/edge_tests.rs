@@ -822,7 +822,6 @@ fn normalize_refuses_inconsistent_arcs() {
 #[test]
 fn other_operations_refuse_with_their_own_errors() {
     use crate::boolean::{BoolOp, BooleanError, boolean};
-    use crate::materialize::{MaterializeError, materialize};
     use crate::query::QueryError;
     use crate::resurface::{ResurfaceError, resurface};
     let world = Frame::world();
@@ -837,13 +836,6 @@ fn other_operations_refuse_with_their_own_errors() {
         let result = crate::query::bounds(brep);
         assert!(
             matches!(result, Err(QueryError::InvalidForm { .. })),
-            "{result:?}"
-        );
-        let mut store = ktopo::store::Store::new();
-        let mut transaction = store.transaction().unwrap();
-        let result = materialize(&mut transaction, brep, Tolerances::default());
-        assert!(
-            matches!(result, Err(MaterializeError::Geometry { .. })),
             "{result:?}"
         );
         let face = FaceIx(0);

@@ -18,9 +18,9 @@
 //! both on its right otherwise.
 //!
 //! Candidates, in order: the authored frame axis, every circle's axis, the
+//! mean direction of every loop with an intersection curve, the
 //! face's mean direction, cross products of those axes, and the world axes.
 
-use kgeom::curve::Circle;
 use kgeom::frame::Frame;
 use kgeom::surface::Sphere;
 use kgeom::vec::{Point2, Vec3};
@@ -37,9 +37,9 @@ const MIN_CLEARANCE: f64 = 0.02;
 /// Most candidate directions tried.
 const MAX_CANDIDATES: usize = 96;
 
-/// One directed circle use of a loop.
+/// One directed use of a loop, on a circle or an intersection curve.
 struct Arc {
-    circle: Circle,
+    curve: BrepCurve,
     range: (f64, f64),
     sense: Sense,
 }
@@ -57,15 +57,16 @@ fn loops_of(brep: &Brep, face: &BrepFace) -> Option<Vec<Vec<Arc>>> {
         let mut arcs = Vec::with_capacity(loop_.uses.len());
         for use_ in &loop_.uses {
             let edge = brep.edges.get(use_.edge.0)?;
-            let BrepCurve::Circle(circle) = *brep.curves.get(edge.curve.0)? else {
+            let curve = *brep.curves.get(edge.curve.0)?;
+            if !matches!(curve, BrepCurve::Circle(_) | BrepCurve::Intersection(_)) {
                 return None;
-            };
+            }
             let range = match edge.span {
                 EdgeSpan::Bounded { range, .. } => range,
-                EdgeSpan::Ring => (0.0, FULL_TURN),
+                EdgeSpan::Ring => (0.0, curve.period()?),
             };
             arcs.push(Arc {
-                circle,
+                curve,
                 range,
                 sense: use_.sense,
             });
@@ -101,7 +102,13 @@ fn evaluate(sphere: &Sphere, loops: &[Vec<Arc>], sense: Sense) -> Option<Layout>
         for arc in arcs {
             let span = arc.range.1 - arc.range.0;
             let count = ((64.0 * span / FULL_TURN).ceil() as usize).max(16);
-            let mut samples = sphere_samples(sphere, &arc.circle, arc.range, count);
+            let mut samples = match &arc.curve {
+                BrepCurve::Intersection(curve) => {
+                    let curve = curve.prepare();
+                    sphere_samples(sphere, |t| curve.eval(t), arc.range, count)
+                }
+                curve => sphere_samples(sphere, |t| curve.eval(t), arc.range, count),
+            };
             if arc.sense == Sense::Reversed {
                 samples.reverse();
             }
@@ -174,9 +181,26 @@ pub(super) fn choose(brep: &Brep, face: &BrepFace, sphere: &Sphere) -> Option<(F
     let mut axes: Vec<Vec3> = Vec::new();
     let mut mean = Vec3::new(0.0, 0.0, 0.0);
     for arc in loops.iter().flatten() {
-        axes.push(arc.circle.frame().z());
-        let middle = arc.circle.eval_mid(arc.range);
-        mean += middle - center;
+        if let BrepCurve::Circle(circle) = arc.curve {
+            axes.push(circle.frame().z());
+        }
+        mean += arc.at(0.5) - center;
+    }
+    // An intersection curve has no axis: a loop with one offers the
+    // direction of its middle instead.
+    for arcs in &loops {
+        if arcs
+            .iter()
+            .any(|arc| matches!(arc.curve, BrepCurve::Intersection(_)))
+        {
+            let mut middle = Vec3::new(0.0, 0.0, 0.0);
+            for arc in arcs {
+                for step in 0..16 {
+                    middle += arc.at(f64::from(step) / 16.0) - center;
+                }
+            }
+            axes.extend(middle.normalized());
+        }
     }
     let mut candidates = Vec::new();
     push_unique(&mut candidates, sphere.frame().z());
@@ -221,12 +245,10 @@ pub(super) fn choose(brep: &Brep, face: &BrepFace, sphere: &Sphere) -> Option<(F
     best.map(|(_, frame, pole)| (frame, pole))
 }
 
-trait Midpoint {
-    fn eval_mid(&self, range: (f64, f64)) -> kgeom::vec::Point3;
-}
-
-impl Midpoint for Circle {
-    fn eval_mid(&self, range: (f64, f64)) -> kgeom::vec::Point3 {
-        kgeom::curve::Curve::eval(self, 0.5 * range.0 + 0.5 * range.1)
+impl Arc {
+    /// The point at a fraction of the range.
+    fn at(&self, fraction: f64) -> kgeom::vec::Point3 {
+        self.curve
+            .eval((1.0 - fraction) * self.range.0 + fraction * self.range.1)
     }
 }

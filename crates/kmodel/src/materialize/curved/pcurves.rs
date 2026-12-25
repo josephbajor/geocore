@@ -11,7 +11,7 @@
 //! lowered without one and the store inverts the surface instead.
 
 use kcore::math::{atan2, sincos};
-use kgeom::curve::{Circle, Curve, Line};
+use kgeom::curve::{Circle, Line};
 use kgeom::curve2d::{Circle2d, Line2d};
 use kgeom::frame::Frame;
 use kgeom::param::ParamRange;
@@ -147,6 +147,17 @@ fn parallel(frame: &Frame, circle: &Circle, v: f64) -> Option<Exact> {
         map: (1.0, 0.0),
         turn: [sign as i32, 0],
     })
+}
+
+/// The pcurve of a circle about a cylinder's axis: a parallel of the chart.
+pub(super) fn cylinder_circle(
+    cylinder: &Cylinder,
+    circle: &Circle,
+    tolerance: f64,
+) -> Option<Exact> {
+    let (defect, height) = coaxial_defect(cylinder.frame(), circle);
+    (defect + (circle.radius() - cylinder.radius()).abs() <= 0.25 * tolerance).then_some(())?;
+    parallel(cylinder.frame(), circle, height)
 }
 
 /// The exact pcurve of `curve` on `chart`, when one exists within
@@ -333,10 +344,10 @@ pub(super) fn spherical(
     })
 }
 
-/// Unwrapped longitude/latitude samples of a circle on a sphere chart.
+/// Unwrapped longitude/latitude samples of a curve on a sphere chart.
 pub(super) fn sphere_samples(
     sphere: &Sphere,
-    circle: &Circle,
+    curve: impl Fn(f64) -> Point3,
     range: (f64, f64),
     count: usize,
 ) -> Vec<Point2> {
@@ -344,7 +355,7 @@ pub(super) fn sphere_samples(
     let mut out: Vec<Point2> = Vec::with_capacity(count + 1);
     for step in 0..=count {
         let t = range.0 + (range.1 - range.0) * step as f64 / count as f64;
-        let mut uv = chart.invert(circle.eval(t));
+        let mut uv = chart.invert(curve(t));
         if let Some(previous) = out.last() {
             uv.x += FULL_TURN * ((previous.x - uv.x) / FULL_TURN).round();
         }

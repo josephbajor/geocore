@@ -10,7 +10,8 @@
 //! one matching empty void region appended to the body. Within a body one
 //! surface node is shared per distinct store descriptor (faces of one
 //! neutral surface share it unless the planner re-framed the carrier for a
-//! face) and one curve node per [`crate::brep::CurveIx`]; each vertex has
+//! face) and one curve node per [`crate::brep::CurveIx`] (per edge on an
+//! intersection curve, see [`super::curved::section`]); each vertex has
 //! its own point and each fin with a pcurve its own pcurve node. Lineage is recorded after allocation through
 //! [`Transaction::record_assembly_lineage`].
 
@@ -26,6 +27,7 @@ use ktopo::transaction::{AssemblyStore, Transaction};
 
 use super::MaterializeError;
 use super::charts::{FacePlan, plan_face};
+use super::curved::section;
 use super::incidence::{edge_surface_bound, vertex_curve_bound};
 use crate::brep::{
     Brep, BrepCurve, BrepShell, BrepSolid, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx,
@@ -46,12 +48,16 @@ pub(super) fn assemble(
     brep: &Brep,
     tolerance: f64,
 ) -> Result<Vec<BodyId>, MaterializeError> {
+    let neutral = brep;
+    let cut = section::cut_rings(brep);
+    let brep = cut.as_ref().unwrap_or(neutral);
     certify(brep, tolerance)?;
     closed_face_senses(brep)?;
     let plans = (0..brep.faces.len())
         .map(|face| plan_face(brep, FaceIx(face), tolerance))
         .collect::<Result<Vec<_>, _>>()?;
-    rehearse(brep, &plans)?;
+    let carriers = section_carriers(brep)?;
+    rehearse(brep, &plans, &carriers)?;
     let mut handles = Handles {
         faces: vec![None; brep.faces.len()],
         edges: vec![None; brep.edges.len()],
@@ -61,12 +67,12 @@ pub(super) fn assemble(
     {
         let mut store = transaction.assembly();
         for solid in &brep.solids {
-            let body = allocate_solid(&mut store, brep, solid, &plans, &mut handles)
+            let body = allocate_solid(&mut store, brep, solid, &plans, &carriers, &mut handles)
                 .map_err(MaterializeError::Store)?;
             bodies.push(body);
         }
     }
-    for event in super::lineage::general_events(brep, &handles) {
+    for event in super::lineage::general_events(neutral, &handles) {
         transaction
             .record_assembly_lineage(event)
             .map_err(MaterializeError::Store)?;
@@ -79,7 +85,11 @@ pub(super) fn assemble(
 /// transaction is touched (the general tier fails closed). Lineage is not
 /// rehearsed: its sources live only in the caller's store, and the seam
 /// validates them there.
-fn rehearse(brep: &Brep, plans: &[FacePlan]) -> Result<(), MaterializeError> {
+fn rehearse(
+    brep: &Brep,
+    plans: &[FacePlan],
+    carriers: &[Option<CurveGeom>],
+) -> Result<(), MaterializeError> {
     let mut scratch = ktopo::store::Store::new();
     let mut transaction = scratch.transaction().map_err(MaterializeError::Store)?;
     let mut handles = Handles {
@@ -91,7 +101,7 @@ fn rehearse(brep: &Brep, plans: &[FacePlan]) -> Result<(), MaterializeError> {
     {
         let mut store = transaction.assembly();
         for solid in &brep.solids {
-            let body = allocate_solid(&mut store, brep, solid, plans, &mut handles)
+            let body = allocate_solid(&mut store, brep, solid, plans, carriers, &mut handles)
                 .map_err(MaterializeError::Store)?;
             bodies.push(body);
         }
@@ -142,10 +152,44 @@ fn closed_face_senses(brep: &Brep) -> Result<(), MaterializeError> {
     Ok(())
 }
 
+/// Stored carriers of the edges on intersection curves, by edge: one spline
+/// per edge, over the edge's own range.
+pub(super) fn section_carriers(brep: &Brep) -> Result<Vec<Option<CurveGeom>>, MaterializeError> {
+    let user = |edge: usize| {
+        brep.faces.iter().position(|face| {
+            let mut uses = face.loops.iter().flat_map(|loop_| &loop_.uses);
+            uses.any(|use_| use_.edge.0 == edge)
+        })
+    };
+    let mut carriers = Vec::with_capacity(brep.edges.len());
+    for (index, edge) in brep.edges.iter().enumerate() {
+        carriers.push(match (brep.curves.get(edge.curve.0), edge.span) {
+            (Some(BrepCurve::Intersection(curve)), EdgeSpan::Bounded { range, vertices }) => Some(
+                section::carrier(curve, range, Some(vertices)).map_err(|reason| {
+                    MaterializeError::Geometry {
+                        face: FaceIx(user(index).unwrap_or(0)),
+                        edge: Some(EdgeIx(index)),
+                        reason,
+                    }
+                })?,
+            ),
+            _ => None,
+        });
+    }
+    Ok(carriers)
+}
+
 /// Certified tolerant incidence of every vertex on its carriers and every
-/// edge span on both using surfaces.
-fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
-    let admitted = |bound: Option<f64>| bound.is_some_and(|bound| bound <= tolerance);
+/// edge span on both using surfaces. An intersection curve is stored within
+/// [`section::ACCURACY`] of itself, which its bounds have to leave room for.
+pub(super) fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
+    let admitted = |curve: Option<&BrepCurve>, bound: Option<f64>| {
+        let stored = match curve {
+            Some(BrepCurve::Intersection(_)) => section::ACCURACY,
+            _ => 0.0,
+        };
+        bound.is_some_and(|bound| bound + stored <= tolerance)
+    };
     for (index, edge) in brep.edges.iter().enumerate() {
         let EdgeSpan::Bounded { range, vertices } = edge.span else {
             continue;
@@ -156,7 +200,7 @@ fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
             let bound = curve
                 .zip(point)
                 .and_then(|(curve, point)| vertex_curve_bound(curve, parameter, point));
-            if !admitted(bound) {
+            if !admitted(curve, bound) {
                 return Err(MaterializeError::VertexOffCurve {
                     edge: EdgeIx(index),
                     end,
@@ -167,15 +211,16 @@ fn certify(brep: &Brep, tolerance: f64) -> Result<(), MaterializeError> {
     for (index, face) in brep.faces.iter().enumerate() {
         let surface = brep.surfaces.get(face.surface.0);
         for use_ in face.loops.iter().flat_map(|loop_| &loop_.uses) {
-            let bound = brep.edges.get(use_.edge.0).and_then(|edge| {
+            let edge = brep.edges.get(use_.edge.0);
+            let curve = edge.and_then(|edge| brep.curves.get(edge.curve.0));
+            let bound = edge.and_then(|edge| {
                 let range = match edge.span {
                     EdgeSpan::Bounded { range, .. } => Some(range),
                     EdgeSpan::Ring => None,
                 };
-                let curve = brep.curves.get(edge.curve.0)?;
-                edge_surface_bound(curve, range, surface?)
+                edge_surface_bound(curve?, range, surface?)
             });
-            if !admitted(bound) {
+            if !admitted(curve, bound) {
                 return Err(MaterializeError::EdgeOffSurface {
                     edge: use_.edge,
                     face: FaceIx(index),
@@ -208,6 +253,7 @@ fn allocate_solid(
     brep: &Brep,
     solid: &BrepSolid,
     plans: &[FacePlan],
+    carriers: &[Option<CurveGeom>],
     handles: &mut Handles,
 ) -> Result<BodyId, Error> {
     let body = store.add(Body {
@@ -245,7 +291,15 @@ fn allocate_solid(
             });
             store.get_mut(body)?.regions.push(cavity);
         }
-        allocate_shell(store, brep, shell, shell_id, plans, &mut geometry, handles)?;
+        allocate_shell(
+            store,
+            brep,
+            shell,
+            shell_id,
+            (plans, carriers),
+            &mut geometry,
+            handles,
+        )?;
     }
     Ok(body)
 }
@@ -279,7 +333,7 @@ fn allocate_shell(
     brep: &Brep,
     shell: &BrepShell,
     shell_id: ShellId,
-    plans: &[FacePlan],
+    (plans, carriers): (&[FacePlan], &[Option<CurveGeom>]),
     geometry: &mut BodyGeometry,
     handles: &mut Handles,
 ) -> Result<(), Error> {
@@ -315,7 +369,10 @@ fn allocate_shell(
     }
     for edge in edges {
         let record = brep.edges.get(edge.0).ok_or(missing("edge index"))?;
-        let curve = curve_node(store, brep, record.curve, geometry)?;
+        let curve = match carriers.get(edge.0) {
+            Some(Some(spline)) => store.insert_curve(spline.clone())?,
+            _ => curve_node(store, brep, record.curve, geometry)?,
+        };
         let (vertices, bounds) = match record.span {
             EdgeSpan::Bounded { range, vertices } => {
                 let end = |vertex: VertexIx| {
@@ -450,9 +507,9 @@ fn curve_node(
         Some(BrepCurve::Line(line)) => CurveGeom::Line(*line),
         Some(BrepCurve::Circle(circle)) => CurveGeom::Circle(*circle),
         Some(BrepCurve::Ellipse(ellipse)) => CurveGeom::Ellipse(*ellipse),
-        // Refused before any allocation by `materialize_with_report`.
+        // Such an edge has its own carrier (`section_carriers`).
         Some(BrepCurve::Intersection(_)) => {
-            return Err(missing("store class for an intersection curve"));
+            return Err(missing("stored carrier of an intersection curve"));
         }
         None => return Err(missing("curve index")),
     };

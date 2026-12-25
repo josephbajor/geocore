@@ -4,9 +4,12 @@
 //! cylinders, cones, spheres, and tori and whose edges have an exact line,
 //! circle, or ellipse carrier, whatever the stored descriptor class (plain
 //! descriptors or a graph-verified intersection whose retained carrier is a
-//! line or circle). Store order is preserved for faces, loops, and uses;
-//! geometry handles shared in the store are shared as indices. Everything
-//! else is a typed refusal.
+//! line or circle). An edge stored on a B-spline between two such faces is
+//! read back onto the exact intersection curve of the two face surfaces
+//! ([`crate::ssi::recover`]), which must follow the stored curve within the
+//! session resolution over the whole edge; its direction is kept. Store
+//! order is preserved for faces, loops, and uses; geometry handles shared in
+//! the store are shared as indices. Everything else is a typed refusal.
 //!
 //! The store's own forms are normalized to the neutral conventions:
 //!
@@ -22,14 +25,15 @@
 //!   use runs are re-chained into closed loops by shared vertices (a loop
 //!   left empty, as around a sphere pole, disappears);
 //! * a closed bounded edge (one vertex at both ends of a full turn of a
-//!   circle or ellipse) becomes a ring when no other edge uses its vertex,
+//!   circle or ellipse, or a full period of an intersection curve) becomes a
+//!   ring when no other edge uses its vertex,
 //!   and is otherwise split at its mid-parameter by a new vertex;
 //! * entities used only by removed seams are dropped.
 
 use core::fmt;
 use std::collections::HashMap;
 
-use kcore::tolerance::Tolerances;
+use kcore::tolerance::{LINEAR_RESOLUTION, Tolerances};
 use ktopo::entity::{
     BodyId, BodyKind, CurveId, EdgeId, FaceId, RegionKind, ShellId, SurfaceId, VertexId,
 };
@@ -41,7 +45,10 @@ use crate::brep::{
     CurveIx, EdgeIx, EdgeSpan, EdgeUse, FaceIx, SurfaceIx, VertexIx,
 };
 use crate::check::{BrepCheckError, FULL_TURN, check_brep, eval_curve};
+use crate::ssi::recover::{Approximant, Ends, RecoverError, recover};
+use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;
+use kgeom::nurbs::NurbsCurve;
 use kgeom::surface::Cone;
 use kgeom::vec::Point3;
 use ktopo::entity::Sense;
@@ -70,8 +77,16 @@ pub enum ExtractError {
     TolerantEdge(EdgeId),
     /// A vertex carries a tolerance.
     TolerantVertex(VertexId),
-    /// An edge's exact carrier is not a line, circle, or ellipse.
+    /// An edge's carrier is not a line, circle, ellipse or B-spline.
     UnsupportedCurve(EdgeId),
+    /// An edge on a B-spline does not follow an exact intersection curve of
+    /// its two face surfaces within the session resolution.
+    CurveNotRecovered {
+        /// The edge.
+        edge: EdgeId,
+        /// Why.
+        reason: RecoverError,
+    },
     /// An edge's bounds and vertices are not one of the bounded or ring forms,
     /// or a closed edge has a vertex.
     UnsupportedEdgeForm(EdgeId),
@@ -218,14 +233,8 @@ impl Reader<'_> {
         if let Some(index) = self.surfaces.get(&handle) {
             return Ok(*index);
         }
-        let surface = match self.store.surface(handle)? {
-            SurfaceGeom::Plane(plane) => BrepSurface::Plane(*plane),
-            SurfaceGeom::Cylinder(cylinder) => BrepSurface::Cylinder(*cylinder),
-            SurfaceGeom::Cone(cone) => BrepSurface::Cone(*cone),
-            SurfaceGeom::Sphere(sphere) => BrepSurface::Sphere(*sphere),
-            SurfaceGeom::Torus(torus) => BrepSurface::Torus(*torus),
-            _ => return Err(ExtractError::UnsupportedSurface(face)),
-        };
+        let surface =
+            analytic(self.store.surface(handle)?).ok_or(ExtractError::UnsupportedSurface(face))?;
         self.brep.surfaces.push(surface);
         let index = SurfaceIx(self.brep.surfaces.len() - 1);
         self.surfaces.insert(handle, index);
@@ -282,6 +291,9 @@ impl Reader<'_> {
         let (Some(curve_handle), None) = (edge.curve, edge.tolerance) else {
             return Err(ExtractError::TolerantEdge(handle));
         };
+        if let CurveGeom::Nurbs(spline) = self.store.curve(curve_handle)? {
+            return self.recovered_edge(handle, spline);
+        }
         let curve = self.curve(handle, curve_handle)?;
         let is_circle = matches!(
             self.brep.curves.get(curve.0),
@@ -315,6 +327,71 @@ impl Reader<'_> {
         self.brep.edges.push(BrepEdge {
             curve,
             span,
+            sources: vec![handle],
+        });
+        let index = EdgeIx(self.brep.edges.len() - 1);
+        self.edges.insert(handle, index);
+        Ok(index)
+    }
+
+    /// Read an edge stored on a spline: the exact intersection curve of its
+    /// two face surfaces, in the stored direction.
+    fn recovered_edge(
+        &mut self,
+        handle: EdgeId,
+        spline: &NurbsCurve,
+    ) -> Result<EdgeIx, ExtractError> {
+        let edge = self.store.get(handle)?;
+        let [first, second] = edge.fins[..] else {
+            return Err(ExtractError::NonManifoldEdge(handle));
+        };
+        let surface = |fin: ktopo::entity::FinId| -> Result<BrepSurface, ExtractError> {
+            let loop_ = self.store.get(self.store.get(fin)?.parent)?;
+            let face = self.store.get(loop_.face)?;
+            analytic(self.store.surface(face.surface)?)
+                .ok_or(ExtractError::UnsupportedSurface(loop_.face))
+        };
+        let surfaces = Box::new([surface(first)?, surface(second)?]);
+        let (Some(_), [Some(start), Some(end)]) = (edge.bounds, edge.vertices) else {
+            return Err(ExtractError::UnsupportedEdgeForm(handle));
+        };
+        let vertices = [self.vertex(start)?, self.vertex(end)?];
+        let point = |vertex: VertexIx| self.brep.vertices[vertex.0].point;
+        let ends = if start == end {
+            Ends::Loop(point(vertices[0]))
+        } else {
+            Ends::Arc(point(vertices[0]), point(vertices[1]))
+        };
+        let refused = |reason| ExtractError::CurveNotRecovered {
+            edge: handle,
+            reason,
+        };
+        let stored = Approximant::nurbs(spline).map_err(refused)?;
+        let exact = recover(
+            &surfaces[0],
+            &surfaces[1],
+            &stored,
+            &ends,
+            LINEAR_RESOLUTION,
+        )
+        .map_err(refused)?;
+        let (carrier, range) = if exact.reversed {
+            reversed(&exact.carrier, exact.range)
+                .ok_or(ExtractError::UnsupportedEdgeForm(handle))?
+        } else {
+            (exact.carrier, exact.range)
+        };
+        // Arcs of one component come back as equal values: share them.
+        let curve = match self.brep.curves.iter().position(|known| *known == carrier) {
+            Some(index) => CurveIx(index),
+            None => {
+                self.brep.curves.push(carrier);
+                CurveIx(self.brep.curves.len() - 1)
+            }
+        };
+        self.brep.edges.push(BrepEdge {
+            curve,
+            span: EdgeSpan::Bounded { range, vertices },
             sources: vec![handle],
         });
         let index = EdgeIx(self.brep.edges.len() - 1);
@@ -471,13 +548,14 @@ impl Reader<'_> {
             let middle = 0.5 * range.0 + 0.5 * range.1;
             let curve = self.brep.edges[index].curve;
             let point = eval_curve(&self.brep.curves[curve.0], middle);
+            let period = self.brep.curves[curve.0].period().unwrap_or(FULL_TURN);
             self.brep.vertices.push(BrepVertex {
                 point,
                 source: None,
             });
             let split = VertexIx(self.brep.vertices.len() - 1);
-            let first = normalize_arc(range.0, middle).unwrap_or((range.0, middle));
-            let second = normalize_arc(middle, range.1).unwrap_or((middle, range.1));
+            let first = normalize_window(range.0, middle, period).unwrap_or((range.0, middle));
+            let second = normalize_window(middle, range.1, period).unwrap_or((middle, range.1));
             self.brep.edges[index].span = EdgeSpan::Bounded {
                 range: first,
                 vertices: [vertices[0], split],
@@ -619,25 +697,66 @@ fn full_turn(lo: f64, hi: f64) -> bool {
     lo.is_finite() && hi.is_finite() && ((hi - lo) - FULL_TURN).abs() <= 1.0e-9 * FULL_TURN
 }
 
-/// Shift an increasing arc window so it starts in `[0, 2π)`; refuse a window
-/// that is not strictly shorter than a full turn.
+/// The neutral carrier of an analytic store surface.
+fn analytic(surface: &SurfaceGeom) -> Option<BrepSurface> {
+    Some(match surface {
+        SurfaceGeom::Plane(plane) => BrepSurface::Plane(*plane),
+        SurfaceGeom::Cylinder(cylinder) => BrepSurface::Cylinder(*cylinder),
+        SurfaceGeom::Cone(cone) => BrepSurface::Cone(*cone),
+        SurfaceGeom::Sphere(sphere) => BrepSurface::Sphere(*sphere),
+        SurfaceGeom::Torus(torus) => BrepSurface::Torus(*torus),
+        _ => return None,
+    })
+}
+
+/// The carrier traversed the other way (`t ↦ −t`) and the window of the same
+/// arc on it, starting in `[0, P)` on a closed carrier.
+fn reversed(curve: &BrepCurve, (lo, hi): (f64, f64)) -> Option<(BrepCurve, (f64, f64))> {
+    let flipped = |frame: &Frame| Frame::new(frame.origin(), -frame.z(), frame.x()).ok();
+    let out = match curve {
+        BrepCurve::Line(line) => BrepCurve::Line(Line::new(line.origin(), -line.dir()).ok()?),
+        BrepCurve::Circle(circle) => {
+            BrepCurve::Circle(Circle::new(flipped(circle.frame())?, circle.radius()).ok()?)
+        }
+        BrepCurve::Ellipse(ellipse) => BrepCurve::Ellipse(
+            Ellipse::new(
+                flipped(ellipse.frame())?,
+                ellipse.major_radius(),
+                ellipse.minor_radius(),
+            )
+            .ok()?,
+        ),
+        BrepCurve::Intersection(curve) => BrepCurve::Intersection(curve.reversed()),
+    };
+    let (lo, hi) = (-hi, -lo);
+    let shift = out.period().map_or(0.0, |p| p * (lo / p).floor());
+    Some((out, (lo - shift, hi - shift)))
+}
+
+/// [`normalize_window`] for a full turn.
 fn normalize_arc(lo: f64, hi: f64) -> Option<(f64, f64)> {
-    if !lo.is_finite() || !hi.is_finite() || lo >= hi || hi - lo >= FULL_TURN {
+    normalize_window(lo, hi, FULL_TURN)
+}
+
+/// Shift an increasing window so it starts in `[0, period)`; refuse a window
+/// that is not strictly shorter than the period.
+fn normalize_window(lo: f64, hi: f64, period: f64) -> Option<(f64, f64)> {
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi || hi - lo >= period {
         return None;
     }
-    if (0.0..FULL_TURN).contains(&lo) {
+    if (0.0..period).contains(&lo) {
         return Some((lo, hi));
     }
-    let turns = (lo / FULL_TURN).floor();
-    let shift = turns * FULL_TURN;
+    let turns = (lo / period).floor();
+    let shift = turns * period;
     let (mut a, mut b) = (lo - shift, hi - shift);
-    if a >= FULL_TURN {
-        a -= FULL_TURN;
-        b -= FULL_TURN;
+    if a >= period {
+        a -= period;
+        b -= period;
     }
     if a < 0.0 {
-        a += FULL_TURN;
-        b += FULL_TURN;
+        a += period;
+        b += period;
     }
-    (a < b && b - a < FULL_TURN).then_some((a, b))
+    (a < b && b - a < period).then_some((a, b))
 }

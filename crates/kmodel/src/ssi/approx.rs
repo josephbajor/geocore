@@ -16,7 +16,7 @@ use kgeom::vec::{Point3, Vec3};
 
 use super::SsiError;
 use super::curve::{Domain, Prepared, SsiCurve};
-use super::num::{Iv, JV, jdot};
+use super::num::{Iv, JV, Jet, Num, jdot, jvec};
 use crate::brep::BrepSurface;
 
 fn check_arc(c: &SsiCurve, t0: f64, t1: f64) -> Result<(), SsiError> {
@@ -424,4 +424,167 @@ pub fn uv_at(prep: &Prepared, t: f64, side: Side) -> [f64; 2] {
         Side::Cutter => c.cutter,
     };
     chart_uv(&s, prep.eval(t))
+}
+
+/// A cubic B-spline in a surface chart, tangent-continuous.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChartSpline {
+    /// Knot vector (clamped; interior knots of multiplicity 2).
+    pub knots: Vec<f64>,
+    /// Control points `[u, v]` (`2n + 2` for `n` pieces).
+    pub poles: Vec<[f64; 2]>,
+    /// Proven bound on the distance between the surface point at the
+    /// spline's `(u, v)` and the point of the arc at the same parameter.
+    pub error_bound: f64,
+}
+
+/// Jets of an angle `atan2(y, x)`: value from the principal branch at the
+/// cell's middle (its enclosure is not used), derivatives of every order.
+fn angle_jet<T: Num, const N: usize>(x: Jet<T, N>, y: Jet<T, N>) -> Jet<T, N> {
+    let rate = (x * y.deriv() - y * x.deriv()).div(x.sq() + y.sq());
+    let mut out = Jet::cst(T::cst(0.0));
+    for k in 1..N {
+        out.c[k] = rate.c[k - 1].scale(1.0 / k as f64);
+    }
+    out
+}
+
+/// Jets of the chart coordinates of a point on `s` (angles without their
+/// constant term) and factors turning `|δu|`, `|δv|` into distances.
+fn chart_jet<T: Num, const N: usize>(
+    s: &BrepSurface,
+    p: &JV<T, N>,
+) -> ([Jet<T, N>; 2], [Jet<T, N>; 2]) {
+    let frame = match s {
+        BrepSurface::Plane(s) => s.frame(),
+        BrepSurface::Cylinder(s) => s.frame(),
+        BrepSurface::Cone(s) => s.frame(),
+        BrepSurface::Sphere(s) => s.frame(),
+        BrepSurface::Torus(s) => s.frame(),
+    };
+    let o = frame.origin().to_array();
+    let q: JV<T, N> = [0, 1, 2].map(|i| p[i].add_s(T::cst(-o[i])));
+    let [x, y, z] =
+        [frame.x(), frame.y(), frame.z()].map(|axis| jdot(&q, &jvec::<T, N>(axis.to_array())));
+    let one = Jet::cst(T::cst(1.0));
+    match s {
+        BrepSurface::Plane(_) => ([x, y], [one, one]),
+        BrepSurface::Cylinder(c) => ([angle_jet(x, y), z], [one.scale(c.radius()), one]),
+        BrepSurface::Cone(c) => {
+            let v = z.scale(1.0 / kcore::math::cos(c.half_angle()));
+            let rho = (x.sq() + y.sq()).sqrt();
+            ([angle_jet(x, y), v], [rho, one])
+        }
+        BrepSurface::Sphere(c) => {
+            let rho = (x.sq() + y.sq()).sqrt();
+            let r = one.scale(c.radius());
+            ([angle_jet(x, y), angle_jet(rho, z)], [r, r])
+        }
+        BrepSurface::Torus(c) => {
+            let rho = (x.sq() + y.sq()).sqrt();
+            let w = rho.add_s(T::cst(-c.major_radius()));
+            (
+                [angle_jet(x, y), angle_jet(w, z)],
+                [
+                    one.scale(c.major_radius() + c.minor_radius()),
+                    one.scale(c.minor_radius()),
+                ],
+            )
+        }
+    }
+}
+
+/// Cubic B-spline image of the arc `[t0, t1]` in the chart of `surface`,
+/// parametrized by the curve parameter, whose lift deviates from the arc by
+/// at most `tol` (proven). `surface` must carry the arc (one of the curve's
+/// two surfaces, in any frame; a cone's face on the nappe where its radius
+/// grows with `v`).
+///
+/// Periodic coordinates are unwrapped by continuity from a start in
+/// `(−π, π]`: every piece turns by less than half a radian (proven), so no
+/// revolution is missed. An arc running into a chart singularity (cone
+/// apex, sphere pole) has no bounded image and exhausts the budget.
+pub fn chart_spline(
+    c: &SsiCurve,
+    t0: f64,
+    t1: f64,
+    surface: &BrepSurface,
+    tol: f64,
+) -> Result<ChartSpline, SsiError> {
+    check_arc(c, t0, t1)?;
+    if tol.is_nan() || tol <= 0.0 {
+        return Err(SsiError::InvalidInput("spline tolerance must be positive"));
+    }
+    let periodic = match surface {
+        BrepSurface::Plane(_) => [false, false],
+        BrepSurface::Torus(_) => [true, true],
+        _ => [true, false],
+    };
+    let prep = c.prepare();
+    let at = |t: f64| (t0 + (t1 - t0) * t).clamp(t0, t1);
+    let mut stack: Vec<(f64, f64)> = (0..4)
+        .rev()
+        .map(|i| (at(f64::from(i) / 4.0), at(f64::from(i + 1) / 4.0)))
+        .collect();
+    // The far end exactly: the clamped fraction 1 may round below it.
+    stack[0].1 = t1;
+    let mut stops = vec![t0];
+    let mut worst = 0.0_f64;
+    let mut budget = 100_000usize;
+    while let Some((a, b)) = stack.pop() {
+        budget = budget
+            .checked_sub(1)
+            .ok_or(SsiError::Limit("chart spline budget"))?;
+        let h = b - a;
+        let (uv, metric) = chart_jet(surface, &prep.enclose::<5>(Iv::new(a, b)));
+        // Hermite remainder h⁴/384 · max|f⁗|, with f⁗ = 24 c₄.
+        let off = |k: usize| h.powi(4) / 16.0 * uv[k].c[4].mag() * metric[k].c[0].mag();
+        let deviation = off(0) + off(1);
+        let turn = |k: usize| !periodic[k] || uv[k].c[1].mag() * h < 0.5;
+        if deviation <= tol && turn(0) && turn(1) {
+            stops.push(b);
+            worst = worst.max(deviation);
+        } else {
+            let m = 0.5 * (a + b);
+            if !(a < m && m < b) || h <= 1e-10 * (t1 - t0) {
+                return Err(SsiError::Limit("chart spline resolution"));
+            }
+            stack.push((m, b));
+            stack.push((a, m));
+        }
+    }
+    let mut nodes: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(stops.len());
+    for &t in &stops {
+        let point = prep.point_t::<f64, 2>(Jet::var(t));
+        let (rate, _) = chart_jet(surface, &point);
+        let mut uv = chart_uv(surface, Vec3::new(point[0].v(), point[1].v(), point[2].v()));
+        if let Some((last, _)) = nodes.last() {
+            let tau = core::f64::consts::TAU;
+            for k in 0..2 {
+                if periodic[k] {
+                    uv[k] -= tau * ((uv[k] - last[k]) / tau).round();
+                }
+            }
+        }
+        nodes.push((uv, [rate[0].c[1], rate[1].c[1]]));
+    }
+    let mut knots = vec![t0; 4];
+    let mut poles = vec![nodes[0].0];
+    for i in 1..stops.len() {
+        let third = (stops[i] - stops[i - 1]) / 3.0;
+        let (p, dp) = nodes[i - 1];
+        let (q, dq) = nodes[i];
+        poles.push([p[0] + dp[0] * third, p[1] + dp[1] * third]);
+        poles.push([q[0] - dq[0] * third, q[1] - dq[1] * third]);
+        let last = i + 1 == stops.len();
+        knots.extend(core::iter::repeat_n(stops[i], if last { 4 } else { 2 }));
+        if last {
+            poles.push(q);
+        }
+    }
+    Ok(ChartSpline {
+        knots,
+        poles,
+        error_bound: worst,
+    })
 }

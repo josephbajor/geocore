@@ -38,6 +38,11 @@
 //!   it with per-use chart shifts in one full-period face window (see
 //!   [`charts`]).
 //!
+//! An edge on an intersection curve ([`BrepCurve::Intersection`]) goes to the
+//! general tier and is stored as a B-spline with B-spline pcurves, each
+//! proven within a tenth of the session resolution of the exact curve (see
+//! `curved::section`); [`crate::extract`] reads the exact curve back.
+//!
 //! In the certified tier, line edges used by a cylinder face are re-expressed
 //! on a carrier whose direction is exactly the signed cylinder axis, which
 //! the ruling certificates require; the vertices and span are unchanged. The
@@ -91,6 +96,8 @@ mod tests_negative;
 mod tests_negative_curved;
 #[cfg(test)]
 mod tests_orientation;
+#[cfg(test)]
+mod tests_section;
 #[cfg(test)]
 mod tests_sphere_arcs;
 #[cfg(test)]
@@ -239,7 +246,6 @@ pub fn materialize_with_report(
 ) -> Result<Vec<MaterializedBody>, MaterializeError> {
     check_brep(brep, tolerances).map_err(MaterializeError::Check)?;
     check_orientation(brep, tolerances).map_err(MaterializeError::Check)?;
-    refuse_intersection_edges(brep)?;
     let tolerance = tolerances.linear();
     let tier = match certified_plan(transaction, brep, tolerance) {
         Some(plan) => {
@@ -271,27 +277,6 @@ pub fn materialize_with_report(
         .into_iter()
         .map(|body| MaterializedBody { body, tier })
         .collect())
-}
-
-/// Refuse a form with an edge on a general intersection curve: neither tier
-/// has a store carrier or a pcurve for it.
-fn refuse_intersection_edges(brep: &Brep) -> Result<(), MaterializeError> {
-    for (index, face) in brep.faces.iter().enumerate() {
-        for use_ in face.loops.iter().flat_map(|l| &l.uses) {
-            let curve = brep
-                .edges
-                .get(use_.edge.0)
-                .and_then(|edge| brep.curves.get(edge.curve.0));
-            if matches!(curve, Some(BrepCurve::Intersection(_))) {
-                return Err(MaterializeError::Geometry {
-                    face: FaceIx(index),
-                    edge: Some(use_.edge),
-                    reason: "intersection-curve edges are not lowered",
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Certified-tier inputs grouped by assembler call.

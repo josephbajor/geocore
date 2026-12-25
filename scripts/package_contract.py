@@ -98,6 +98,7 @@ KERNEL_PACKAGE_FILES = {
     "src/section/tests/ruling.rs",
     "src/session.rs",
     "src/lower.rs",
+    "src/lower_tests.rs",
     "src/measure.rs",
     "src/localop.rs",
     "src/shell.rs",

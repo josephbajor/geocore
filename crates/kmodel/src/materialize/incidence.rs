@@ -97,9 +97,8 @@ pub(super) fn edge_surface_bound(
         }
         // No straight line lies on a sphere or a ring torus.
         (BrepCurve::Line(_), BrepSurface::Sphere(_) | BrepSurface::Torus(_)) => None,
-        // Not lowered: `materialize_with_report` refuses these forms first.
-        (BrepCurve::Intersection(_), _) => None,
-        // Every other pair: the symbolic implicit-residual bound.
+        // Every other pair: the symbolic implicit-residual bound, or
+        // certified jets for an intersection curve.
         _ => crate::check::bounds::distance_bound(
             &crate::check::bounds::Carrier::of(curve, range)?,
             surface,
@@ -167,8 +166,7 @@ fn circle_cylinder(circle: &Circle, cylinder: &Cylinder) -> Option<f64> {
 pub(super) fn vertex_curve_bound(curve: &BrepCurve, parameter: f64, point: Point3) -> Option<f64> {
     let t = exact(parameter)?;
     let on_curve = match curve {
-        BrepCurve::Intersection(_) => return None,
-        BrepCurve::Ellipse(_) => {
+        BrepCurve::Ellipse(_) | BrepCurve::Intersection(_) => {
             let carrier = crate::check::bounds::Carrier::of(curve, Some((parameter, parameter)))?;
             return crate::check::bounds::vertex_bound(&carrier, parameter, point);
         }
