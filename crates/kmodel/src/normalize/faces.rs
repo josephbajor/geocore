@@ -316,7 +316,7 @@ impl Work<'_> {
             let curve = self.curve(e.curve);
             let (t0, t1) = match e.span {
                 EdgeSpan::Bounded { range, .. } => range,
-                EdgeSpan::Ring => (0.0, TAU),
+                EdgeSpan::Ring => (0.0, curve.period().unwrap_or(TAU)),
             };
             let (ta, tb) = match u.sense {
                 Sense::Forward => (t0, t1),

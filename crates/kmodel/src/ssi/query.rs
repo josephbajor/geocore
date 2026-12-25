@@ -238,7 +238,18 @@ pub fn param_of(c: &SsiCurve, p: Point3) -> Result<f64, SsiError> {
 }
 
 fn locate(c: &SsiCurve, p: Point3) -> Result<f64, SsiError> {
-    let prep = c.prepare();
+    match nearest(&c.prepare(), p) {
+        Some((t, d)) if d <= EPS_OFF => Ok(t),
+        _ => Err(SsiError::OutOfDomain),
+    }
+}
+
+/// Parameter of the nearest point of the curve to `p` that the host chart
+/// and Newton refinement find, and its distance: the true nearest point for
+/// `p` near the curve, some critical point of the distance otherwise.
+/// `None` when an open curve has no candidate at `p`'s chart angle.
+pub fn nearest(prep: &Prepared, p: Point3) -> Option<(f64, f64)> {
+    let c = prep.curve();
     let (u, _) = c.fibers.chart(p);
     let mut best: Option<(f64, f64)> = None;
     // A cone ruling `s D(u)` with `s < 0` lies at chart angle `u + π`; open
@@ -266,20 +277,13 @@ fn locate(c: &SsiCurve, p: Point3) -> Result<f64, SsiError> {
     for t in cands {
         let t = normalize_t(c, t);
         let Some(t) = t else { continue };
-        let t = newton(&prep, p, t);
+        let t = newton(prep, p, t);
         let d = (prep.eval(t) - p).norm();
         if best.is_none_or(|(_, bd)| d < bd) {
             best = Some((t, d));
         }
     }
-    let Some((t, d)) = best else {
-        return Err(SsiError::OutOfDomain);
-    };
-    if d <= EPS_OFF {
-        Ok(t)
-    } else {
-        Err(SsiError::OutOfDomain)
-    }
+    best
 }
 
 fn normalize_t(c: &SsiCurve, t: f64) -> Option<f64> {
@@ -289,7 +293,17 @@ fn normalize_t(c: &SsiCurve, t: f64) -> Option<f64> {
     }
 }
 
-fn newton(prep: &Prepared, p: Point3, mut t: f64) -> f64 {
+fn newton(prep: &Prepared, p: Point3, t: f64) -> f64 {
+    let t = refine(prep, p, t);
+    match prep.curve().domain {
+        Domain::Periodic { period } => wrap(t, 0.0, period),
+        Domain::Open { .. } => t,
+    }
+}
+
+/// The critical point of the distance to `p` reached by Newton steps from
+/// parameter `t`, without reduction by the period.
+pub fn refine(prep: &Prepared, p: Point3, mut t: f64) -> f64 {
     let c = prep.curve();
     for _ in 0..40 {
         let d = prep.derivs(t, 2);
@@ -311,10 +325,7 @@ fn newton(prep: &Prepared, p: Point3, mut t: f64) -> f64 {
         }
         t = nt;
     }
-    match c.domain {
-        Domain::Periodic { period } => wrap(t, 0.0, period),
-        Domain::Open { .. } => t,
-    }
+    t
 }
 
 /// Certified three-way membership of a point on the component.

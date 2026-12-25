@@ -6,5 +6,5 @@ mod catalogue;
 mod closed_forms;
 mod occt;
 mod queries;
-mod support;
+pub(crate) mod support;
 mod sweeps;

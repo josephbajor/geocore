@@ -8,6 +8,8 @@ use kgeom::vec::{Point3, Vec3};
 
 use super::{NormalizeError, Work};
 use crate::brep::{BrepCurve, EdgeIx, EdgeSpan, VertexIx};
+use crate::ssi::query::{nearest, refine};
+use crate::ssi::{Domain, SsiCurve, metric};
 
 /// Wrap an angle into `[0, 2π)`.
 pub(super) fn wrap_angle(a: f64) -> f64 {
@@ -68,14 +70,22 @@ fn ellipse_distance(ellipse: &Ellipse, p: Point3) -> f64 {
     ellipse.eval(ellipse_param(ellipse, p)).dist(p)
 }
 
-/// Parameter of `p` on a closed carrier (circle angle or ellipse parametric
-/// angle), in `[0, 2π)`.
+/// Reduce a parameter of a closed carrier into `[0, period)`.
+pub(super) fn wrap_period(t: f64, period: f64) -> f64 {
+    let t = t % period;
+    let t = if t < 0.0 { t + period } else { t };
+    if t >= period { t - period } else { t }
+}
+
+/// Parameter of the point of a carrier nearest `p`: a circle angle or an
+/// ellipse parametric angle in `[0, 2π)`, a parameter in `[0, P)` of a
+/// closed intersection curve (NaN when an open one has none).
 pub(super) fn conic_param(curve: &BrepCurve, p: Point3) -> f64 {
     match curve {
         BrepCurve::Circle(c) => circle_angle(c, p),
         BrepCurve::Ellipse(e) => ellipse_param(e, p),
         BrepCurve::Line(l) => line_param(l, p),
-        BrepCurve::Intersection(_) => f64::NAN,
+        BrepCurve::Intersection(c) => nearest(&c.prepare(), p).map_or(f64::NAN, |(t, _)| t),
     }
 }
 
@@ -85,7 +95,7 @@ pub(super) fn curve_distance(curve: &BrepCurve, p: Point3) -> f64 {
         BrepCurve::Line(l) => line_distance(l, p),
         BrepCurve::Circle(c) => circle_distance(c, p),
         BrepCurve::Ellipse(e) => ellipse_distance(e, p),
-        BrepCurve::Intersection(_) => f64::NAN,
+        BrepCurve::Intersection(c) => nearest(&c.prepare(), p).map_or(f64::NAN, |(_, d)| d),
     }
 }
 
@@ -109,12 +119,14 @@ pub(super) fn eval(curve: &BrepCurve, t: f64) -> Point3 {
     }
 }
 
-/// Largest radius of a closed carrier (scales angular slack to length).
-pub(super) fn conic_radius(curve: &BrepCurve) -> Option<f64> {
+/// Largest speed `|dP/dt|` of a carrier over a parameter interval (scales
+/// parameter slack to length).
+pub(super) fn speed(curve: &BrepCurve, range: (f64, f64)) -> f64 {
     match curve {
-        BrepCurve::Circle(c) => Some(c.radius()),
-        BrepCurve::Ellipse(e) => Some(e.major_radius()),
-        BrepCurve::Line(_) | BrepCurve::Intersection(_) => None,
+        BrepCurve::Line(_) => 1.0,
+        BrepCurve::Circle(c) => c.radius(),
+        BrepCurve::Ellipse(e) => e.major_radius(),
+        BrepCurve::Intersection(c) => metric::speed(&c.prepare(), range).unwrap_or(f64::INFINITY),
     }
 }
 
@@ -123,9 +135,6 @@ impl Work<'_> {
         let mut flipped = vec![false; self.edges.len()];
         #[allow(clippy::needless_range_loop)] // `self` is borrowed mutably inside.
         for ix in 0..self.edges.len() {
-            if matches!(self.curve(self.edges[ix].curve), BrepCurve::Intersection(_)) {
-                return Err(NormalizeError::CarrierClass { edge: EdgeIx(ix) });
-            }
             let EdgeSpan::Bounded { range, vertices } = self.edges[ix].span else {
                 continue;
             };
@@ -150,6 +159,7 @@ impl Work<'_> {
                     }
                     self.line_span(edge, l, range, vertices)?
                 }
+                BrepCurve::Intersection(c) => self.section_span(edge, c, range, vertices)?,
                 _ => self.conic_span(edge, &curve, range, vertices)?,
             };
             self.edges[ix].span = span;
@@ -197,6 +207,73 @@ impl Work<'_> {
         })
     }
 
+    /// Arc of a general intersection curve. The curve may pass through one
+    /// point twice, so each end is the critical point reached from the
+    /// stated parameter, which must stay within slack of it; the window
+    /// keeps the stated sweep direction and, on a closed curve, starts in
+    /// `[0, P)`.
+    fn section_span(
+        &self,
+        edge: EdgeIx,
+        curve: &SsiCurve,
+        range: (f64, f64),
+        v: [VertexIx; 2],
+    ) -> Result<(EdgeSpan, bool), NormalizeError> {
+        let inconsistent = NormalizeError::InconsistentRange { edge };
+        let reversed = range.1 < range.0;
+        let ([start, end], (lo, hi)) = if reversed {
+            ([v[1], v[0]], (range.1, range.0))
+        } else {
+            (v, range)
+        };
+        let inside = match curve.domain() {
+            Domain::Open { lo: a, hi: b } => a < lo && hi < b,
+            Domain::Periodic { .. } => true,
+        };
+        if !inside || lo == hi {
+            return Err(inconsistent);
+        }
+        if start != end && self.point(start).dist(self.point(end)) <= self.tol {
+            return Err(NormalizeError::DegenerateEdge { edge });
+        }
+        let prep = curve.prepare();
+        let pace = metric::speed(&prep, (lo, hi)).ok_or(inconsistent.clone())?;
+        let slack = 4.0 * self.tol;
+        let settle = |vertex: VertexIx, stated: f64| {
+            let t = refine(&prep, self.point(vertex), stated);
+            let near = (t - stated).abs() * pace <= slack
+                && prep.eval(t).dist(self.point(vertex)) <= self.tol;
+            near.then_some(t).ok_or(inconsistent.clone())
+        };
+        let (t0, mut t1) = (settle(start, lo)?, settle(end, hi)?);
+        let mut shift = 0.0;
+        match curve.period() {
+            Some(period) => {
+                if start == end {
+                    if (hi - lo - period).abs() * pace > slack {
+                        return Err(inconsistent);
+                    }
+                    t1 = t0 + period;
+                } else if t1 - t0 >= period {
+                    return Err(NormalizeError::ArcTooLong { edge });
+                }
+                shift = wrap_period(t0, period) - t0;
+            }
+            None if start == end => return Err(inconsistent),
+            None => {}
+        }
+        if t1 <= t0 {
+            return Err(inconsistent);
+        }
+        Ok((
+            EdgeSpan::Bounded {
+                range: (t0 + shift, t1 + shift),
+                vertices: [start, end],
+            },
+            reversed,
+        ))
+    }
+
     /// Circle or ellipse arc: one increasing window starting in `[0, 2π)`.
     fn conic_span(
         &self,
@@ -206,7 +283,7 @@ impl Work<'_> {
         v: [VertexIx; 2],
     ) -> Result<(EdgeSpan, bool), NormalizeError> {
         let stated = range.1 - range.0;
-        let r = conic_radius(curve).unwrap_or(1.0);
+        let r = speed(curve, range);
         let slack = 4.0 * self.tol;
         if stated == 0.0 {
             return Err(NormalizeError::InconsistentRange { edge });

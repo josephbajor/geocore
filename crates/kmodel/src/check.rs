@@ -33,6 +33,9 @@ use crate::brep::{
     Brep, BrepCurve, BrepShell, BrepSurface, CurveIx, EdgeIx, EdgeSpan, FaceIx, SurfaceIx, VertexIx,
 };
 
+use crate::ssi::Domain;
+use crate::ssi::metric::{self, Angle};
+
 pub(crate) mod bounds;
 mod orientation;
 #[cfg(test)]
@@ -92,10 +95,25 @@ pub enum BrepCheckError {
     EdgeRange(EdgeIx),
     /// A bounded edge starts and ends at the same vertex.
     EdgeVerticesNotDistinct(EdgeIx),
-    /// A circular arc range is not strictly shorter than a full turn.
+    /// The range of an arc on a closed carrier is not strictly shorter than
+    /// the carrier's period (a full turn of a circle or ellipse).
     ArcRangeNotBelowFullTurn(EdgeIx),
-    /// A ring edge has a carrier that is not a circle or an ellipse.
+    /// A bounded edge's range leaves the parameter domain of its open
+    /// intersection curve.
+    RangeOutsideCarrier(EdgeIx),
+    /// An edge on an intersection curve passes twice through a point where
+    /// the curve crosses itself.
+    SelfCrossingEdge(EdgeIx),
+    /// A ring edge has a carrier that is not closed.
     RingRequiresClosedCarrier(EdgeIx),
+    /// A loop runs the wrong way around: the loops of its face do not bound
+    /// one region on their left.
+    LoopOrientation {
+        /// Face owning the loop.
+        face: FaceIx,
+        /// Face-local loop index.
+        loop_index: usize,
+    },
     /// A bounded edge vertex is not on the carrier at its range end.
     VertexOffCarrier {
         /// Offending edge.
@@ -335,7 +353,9 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
                     && ellipse.major_radius().is_finite()
                     && ellipse.major_radius() >= ellipse.minor_radius()
             }
-            BrepCurve::Intersection(curve) => curve.is_finite(),
+            BrepCurve::Intersection(curve) => {
+                curve.is_finite() && curve.period().is_none_or(|period| period > 0.0)
+            }
         };
         if !valid {
             return Err(BrepCheckError::InvalidCurve(CurveIx(index)));
@@ -349,17 +369,7 @@ fn check_geometry(brep: &Brep) -> Result<(), BrepCheckError> {
 
 /// Evaluate a carrier curve at one parameter.
 pub(crate) fn eval_curve(curve: &BrepCurve, parameter: f64) -> Point3 {
-    match curve {
-        BrepCurve::Line(line) => line.eval(parameter),
-        BrepCurve::Circle(circle) => circle.eval(parameter),
-        BrepCurve::Ellipse(ellipse) => ellipse.eval(parameter),
-        BrepCurve::Intersection(curve) => curve.eval(parameter),
-    }
-}
-
-/// Whether a carrier closes on itself after one full turn of its parameter.
-pub(crate) fn is_closed_carrier(curve: &BrepCurve) -> bool {
-    matches!(curve, BrepCurve::Circle(_) | BrepCurve::Ellipse(_))
+    curve.eval(parameter)
 }
 
 /// Largest absolute coordinate among points, used to scale rounding guards.
@@ -382,9 +392,10 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
         let curve = &brep.curves[edge.curve.0];
         match edge.span {
             EdgeSpan::Ring => {
-                if !is_closed_carrier(curve) {
+                let Some(period) = curve.period() else {
                     return Err(BrepCheckError::RingRequiresClosedCarrier(edge_ix));
-                }
+                };
+                check_simple(curve, (0.0, period), edge_ix)?;
             }
             EdgeSpan::Bounded { range, vertices } => {
                 let (lo, hi) = range;
@@ -394,8 +405,16 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
                 if vertices[0] == vertices[1] {
                     return Err(BrepCheckError::EdgeVerticesNotDistinct(edge_ix));
                 }
-                if is_closed_carrier(curve) && hi - lo >= FULL_TURN {
+                if curve.period().is_some_and(|period| hi - lo >= period) {
                     return Err(BrepCheckError::ArcRangeNotBelowFullTurn(edge_ix));
+                }
+                if let BrepCurve::Intersection(arc) = curve {
+                    if let Domain::Open { lo: start, hi: end } = arc.domain()
+                        && !(start < lo && hi < end)
+                    {
+                        return Err(BrepCheckError::RangeOutsideCarrier(edge_ix));
+                    }
+                    check_simple(curve, range, edge_ix)?;
                 }
                 for (end, parameter) in [lo, hi].into_iter().enumerate() {
                     let on_carrier = eval_curve(curve, parameter);
@@ -409,6 +428,17 @@ fn check_edges(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
         }
     }
     Ok(())
+}
+
+/// An edge visits every point once: an intersection curve may cross itself
+/// at a tangency of its two surfaces, and then needs a vertex there.
+fn check_simple(curve: &BrepCurve, range: (f64, f64), edge: EdgeIx) -> Result<(), BrepCheckError> {
+    match curve {
+        BrepCurve::Intersection(arc) if arc.crosses_itself(range) => {
+            Err(BrepCheckError::SelfCrossingEdge(edge))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Directed start and end vertex of one use; `None` for a ring edge.
@@ -640,7 +670,8 @@ pub(crate) fn edge_on_surface(
 }
 
 /// Most samples one edge may take when measuring its winding about a cone
-/// axis; a span needing more is refused rather than guessed.
+/// axis; a span needing more is refused rather than guessed (intersection
+/// arcs are cut adaptively instead, see [`metric::turning`]).
 const WINDING_SAMPLE_LIMIT: usize = 1 << 16;
 
 fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> {
@@ -676,7 +707,11 @@ fn check_cone_apices(brep: &Brep, tolerance: f64) -> Result<(), BrepCheckError> 
                 {
                     return Err(refused);
                 }
-                let (lo, hi) = range.unwrap_or((0.0, FULL_TURN));
+                let (lo, hi) = match (range, curve.period()) {
+                    (Some(range), _) => range,
+                    (None, Some(period)) => (0.0, period),
+                    (None, None) => return Err(refused),
+                };
                 let start = eval_curve(curve, lo);
                 let upper = (start - apex).dot(axis) > 0.0;
                 if nappe
@@ -716,7 +751,14 @@ fn angular_advance(
         BrepCurve::Line(line) => line.dir().norm(),
         BrepCurve::Circle(circle) => circle.radius(),
         BrepCurve::Ellipse(ellipse) => ellipse.major_radius(),
-        BrepCurve::Intersection(_) => return None,
+        BrepCurve::Intersection(arc) => {
+            let longitude = Angle::Longitude {
+                o: apex,
+                x: frame.x(),
+                y: frame.y(),
+            };
+            return metric::turning(&arc.prepare(), (lo, hi), longitude).map(|(change, _)| change);
+        }
     };
     let length = speed * (hi - lo);
     let needed = (length / (radius_floor * 0.25 * core::f64::consts::PI)).ceil();

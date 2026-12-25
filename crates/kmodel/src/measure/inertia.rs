@@ -6,7 +6,8 @@
 //!
 //! * on a planar face the integrands are cubic polynomials of the chart
 //!   coordinates, integrated exactly from the region's moments
-//!   ([`super::planar`]) for line, circle and ellipse edges alike;
+//!   ([`super::planar`]) for line, circle and ellipse edges alike, and by
+//!   adaptive quadrature along general intersection arcs;
 //! * on every curved face the same boundary integrals as the first moments
 //!   ([`super::revolved`]) with three more densities.
 //!
@@ -21,9 +22,9 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use super::planar::{Piece2, affine_product, moments};
+use super::planar::{DEGREE, Moments, Piece2, affine_product, moments};
 use super::revolved::{self, Meridian};
-use super::{MeasureError, Path, Use, near_nappe, use_loops};
+use super::{MeasureError, Path, Use, near_nappe, plane_reach, quad, use_loops};
 use crate::brep::{Brep, BrepSurface};
 use crate::geom::Fr;
 use kcore::math::sincos;
@@ -94,17 +95,49 @@ fn chart_pieces(loops: &[Vec<Use>], fr: &Fr) -> Option<Vec<Piece2>> {
         [l.x, l.y]
     };
     let mut pieces = Vec::new();
-    for &(c, ts, te) in loops.iter().flatten() {
-        pieces.push(match c {
+    for (c, ts, te) in loops.iter().flatten() {
+        let (ts, te) = (*ts, *te);
+        pieces.push(match *c {
             Path::Line { .. } => Piece2::Line {
                 a: chart(c.eval(ts)),
                 b: chart(c.eval(te)),
             },
             Path::Circle { fr: cf, r } => conic_piece(fr, &cf, r, r, ts, te)?,
             Path::Ellipse { fr: ef, a, b } => conic_piece(fr, &ef, a, b, ts, te)?,
+            Path::Section(_) => Piece2::Integrated(section_moments(c, fr, ts, te)?),
         });
     }
     Some(pieces)
+}
+
+/// Region moments contributed by an intersection arc, by adaptive
+/// quadrature of the forms the other pieces integrate exactly.
+fn section_moments(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<Moments> {
+    let reach = plane_reach(path, fr, ts, te)?;
+    // Exponents `(a, b)` of the ten moments of degree at most three.
+    let mut powers = [(0, 0); 10];
+    let all = (0..=DEGREE).flat_map(|a| (0..=DEGREE - a).map(move |b| (a, b)));
+    for (slot, power) in powers.iter_mut().zip(all) {
+        *slot = power;
+    }
+    let power = |x: f64, n: usize| (0..n).fold(1.0, |acc, _| acc * x);
+    let found = quad::adaptive(
+        &mut |t| {
+            let (p, d) = path.at(t);
+            let p = fr.local(p);
+            let dv = d.dot(fr.y);
+            Some(powers.map(|(a, b)| power(p.x, a + 1) * power(p.y, b) / (a as f64 + 1.0) * dv))
+        },
+        ts,
+        te,
+        revolved::panels_of(path, ts, te),
+        powers.map(|(a, b)| 1e-10 * power(reach, a + b + 2)),
+    )?;
+    let mut out = [[0.0; DEGREE + 1]; DEGREE + 1];
+    for ((a, b), value) in powers.into_iter().zip(found) {
+        out[a][b] = value;
+    }
+    Some(out)
 }
 
 fn conic_piece(fr: &Fr, cf: &Fr, a: f64, b: f64, t0: f64, t1: f64) -> Option<Piece2> {

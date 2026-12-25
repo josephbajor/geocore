@@ -1,5 +1,5 @@
 //! Mass-property terms of faces on surfaces of revolution bounded by
-//! arbitrary conics.
+//! arbitrary conics and general intersection curves.
 //!
 //! In the chart `(u, v)` of a surface of revolution about the chart z axis,
 //!
@@ -28,8 +28,9 @@
 //! is fixed by the face area lying in `(0, total area]`.
 
 use super::quad::{adaptive, composite};
-use super::{FaceTerms, MeasureError, Path, Use};
+use super::{FaceTerms, LoopShape, MeasureError, Path, Use};
 use crate::geom::Fr;
+use crate::ssi::metric::{self, Angle};
 use kcore::math::{atan2, sincos};
 use kgeom::vec::Vec3;
 
@@ -43,6 +44,8 @@ const POTENTIAL_PANEL: f64 = PI / 8.0;
 /// Difference between a panel and its halves accepted by the boundary
 /// integral, relative to the term's natural scale.
 const RESOLUTION: f64 = 1e-10;
+/// Halvings allowed when cutting an intersection arc (see [`pieces`]).
+const MAX_CUTS: u32 = 16;
 /// A face area this close to zero or to the closed surface's total, as a
 /// fraction of the total, cannot be told apart from the other.
 const AREA_AMBIGUITY: f64 = 1e-11;
@@ -310,8 +313,8 @@ struct ChartPoint {
 /// `None` when the point lies on the chart axis, where the chart is
 /// singular.
 fn chart_point(m: &Meridian, fr: &Fr, path: &Path, t: f64) -> Option<ChartPoint> {
-    let local = fr.local(path.eval(t));
-    let d = path.deriv(t);
+    let (point, d) = path.at(t);
+    let local = fr.local(point);
     let reach = local.norm();
     let rho = (local.x * local.x + local.y * local.y).sqrt();
     if !(rho > 1e-12 * reach && rho.is_finite()) {
@@ -368,6 +371,55 @@ struct Boundary {
     reach: f64,
 }
 
+/// The uses of a loop, with every intersection arc cut until its chart
+/// angles turn, certifiably, by less than a radian between table samples:
+/// continuing the samples then cannot lose a revolution. (A conic's angles
+/// are resolved by the table itself.) `None` when no cut achieves it, as
+/// for an arc through the chart axis.
+fn pieces(m: &Meridian, fr: &Fr, uses: &[Use]) -> Option<Vec<Use>> {
+    let longitude = Angle::Longitude {
+        o: fr.o,
+        x: fr.x,
+        y: fr.y,
+    };
+    let tube = match *m {
+        Meridian::Torus { major, .. } => Some(Angle::Tube {
+            o: fr.o,
+            z: fr.z,
+            major,
+        }),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(uses.len());
+    for (path, ts, te) in uses {
+        let Path::Section(curve) = path else {
+            out.push((path.clone(), *ts, *te));
+            continue;
+        };
+        let mut stack = vec![(*ts, *te, 0)];
+        while let Some((a, b, depth)) = stack.pop() {
+            let steady = |angle: Angle| {
+                let step = (b - a) / TABLE as f64;
+                (0..TABLE).try_fold(true, |steady, index| {
+                    let (s, t) = (a + step * index as f64, a + step * (index as f64 + 1.0));
+                    let (_, variation) = metric::turning(curve, (s.min(t), s.max(t)), angle)?;
+                    Some(steady && variation < 1.0)
+                })
+            };
+            if steady(longitude)? && tube.map_or(Some(true), steady)? {
+                out.push((path.clone(), a, b));
+            } else if depth == MAX_CUTS {
+                return None;
+            } else {
+                let middle = 0.5 * (a + b);
+                stack.push((middle, b, depth + 1));
+                stack.push((a, middle, depth + 1));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// `None` when a sampled point is on the chart axis or off the surface.
 fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
     let lift_v = matches!(m, Meridian::Torus { .. });
@@ -380,9 +432,9 @@ fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
     for uses in loops {
         let mut previous: Option<(f64, f64)> = None;
         let mut first = (0.0, 0.0);
-        for &(path, ts, te) in uses {
+        for (path, ts, te) in pieces(m, fr, uses)? {
             let mut lifted = Lifted {
-                path,
+                path: path.clone(),
                 ts,
                 te,
                 u: [0.0; TABLE + 1],
@@ -430,7 +482,7 @@ fn boundary(m: &Meridian, fr: &Fr, loops: &[Vec<Use>]) -> Option<Boundary> {
 fn sphere_chart(fr: &Fr, loops: &[Vec<Use>]) -> Option<Fr> {
     let mut directions = Vec::new();
     for uses in loops {
-        for &(path, ts, te) in uses {
+        for (path, ts, te) in uses {
             for index in 0..=TABLE {
                 let t = ts + (te - ts) * (index as f64 / TABLE as f64);
                 let radial = path.eval(t) - fr.o;
@@ -607,30 +659,7 @@ fn integrate<const K: usize>(
             (_, Some(apex)) if net_winding != 0 => apex,
             _ => edge.uses[0].v[0],
         };
-        let lift_v = matches!(m, Meridian::Torus { .. });
-        for lifted in &edge.uses {
-            let panels = panels_of(&lifted.path, lifted.ts, lifted.te);
-            let part = adaptive(
-                &mut |t| {
-                    let point = chart_point(&m, fr, &lifted.path, t)?;
-                    let v = if lift_v {
-                        lifted.lift(&lifted.v, point.v, t)
-                    } else {
-                        point.v
-                    };
-                    let p = potential_v(f, &m, fr, point.cu, point.su, v0, v)?;
-                    Some(p.map(|value| -value * point.du))
-                },
-                lifted.ts,
-                lifted.te,
-                panels,
-                tolerance,
-            )
-            .ok_or(refuse)?;
-            for k in 0..K {
-                raw[k] += part[k];
-            }
-        }
+        raw = meridian_integral(f, &m, fr, &edge.uses, v0, tolerance).ok_or(refuse)?;
     }
 
     // `raw = sign · (∬F − k · totals)` for an integer `k` on a closed
@@ -658,9 +687,61 @@ fn integrate<const K: usize>(
     Ok(out)
 }
 
+/// `∮ −P du` over lifted uses, with the potential `P` anchored at `v0`.
+fn meridian_integral<const K: usize>(
+    f: Density<K>,
+    m: &Meridian,
+    fr: &Fr,
+    uses: &[Lifted],
+    v0: f64,
+    tolerance: [f64; K],
+) -> Option<[f64; K]> {
+    let lift_v = matches!(m, Meridian::Torus { .. });
+    let mut raw = [0.0; K];
+    for lifted in uses {
+        let part = adaptive(
+            &mut |t| {
+                let point = chart_point(m, fr, &lifted.path, t)?;
+                let v = if lift_v {
+                    lifted.lift(&lifted.v, point.v, t)
+                } else {
+                    point.v
+                };
+                let p = potential_v(f, m, fr, point.cu, point.su, v0, v)?;
+                Some(p.map(|value| -value * point.du))
+            },
+            lifted.ts,
+            lifted.te,
+            panels_of(&lifted.path, lifted.ts, lifted.te),
+            tolerance,
+        )?;
+        for k in 0..K {
+            raw[k] += part[k];
+        }
+    }
+    Some(raw)
+}
+
+/// How one loop lies in the chart of a cylinder, cone or torus, before the
+/// face sense is applied.
+pub(super) fn loop_shape(m: Meridian, fr: &Fr, uses: &Vec<Use>) -> Option<LoopShape> {
+    let edge = boundary(&m, fr, core::slice::from_ref(uses))?;
+    let &[(axis, tube)] = &edge.windings[..] else {
+        return None;
+    };
+    if (axis, tube) != (0, 0) {
+        return Some(LoopShape::Winding { axis, tube });
+    }
+    let area: Density<1> = |m, fr, cu, su, v| [point_normal(m, fr, cu, su, v).2];
+    let v0 = edge.uses.first()?.v[0];
+    let tolerance = [RESOLUTION * edge.reach * edge.reach];
+    let [area] = meridian_integral(area, &m, fr, &edge.uses, v0, tolerance)?;
+    Some(LoopShape::Closed { area })
+}
+
 /// Starting panels of the boundary integral over one edge use: an eighth
 /// of a turn for conics, one for lines.
-fn panels_of(path: &Path, ts: f64, te: f64) -> usize {
+pub(super) fn panels_of(path: &Path, ts: f64, te: f64) -> usize {
     match path {
         Path::Line { .. } => 1,
         _ => ((te - ts).abs() / (0.25 * PI)) as usize + 1,

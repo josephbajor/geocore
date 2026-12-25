@@ -17,6 +17,9 @@
 //!    ends are one vertex and whose stated range is empty is a *point edge*
 //!    (a degenerate pole edge, or a vertex-only loop as the STEP reader
 //!    represents it).
+//!    An arc of a general intersection curve keeps its stated window (the
+//!    curve may pass through one point twice, so the vertices alone do not
+//!    fix it), settled onto its vertices and reduced by the curve's period.
 //! 2. **Apex refusal.** A face on a cone that has a vertex at the apex reaches
 //!    the apex, which the neutral form cannot hold: typed refusal
 //!    [`NormalizeError::ConeApex`].
@@ -33,8 +36,10 @@
 //!    left without loops covers its whole carrier.
 //! 6. **Redundant vertex merge.** A vertex joining exactly two distinct edges
 //!    whose geometry continues across it on one carrier is removed and the two
-//!    edges become one (on the first edge's carrier) in every loop.
-//! 7. **Closed edges.** A full-turn circle or ellipse edge whose start and end
+//!    edges become one (on the first edge's carrier) in every loop. Two
+//!    intersection curves are one carrier when [`crate::ssi::canon::compare`]
+//!    certifies them the same component, however each is parametrized.
+//! 7. **Closed edges.** A full-turn edge on a closed carrier whose start and end
 //!    are one vertex that nothing else uses becomes an [`EdgeSpan::Ring`].
 //! 8. **Compaction.** Unused vertices, edges, curves, surfaces and merged faces
 //!    are dropped preserving the input order of the survivors.

@@ -39,6 +39,8 @@ pub(crate) enum Piece2 {
         /// End parameter.
         t1: f64,
     },
+    /// A piece whose boundary integrals are already known.
+    Integrated(Moments),
 }
 
 /// `m[a][b] = ∬ uᵃ vᵇ du dv` for `a + b ≤ 3`, signed by the boundary's
@@ -52,6 +54,7 @@ pub(crate) fn moments(pieces: &[Piece2]) -> Moments {
         let add = match *piece {
             Piece2::Line { a, b } => line_moments(a, b),
             Piece2::Conic { c0, c1, c2, t0, t1 } => conic_moments(c0, c1, c2, t0, t1),
+            Piece2::Integrated(moments) => moments,
         };
         for (row, extra) in out.iter_mut().zip(add) {
             for (value, term) in row.iter_mut().zip(extra) {

@@ -21,6 +21,12 @@
 //! * torus `(|w|² + R² - r²)² - 4R²(|w|² - (w·z)²)`: distance
 //!   `≤ |f| / ((R² - r²) r)`.
 //!
+//! An arc of a general intersection curve has no such expansion; its bounds
+//! come from interval Taylor forms over parameter cells
+//! ([`crate::ssi::metric`]), certified at every parameter as well. An arc
+//! bounded against a surface that defines its curve needs none: every point
+//! of it is a root of both defining equations.
+//!
 //! `None` means no finite bound could be formed; callers refuse.
 
 use kcore::interval::Interval;
@@ -29,6 +35,8 @@ use kgeom::frame::Frame;
 use kgeom::vec::{Point3, Vec3};
 
 use crate::brep::{BrepCurve, BrepSurface};
+use crate::ssi::fiber::Quad;
+use crate::ssi::{Prepared, metric};
 
 /// Absolute error of `kcore::math::{sin, cos, sincos}` (< 1 ulp of a value
 /// in `[-1, 1]`), with a safety factor.
@@ -277,7 +285,7 @@ impl Expr {
 }
 
 /// A carrier in the form the bounds consume.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum Carrier {
     /// `origin + dir t` for `t` in `range`.
     Line {
@@ -298,6 +306,13 @@ pub(crate) enum Carrier {
         q: Vec3,
         /// Parameter span; `None` for the whole closed curve.
         range: Option<(f64, f64)>,
+    },
+    /// An arc of a general intersection curve.
+    Arc {
+        /// The curve, prepared for evaluation.
+        curve: Box<Prepared>,
+        /// Parameter span (one period for the whole closed curve).
+        range: (f64, f64),
     },
 }
 
@@ -323,7 +338,13 @@ impl Carrier {
                 q: ellipse.frame().y() * ellipse.minor_radius(),
                 range,
             },
-            BrepCurve::Intersection(_) => return None,
+            BrepCurve::Intersection(curve) => Carrier::Arc {
+                range: match range {
+                    Some(range) => range,
+                    None => (0.0, curve.period()?),
+                },
+                curve: Box::new(curve.prepare()),
+            },
         })
     }
 
@@ -334,6 +355,7 @@ impl Carrier {
             let pick = |v: Vec3| v.to_array()[axis];
             let base = |point: Point3| Some(exact(pick(point))? - exact(pick(origin))?);
             *slot = match *self {
+                Carrier::Arc { .. } => return None,
                 Carrier::Line {
                     origin: start, dir, ..
                 } => {
@@ -358,14 +380,14 @@ impl Carrier {
     /// The parameter span a lower bound must cover.
     fn span(&self) -> (f64, f64) {
         match *self {
-            Carrier::Line { range, .. } => range,
+            Carrier::Line { range, .. } | Carrier::Arc { range, .. } => range,
             Carrier::Conic { range, .. } => range.unwrap_or((0.0, core::f64::consts::TAU)),
         }
     }
 
     fn sup_span(&self) -> Option<(f64, f64)> {
         match *self {
-            Carrier::Line { range, .. } => Some(range),
+            Carrier::Line { range, .. } | Carrier::Arc { range, .. } => Some(range),
             Carrier::Conic { .. } => None,
         }
     }
@@ -378,6 +400,9 @@ impl Carrier {
                 norm(origin) + dir.norm() * range.0.abs().max(range.1.abs())
             }
             Carrier::Conic { center, p, q, .. } => norm(center) + p.norm() + q.norm(),
+            Carrier::Arc { ref curve, range } => {
+                metric::extent(curve, range).unwrap_or(f64::INFINITY)
+            }
         }
     }
 }
@@ -421,6 +446,9 @@ fn axial(w: &[Expr; 3], axis: Vec3) -> Option<(Expr, Expr)> {
 /// Certified bound on the largest distance from the carrier span to the
 /// surface.
 pub(crate) fn distance_bound(carrier: &Carrier, surface: &BrepSurface) -> Option<f64> {
+    if let Carrier::Arc { curve, range } = carrier {
+        return arc_distance_bound(curve, *range, surface);
+    }
     let sup = |expr: Expr| expr.sup_abs(carrier.sup_span());
     let bound = match surface {
         BrepSurface::Plane(plane) => {
@@ -483,6 +511,23 @@ pub(crate) fn distance_bound(carrier: &Carrier, surface: &BrepSurface) -> Option
     total.is_finite().then_some(total)
 }
 
+/// Rounding of a point of an intersection curve against the surfaces that
+/// define it, in units of `ε` times the arc's extent. Measured values reach
+/// `7e-13` for curves through tangency nodes.
+const ROUNDING: f64 = 16_384.0;
+
+/// [`distance_bound`] of an intersection arc.
+fn arc_distance_bound(curve: &Prepared, range: (f64, f64), surface: &BrepSurface) -> Option<f64> {
+    let own = curve.curve();
+    let quad = Quad::of(surface);
+    if quad == Quad::of(&own.host()) || quad == Quad::of(&own.cutter()) {
+        // The same implicit equation: on it by construction, up to rounding.
+        let bound = ROUNDING * f64::EPSILON * metric::extent(curve, range)?.max(1.0);
+        return bound.is_finite().then_some(bound);
+    }
+    metric::surface_distance(curve, range, surface)
+}
+
 /// Apex of a cone and a bound on its rounding error.
 pub(crate) fn cone_apex(frame: &Frame, radius: f64, half_angle: f64) -> Option<(Point3, f64)> {
     let (sin_a, cos_a) = sincos(half_angle);
@@ -498,6 +543,9 @@ pub(crate) fn cone_apex(frame: &Frame, radius: f64, half_angle: f64) -> Option<(
 
 /// Certified lower bound of the distance from `point` to the carrier span.
 pub(crate) fn least_distance(carrier: &Carrier, point: Point3) -> Option<f64> {
+    if let Carrier::Arc { curve, range } = carrier {
+        return Some(metric::least_distance(curve, *range, point).unwrap_or(0.0));
+    }
     let w = carrier.offset(point)?;
     let reach = dot(&w, &w)?.inf(carrier.span())?;
     if reach <= 0.0 {
@@ -509,11 +557,15 @@ pub(crate) fn least_distance(carrier: &Carrier, point: Point3) -> Option<f64> {
 /// Certified bound on the distance between `point` and the carrier at
 /// `parameter`.
 pub(crate) fn vertex_bound(carrier: &Carrier, parameter: f64, point: Point3) -> Option<f64> {
+    if let Carrier::Arc { curve, .. } = carrier {
+        return metric::point_distance(curve, parameter, point);
+    }
     let t = exact(parameter)?;
     let mut total = Interval::point(0.0);
     for axis in 0..3 {
         let pick = |v: Vec3| v.to_array()[axis];
         let value = match *carrier {
+            Carrier::Arc { .. } => return None,
             Carrier::Line { origin, dir, .. } => exact(pick(origin))? + exact(pick(dir))? * t,
             Carrier::Conic { center, p, q, .. } => {
                 let (s, c) = sincos(parameter);

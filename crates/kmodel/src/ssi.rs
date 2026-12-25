@@ -26,6 +26,8 @@ pub mod canon;
 mod conic;
 pub mod curve;
 pub mod fiber;
+mod image;
+pub mod metric;
 pub mod num;
 pub mod query;
 mod revol;
@@ -33,10 +35,15 @@ pub(crate) mod section;
 pub mod trig;
 
 #[cfg(test)]
+mod edge_tests;
+#[cfg(test)]
+pub(crate) mod solids;
+#[cfg(test)]
 mod tests;
 
 pub use curve::{Branch, Domain, Known, Nodes, Prepared, SsiCurve};
 pub use fiber::SurfaceClass;
+pub(crate) use image::Similarity;
 
 use kgeom::curve::{Circle, Ellipse, Line};
 use kgeom::frame::Frame;

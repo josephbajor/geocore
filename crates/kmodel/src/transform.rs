@@ -19,7 +19,10 @@
 //! longitude of cylinders, cones, spheres and tori, are negated. The axis
 //! `z` is never flipped, so cone nappes and half-angles, sphere latitudes,
 //! torus tube angles and plane normals carry over unchanged. Lines are
-//! re-directed to `−Q d`, which negates their parameter as well.
+//! re-directed to `−Q d`, which negates their parameter as well. A general
+//! intersection curve is the intersection of the images of its two surfaces;
+//! its definition is mapped (see [`crate::ssi`]) and its parameter, which is
+//! angular, behaves like a circle's.
 //!
 //! # Orientation
 //!
@@ -35,7 +38,6 @@
 //!
 //! Vertex, edge and face `sources` are carried over unchanged.
 
-use core::f64::consts::TAU;
 use core::fmt;
 
 use kcore::math::sincos;
@@ -47,6 +49,7 @@ use kgeom::vec::{Point3, Vec3};
 use crate::brep::{
     Brep, BrepCurve, BrepEdge, BrepFace, BrepLoop, BrepSurface, BrepVertex, EdgeSpan,
 };
+use crate::ssi::Similarity;
 
 #[cfg(test)]
 mod tests;
@@ -380,25 +383,40 @@ impl Transform {
                 )
                 .map_err(rejected)?,
             ),
-            BrepCurve::Intersection(_) => return Err(TransformError::ImageNotRepresentable),
+            BrepCurve::Intersection(curve) => {
+                let image = curve.image(&Similarity {
+                    surface: &|surface| self.surface(surface),
+                    frame: &|frame| self.frame(frame),
+                    length: &|length| self.length(length),
+                    reverses: self.reverses,
+                })?;
+                if !image.is_finite() {
+                    return Err(TransformError::ImageNotRepresentable);
+                }
+                BrepCurve::Intersection(image)
+            }
         })
     }
 
-    /// Image of an edge range on a carrier of the given class.
-    fn range(&self, closed: bool, (lo, hi): (f64, f64)) -> Result<(f64, f64), TransformError> {
-        let (lo, hi) = match (closed, self.reverses) {
-            (true, false) => (lo, hi),
-            (false, false) => (lo * self.scale, hi * self.scale),
-            (true, true) => {
-                let (lo, hi) = (-hi, -lo);
-                if lo < 0.0 {
-                    let turns = (-lo / TAU).ceil() * TAU;
+    /// Image of an edge range on a carrier: a line's parameter is a length,
+    /// every other one an angle that keeps its value; the image window of a
+    /// closed carrier starts at a non-negative parameter.
+    fn range(&self, curve: &BrepCurve, (lo, hi): (f64, f64)) -> Result<(f64, f64), TransformError> {
+        let scale = match curve {
+            BrepCurve::Line(_) => self.scale,
+            _ => 1.0,
+        };
+        let (lo, hi) = if self.reverses {
+            let (lo, hi) = (-hi * scale, -lo * scale);
+            match curve.period() {
+                Some(period) if lo < 0.0 => {
+                    let turns = (-lo / period).ceil() * period;
                     (lo + turns, hi + turns)
-                } else {
-                    (lo, hi)
                 }
+                _ => (lo, hi),
             }
-            (false, true) => (-hi * self.scale, -lo * self.scale),
+        } else {
+            (lo * scale, hi * scale)
         };
         if lo.is_finite() && hi.is_finite() && lo < hi {
             Ok((lo, hi))
@@ -449,14 +467,13 @@ pub fn transform(brep: &Brep, transform: &Transform) -> Result<Brep, TransformEr
                 .curves
                 .get(edge.curve.0)
                 .ok_or(TransformError::DanglingIndex)?;
-            let closed = matches!(curve, BrepCurve::Circle(_) | BrepCurve::Ellipse(_));
             let span = match edge.span {
                 EdgeSpan::Ring => EdgeSpan::Ring,
                 EdgeSpan::Bounded {
                     range,
                     vertices: [start, end],
                 } => EdgeSpan::Bounded {
-                    range: transform.range(closed, range)?,
+                    range: transform.range(curve, range)?,
                     vertices: if transform.reverses {
                         [end, start]
                     } else {

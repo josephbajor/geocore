@@ -3,7 +3,7 @@
 //! [`check_orientation`] decides, from the exact boundary integrals of
 //! [`crate::measure`], whether every face sense agrees with its loops and
 //! every shell with its role. It assumes the form already passed
-//! [`super::check_brep`]. Four rules, each necessary for a valid form:
+//! [`super::check_brep`]. Five rules, each necessary for a valid form:
 //!
 //! 1. **Face area.** With the face on the left of its loops seen against
 //!    the outward normal, Green's theorem in the face chart gives the
@@ -30,6 +30,15 @@
 //!    as its complement changes the shell's integral by minus the volume the
 //!    carrier encloses, which this rule catches whenever that exceeds the
 //!    solid's volume (a flipped sphere octant, a flipped half torus).
+//! 5. **Loop roles.** A face is one connected region, so on a plane,
+//!    cylinder, cone or torus the turns of its loops around the carrier
+//!    cancel, and of the loops that bound a disc of the carrier at most one
+//!    runs around the region (none beside loops that wind; exactly one when
+//!    no loop winds on an open carrier) while the others are holes
+//!    ([`BrepCheckError::LoopOrientation`]). This catches a hole boundary
+//!    reversed in both of its faces, whose total areas can stay positive.
+//!    On a sphere every loop bounds a disc on both sides and the rule says
+//!    nothing.
 //!
 //! Decisions compare against a rounding floor `1e-13 · L^k · (1 + n)`
 //! (`L` the largest coordinate magnitude involved, `k` the dimension, `n`
@@ -53,7 +62,7 @@ use ktopo::entity::Sense;
 
 use super::{BrepCheckError, eval_curve};
 use crate::brep::{Brep, BrepCurve, BrepShell, BrepSurface, EdgeIx, EdgeSpan, FaceIx};
-use crate::measure::{FaceTerms, face_terms};
+use crate::measure::{FaceTerms, LoopShape, face_terms, loop_shapes};
 
 /// Relative rounding floor of the boundary integrals.
 const FLOOR: f64 = 1.0e-13;
@@ -74,6 +83,7 @@ pub fn check_orientation(brep: &Brep, _tolerances: Tolerances) -> Result<(), Bre
         if !(measured.area.is_finite() && measured.area > floor) {
             return Err(BrepCheckError::FaceAreaNotPositive(face));
         }
+        check_loop_roles(brep, face, floor)?;
         terms.push(measured);
         scales.push(scale);
     }
@@ -96,6 +106,39 @@ pub fn check_orientation(brep: &Brep, _tolerances: Tolerances) -> Result<(), Bre
         }
     }
     Ok(())
+}
+
+/// Rule 5: the loops of a face bound one connected region on their left.
+/// (A single loop is settled by the face's area.)
+fn check_loop_roles(brep: &Brep, face: FaceIx, floor: f64) -> Result<(), BrepCheckError> {
+    let Some(record) = brep.faces.get(face.0) else {
+        return Ok(());
+    };
+    let surface = brep.surfaces.get(record.surface.0);
+    if record.loops.len() < 2 || matches!(surface, Some(BrepSurface::Sphere(_))) {
+        return Ok(());
+    }
+    let shapes = loop_shapes(brep, face.0).ok_or(BrepCheckError::FaceNotMeasurable(face))?;
+    let refused = |loop_index| BrepCheckError::LoopOrientation { face, loop_index };
+    let (mut turns, mut winding, mut outer) = ((0_i64, 0_i64), None, None);
+    for (index, shape) in shapes.iter().enumerate() {
+        match *shape {
+            LoopShape::Winding { axis, tube } => {
+                turns = (turns.0 + axis, turns.1 + tube);
+                winding = Some(index);
+            }
+            LoopShape::Closed { area } if area < -floor => {}
+            LoopShape::Closed { area } if area > floor && outer.is_none() => outer = Some(index),
+            LoopShape::Closed { .. } => return Err(refused(index)),
+        }
+    }
+    let closed = surface.is_some_and(|surface| closed_area(surface).is_some());
+    match (winding, outer) {
+        (Some(last), _) if turns != (0, 0) => Err(refused(last)),
+        (Some(_), Some(outer)) => Err(refused(outer)),
+        (None, None) if !closed => Err(refused(0)),
+        _ => Ok(()),
+    }
 }
 
 /// Why a face could not be measured: the measures refuse a non-positive
@@ -162,7 +205,13 @@ fn face_scale(brep: &Brep, face: FaceIx) -> (f64, usize) {
             (BrepCurve::Line(line), EdgeSpan::Ring) => norm(line.origin()),
             (BrepCurve::Circle(c), _) => norm(c.frame().origin()) + c.radius(),
             (BrepCurve::Ellipse(e), _) => norm(e.frame().origin()) + e.major_radius(),
-            (BrepCurve::Intersection(_), _) => f64::INFINITY,
+            (BrepCurve::Intersection(c), span) => {
+                let range = match (span, c.period()) {
+                    (EdgeSpan::Bounded { range, .. }, _) => range,
+                    (EdgeSpan::Ring, period) => (0.0, period.unwrap_or(0.0)),
+                };
+                crate::ssi::metric::extent(&c.prepare(), range).unwrap_or(f64::INFINITY)
+            }
         };
         scale = scale.max(reach);
     }

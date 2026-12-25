@@ -14,7 +14,9 @@
 //!   a torus (and cylindrical faces with other boundaries, such as oblique
 //!   elliptical cuts): the same boundary integrals evaluated by adaptive
 //!   Gauss–Legendre quadrature of analytic integrands (see [`revolved`]),
-//!   resolved to about `1e-13` relative rather than exact to rounding.
+//!   resolved to about `1e-13` relative rather than exact to rounding;
+//! * edges on general intersection curves by the same quadratures on every
+//!   carrier, the curve's own parametrization being analytic.
 //!
 //! Volume uses `V = ⅓∮ x·n dA`; the centroid uses `∫x_i dV = ½∮ x_i² n_i dA`;
 //! the second moments and the inertia tensor use cubic integrands (see
@@ -37,20 +39,23 @@ pub use inertia::{AXIS_SEPARATION, PrincipalInertia, face_second_moments, princi
 
 use crate::brep::{Brep, BrepCurve, BrepFace, BrepSurface, EdgeSpan, FaceIx};
 use crate::geom::Fr;
+use crate::ssi::Prepared;
 use kcore::math::{atan2, sincos};
 use kgeom::frame::Frame;
 use kgeom::surface::Cone;
 use kgeom::vec::Vec3;
 use ktopo::entity::Sense;
 use revolved::Meridian;
+use std::rc::Rc;
 
-const TAU: f64 = core::f64::consts::TAU;
+/// Samples per intersection arc for its extent in a plane chart.
+const PLANE_SAMPLES: u32 = 32;
 
 /// One traversed edge use: its carrier and the parameter path `t_s → t_e`.
 type Use = (Path, f64, f64);
 
 /// One edge carrier, as a parametric path.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Path {
     /// `o + d·t`.
     Line {
@@ -75,11 +80,13 @@ enum Path {
         /// Minor radius.
         b: f64,
     },
+    /// A general intersection curve, prepared for repeated evaluation.
+    Section(Rc<Prepared>),
 }
 
 impl Path {
-    fn of(c: &BrepCurve) -> Option<Path> {
-        Some(match c {
+    fn of(c: &BrepCurve) -> Path {
+        match c {
             BrepCurve::Line(l) => Path::Line {
                 o: l.origin(),
                 d: l.dir(),
@@ -93,8 +100,8 @@ impl Path {
                 a: e.major_radius(),
                 b: e.minor_radius(),
             },
-            BrepCurve::Intersection(_) => return None,
-        })
+            BrepCurve::Intersection(c) => Path::Section(Rc::new(c.prepare())),
+        }
     }
 
     fn eval(&self, t: f64) -> Vec3 {
@@ -108,6 +115,18 @@ impl Path {
                 let (s, c) = sincos(t);
                 fr.o + fr.x * (a * c) + fr.y * (b * s)
             }
+            Path::Section(ref curve) => curve.eval(t),
+        }
+    }
+
+    /// Point and derivative with respect to the parameter.
+    fn at(&self, t: f64) -> (Vec3, Vec3) {
+        match self {
+            Path::Section(curve) => {
+                let d = curve.derivs(t, 1).d;
+                (d[0], d[1])
+            }
+            _ => (self.eval(t), self.deriv(t)),
         }
     }
 
@@ -123,6 +142,7 @@ impl Path {
                 let (s, c) = sincos(t);
                 fr.y * (b * c) - fr.x * (a * s)
             }
+            Path::Section(ref curve) => curve.derivs(t, 1).d[1],
         }
     }
 }
@@ -201,13 +221,13 @@ pub fn face_terms(b: &Brep, face: usize) -> Result<FaceTerms, MeasureError> {
         }
         BrepSurface::Cone(cone) => {
             let cone = near_nappe(cone, &loops);
-            let (sin, cos) = sincos(cone.half_angle());
-            let meridian = Meridian::Cone {
-                radius: cone.radius(),
-                sin,
-                cos,
-            };
-            revolved::terms(meridian, &Fr::of(cone.frame()), sign, &loops, face)
+            revolved::terms(
+                cone_meridian(&cone),
+                &Fr::of(cone.frame()),
+                sign,
+                &loops,
+                face,
+            )
         }
         BrepSurface::Sphere(sphere) => revolved::terms(
             Meridian::Sphere {
@@ -228,6 +248,82 @@ pub fn face_terms(b: &Brep, face: usize) -> Result<FaceTerms, MeasureError> {
             &loops,
             face,
         ),
+    }
+}
+
+/// How one loop of a face lies on the face's carrier.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum LoopShape {
+    /// It bounds a disc of the carrier: the disc's area, positive when the
+    /// disc is on the loop's left seen against the outward normal of the
+    /// face (an outer boundary), negative when it is on the right (a hole).
+    Closed {
+        /// Signed area.
+        area: f64,
+    },
+    /// It runs around the carrier.
+    Winding {
+        /// Turns around the axis.
+        axis: i64,
+        /// Turns around a torus's tube.
+        tube: i64,
+    },
+}
+
+/// The shapes of a face's loops, in order. `None` when one could not be
+/// resolved, and for a sphere, where every loop bounds a disc on either
+/// side.
+pub(crate) fn loop_shapes(b: &Brep, face: usize) -> Option<Vec<LoopShape>> {
+    let f = b.faces.get(face)?;
+    let sign = if f.sense == Sense::Forward { 1.0 } else { -1.0 };
+    let loops = use_loops(b, f, face).ok()?;
+    let (meridian, fr) = match b.surfaces.get(f.surface.0)? {
+        BrepSurface::Plane(plane) => {
+            let fr = Fr::of(plane.frame());
+            return loops
+                .iter()
+                .map(|uses| {
+                    let terms = plane_terms(core::slice::from_ref(uses), &fr, sign, face).ok()?;
+                    Some(LoopShape::Closed { area: terms.area })
+                })
+                .collect();
+        }
+        BrepSurface::Cylinder(cylinder) => (
+            Meridian::Cylinder {
+                radius: cylinder.radius(),
+            },
+            Fr::of(cylinder.frame()),
+        ),
+        BrepSurface::Cone(cone) => {
+            let cone = near_nappe(cone, &loops);
+            (cone_meridian(&cone), Fr::of(cone.frame()))
+        }
+        BrepSurface::Torus(torus) => (
+            Meridian::Torus {
+                major: torus.major_radius(),
+                minor: torus.minor_radius(),
+            },
+            Fr::of(torus.frame()),
+        ),
+        BrepSurface::Sphere(_) => return None,
+    };
+    loops
+        .iter()
+        .map(|uses| {
+            Some(match revolved::loop_shape(meridian, &fr, uses)? {
+                LoopShape::Closed { area } => LoopShape::Closed { area: sign * area },
+                winding => winding,
+            })
+        })
+        .collect()
+}
+
+fn cone_meridian(cone: &Cone) -> Meridian {
+    let (sin, cos) = sincos(cone.half_angle());
+    Meridian::Cone {
+        radius: cone.radius(),
+        sin,
+        cos,
     }
 }
 
@@ -259,11 +355,12 @@ fn use_loops(b: &Brep, f: &BrepFace, face: usize) -> Result<Vec<Vec<Use>>, Measu
         for u in &lp.uses {
             let e = b.edges.get(u.edge.0).ok_or(MeasureError::InvalidIndex)?;
             let c = b.curves.get(e.curve.0).ok_or(MeasureError::InvalidIndex)?;
-            let c = Path::of(c).ok_or(MeasureError::UnsupportedEdge { face })?;
-            let (t0, t1) = match e.span {
-                EdgeSpan::Ring => (0.0, TAU),
-                EdgeSpan::Bounded { range, .. } => range,
+            let (t0, t1) = match (e.span, c.period()) {
+                (EdgeSpan::Bounded { range, .. }, _) => range,
+                (EdgeSpan::Ring, Some(period)) => (0.0, period),
+                (EdgeSpan::Ring, None) => return Err(MeasureError::UnsupportedEdge { face }),
             };
+            let c = Path::of(c);
             if u.sense == Sense::Forward {
                 uses.push((c, t0, t1));
             } else {
@@ -286,18 +383,32 @@ fn on_cylinder_exactly(c: &Path, fr: &Fr, r: f64) -> bool {
                 && (l.x * l.x + l.y * l.y).sqrt() <= 1e-6
                 && (rr - r).abs() <= 1e-6
         }
-        Path::Ellipse { .. } => false,
+        Path::Ellipse { .. } | Path::Section(_) => false,
     }
 }
 
-/// Green integrals of an elliptical arc in the plane chart, by quadrature
-/// of the same six forms [`line_green`] integrates exactly.
-fn ellipse_green(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<[f64; 6]> {
-    let Path::Ellipse { fr: ef, a, .. } = *path else {
-        return None;
-    };
-    let centre = fr.local(ef.o);
-    let reach = centre.x.abs().max(centre.y.abs()) + a;
+/// Largest chart coordinate over samples of a path (all of an ellipse), or
+/// `None` when a sample of an intersection curve lies off the chart plane.
+fn plane_reach(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<f64> {
+    if let Path::Ellipse { fr: ef, a, .. } = path {
+        let centre = fr.local(ef.o);
+        return Some(centre.x.abs().max(centre.y.abs()) + a);
+    }
+    let (mut reach, mut off) = (0.0_f64, 0.0_f64);
+    for index in 0..=PLANE_SAMPLES {
+        let t = ts + (te - ts) * (f64::from(index) / f64::from(PLANE_SAMPLES));
+        let p = fr.local(path.eval(t));
+        reach = reach.max(p.x.abs()).max(p.y.abs());
+        off = off.max(p.z.abs());
+    }
+    (reach.is_finite() && off <= 1e-6 * (1.0 + reach)).then_some(reach)
+}
+
+/// Green integrals of an elliptical or general intersection arc in the
+/// plane chart, by quadrature of the same six forms [`line_green`]
+/// integrates exactly.
+fn curve_green(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<[f64; 6]> {
+    let reach = plane_reach(path, fr, ts, te)?;
     let (r2, r3, r4) = (
         reach * reach,
         reach * reach * reach,
@@ -307,7 +418,8 @@ fn ellipse_green(path: &Path, fr: &Fr, ts: f64, te: f64) -> Option<[f64; 6]> {
     let panels = ((te - ts).abs() / (0.25 * core::f64::consts::PI)) as usize + 1;
     quad::adaptive(
         &mut |t| {
-            let (p, d) = (fr.local(path.eval(t)), path.deriv(t));
+            let (p, d) = path.at(t);
+            let p = fr.local(p);
             let (u, v) = (p.x, p.y);
             let (du, dv) = (d.dot(fr.x), d.dot(fr.y));
             Some([
@@ -397,8 +509,9 @@ fn plane_terms(
         [l.x, l.y]
     };
     let mut g = [0.0; 6];
-    for &(c, ts, te) in loops.iter().flatten() {
-        let add = match c {
+    for (c, ts, te) in loops.iter().flatten() {
+        let (ts, te) = (*ts, *te);
+        let add = match *c {
             Path::Line { .. } => line_green(chart(c.eval(ts)), chart(c.eval(te))),
             Path::Circle { fr: cf, r } => {
                 if cf.z.cross(fr.z).norm() > 1e-6 {
@@ -412,7 +525,10 @@ fn plane_terms(
                 if ef.z.cross(fr.z).norm() > 1e-6 {
                     return Err(MeasureError::UnsupportedEdge { face });
                 }
-                ellipse_green(&c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
+                curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
+            }
+            Path::Section(_) => {
+                curve_green(c, fr, ts, te).ok_or(MeasureError::UnsupportedEdge { face })?
             }
         };
         for k in 0..6 {
@@ -467,10 +583,11 @@ fn cyl_terms(loops: &[Vec<Use>], fr: &Fr, r: f64, sign: f64) -> Result<FaceTerms
     let mut area_g = 0.0;
     let mut vol_g = 0.0;
     let mut mom_g = [0.0; 3];
-    for &(c, ts, te) in loops.iter().flatten() {
-        match c {
+    for (c, ts, te) in loops.iter().flatten() {
+        let (ts, te) = (*ts, *te);
+        match *c {
             // `dθ = 0` on a ruling; the caller admitted nothing else.
-            Path::Line { .. } | Path::Ellipse { .. } => {}
+            Path::Line { .. } | Path::Ellipse { .. } | Path::Section(_) => {}
             Path::Circle { fr: cf, .. } => {
                 let h = fr.local(cf.o).z;
                 let sg = if cf.z.dot(fr.z) > 0.0 { 1.0 } else { -1.0 };

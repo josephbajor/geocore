@@ -1,10 +1,11 @@
 //! Redundant vertex merge (step 6) and closed edges to rings (step 7).
 
-use std::f64::consts::TAU;
-
-use super::curves::{conic_radius, line_distance, tangent, wrap_angle};
+use super::curves::{line_distance, speed, tangent, wrap_period};
 use super::{NormalizeError, Work};
 use crate::brep::{BrepCurve, BrepLoop, EdgeIx, EdgeSpan, EdgeUse, VertexIx};
+use crate::ssi::canon::{Relation, compare};
+use crate::ssi::query::nearest;
+use crate::ssi::{SsiCurve, metric};
 
 struct MergePlan {
     range: (f64, f64),
@@ -102,8 +103,47 @@ impl Work<'_> {
                     && fa.z().cross(fb.z()).norm() * r1 <= tol
                     && (fa.x().cross(fb.x()).norm() * r1 <= tol || r1 - r2 <= tol)
             }
+            (BrepCurve::Intersection(sa), BrepCurve::Intersection(sb)) => {
+                sa == sb || matches!(compare(sa, sb), Relation::Same { .. })
+            }
             _ => false,
         }
+    }
+
+    /// Length, in `ca`'s parameter, of the intersection arc `rb` of `cb`
+    /// that leaves `ca`'s parameter `t` (upwards when `up`) for the vertex
+    /// at `cb`'s parameter `far`. `None` unless the arc's middle is found
+    /// inside the window, which fixes the way around and rules out the other
+    /// pass of a self-crossing curve.
+    fn continued(
+        &self,
+        ca: &SsiCurve,
+        cb: &SsiCurve,
+        rb: (f64, f64),
+        (t, near): (f64, f64),
+        far: f64,
+        up: bool,
+    ) -> Option<f64> {
+        let slack = 4.0 * self.tol;
+        if ca == cb {
+            let mut gap = near - t;
+            if let Some(period) = ca.period() {
+                gap -= period * (gap / period).round();
+            }
+            let pace = metric::speed(&ca.prepare(), rb)?;
+            return (gap.abs() * pace <= slack).then_some(rb.1 - rb.0);
+        }
+        let (pa, pb) = (ca.prepare(), cb.prepare());
+        let away = |s: f64| {
+            let (u, distance) = nearest(&pa, pb.eval(s))?;
+            let step = if up { u - t } else { t - u };
+            (distance <= self.tol).then(|| match ca.period() {
+                Some(period) => wrap_period(step, period),
+                None => step,
+            })
+        };
+        let (middle, end) = (away(0.5 * (rb.0 + rb.1))?, away(far)?);
+        (0.0 < middle && middle < end).then_some(end)
     }
 
     /// Decide whether `eb` continues `ea` across their shared vertex on one
@@ -136,12 +176,32 @@ impl Work<'_> {
         if out_a.dot(into_b) <= 0.0 {
             return None;
         }
-        let length_b = rb.1 - rb.0;
+        let length_b = match (ca, cb) {
+            (BrepCurve::Intersection(sa), BrepCurve::Intersection(sb)) => {
+                let ends = (at(ra, enda), at(rb, endb));
+                let far_end = at(rb, 1 - endb);
+                let closing = ca.period().filter(|_| far == va[1 - enda]);
+                let length = self.continued(sa, sb, rb, ends, far_end, enda == 1)?;
+                match closing {
+                    // The merged arc closes: it is one period, exactly.
+                    Some(period) if (ra.1 - ra.0 + length - period).abs() < 1e-6 * period => {
+                        period - (ra.1 - ra.0)
+                    }
+                    _ => length,
+                }
+            }
+            _ => rb.1 - rb.0,
+        };
         let (range, vertices, far_end) = if enda == 1 {
             ((ra.0, ra.1 + length_b), [va[0], far], 1)
         } else {
             ((ra.0 - length_b, ra.1), [far, va[1]], 0)
         };
+        if let BrepCurve::Intersection(curve) = ca
+            && curve.crosses_itself(range)
+        {
+            return None;
+        }
         Some(MergePlan {
             range,
             vertices,
@@ -161,18 +221,20 @@ impl Work<'_> {
     ) -> Result<(), NormalizeError> {
         let mismatch = NormalizeError::MergeMismatch { vertex };
         let mut range = plan.range;
-        if let Some(r) = conic_radius(self.curve(self.edges[ea].curve)) {
+        let carrier = self.curve(self.edges[ea].curve);
+        if let Some(period) = carrier.period() {
+            let r = speed(carrier, range);
             let sweep = range.1 - range.0;
             let closed = plan.vertices[0] == plan.vertices[1];
             let slack = 4.0 * self.tol;
-            if closed && (sweep - TAU).abs() * r > slack {
+            if closed && (sweep - period).abs() * r > slack {
                 return Err(NormalizeError::InconsistentRange { edge: EdgeIx(ea) });
             }
-            if !closed && sweep >= TAU {
+            if !closed && sweep >= period {
                 return Err(NormalizeError::ArcTooLong { edge: EdgeIx(ea) });
             }
-            let start = wrap_angle(range.0);
-            range = (start, start + if closed { TAU } else { sweep });
+            let start = wrap_period(range.0, period);
+            range = (start, start + if closed { period } else { sweep });
         }
         let mut faces = edge_faces[ea].clone();
         for &f in &edge_faces[eb] {
@@ -213,7 +275,7 @@ impl Work<'_> {
                 continue;
             }
             let edge = EdgeIx(ix);
-            if matches!(self.curve(self.edges[ix].curve), BrepCurve::Line(_)) {
+            if self.curve(self.edges[ix].curve).period().is_none() {
                 return Err(NormalizeError::ClosedLine { edge });
             }
             if inc[vertices[0].0].len() != 2 {
